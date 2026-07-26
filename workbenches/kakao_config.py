@@ -33,6 +33,25 @@ def _normalized_code_pool(value: Any) -> str:
     return "\n".join(lines)
 
 
+def _normalized_cdk_usage_records(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    records: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in reversed(value):
+        if not isinstance(raw, dict):
+            continue
+        code = str(raw.get("code") or "").strip().upper()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        record = dict(raw)
+        record["code"] = code
+        records.append(record)
+    records.reverse()
+    return records[-5000:]
+
+
 def canonical_kakao_config(config: dict[str, Any]) -> dict[str, Any]:
     """Normalize the two proxy pools and the bounded Kakao worker settings."""
 
@@ -71,6 +90,9 @@ def canonical_kakao_config(config: dict[str, Any]) -> dict[str, Any]:
     )
     api_payment["used_cdk_pool"] = _normalized_code_pool(
         api_payment.get("used_cdk_pool") or ""
+    )
+    api_payment["cdk_usage_records"] = _normalized_cdk_usage_records(
+        api_payment.get("cdk_usage_records")
     )
     api_payment["base_url"] = str(
         api_payment.get("base_url") or "http://kakao.sunny1023.tech"

@@ -65,6 +65,7 @@ type WorkbenchProps = {
 
 type SaveState = 'loading' | 'saved' | 'dirty' | 'saving' | 'failed'
 type LogConnection = 'idle' | 'connecting' | 'connected' | 'polling' | 'closed'
+type LogAccountScope = 'all' | 'selected'
 
 type StructuredLog = {
   id: number | string
@@ -72,6 +73,9 @@ type StructuredLog = {
   level: string
   stage: string
   item: string
+  subtaskId: string
+  runItemId: string
+  accountId: string
   message: string
   elapsed: string
 }
@@ -1023,6 +1027,7 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [testMessage, setTestMessage] = useState('')
+  const [cdkSearch, setCdkSearch] = useState('')
   const isFoarge = kind === 'foarge'
   const isKakao = kind === 'kakao'
   const isPaymentApi = isFoarge || isKakao
@@ -1037,6 +1042,21 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
       ? text(language, '提交 CDK，双源确认 Plus，等待取消续订完成', 'Submit a CDK, confirm Plus from either source, and wait for cancellation')
     : text(language, 'Plus 确认后进入独立 Codex OAuth 队列', 'Queue Codex OAuth independently after Plus is confirmed')
   const Icon = isPaymentApi ? CreditCard : FileKey2
+  const recordedCdkUsage = Array.isArray(draft.cdk_usage_records) ? draft.cdk_usage_records.filter((item: any) => item && typeof item === 'object') : []
+  const recordedCdkCodes = new Set(recordedCdkUsage.map((item: any) => String(item?.code || '').trim().toUpperCase()).filter(Boolean))
+  const legacyCdkUsage = String(draft.used_cdk_pool || '').split(/\r?\n/).map((code) => code.trim().toUpperCase()).filter((code) => code && !recordedCdkCodes.has(code)).map((code) => ({ code, outcome: 'legacy_unmapped', email: '', account_id: 0, updated_at: '' }))
+  const cdkUsageRecords = [...recordedCdkUsage, ...legacyCdkUsage].sort((left: any, right: any) => String(right?.updated_at || '').localeCompare(String(left?.updated_at || '')))
+  const normalizedCdkSearch = cdkSearch.trim().toLowerCase()
+  const filteredCdkUsage = cdkUsageRecords.filter((item: any) => !normalizedCdkSearch || [item?.code, item?.email, item?.account_id, item?.run_id].some((value) => String(value || '').toLowerCase().includes(normalizedCdkSearch)))
+  const cdkOutcome = (value: unknown) => {
+    const outcome = String(value || '').toLowerCase()
+    if (outcome === 'completed') return { label: text(language, '已开通并取消续订', 'Completed'), variant: 'success' as const }
+    if (outcome === 'plus_confirmed') return { label: text(language, '已确认 Plus', 'Plus confirmed'), variant: 'success' as const }
+    if (outcome === 'accepted') return { label: text(language, 'API 已受理', 'API accepted'), variant: 'default' as const }
+    if (outcome === 'already_used') return { label: text(language, 'API 判定已使用', 'Already used'), variant: 'danger' as const }
+    if (outcome === 'remote_job_expired_waiting_at') return { label: text(language, '远端失效，等待 AT', 'Waiting for AT'), variant: 'warning' as const }
+    return { label: text(language, '历史已使用，未映射', 'Legacy unmapped'), variant: 'secondary' as const }
+  }
 
   const update = (key: string, next: any) => setDraft((current) => ({ ...current, [key]: next }))
   const handleOpen = (next: boolean) => {
@@ -1045,6 +1065,7 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
     if (next) {
       setDraft(value)
       setTestMessage('')
+      setCdkSearch('')
     }
   }
   const save = async () => {
@@ -1099,7 +1120,14 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
             ) : isKakao ? (
               <div className="space-y-3">
                 <div><FieldLabel>{text(language, '可用 CDK 池（每行一个，按账号顺序使用）', 'Available CDK pool (one per line, assigned in account order)')}</FieldLabel><textarea rows={5} value={draft.cdk_pool || ''} onChange={(event) => update('cdk_pool', event.target.value)} className="control-surface min-h-28 font-mono" placeholder="XXXX-XXXX-XXXX-XXXX" /></div>
-                <div><FieldLabel>{text(language, '已使用 CDK 池（成功受理后自动移入）', 'Used CDK pool (moved here after acceptance)')}</FieldLabel><textarea rows={4} value={draft.used_cdk_pool || ''} readOnly className="control-surface min-h-24 font-mono opacity-75" placeholder={text(language, '暂无已使用 CDK', 'No used CDKs yet')} /></div>
+                <div><FieldLabel>{text(language, '不可再用 CDK 池（API 受理或明确返回已使用后移入）', 'Unavailable CDK pool (moved after API acceptance or an already-used response)')}</FieldLabel><textarea rows={4} value={draft.used_cdk_pool || ''} readOnly className="control-surface min-h-24 font-mono opacity-75" placeholder={text(language, '暂无不可再用 CDK', 'No unavailable CDKs yet')} /></div>
+                <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-3">
+                  <div className="flex flex-wrap items-center gap-2"><div className="min-w-0 flex-1"><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, 'CDK 使用记录查询', 'CDK usage lookup')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '按完整/部分 CDK、账号邮箱或账号 ID 查找。', 'Search by full/partial CDK, account email, or account ID.')}</div></div><Badge variant="secondary">{filteredCdkUsage.length}/{cdkUsageRecords.length}</Badge></div>
+                  <label className="relative mt-2 block"><Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" /><input value={cdkSearch} onChange={(event) => setCdkSearch(event.target.value)} className="control-surface h-9 pl-8 font-mono text-xs" placeholder={text(language, '输入 CDK 或账号…', 'Enter a CDK or account…')} /></label>
+                  <div className="mt-2 max-h-52 overflow-auto rounded-md border border-[var(--border)] bg-[var(--bg-base)]/50">
+                    {filteredCdkUsage.length === 0 ? <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)]">{text(language, '没有匹配的 CDK 记录', 'No matching CDK records')}</div> : filteredCdkUsage.map((item: any) => { const meta = cdkOutcome(item?.outcome); return <div key={String(item?.code)} className="grid gap-1 border-b border-[var(--border)]/60 px-3 py-2.5 last:border-0 sm:grid-cols-[190px_minmax(0,1fr)_auto]"><div className="font-mono text-xs font-semibold text-[var(--text-primary)]">{item?.code}</div><div className="min-w-0"><div className="truncate text-xs text-[var(--text-secondary)]" title={String(item?.email || '')}>{item?.email || text(language, '历史记录没有账号映射', 'No account mapping in legacy record')}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{item?.account_id ? `ID ${item.account_id}` : item?.run_item_id ? `Item ${item.run_item_id}` : '-'}</div></div><div className="flex items-start justify-end"><Badge variant={meta.variant}>{meta.label}</Badge></div></div> })}
+                  </div>
+                </div>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div><FieldLabel>{text(language, 'API 地址', 'API base URL')}</FieldLabel><input value={draft.base_url || 'http://kakao.sunny1023.tech'} onChange={(event) => update('base_url', event.target.value)} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '提交超时（秒）', 'Submit timeout (s)')}</FieldLabel><input type="number" min="5" max="300" value={draft.submit_timeout || 75} onChange={(event) => update('submit_timeout', Number(event.target.value))} className="control-surface" /></div>
@@ -1873,7 +1901,7 @@ function StageProgress({ stages, currentStage, status, language, stageResults = 
   )
 }
 
-function StructuredLogPanel({ taskId, runId, terminal = false, language }: { taskId?: string; runId?: string; terminal?: boolean; language: string }) {
+function StructuredLogPanel({ taskId, runId, terminal = false, language, selectedItem, accountScope = 'all', onAccountScopeChange }: { taskId?: string; runId?: string; terminal?: boolean; language: string; selectedItem?: any; accountScope?: LogAccountScope; onAccountScopeChange?: (scope: LogAccountScope) => void }) {
   const [logs, setLogs] = useState<StructuredLog[]>([])
   const [connection, setConnection] = useState<LogConnection>(taskId ? 'connecting' : 'idle')
   const [levelFilter, setLevelFilter] = useState('')
@@ -1904,6 +1932,9 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language }: { tas
         level: String(detail?.level || payload?.level || levelMatch?.[1] || 'info').toLowerCase(),
         stage: normalizeStage(detail?.stage || payload?.stage || detail?.phase || ''),
         item: String(detail?.subtask_label || detail?.email || detail?.account || detail?.subtask_id || ''),
+        subtaskId: String(detail?.subtask_id || ''),
+        runItemId: String(detail?.run_item_id || ''),
+        accountId: String(detail?.account_id || ''),
         message: rawLine,
         elapsed: String(detail?.elapsed || payload?.elapsed || ''),
       },
@@ -1952,11 +1983,25 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language }: { tas
     }
   }, [append, taskId, runId, terminal])
 
-  const filtered = useMemo(() => logs.filter((log) => {
+  const selectedRunItemId = String(selectedItem?.id || selectedItem?.run_item_id || '')
+  const selectedAccountId = String(selectedItem?.account_id || runItemResult(selectedItem).account_id || '')
+  const selectedAccountLabel = String(selectedItem?.email || selectedItem?.account_email || selectedItem?.subject || '')
+  const accountScopedLogs = useMemo(() => {
+    if (accountScope === 'all' || !selectedItem) return logs
+    const normalizedLabel = selectedAccountLabel.trim().toLowerCase()
+    return logs.filter((log) => (
+      (selectedRunItemId && (log.runItemId === selectedRunItemId || log.subtaskId === `workbench_item_${selectedRunItemId}`))
+      || (selectedAccountId && log.accountId === selectedAccountId)
+      || (normalizedLabel && log.item.trim().toLowerCase() === normalizedLabel)
+    ))
+  }, [accountScope, logs, selectedAccountId, selectedAccountLabel, selectedItem, selectedRunItemId])
+  const stages = Array.from(new Set(accountScopedLogs.map((log) => log.stage).filter(Boolean)))
+  const effectiveStageFilter = stages.includes(stageFilter) ? stageFilter : ''
+  const filtered = useMemo(() => accountScopedLogs.filter((log) => {
     if (levelFilter && log.level !== levelFilter) return false
-    if (stageFilter && log.stage !== stageFilter) return false
+    if (effectiveStageFilter && log.stage !== effectiveStageFilter) return false
     return true
-  }), [levelFilter, logs, stageFilter])
+  }), [accountScopedLogs, effectiveStageFilter, levelFilter])
 
   useEffect(() => {
     if (!paused && filtered.length > 0 && scrollContainerRef.current) {
@@ -1964,7 +2009,6 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language }: { tas
     }
   }, [filtered.length, paused])
 
-  const stages = Array.from(new Set(logs.map((log) => log.stage).filter(Boolean)))
   const connectionMeta: Record<LogConnection, { label: string; tone: string }> = {
     idle: { label: text(language, '等待任务', 'Waiting'), tone: 'bg-zinc-500' },
     connecting: { label: text(language, '连接实时日志', 'Connecting'), tone: 'bg-amber-500' },
@@ -1988,7 +2032,11 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language }: { tas
           <span className={cn('h-2 w-2 rounded-full', connectionMeta[connection].tone, connection === 'connecting' && 'animate-pulse')} />
           {connectionMeta[connection].label}
         </span>
-        <span className="text-[11px] text-slate-500">{filtered.length}/{logs.length}</span>
+        <span className="text-[11px] text-slate-500">{filtered.length}/{accountScopedLogs.length}</span>
+        {selectedItem && onAccountScopeChange ? <div className="flex items-center overflow-hidden rounded-md border border-white/10 bg-white/[0.03] p-0.5">
+          <button type="button" onClick={() => onAccountScopeChange('all')} className={cn('rounded px-2 py-1 text-[11px] transition-colors', accountScope === 'all' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200')}>{text(language, '全部账号', 'All accounts')}</button>
+          <button type="button" onClick={() => onAccountScopeChange('selected')} className={cn('max-w-48 truncate rounded px-2 py-1 text-[11px] transition-colors', accountScope === 'selected' ? 'bg-violet-500/20 text-violet-300' : 'text-slate-400 hover:text-slate-200')} title={selectedAccountLabel || selectedAccountId || selectedRunItemId}>{text(language, '当前账号', 'Selected account')}{selectedAccountLabel ? ` · ${selectedAccountLabel}` : ''}</button>
+        </div> : null}
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
           <div className="relative">
             <Filter className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
@@ -1998,7 +2046,7 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language }: { tas
             </select>
             <ChevronDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
           </div>
-          <select value={stageFilter} onChange={(event) => setStageFilter(event.target.value)} className="h-7 rounded-md border border-white/10 bg-white/5 px-2 text-xs text-slate-300">
+          <select value={effectiveStageFilter} onChange={(event) => setStageFilter(event.target.value)} className="h-7 rounded-md border border-white/10 bg-white/5 px-2 text-xs text-slate-300">
             <option value="">{text(language, '全部阶段', 'All stages')}</option>
             {stages.map((stage) => <option key={stage} value={stage}>{STAGE_LABELS[stage]?.[0] || stage}</option>)}
           </select>
@@ -2016,7 +2064,7 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language }: { tas
       </div>
       <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-auto font-mono text-xs">
         {filtered.length === 0 ? (
-          <div className="flex min-h-[220px] items-center justify-center text-slate-600">{text(language, '暂无流程记录', 'No runtime events')}</div>
+          <div className="flex min-h-[220px] items-center justify-center text-slate-600">{accountScope === 'selected' ? text(language, '当前账号暂时没有运行日志', 'No runtime events for the selected account yet') : text(language, '暂无流程记录', 'No runtime events')}</div>
         ) : filtered.map((log) => (
           <div key={log.id} className="grid grid-cols-[76px_58px_92px_minmax(100px,0.4fr)_minmax(260px,1.6fr)_54px] gap-2 border-b border-white/[0.055] px-3 py-2 leading-5 hover:bg-white/[0.035]">
             <span className="text-slate-500">{parseApiDate(log.time)?.toLocaleTimeString(undefined, { hour12: false }) || '-'}</span>
@@ -2068,9 +2116,49 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
   const [verifyingAccountId, setVerifyingAccountId] = useState('')
   const [codexAccountId, setCodexAccountId] = useState('')
   const [clearingFailed, setClearingFailed] = useState(false)
-  const [cancelledAccounts, setCancelledAccounts] = useState<Set<string>>(new Set())
   const [verifiedPlans, setVerifiedPlans] = useState<Record<string, string>>({})
+  const [codexByAccount, setCodexByAccount] = useState<Record<string, any>>({})
   const [subscriptionMessage, setSubscriptionMessage] = useState('')
+  const codexAccountIds = useMemo(() => Array.from(new Set(items.map((item) => Number(item?.account_id || runItemResult(item).account_id || 0)).filter((id) => Number.isFinite(id) && id > 0))), [items])
+  const codexAccountIdsKey = codexAccountIds.join(',')
+  const loadCodexStatuses = useCallback(async () => {
+    const requestedIds = codexAccountIdsKey.split(',').map(Number).filter((id) => Number.isFinite(id) && id > 0)
+    if (moduleKey !== 'kakao' || requestedIds.length === 0) return
+    try {
+      const response = await apiFetch('/workbenches/accounts/codex-status', {
+        method: 'POST',
+        body: JSON.stringify({ ids: requestedIds }),
+      })
+      const nextItems = Array.isArray(response?.items) ? response.items : []
+      setCodexByAccount((current) => {
+        const next = { ...current }
+        nextItems.forEach((entry: any) => {
+          const accountId = String(entry?.account_id || '')
+          if (!accountId) return
+          const remote = entry?.latest_codex && typeof entry.latest_codex === 'object' ? entry.latest_codex : {}
+          if (current[accountId]?.optimistic && getCodexFollowupStatus(remote?.status).value === 'not_run') return
+          next[accountId] = remote
+        })
+        return next
+      })
+    } catch {
+      // Keep the last visible state; the next poll or manual refresh will retry.
+    }
+  }, [codexAccountIdsKey, moduleKey])
+
+  useEffect(() => {
+    void loadCodexStatuses()
+  }, [loadCodexStatuses])
+
+  const hasActiveCodex = Object.values(codexByAccount).some((codex: any) => ['queued', 'running'].includes(getCodexFollowupStatus(codex?.status).value))
+
+  useEffect(() => {
+    if (moduleKey !== 'kakao' || !hasActiveCodex) return undefined
+    const timer = window.setInterval(() => {
+      void loadCodexStatuses()
+    }, 2500)
+    return () => window.clearInterval(timer)
+  }, [hasActiveCodex, loadCodexStatuses, moduleKey])
   const resultUrl = (item: any) => String(item.url || item.link || item.long_link || item.checkout_url || item.result_url || item.result?.url || '')
   const filtered = items.filter((item) => {
     if (filter === 'all') return true
@@ -2113,17 +2201,17 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
     const accountId = String(item?.account_id || runItemResult(item).account_id || '')
     if (!accountId) return
     const accountLabel = String(item?.email || item?.account_email || accountId)
-    if (!window.confirm(text(language, `确认取消 ${accountLabel} 的自动续订？`, `Cancel auto-renewal for ${accountLabel}?`))) return
+    if (!window.confirm(text(language, `确认使用注册代理取消 ${accountLabel} 的自动续订？`, `Cancel auto-renewal for ${accountLabel} through the registration proxy?`))) return
     setCancellingAccountId(accountId)
     setSubscriptionMessage('')
     try {
       const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(accountId)}/subscription/cancel`, { method: 'POST' })
-      setCancelledAccounts((current) => new Set(current).add(accountId))
       setSubscriptionMessage(response?.already_cancelled
         ? text(language, `${accountLabel} 已经取消续订。`, `${accountLabel} was already set not to renew.`)
         : text(language, `${accountLabel} 已取消续订。`, `${accountLabel} auto-renewal was cancelled.`))
     } catch (caught) {
-      setSubscriptionMessage(caught instanceof Error ? caught.message : String(caught))
+      const message = caught instanceof Error ? caught.message : String(caught)
+      setSubscriptionMessage(text(language, `取消订阅失败：${message}`, `Subscription cancellation failed: ${message}`))
     } finally {
       setCancellingAccountId('')
     }
@@ -2147,17 +2235,50 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
   const rerunCodex = async (item: any) => {
     const accountId = String(item?.account_id || runItemResult(item).account_id || '')
     if (!accountId) return
+    const previous = codexByAccount[accountId]
     setCodexAccountId(accountId)
     setSubscriptionMessage('')
+    setCodexByAccount((current) => ({
+      ...current,
+      [accountId]: {
+        ...(current[accountId] || {}),
+        status: 'queued',
+        label: text(language, '等待补跑', 'Queued'),
+        message: text(language, '正在提交补跑任务…', 'Submitting follow-up task…'),
+        error: '',
+        queued_at: new Date().toISOString(),
+        optimistic: true,
+      },
+    }))
     try {
       const response = await apiFetch('/tasks/codex-oauth', {
         method: 'POST',
         body: JSON.stringify({ platform: 'chatgpt', ids: [Number(accountId)], browser_mode: 'legacy_cloak', concurrency: 1 }),
       })
       const taskId = String(response?.task_id || response?.id || '')
+      setCodexByAccount((current) => ({
+        ...current,
+        [accountId]: {
+          ...(current[accountId] || {}),
+          status: 'queued',
+          label: text(language, '等待补跑', 'Queued'),
+          message: text(language, '等待任务运行槽', 'Waiting for a task slot'),
+          error: '',
+          task_id: taskId,
+          optimistic: false,
+        },
+      }))
       setSubscriptionMessage(text(language, `${item?.email || accountId} 已进入 Codex 补跑队列${taskId ? `（${shortId(taskId)}）` : ''}。`, `${item?.email || accountId} queued for Codex follow-up${taskId ? ` (${shortId(taskId)})` : ''}.`))
+      void loadCodexStatuses()
     } catch (caught) {
-      setSubscriptionMessage(caught instanceof Error ? caught.message : String(caught))
+      setCodexByAccount((current) => {
+        const next = { ...current }
+        if (previous) next[accountId] = previous
+        else delete next[accountId]
+        return next
+      })
+      const message = caught instanceof Error ? caught.message : String(caught)
+      setSubscriptionMessage(text(language, `Codex 补跑提交失败：${message}`, `Failed to submit Codex follow-up: ${message}`))
     } finally {
       setCodexAccountId('')
     }
@@ -2230,6 +2351,9 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
               const itemStages = getStages(moduleKey, itemEntryMode)
               const rawPlan = String(verifiedPlans[accountId] || item.plan_name || item.plan_state || runItemResult(item).preflight_plan || 'unknown').toLowerCase()
               const planLabel = rawPlan === 'plus' || rawPlan === 'subscribed' ? 'Plus' : rawPlan === 'free' ? 'Free' : rawPlan === 'team' ? 'Team' : text(language, '待验证', 'Unverified')
+              const latestCodex = codexByAccount[accountId]
+              const codexStatus = getCodexFollowupStatus(latestCodex?.status)
+              const codexActive = ['queued', 'running'].includes(codexStatus.value)
               const belongsToCurrentRun = !currentRunId || String(item.run_id || '') === currentRunId
               const progressSelectable = Boolean(onSelectItem && belongsToCurrentRun)
               const progressSelected = selectedItemId === id
@@ -2258,7 +2382,7 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
                       <div className={cn('h-full rounded-full', status === 'failed' || status === 'banned' ? 'bg-red-500' : status === 'succeeded' ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${itemProgressPercent(item, moduleKey, itemStages)}%` }} />
                     </div>
                   </td>
-                  <td className="px-4 py-3"><Badge variant={statusVariant(status)}>{statusLabel(status, language)}</Badge>{item.error_message || item.error ? <div className="mt-1 max-w-60 truncate text-[10px] text-red-500" title={String(item.error_message || item.error)}>{String(item.error_message || item.error)}</div> : null}</td>
+                  <td className="px-4 py-3"><Badge variant={statusVariant(status)}>{statusLabel(status, language)}</Badge>{item.error_message || item.error ? <div className="mt-1 max-w-60 truncate text-[10px] text-red-500" title={String(item.error_message || item.error)}>{String(item.error_message || item.error)}</div> : null}{moduleKey === 'kakao' && latestCodex ? <div className="mt-2 max-w-64 border-t border-[var(--border)]/60 pt-2"><div className="flex flex-wrap items-center gap-1.5"><Badge variant={codexStatus.variant}>Codex · {text(language, codexStatus.zh, codexStatus.en)}</Badge>{codexActive ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> : null}</div><div className={cn('mt-1 text-[10px] leading-4', codexStatus.value === 'failed' ? 'text-red-500' : 'text-[var(--text-muted)]')} title={String(latestCodex.error || latestCodex.message || '')}>{latestCodex.error || latestCodex.message || '-'}</div>{latestCodex.task_id ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]" title={String(latestCodex.task_id)}>Task {shortId(latestCodex.task_id)}</div> : null}</div> : null}</td>
                   {moduleKey !== 'kakao' ? <td className="px-4 py-3 text-[var(--text-muted)]">{item.proxy_label || item.proxy_group || '-'}</td> : null}
                   <td className="px-4 py-3"><div className="max-w-72 truncate font-mono text-[10px] text-[var(--text-accent)]" title={url}>{url || item.result_summary || '-'}</div></td>
                   <td className="px-4 py-3 whitespace-nowrap text-[var(--text-muted)]">{item.elapsed || formatDuration(item.started_at, effectiveFinishedAt(status, item.finished_at, item.updated_at))}</td>
@@ -2274,8 +2398,8 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
                           <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
                           {moduleKey === 'kakao' ? <>
                             <ResultActionMenuItem icon={<ShieldCheck className="h-4 w-4" />} title={text(language, '验证订阅', 'Verify subscription')} description={text(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!accountId || Boolean(verifyingAccountId)} onSelect={() => { void verifyRunItemSubscription(item) }} />
-                            <ResultActionMenuItem icon={<FileKey2 className="h-4 w-4" />} title={text(language, '补跑 Codex', 'Run Codex follow-up')} description={text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!accountId || Boolean(codexAccountId)} onSelect={() => { void rerunCodex(item) }} />
-                            <ResultActionMenuItem icon={cancelledAccounts.has(accountId) ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={cancelledAccounts.has(accountId) ? text(language, '已取消续订', 'Renewal cancelled') : text(language, '取消订阅', 'Cancel subscription')} description={text(language, '关闭 ChatGPT 自动续订，不影响当前有效期', 'Disable auto-renewal without ending the current term')} tone={cancelledAccounts.has(accountId) ? 'emerald' : 'red'} disabled={!accountId || Boolean(cancellingAccountId) || cancelledAccounts.has(accountId)} onSelect={() => { void cancelRunItemSubscription(item) }} />
+                            <ResultActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? text(language, 'Codex 补跑中', 'Codex follow-up running') : text(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? text(language, '页面会自动刷新成功或失败结果', 'The page will refresh the success or failure result automatically') : text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!accountId || Boolean(codexAccountId) || codexActive} onSelect={() => { void rerunCodex(item) }} />
+                            <ResultActionMenuItem icon={cancellingAccountId === accountId ? <Loader2 className="h-4 w-4 animate-spin" /> : <CircleStop className="h-4 w-4" />} title={text(language, '取消订阅', 'Cancel subscription')} description={text(language, '韩国提链专属：使用注册代理关闭自动续订', 'Kakao only: disable auto-renewal through the registration proxy')} tone="red" disabled={!accountId || Boolean(cancellingAccountId)} onSelect={() => { void cancelRunItemSubscription(item) }} />
                           </> : null}
                           <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
                           <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '复制与打开', 'Copy and open')}</DropdownMenu.Label>
@@ -2490,6 +2614,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const [task, setTask] = useState<any>(null)
   const [runItems, setRunItems] = useState<any[]>([])
   const [selectedProgressItemId, setSelectedProgressItemId] = useState('')
+  const [logAccountScope, setLogAccountScope] = useState<LogAccountScope>('all')
   const [resultsLoading, setResultsLoading] = useState(false)
   const [starting, setStarting] = useState(false)
   const [runActionLoading, setRunActionLoading] = useState(false)
@@ -3158,7 +3283,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
         <div className="min-w-0 space-y-4">
           <div className="min-w-0">
-            <StructuredLogPanel key={taskId || `idle-${moduleKey}`} taskId={taskId || undefined} runId={runId || undefined} terminal={runTerminal} language={language} />
+            <StructuredLogPanel key={taskId || `idle-${moduleKey}`} taskId={taskId || undefined} runId={runId || undefined} terminal={runTerminal} language={language} selectedItem={selectedProgressItem || activeItem} accountScope={logAccountScope} onAccountScopeChange={setLogAccountScope} />
           </div>
           <Card>
             <div className="flex flex-wrap items-center gap-3">
@@ -3219,7 +3344,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
       {moduleKey === 'register'
         ? <RecentRegistrationSuccesses language={language} refreshKey={`${runStatus}-${success}-${run?.updated_at || ''}`} />
-        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} onSelectItem={(item) => setSelectedProgressItemId(String(item?.id || item?.run_item_id || ''))} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : undefined} />}
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} onSelectItem={(item) => { setSelectedProgressItemId(String(item?.id || item?.run_item_id || '')); setLogAccountScope('selected') }} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : undefined} />}
 
       {moduleKey === 'register' ? null : moduleKey === 'upi' ? (
         <UpiRunReviewPanel items={runItems} historicalBanned={Array.isArray(workbenchInventory?.accounts?.banned_items) ? workbenchInventory.accounts.banned_items : []} language={language} />

@@ -41,7 +41,6 @@ type AccountFilters = {
   plan: string
   validity: string
   displayStatus: string
-  workflowStatus: string
   codexStatus: string
 }
 type ActivityItem = {
@@ -60,7 +59,6 @@ const EMPTY_FILTERS: AccountFilters = {
   plan: '',
   validity: '',
   displayStatus: '',
-  workflowStatus: '',
   codexStatus: '',
 }
 
@@ -76,32 +74,13 @@ const CODEX_STATUS_OPTIONS = [
   { value: 'deactivated', zh: '账号已废', en: 'Deactivated', variant: 'danger' as const, summaryKey: 'codex_deactivated' },
 ]
 
-const UPI_STATUS_OPTIONS = [
-  { value: 'not_run', zh: '未运行', en: 'Not run' },
-  { value: 'queued', zh: '排队中', en: 'Queued' },
-  { value: 'registering', zh: '注册中', en: 'Registering' },
-  { value: 'free_preflight', zh: 'Free 预检', en: 'Free preflight' },
-  { value: 'extracting_link', zh: '提链中', en: 'Extracting link' },
-  { value: 'waiting_payment', zh: '等待支付', en: 'Waiting payment' },
-  { value: 'paying', zh: '支付中', en: 'Paying' },
-  { value: 'plus_rechecking', zh: 'Plus 复检中', en: 'Plus rechecking' },
-  { value: 'link_expired', zh: '链接过期', en: 'Link expired' },
-  { value: 'link_failed', zh: '提链失败', en: 'Link failed' },
-  { value: 'payment_failed', zh: '支付失败', en: 'Payment failed' },
-  { value: 'plus_recheck_failed', zh: 'Plus 复检失败', en: 'Plus recheck failed' },
-  { value: 'not_eligible', zh: '不符合条件', en: 'Not eligible' },
-  { value: 'uncertain', zh: '状态待确认', en: 'Uncertain' },
-  { value: 'completed', zh: '已完成', en: 'Completed' },
-  { value: 'cancelled', zh: '已取消', en: 'Cancelled' },
-]
-
 const MODE_META = {
   filter: {
     icon: ListFilter,
     titleZh: '账号筛选',
     titleEn: 'Account filters',
-    descriptionZh: '独立查看套餐、有效性、UPI 进度和 Codex 补跑状态。',
-    descriptionEn: 'Review plan, validity, UPI progress, and Codex follow-up state in one directory.',
+    descriptionZh: '独立查看套餐、有效性、账号状态和 Codex 补跑状态。',
+    descriptionEn: 'Review plan, validity, account state, and Codex follow-up state in one directory.',
   },
   import: {
     icon: MailPlus,
@@ -139,15 +118,6 @@ function codexMeta(value: unknown) {
     variant: 'secondary' as const,
     summaryKey: '',
   }
-}
-
-function upiVariant(value: unknown): BadgeVariant {
-  const status = String(value || 'not_run')
-  if (status === 'completed') return 'success'
-  if (['link_expired', 'link_failed', 'payment_failed', 'plus_recheck_failed'].includes(status)) return 'danger'
-  if (['waiting_payment', 'paying'].includes(status)) return 'warning'
-  if (['free_preflight', 'extracting_link', 'plus_rechecking'].includes(status)) return 'default'
-  return 'secondary'
 }
 
 function formatTime(value: unknown) {
@@ -368,7 +338,6 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       if (filters.plan) params.set('plan', filters.plan)
       if (filters.validity) params.set('validity_status', filters.validity)
       if (filters.displayStatus) params.set('display_status', filters.displayStatus)
-      if (filters.workflowStatus) params.set('workflow_status', filters.workflowStatus)
       if (filters.codexStatus) params.set('codex_status', filters.codexStatus)
       if (mode === 'codex' && codexExportStatus !== 'all') params.set('codex_export_status', codexExportStatus)
       const response = await apiFetch(`/workbenches/accounts?${params}`)
@@ -414,6 +383,16 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       loadRequestRef.current += 1
     }
   }, [loadAccounts])
+
+  const hasActiveCodex = items.some((item) => ['queued', 'running'].includes(normalizeCodexStatus(item?.latest_codex?.status)))
+
+  useEffect(() => {
+    if (mode === 'import' || !hasActiveCodex) return undefined
+    const timer = window.setInterval(() => {
+      void loadAccounts({ quiet: true })
+    }, 2500)
+    return () => window.clearInterval(timer)
+  }, [hasActiveCodex, loadAccounts, mode])
 
   const updateFilter = <K extends keyof AccountFilters>(key: K, value: AccountFilters[K]) => {
     setPage(1)
@@ -481,20 +460,43 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     }
   }
 
-  const submitCodex = async (ids: number[], retryOnly = false) => {
-    if (ids.length === 0) {
+  const submitCodex = async (ids: number[], retryOnly = false, actionKey = '') => {
+    const normalizedIds = Array.from(new Set(ids.filter((id) => Number.isFinite(id) && id > 0)))
+    if (normalizedIds.length === 0) {
       addActivity(retryOnly
         ? text(language, '已选账号中没有失败、取消或中断的记录。', 'No selected failures, cancellations, or interruptions were found.')
         : text(language, '请先选择需要补跑的账号。', 'Select accounts to run first.'), 'warning')
       return
     }
-    setBusyAction(retryOnly ? 'retry-codex' : 'run-codex')
+    const previousById = new Map<string, any>(
+      items
+        .filter((item) => normalizedIds.includes(Number(item?.id)))
+        .map((item) => [String(item?.id || ''), item?.latest_codex]),
+    )
+    setItems((current) => current.map((item) => {
+      const id = String(item?.id || '')
+      if (!normalizedIds.includes(Number(id))) return item
+      codexStatusById.current.set(id, 'queued')
+      return {
+        ...item,
+        latest_codex: {
+          ...(item?.latest_codex || {}),
+          status: 'queued',
+          label: text(language, '等待补跑', 'Queued'),
+          message: text(language, '正在提交补跑任务…', 'Submitting follow-up task…'),
+          error: '',
+          queued_at: new Date().toISOString(),
+          optimistic: true,
+        },
+      }
+    }))
+    setBusyAction(actionKey || (retryOnly ? 'retry-codex' : 'run-codex'))
     try {
       const response = await apiFetch('/tasks/codex-oauth', {
         method: 'POST',
         body: JSON.stringify({
           platform: 'chatgpt',
-          ids,
+          ids: normalizedIds,
           browser_mode: String(codexSettings.browser_mode || 'legacy_cloak'),
           bit_profile_id: String(codexSettings.bit_profile_id || ''),
           concurrency: Math.max(1, Number(codexSettings.concurrency || 1)),
@@ -503,10 +505,31 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           sms_country: String(codexSettings.sms_country || ''),
         }),
       })
+      const taskId = String(response?.task_id || response?.id || '')
+      setItems((current) => current.map((item) => normalizedIds.includes(Number(item?.id)) ? {
+        ...item,
+        latest_codex: {
+          ...(item?.latest_codex || {}),
+          status: 'queued',
+          label: text(language, '等待补跑', 'Queued'),
+          message: text(language, '等待任务运行槽', 'Waiting for a task slot'),
+          error: '',
+          task_id: taskId,
+          queued_at: item?.latest_codex?.queued_at || new Date().toISOString(),
+          optimistic: false,
+        },
+      } : item))
       const skipped = Array.isArray(response?.skipped_ids) ? response.skipped_ids.length : 0
-      addActivity(text(language, `${retryOnly ? '失败账号重跑' : 'Codex 补跑'}已提交 · Task ${shortId(response?.task_id || response?.id)}${skipped ? ` · 跳过 ${skipped}` : ''}`, `${retryOnly ? 'Failure retry' : 'Codex follow-up'} submitted · Task ${shortId(response?.task_id || response?.id)}${skipped ? ` · ${skipped} skipped` : ''}`), 'success')
-      await loadAccounts({ quiet: true })
+      addActivity(text(language, `${retryOnly ? '失败账号重跑' : 'Codex 补跑'}已提交 · Task ${shortId(taskId)}${skipped ? ` · ${skipped} 个账号已有任务，继续跟踪原任务` : ''}`, `${retryOnly ? 'Failure retry' : 'Codex follow-up'} submitted · Task ${shortId(taskId)}${skipped ? ` · ${skipped} account(s) already active; tracking the existing task` : ''}`), 'success')
+      void loadAccounts({ quiet: true })
     } catch (error) {
+      setItems((current) => current.map((item) => {
+        const id = String(item?.id || '')
+        if (!normalizedIds.includes(Number(id)) || !item?.latest_codex?.optimistic) return item
+        const previous = previousById.get(id)
+        codexStatusById.current.set(id, normalizeCodexStatus(previous?.status))
+        return { ...item, latest_codex: previous }
+      }))
       addActivity(errorMessage(error), 'danger')
     } finally {
       setBusyAction('')
@@ -630,7 +653,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   }
 
   const renderFilterControls = (compact = false) => (
-    <div className={cn('grid gap-3', compact ? 'md:grid-cols-2 xl:grid-cols-4' : 'md:grid-cols-2 xl:grid-cols-6')}>
+    <div className={cn('grid gap-3', compact ? 'md:grid-cols-2 xl:grid-cols-4' : 'md:grid-cols-2 xl:grid-cols-5')}>
       <label className={cn('relative', compact ? 'xl:col-span-2' : 'xl:col-span-2')}>
         <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
         <input value={filters.search} onChange={(event) => updateFilter('search', event.target.value)} className="control-surface h-11 pl-10 text-[15px]" placeholder={text(language, '搜索邮箱或账号 ID', 'Search email or account ID')} />
@@ -646,10 +669,6 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       {!compact ? <select value={filters.displayStatus} onChange={(event) => updateFilter('displayStatus', event.target.value)} className="control-surface h-11 text-[15px]">
         <option value="">{text(language, '全部账号状态', 'All account states')}</option>
         <option value="plus">Plus</option><option value="subscribed">Subscribed</option><option value="trial">Trial</option><option value="free">Free</option><option value="registered">Registered</option><option value="active">Active</option><option value="invalid">Invalid</option><option value="expired">Expired</option><option value="unknown">Unknown</option>
-      </select> : null}
-      {!compact ? <select value={filters.workflowStatus} onChange={(event) => updateFilter('workflowStatus', event.target.value)} className="control-surface h-11 text-[15px]">
-        <option value="">{text(language, '全部 UPI 进度', 'All UPI progress')}</option>
-        {UPI_STATUS_OPTIONS.map((item) => <option key={item.value} value={item.value}>{text(language, item.zh, item.en)}</option>)}
       </select> : null}
     </div>
   )
@@ -688,7 +707,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       </div>
       <div className="max-h-[620px] overflow-auto">
         {loadError ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-red-500"><AlertCircle className="h-4 w-4" />{loadError}</div> : loading && items.length === 0 ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Loader2 className="h-4 w-4 animate-spin" />{text(language, '正在读取账号库…', 'Loading account library…')}</div> : directoryItems.length === 0 ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Inbox className="h-4 w-4" />{text(language, '没有符合当前筛选的账号。', 'No accounts match the current filters.')}</div> : (
-          <table className="w-full min-w-[1320px] text-sm">
+          <table className="w-full min-w-[1220px] text-sm">
             <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
               <tr className="border-b border-[var(--border)] text-left">
                 <th className="w-12 px-4 py-3"><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisible} className="checkbox-accent h-4 w-4" aria-label={text(language, '选择当前页', 'Select current page')} /></th>
@@ -696,9 +715,9 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 <th className="px-4 py-3">{text(language, '套餐 / 有效性', 'Plan / validity')}</th>
                 <th className="px-4 py-3">{text(language, '账号状态', 'Account state')}</th>
                 <th className="min-w-64 px-4 py-3">Codex</th>
-                {mode !== 'codex' ? <th className="min-w-60 px-4 py-3">UPI</th> : null}
                 <th className="min-w-48 px-4 py-3">{text(language, '凭证 / 导出', 'Credentials / export')}</th>
                 <th className="px-4 py-3">{text(language, '更新时间', 'Updated')}</th>
+                <th className="sticky right-0 bg-[var(--bg-pane)] px-4 py-3 text-right">{text(language, '操作', 'Action')}</th>
               </tr>
             </thead>
             <tbody>
@@ -706,10 +725,11 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 const id = String(item.id)
                 const codex = item.latest_codex && typeof item.latest_codex === 'object' ? item.latest_codex : {}
                 const codexState = codexMeta(codex.status)
-                const workflow = item.latest_workflow && typeof item.latest_workflow === 'object' ? item.latest_workflow : {}
-                const workflowLabel = String(workflow.label || UPI_STATUS_OPTIONS.find((status) => status.value === workflow.status)?.[language === 'zh-CN' ? 'zh' : 'en'] || workflow.status || text(language, '未运行', 'Not run'))
                 const planIsPlus = String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus'
                 const codexTime = codex.finished_at || codex.updated_at || codex.started_at || codex.queued_at
+                const codexActive = ['queued', 'running'].includes(codexState.value)
+                const rowBusy = busyAction === `codex-${id}`
+                const retryLabel = ['failed', 'cancelled', 'interrupted'].includes(codexState.value)
                 return (
                   <tr key={id} className="border-b border-[var(--border)]/60 align-top hover:bg-[var(--bg-hover)]">
                     <td className="px-4 py-3.5"><input type="checkbox" checked={selected.has(id)} onChange={() => toggleOne(id)} className="checkbox-accent h-4 w-4" aria-label={text(language, `选择 ${item.email || id}`, `Select ${item.email || id}`)} /></td>
@@ -727,13 +747,18 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                       <div className={cn('mt-1.5 max-w-80 whitespace-normal text-xs leading-5', codexState.value === 'failed' ? 'text-red-500' : 'text-[var(--text-secondary)]')}>{codex.error || codex.message || '-'}</div>
                       <div className="mt-1 flex flex-wrap gap-x-2 font-mono text-[11px] text-[var(--text-muted)]"><span>{formatTime(codexTime)}</span>{codex.attempt_count ? <span>{text(language, `尝试 ${codex.attempt_count}`, `Attempt ${codex.attempt_count}`)}</span> : null}{codex.task_id ? <span title={String(codex.task_id)}>Task {shortId(codex.task_id)}</span> : null}</div>
                     </td>
-                    {mode !== 'codex' ? <td className="px-4 py-3.5"><Badge variant={upiVariant(workflow.status)}>{workflowLabel}</Badge><div className="mt-1.5 max-w-72 whitespace-normal text-xs leading-5 text-[var(--text-secondary)]">{workflow.message || '-'}</div><div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(workflow.updated_at)}</div></td> : null}
                     <td className="px-4 py-3.5">
                       <div className="flex flex-wrap gap-1.5"><Badge variant={item.has_token ? 'success' : 'danger'}>{item.has_token ? 'Token OK' : 'No token'}</Badge>{codex.export_status === 'exported' ? <Badge variant="success">{text(language, '已导出', 'Exported')}</Badge> : codex.export_status === 'unexported' ? <Badge variant="warning">{text(language, '未导出', 'Unexported')}</Badge> : codex.export_status === 'incomplete' ? <Badge variant="warning">{text(language, '凭证不完整', 'Incomplete')}</Badge> : <Badge variant="secondary">{text(language, '未就绪', 'Not ready')}</Badge>}</div>
                       {countValue(codex.exported_count) > 0 ? <div className="mt-1.5 text-xs text-[var(--text-muted)]">{text(language, `累计导出 ${countValue(codex.exported_count)} 次`, `Exported ${countValue(codex.exported_count)} times`)}</div> : null}
                       {codex.exported_at ? <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(codex.exported_at)}</div> : null}
                     </td>
                     <td className="px-4 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(item.updated_at || item.checked_at)}</td>
+                    <td className="sticky right-0 bg-[var(--bg-card)] px-4 py-3.5 text-right">
+                      <Button type="button" variant="outline" size="sm" disabled={codexActive || rowBusy} onClick={() => { void submitCodex([Number(id)], retryLabel, `codex-${id}`) }}>
+                        {codexActive || rowBusy ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : retryLabel ? <RotateCcw className="mr-1.5 h-4 w-4" /> : <FileKey2 className="mr-1.5 h-4 w-4" />}
+                        {codexActive ? text(language, '补跑中', 'Running') : retryLabel ? text(language, '重新补跑', 'Retry') : text(language, '补跑', 'Run')}
+                      </Button>
+                    </td>
                   </tr>
                 )
               })}

@@ -1169,6 +1169,61 @@ class WorkbenchesService:
                 )
         return {"total": total, "page": max(1, int(page or 1)), "summary": summary, "items": items}
 
+    def get_codex_account_statuses(self, account_ids: list[int]) -> dict[str, Any]:
+        normalized_ids: list[int] = []
+        seen: set[int] = set()
+        for raw in account_ids or []:
+            account_id = int(raw or 0)
+            if account_id > 0 and account_id not in seen:
+                seen.add(account_id)
+                normalized_ids.append(account_id)
+        if not normalized_ids:
+            return {"items": []}
+
+        with Session(engine) as session:
+            existing_ids = {
+                int(item)
+                for item in session.exec(
+                    select(AccountModel.id).where(AccountModel.id.in_(normalized_ids))
+                ).all()
+                if int(item or 0) > 0
+            }
+            overview_by_id = {
+                int(item.account_id): item
+                for item in session.exec(
+                    select(AccountOverviewModel).where(
+                        AccountOverviewModel.account_id.in_(normalized_ids)
+                    )
+                ).all()
+            }
+            credential_keys_by_id: dict[int, set[str]] = {}
+            for credential in session.exec(
+                select(AccountCredentialModel)
+                .where(AccountCredentialModel.account_id.in_(normalized_ids))
+                .where(AccountCredentialModel.scope == "platform")
+            ).all():
+                if str(credential.value or "").strip():
+                    credential_keys_by_id.setdefault(
+                        int(credential.account_id), set()
+                    ).add(str(credential.key or ""))
+
+        required_export_keys = {"access_token", "id_token", "account_id"}
+        return {
+            "items": [
+                {
+                    "account_id": account_id,
+                    "latest_codex": _serialize_latest_codex(
+                        overview_by_id.get(account_id),
+                        exportable=required_export_keys.issubset(
+                            credential_keys_by_id.get(account_id, set())
+                        ),
+                    ),
+                }
+                for account_id in normalized_ids
+                if account_id in existing_ids
+            ]
+        }
+
     def export_codex_accounts(self, payload: dict[str, Any]) -> ExportArtifact:
         data = dict(payload or {})
         export_format = str(data.get("format") or "cpa").strip().lower()

@@ -1046,6 +1046,58 @@ def test_account_list_exposes_and_filters_codex_followup():
     assert listed["items"][0]["latest_codex"]["attempt_count"] == 2
 
 
+def test_codex_status_api_returns_live_status_and_failure_reason(client):
+    from core.account_graph import patch_account_graph
+
+    with Session(engine) as session:
+        queued = AccountModel(platform="chatgpt", email="codex-queued@example.com", password="pw")
+        failed = AccountModel(platform="chatgpt", email="codex-status-failed@example.com", password="pw")
+        session.add(queued)
+        session.add(failed)
+        session.commit()
+        session.refresh(queued)
+        session.refresh(failed)
+        patch_account_graph(
+            session,
+            queued,
+            summary_updates={
+                "codex_oauth": {
+                    "status": "queued",
+                    "task_id": "task-queued",
+                    "queued_at": "2026-07-26T08:00:00Z",
+                }
+            },
+        )
+        patch_account_graph(
+            session,
+            failed,
+            summary_updates={
+                "codex_oauth": {
+                    "status": "failed",
+                    "task_id": "task-failed",
+                    "error": "短信验证超时",
+                    "finished_at": "2026-07-26T08:01:00Z",
+                }
+            },
+        )
+        session.commit()
+        queued_id = int(queued.id or 0)
+        failed_id = int(failed.id or 0)
+
+    response = client.post(
+        "/api/workbenches/accounts/codex-status",
+        json={"ids": [queued_id, failed_id, 999999, queued_id]},
+    )
+
+    assert response.status_code == 200
+    items = {item["account_id"]: item["latest_codex"] for item in response.json()["items"]}
+    assert list(items) == [queued_id, failed_id]
+    assert items[queued_id]["status"] == "queued"
+    assert items[queued_id]["task_id"] == "task-queued"
+    assert items[failed_id]["status"] == "failed"
+    assert items[failed_id]["error"] == "短信验证超时"
+
+
 def test_account_list_summary_tracks_current_plan_search_and_codex_filters():
     from core.account_graph import patch_account_graph
 

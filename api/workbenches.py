@@ -67,6 +67,10 @@ class CodexAccountExportRequest(BaseModel):
     codex_export_status: str = ""
 
 
+class CodexAccountStatusRequest(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+
+
 def _raise_validation(exc: ValueError) -> None:
     detail = str(exc)
     if detail == "profile_revision_conflict":
@@ -137,6 +141,11 @@ def export_codex_accounts(body: CodexAccountExportRequest):
         media_type=artifact.media_type,
         headers={"Content-Disposition": f'attachment; filename="{artifact.filename}"'},
     )
+
+
+@router.post("/accounts/codex-status")
+def get_codex_account_statuses(body: CodexAccountStatusRequest):
+    return service.get_codex_account_statuses(body.ids)
 
 
 @router.post("/accounts/{account_id}/subscription/cancel")

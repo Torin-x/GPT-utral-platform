@@ -26,6 +26,7 @@ def _utcnow():
 _TERMINAL_ITEM_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
 _TERMINAL_RUN_STATUSES = _TERMINAL_ITEM_STATUSES | {"partially_succeeded"}
 _KAKAO_CDK_LOCK = Lock()
+_KAKAO_CDK_RESERVATIONS: dict[int, set[str]] = {}
 
 
 def _effective_finished_at(
@@ -202,6 +203,9 @@ def _public_run_config(value):
             if normalized in {"extraction_cdks", "payment_cdks", "used_payment_cdks"}:
                 public[f"{key}_count"] = len(item) if isinstance(item, list) else 0
                 continue
+            if normalized == "cdk_usage_records":
+                public[f"{key}_count"] = len(item) if isinstance(item, list) else 0
+                continue
             public[key] = _public_run_config(item)
         return public
     if isinstance(value, list):
@@ -356,9 +360,66 @@ class WorkbenchesRepository:
         }
         if not consumed:
             return {"removed": 0, "remaining": 0, "used": 0, "revision": 0}
+        normalized_profile_id = int(profile_id or 0)
+        with _KAKAO_CDK_LOCK:
+            try:
+                with Session(engine) as session:
+                    item = session.get(WorkbenchProfileModel, normalized_profile_id)
+                    if item is None or str(item.module_key or "").strip().lower() != "kakao":
+                        raise RuntimeError("kakao_profile_missing")
+                    config = dict(item.get_config() or {})
+                    payment = (
+                        dict(config.get("api_payment") or {})
+                        if isinstance(config.get("api_payment"), dict)
+                        else {}
+                    )
+                    current = [
+                        line.strip()
+                        for line in str(payment.get("cdk_pool") or "").splitlines()
+                        if line.strip() and not line.lstrip().startswith("#")
+                    ]
+                    used = [
+                        line.strip()
+                        for line in str(payment.get("used_cdk_pool") or "").splitlines()
+                        if line.strip() and not line.lstrip().startswith("#")
+                    ]
+                    remaining = [code for code in current if code not in consumed]
+                    removed = len(current) - len(remaining)
+                    if removed:
+                        used_set = set(used)
+                        for code in current:
+                            if code in consumed and code not in used_set:
+                                used.append(code)
+                                used_set.add(code)
+                        payment["cdk_pool"] = "\n".join(remaining)
+                        payment["used_cdk_pool"] = "\n".join(used)
+                        config["api_payment"] = payment
+                        item.set_config(config)
+                        item.revision = int(item.revision or 0) + 1
+                        item.updated_at = _utcnow()
+                        session.add(item)
+                        session.commit()
+                        session.refresh(item)
+                    return {
+                        "removed": removed,
+                        "remaining": len(remaining),
+                        "used": len(used),
+                        "revision": int(item.revision or 0),
+                    }
+            finally:
+                reserved = _KAKAO_CDK_RESERVATIONS.get(normalized_profile_id)
+                if reserved is not None:
+                    reserved.difference_update(consumed)
+                    if not reserved:
+                        _KAKAO_CDK_RESERVATIONS.pop(normalized_profile_id, None)
+
+    def claim_kakao_cdk(self, profile_id: int) -> str | None:
+        """Reserve the next live Kakao CDK without holding a lock during network I/O."""
+
+        normalized_profile_id = int(profile_id or 0)
         with _KAKAO_CDK_LOCK:
             with Session(engine) as session:
-                item = session.get(WorkbenchProfileModel, int(profile_id or 0))
+                item = session.get(WorkbenchProfileModel, normalized_profile_id)
                 if item is None or str(item.module_key or "").strip().lower() != "kakao":
                     raise RuntimeError("kakao_profile_missing")
                 config = dict(item.get_config() or {})
@@ -372,34 +433,101 @@ class WorkbenchesRepository:
                     for line in str(payment.get("cdk_pool") or "").splitlines()
                     if line.strip() and not line.lstrip().startswith("#")
                 ]
-                used = [
-                    line.strip()
-                    for line in str(payment.get("used_cdk_pool") or "").splitlines()
-                    if line.strip() and not line.lstrip().startswith("#")
+            reserved = _KAKAO_CDK_RESERVATIONS.setdefault(normalized_profile_id, set())
+            code = next((candidate for candidate in current if candidate not in reserved), None)
+            if code:
+                reserved.add(code)
+            elif not reserved:
+                _KAKAO_CDK_RESERVATIONS.pop(normalized_profile_id, None)
+            return code
+
+    def release_kakao_cdk(self, profile_id: int, code: str) -> None:
+        """Release a failed/unaccepted CDK so it remains available for a later attempt."""
+
+        normalized_profile_id = int(profile_id or 0)
+        normalized_code = str(code or "").strip()
+        if not normalized_code:
+            return
+        with _KAKAO_CDK_LOCK:
+            reserved = _KAKAO_CDK_RESERVATIONS.get(normalized_profile_id)
+            if reserved is None:
+                return
+            reserved.discard(normalized_code)
+            if not reserved:
+                _KAKAO_CDK_RESERVATIONS.pop(normalized_profile_id, None)
+
+    def record_kakao_cdk_usage(
+        self,
+        profile_id: int,
+        code: str,
+        *,
+        outcome: str,
+        run_id: str = "",
+        run_item_id: int = 0,
+        account_id: int | None = None,
+        email: str = "",
+        provider_job_id: str = "",
+        message: str = "",
+        source: str = "runtime",
+    ) -> dict:
+        """Persist the CDK-to-account audit trail inside the Kakao profile."""
+
+        normalized_profile_id = int(profile_id or 0)
+        normalized_code = str(code or "").strip().upper()
+        if not normalized_code:
+            return {}
+        now = _utcnow().isoformat().replace("+00:00", "Z")
+        with _KAKAO_CDK_LOCK:
+            with Session(engine) as session:
+                item = session.get(WorkbenchProfileModel, normalized_profile_id)
+                if item is None or str(item.module_key or "").strip().lower() != "kakao":
+                    raise RuntimeError("kakao_profile_missing")
+                config = dict(item.get_config() or {})
+                payment = (
+                    dict(config.get("api_payment") or {})
+                    if isinstance(config.get("api_payment"), dict)
+                    else {}
+                )
+                records = [
+                    dict(record)
+                    for record in payment.get("cdk_usage_records") or []
+                    if isinstance(record, dict)
                 ]
-                remaining = [code for code in current if code not in consumed]
-                removed = len(current) - len(remaining)
-                if removed:
-                    used_set = set(used)
-                    for code in current:
-                        if code in consumed and code not in used_set:
-                            used.append(code)
-                            used_set.add(code)
-                    payment["cdk_pool"] = "\n".join(remaining)
-                    payment["used_cdk_pool"] = "\n".join(used)
-                    config["api_payment"] = payment
-                    item.set_config(config)
-                    item.revision = int(item.revision or 0) + 1
-                    item.updated_at = _utcnow()
-                    session.add(item)
-                    session.commit()
-                    session.refresh(item)
-                return {
-                    "removed": removed,
-                    "remaining": len(remaining),
-                    "used": len(used),
-                    "revision": int(item.revision or 0),
-                }
+                existing = next(
+                    (
+                        record
+                        for record in records
+                        if str(record.get("code") or "").strip().upper() == normalized_code
+                    ),
+                    None,
+                )
+                if existing is None:
+                    existing = {"code": normalized_code, "created_at": now}
+                    records.append(existing)
+                existing.update(
+                    {
+                        "code": normalized_code,
+                        "outcome": str(outcome or "unknown").strip().lower(),
+                        "run_id": str(run_id or existing.get("run_id") or ""),
+                        "run_item_id": int(run_item_id or existing.get("run_item_id") or 0),
+                        "account_id": int(account_id or existing.get("account_id") or 0),
+                        "email": str(email or existing.get("email") or ""),
+                        "provider_job_id": str(
+                            provider_job_id or existing.get("provider_job_id") or ""
+                        ),
+                        "message": str(message or existing.get("message") or "")[:1000],
+                        "source": str(source or existing.get("source") or "runtime"),
+                        "updated_at": now,
+                    }
+                )
+                payment["cdk_usage_records"] = records[-5000:]
+                config["api_payment"] = payment
+                item.set_config(config)
+                item.revision = int(item.revision or 0) + 1
+                item.updated_at = _utcnow()
+                session.add(item)
+                session.commit()
+                return dict(existing)
 
     def get_run_by_client_request(self, client_request_id: str) -> dict | None:
         if not client_request_id:

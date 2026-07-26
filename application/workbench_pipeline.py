@@ -8,7 +8,7 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
 from sqlmodel import Session, select
@@ -474,12 +474,16 @@ def _run_kakao_open_api_flow(
     final_result: dict[str, Any],
     repository: WorkbenchesRepository,
     logger,
+    run_id: str = "",
+    email: str = "",
+    claim_cdk: Callable[[], str | None] | None = None,
+    release_cdk: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     from workbenches.kakao_open_api import KakaoOpenApiError, get_cancel_job, submit_redeem
 
     payment = dict(config.get("api_payment") or {})
     codes = _kakao_cdk_codes(config)
-    if item_index >= len(codes):
+    if claim_cdk is None and item_index >= len(codes):
         raise RuntimeError(
             f"Kakao CDK 数量不足：第 {item_index + 1} 个账号没有可用 CDK"
         )
@@ -493,18 +497,107 @@ def _run_kakao_open_api_flow(
         event_type="state",
         detail={"stage": "api_payment", "run_item_id": run_item_id},
     )
-    submitted = submit_redeem(
-        codes[item_index],
-        link,
-        token,
-        api_base=str(payment.get("base_url") or ""),
-        timeout=float(payment.get("submit_timeout") or 75.0),
-    )
-    cdk_pool_state = repository.consume_kakao_cdks(
-        profile_id,
-        [codes[item_index]],
+    fallback_codes = deque(codes[item_index:])
+
+    def next_cdk() -> str | None:
+        if claim_cdk is not None:
+            return claim_cdk()
+        return fallback_codes.popleft() if fallback_codes else None
+
+    submitted: dict[str, Any]
+    cdk_pool_state: dict[str, Any] = {}
+    removed_total = 0
+    rejected_used = 0
+    submit_attempts = 0
+    accepted_code = ""
+
+    def record_cdk_usage(
+        code: str,
+        outcome: str,
+        *,
+        message: str = "",
+        provider_job_id: str = "",
+    ) -> None:
+        recorder = getattr(repository, "record_kakao_cdk_usage", None)
+        if not callable(recorder):
+            return
+        try:
+            recorder(
+                profile_id,
+                code,
+                outcome=outcome,
+                run_id=run_id,
+                run_item_id=run_item_id,
+                account_id=account_id,
+                email=email,
+                provider_job_id=provider_job_id,
+                message=message,
+            )
+        except Exception as exc:
+            logger.log(
+                f"CDK 使用记录保存失败：{type(exc).__name__}",
+                level="warning",
+                event_type="state",
+                detail={"stage": "api_payment", "run_item_id": run_item_id},
+            )
+    while True:
+        code = next_cdk()
+        if not code:
+            raise RuntimeError(
+                "Kakao CDK 已使用并移入使用池，但没有剩余 CDK 可供重试"
+                if rejected_used
+                else "Kakao CDK 池中没有可用 CDK"
+            )
+        submit_attempts += 1
+        try:
+            submitted = submit_redeem(
+                code,
+                link,
+                token,
+                api_base=str(payment.get("base_url") or ""),
+                timeout=float(payment.get("submit_timeout") or 75.0),
+            )
+        except KakaoOpenApiError as exc:
+            if exc.code != "cdk_already_used":
+                if release_cdk is not None:
+                    release_cdk(code)
+                raise
+            rejected_used += 1
+            moved = repository.consume_kakao_cdks(profile_id, [code])
+            record_cdk_usage(code, "already_used", message=str(exc))
+            removed_total += int(moved.get("removed") or 0)
+            cdk_pool_state = dict(moved)
+            logger.log(
+                "Kakao CDK 已使用，已移入使用池，正在自动更换下一个 CDK",
+                level="warning",
+                event_type="state",
+                detail={
+                    "stage": "api_payment",
+                    "run_item_id": run_item_id,
+                    "cdk_attempt": submit_attempts,
+                    "used_cdk_count": rejected_used,
+                },
+            )
+            continue
+        moved = repository.consume_kakao_cdks(profile_id, [code])
+        accepted_code = code
+        removed_total += int(moved.get("removed") or 0)
+        cdk_pool_state = dict(moved)
+        break
+    cdk_pool_state.update(
+        {
+            "removed": removed_total,
+            "used_rejected": rejected_used,
+            "submit_attempts": submit_attempts,
+        }
     )
     job_id = str(submitted.get("cancel_job_id") or "")
+    record_cdk_usage(
+        accepted_code,
+        "accepted",
+        message=str(submitted.get("message") or ""),
+        provider_job_id=job_id,
+    )
     state: dict[str, Any] = {
         "provider": "kakao_open_api",
         "status": "refreshing",
@@ -521,35 +614,168 @@ def _run_kakao_open_api_flow(
     final_result["payment"] = state
     repository.update_item(run_item_id, result=final_result, stage="api_payment")
 
+    def finish_cancellation(cancellation: dict[str, Any]) -> dict[str, Any]:
+        _mark_account_subscription_cancelled(account_id, cancellation)
+        state["status"] = "done"
+        state["cancellation_confirmed"] = True
+        state["cancellation"] = cancellation
+        final_result["payment"] = state
+        repository.update_item(
+            run_item_id,
+            result=final_result,
+            stage="subscription_cancel",
+        )
+        logger.log(
+            "Kakao 自动续订已取消，准备进入 Codex 补跑",
+            event_type="state",
+            detail={"stage": "subscription_cancel", "run_item_id": run_item_id},
+        )
+        record_cdk_usage(
+            accepted_code,
+            "completed",
+            message=str(cancellation.get("message") or ""),
+            provider_job_id=job_id,
+        )
+        return state
+
+    def cancel_with_registration_proxy(reason: str) -> dict[str, Any]:
+        logger.log(
+            f"Plus 已确认，改用注册代理执行本地取消订阅：{reason}",
+            event_type="state",
+            detail={
+                "stage": "subscription_cancel",
+                "run_item_id": run_item_id,
+                "route": "registration_proxy",
+            },
+        )
+        repository.update_item(
+            run_item_id,
+            result=final_result,
+            stage="subscription_cancel",
+        )
+        cancelled = legacy_engine_bridge.run(
+            "kakao.subscription_cancel",
+            run_item_id=run_item_id,
+            input_data={
+                "account_id": account_id or 0,
+                "access_token": token,
+            },
+            config=verification_config,
+            on_event=lambda event: _handle_bridge_event(
+                repository,
+                run_item_id,
+                logger,
+                event,
+                final_result=final_result,
+            ),
+            should_cancel=logger.is_cancel_requested,
+            timeout=_bridge_timeout(verification_config),
+        )
+        subscription = dict(cancelled.get("subscription") or {})
+        cancellation_ok = bool(cancelled.get("ok")) and (
+            cancelled.get("already_cancelled") is True
+            or subscription.get("will_renew") is False
+        )
+        if not cancellation_ok:
+            raise RuntimeError("注册代理取消 Kakao 自动续订未确认成功")
+        cancelled_at = _utcnow().isoformat().replace("+00:00", "Z")
+        return finish_cancellation(
+            {
+                "status": "cancelled",
+                "will_renew": False,
+                "cancellation_outcome": str(
+                    subscription.get("cancellation_outcome") or "deactivate"
+                ),
+                "active_until": subscription.get("active_until"),
+                "route": str(cancelled.get("route") or "registration_proxy"),
+                "source": "local_subscription_api",
+                "job_id": job_id,
+                "message": "已通过注册代理确认取消自动续订",
+                "cancelled_at": cancelled_at,
+            }
+        )
+
     next_at_check = 0.0
     last_remote: dict[str, Any] = {}
     last_at: dict[str, Any] = {}
     last_remote_error = ""
+    payment_callback_received = False
+    at_verification_attempted = False
+    at_verification_attempts = 0
+    callback_at_recheck_completed = False
+    remote_poll_disabled = False
     while True:
         if logger.is_cancel_requested():
             raise LegacyBridgeError("任务已取消")
-        try:
-            remote = get_cancel_job(
-                job_id,
-                api_base=str(payment.get("base_url") or ""),
-                timeout=float(payment.get("status_timeout") or 30.0),
-            )
-            last_remote = remote
-            last_remote_error = ""
-        except KakaoOpenApiError as exc:
-            if not exc.uncertain:
-                raise
+        if remote_poll_disabled:
             remote = last_remote
-            last_remote_error = str(exc)
-            logger.log(
-                f"Kakao 取消任务状态暂时不可用：{exc}",
-                level="warning",
-                event_type="state",
-                detail={"stage": "subscription_cancel", "run_item_id": run_item_id},
-            )
+        else:
+            try:
+                remote = get_cancel_job(
+                    job_id,
+                    api_base=str(payment.get("base_url") or ""),
+                    timeout=float(payment.get("status_timeout") or 30.0),
+                )
+                last_remote = remote
+                last_remote_error = ""
+            except KakaoOpenApiError as exc:
+                if not exc.uncertain:
+                    raise
+                remote = last_remote
+                last_remote_error = str(exc)
+                expired_remote_job = exc.status_code == 404 and any(
+                    marker in last_remote_error.lower()
+                    for marker in ("不存在", "已过期", "not found", "expired")
+                )
+                if expired_remote_job:
+                    remote_poll_disabled = True
+                    record_cdk_usage(
+                        accepted_code,
+                        "remote_job_expired_waiting_at",
+                        message=last_remote_error,
+                        provider_job_id=job_id,
+                    )
+                    logger.log(
+                        "Kakao 远端任务已失效；保留本地账号任务并继续通过 AT 等待 Plus，不标记为取消",
+                        level="warning",
+                        event_type="state",
+                        detail={"stage": "plus_recheck", "run_item_id": run_item_id},
+                    )
+                else:
+                    logger.log(
+                        f"Kakao 取消任务状态暂时不可用：{exc}",
+                        level="warning",
+                        event_type="state",
+                        detail={"stage": "subscription_cancel", "run_item_id": run_item_id},
+                    )
 
+        remote_status = str(remote.get("status") or state.get("status") or "refreshing")
+        remote_plan = str(remote.get("plan") or "unknown").strip().lower()
+        callback_now = remote_plan == "plus" or remote_status in {"cancelling", "done"}
+        if callback_now and not payment_callback_received:
+            payment_callback_received = True
+            repository.update_item(
+                run_item_id,
+                result=final_result,
+                stage="plus_recheck",
+            )
+            logger.log(
+                "Kakao 支付到账回调已确认，开始执行 AT Plus 复检",
+                event_type="state",
+                detail={
+                    "stage": "plus_recheck",
+                    "run_item_id": run_item_id,
+                    "status": remote_status,
+                    "remote_plan": remote_plan,
+                },
+            )
         now = time.monotonic()
-        if now >= next_at_check:
+        should_verify_at = (
+            payment_callback_received and not callback_at_recheck_completed
+        ) or (not payment_callback_received and now >= next_at_check)
+        if should_verify_at:
+            at_verification_attempted = True
+            at_verification_attempts += 1
             try:
                 last_at = _verify_upi_subscription(
                     run_item_id=run_item_id,
@@ -578,13 +804,16 @@ def _run_kakao_open_api_flow(
                     event_type="state",
                     detail={"stage": "plus_recheck", "run_item_id": run_item_id},
                 )
+            if payment_callback_received:
+                callback_at_recheck_completed = True
             next_at_check = now + max(1.0, float(payment.get("at_verify_interval") or 15.0))
 
-        remote_plan = str(remote.get("plan") or "unknown").strip().lower()
         at_plan = str(last_at.get("plan") or "unknown").strip().lower()
         plus_sources: list[str] = []
         if remote_plan == "plus":
             plus_sources.append("kakao_open_api")
+        elif remote_status in {"cancelling", "done"}:
+            plus_sources.append("kakao_callback")
         if at_plan == "plus":
             plus_sources.append("access_token")
         if plus_sources and not state["plus_confirmed"]:
@@ -607,6 +836,12 @@ def _run_kakao_open_api_flow(
                     "plus_sources": plus_sources,
                 },
             )
+            record_cdk_usage(
+                accepted_code,
+                "plus_confirmed",
+                message=f"Plus sources: {','.join(plus_sources)}",
+                provider_job_id=job_id,
+            )
         elif plus_sources:
             state["plus_sources"] = sorted(set(state["plus_sources"] + plus_sources))
 
@@ -617,25 +852,30 @@ def _run_kakao_open_api_flow(
                 "remote_result": dict(remote.get("result") or {}),
                 "remote_error": last_remote_error,
                 "at_verification": last_at,
+                "payment_callback_received": payment_callback_received,
+                "at_verification_attempted": at_verification_attempted,
+                "at_verification_attempts": at_verification_attempts,
+                "callback_at_recheck_completed": callback_at_recheck_completed,
             }
+        )
+        current_stage = (
+            "subscription_cancel"
+            if state["plus_confirmed"] and remote_status in {"cancelling", "done", "error"}
+            else "plus_recheck"
+            if payment_callback_received
+            else "api_payment"
         )
         final_result["payment"] = state
         repository.update_item(
             run_item_id,
             result=final_result,
-            stage=(
-                "subscription_cancel"
-                if state["status"] in {"cancelling", "done", "error"}
-                else "plus_recheck"
-            ),
+            stage=current_stage,
         )
         logger.log(
             f"Kakao 任务状态：{state['status']}，API={remote_plan}，AT={at_plan}",
             event_type="state",
             detail={
-                "stage": "subscription_cancel"
-                if state["status"] in {"cancelling", "done", "error"}
-                else "plus_recheck",
+                "stage": current_stage,
                 "run_item_id": run_item_id,
                 "status": state["status"],
                 "remote_plan": remote_plan,
@@ -643,6 +883,14 @@ def _run_kakao_open_api_flow(
             },
         )
 
+        if state["plus_confirmed"] and (
+            last_remote_error
+            or remote_status in {"refreshing", "error"}
+        ):
+            return cancel_with_registration_proxy(
+                last_remote_error
+                or f"远端状态为 {remote_status}，不再等待取消任务推进"
+            )
         if state["status"] == "error":
             raise RuntimeError(
                 str(state.get("remote_result", {}).get("message") or "Kakao 取消订阅任务异常结束")
@@ -666,16 +914,7 @@ def _run_kakao_open_api_flow(
                 "message": str(remote_result.get("message") or ""),
                 "cancelled_at": cancelled_at,
             }
-            _mark_account_subscription_cancelled(account_id, cancellation)
-            state["cancellation_confirmed"] = True
-            state["cancellation"] = cancellation
-            final_result["payment"] = state
-            logger.log(
-                "Kakao 自动续订已取消，准备进入 Codex 补跑",
-                event_type="state",
-                detail={"stage": "subscription_cancel", "run_item_id": run_item_id},
-            )
-            return state
+            return finish_cancellation(cancellation)
 
         time.sleep(max(0.1, float(payment.get("poll_interval") or 15.0)))
 
@@ -935,6 +1174,12 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             "韩国提链 KR/VN 两池游标已原子领取",
             detail={"run_id": run_id, "proxy_usage": proxy_usage},
         )
+
+    def claim_kakao_cdk() -> str | None:
+        return repository.claim_kakao_cdk(int(payload.get("profile_id") or 0))
+
+    def release_kakao_cdk(code: str) -> None:
+        repository.release_kakao_cdk(int(payload.get("profile_id") or 0), code)
 
     def needs_registration(item: dict[str, Any]) -> bool:
         credential = _credential_from_payload(item)
@@ -1277,8 +1522,10 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                             _run_kakao_open_api_flow(
                                 item_index=index,
                                 profile_id=int(payload.get("profile_id") or 0),
+                                run_id=run_id,
                                 run_item_id=item_id,
                                 account_id=account_id,
+                                email=email,
                                 token=token,
                                 link=link,
                                 config=item_config,
@@ -1290,6 +1537,8 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                 final_result=final_result,
                                 repository=repository,
                                 logger=logger,
+                                claim_cdk=claim_kakao_cdk,
+                                release_cdk=release_kakao_cdk,
                             )
                             repository.update_item(
                                 item_id,
@@ -1499,7 +1748,8 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             )
             cancelled = (
                 logger.is_cancel_requested()
-                or "取消" in str(exc)
+                or str(getattr(exc, "code", "")).strip().lower()
+                in {"cancelled", "task_cancelled"}
                 or (isinstance(exc, UpiWorkflowError) and exc.terminal == "cancelled")
             )
             status = "cancelled" if cancelled else "failed"

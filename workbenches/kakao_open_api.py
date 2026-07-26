@@ -36,6 +36,22 @@ def _error_message(body: dict[str, Any], fallback: str) -> str:
     return str(body.get("error") or body.get("message") or fallback).strip()
 
 
+def _cdk_already_used(message: str) -> bool:
+    normalized = str(message or "").strip().lower()
+    return any(
+        marker in normalized
+        for marker in (
+            "已使用",
+            "已经使用",
+            "已兑换",
+            "already used",
+            "already redeemed",
+            "has been used",
+            "has been redeemed",
+        )
+    )
+
+
 def _normalized_base(value: str) -> str:
     base = str(value or DEFAULT_API_BASE).strip().rstrip("/")
     if not base.startswith(("http://", "https://")):
@@ -93,10 +109,18 @@ def submit_redeem(
 
     body = _body(response)
     if response.status_code != 200 or body.get("ok") is not True:
+        message = _error_message(body, f"Kakao CDK 提交失败（HTTP {response.status_code}）")
+        if _cdk_already_used(message):
+            raise KakaoOpenApiError(
+                "cdk_already_used",
+                message,
+                status_code=int(response.status_code),
+                details={"status_code": response.status_code},
+            )
         transient = response.status_code in {404, 409, 425, 429} or response.status_code >= 500
         raise KakaoOpenApiError(
             f"redeem_http_{response.status_code}",
-            _error_message(body, f"Kakao CDK 提交失败（HTTP {response.status_code}）"),
+            message,
             status_code=int(response.status_code),
             uncertain=transient,
             details={"status_code": response.status_code},
