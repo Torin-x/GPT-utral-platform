@@ -96,6 +96,8 @@ def list_workbench_accounts(
     workflow_status: str = "",
     codex_status: str = "",
     codex_export_status: str = "",
+    sort_by: str = "created_at",
+    activity_module: str = "",
 ):
     try:
         return service.list_accounts(
@@ -109,6 +111,8 @@ def list_workbench_accounts(
             workflow_status=workflow_status,
             codex_status=codex_status,
             codex_export_status=codex_export_status,
+            sort_by=sort_by,
+            activity_module=activity_module,
         )
     except ValueError as exc:
         _raise_validation(exc)
@@ -135,6 +139,30 @@ def export_codex_accounts(body: CodexAccountExportRequest):
     )
 
 
+@router.post("/accounts/{account_id}/subscription/cancel")
+def cancel_account_subscription(account_id: int):
+    try:
+        return service.cancel_account_subscription(account_id)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.post("/accounts/{account_id}/subscription/verify")
+def verify_account_subscription(account_id: int):
+    try:
+        return service.verify_account_subscription(account_id)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.get("/accounts/{account_id}/export-line")
+def get_account_export_line(account_id: int):
+    try:
+        return service.get_account_export_line(account_id)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
 @router.post("/upi/proxy-test")
 def test_upi_proxy_pool(body: ProxyPoolTestRequest):
     try:
@@ -151,11 +179,15 @@ def test_upi_foarge(body: FoargeTestRequest):
         _raise_validation(exc)
 
 
-@router.get("/upi/inventory")
-def get_upi_inventory(
+@router.get("/{module_key}/inventory")
+def get_workbench_inventory(
+    module_key: str,
     scan_limit: int = Query(200, ge=1, le=1_000_000),
 ):
-    return service.get_upi_inventory(scan_limit=scan_limit)
+    try:
+        return service.get_workbench_inventory(module_key, scan_limit=scan_limit)
+    except ValueError as exc:
+        _raise_validation(exc)
 
 
 @router.get("/{module_key}/profile")
@@ -173,6 +205,30 @@ def list_recent_workbench_successes(
 ):
     try:
         return service.list_recent_successes(module_key, limit=limit)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.get("/{module_key}/results")
+def list_module_results(
+    module_key: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(200, ge=1, le=1000),
+):
+    try:
+        return service.list_module_results(
+            module_key,
+            page=page,
+            page_size=page_size,
+        )
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.post("/{module_key}/results/clear-failed")
+def clear_module_failed_results(module_key: str):
+    try:
+        return service.clear_module_failed_results(module_key)
     except ValueError as exc:
         _raise_validation(exc)
 

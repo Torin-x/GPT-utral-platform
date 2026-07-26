@@ -128,23 +128,6 @@ function getPrimaryToken(acc: any) {
   return credential?.value || ''
 }
 
-function getPlatformCredential(acc: any, ...keys: string[]) {
-  const wanted = new Set(keys)
-  const credential = getCredentials(acc).find((item: any) => item?.scope === 'platform' && wanted.has(String(item?.key || '')) && item?.value)
-  return String(credential?.value || '')
-}
-
-function getLegacyAccountLine(acc: any) {
-  let base = String(acc?.email || '')
-  let totp = getPlatformCredential(acc, 'totp_secret', 'totp')
-  const mailbox = getProviderAccounts(acc).find((item: any) => item?.provider_type === 'mailbox')
-  const providerCredentials = mailbox?.credentials && typeof mailbox.credentials === 'object' ? mailbox.credentials : {}
-  if (String(providerCredentials.original_line || '').trim()) base = String(providerCredentials.original_line).trim()
-  if (!totp) totp = String(providerCredentials.totp_secret || '').trim()
-  const token = String(getPrimaryToken(acc) || '').trim()
-  return [base, token, ...(totp ? [totp] : [])].join('----')
-}
-
 function escapeCsvField(value: unknown) {
   const text = value == null ? '' : String(value)
   if (!/[",\n\r]/.test(text)) return text
@@ -1249,11 +1232,20 @@ function ActionMenu({
   }
 
   const copyAccountMaterial = async (kind: 'email' | 'token' | 'line') => {
-    const value = kind === 'email'
+    let value = kind === 'email'
       ? String(acc.email || '')
       : kind === 'token'
         ? String(getPrimaryToken(acc) || '')
-        : getLegacyAccountLine(acc)
+        : ''
+    if (kind === 'line') {
+      try {
+        const response = await apiFetch(`/workbenches/accounts/${Number(acc.id || 0)}/export-line`)
+        value = String(response?.line || '')
+      } catch (error: any) {
+        setToast({ type: 'error', text: error?.message || '邮箱凭证不完整，无法复制整行' })
+        return
+      }
+    }
     if (!value) {
       setToast({ type: 'error', text: kind === 'token' ? '当前账号没有可复制的 Token' : '当前账号没有可复制的数据' })
       return

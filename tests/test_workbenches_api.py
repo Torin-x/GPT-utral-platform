@@ -12,7 +12,14 @@ from sqlmodel import SQLModel, create_engine
 
 from application.workbenches import WorkbenchesService, _serialize_latest_upi_workflow
 from core.base_platform import Account, AccountStatus
-from core.db import AccountModel, WorkbenchRunItemModel, WorkbenchRunModel, engine, save_account
+from core.db import (
+    AccountModel,
+    ExtractedLinkModel,
+    WorkbenchRunItemModel,
+    WorkbenchRunModel,
+    engine,
+    save_account,
+)
 from infrastructure.workbenches_repository import WorkbenchesRepository
 from sqlmodel import Session, select
 
@@ -60,12 +67,17 @@ def _save_chatgpt_account(
         return {"id": int(model.id or 0), "email": model.email}
 
 
-def _record_upi_attempt(account: dict, *, suffix: str) -> None:
+def _record_workbench_attempt(
+    account: dict,
+    *,
+    module_key: str,
+    suffix: str,
+) -> None:
     with Session(engine) as session:
         run = WorkbenchRunModel(
-            id=f"run_upi_inventory_{suffix}",
-            task_id=f"task_upi_inventory_{suffix}",
-            module_key="upi",
+            id=f"run_{module_key}_inventory_{suffix}",
+            task_id=f"task_{module_key}_inventory_{suffix}",
+            module_key=module_key,
             entry_mode="existing_accounts",
             status="failed",
             stage="completed",
@@ -83,6 +95,10 @@ def _record_upi_attempt(account: dict, *, suffix: str) -> None:
         session.add(run)
         session.add(item)
         session.commit()
+
+
+def _record_upi_attempt(account: dict, *, suffix: str) -> None:
+    _record_workbench_attempt(account, module_key="upi", suffix=suffix)
 
 
 def test_repository_creates_run_parent_before_items_with_foreign_keys(monkeypatch, tmp_path):
@@ -276,6 +292,42 @@ def test_upi_inventory_limits_newest_window_before_filtering_plus_accounts():
     assert prepared[1]["credential"]["inventory_source"] == "registration"
 
 
+def test_legacy_migrated_free_account_is_rechecked_instead_of_forcing_registration():
+    from core.account_graph import patch_account_graph
+
+    account = _save_chatgpt_account("legacy-free-recheck@example.com")
+    with Session(engine) as session:
+        model = session.get(AccountModel, account["id"])
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={
+                "valid": False,
+                "plan_state": "free",
+                "plan_name": "Free",
+                "plan_check_source": "legacy_migration",
+            },
+        )
+        session.commit()
+
+    prepared = WorkbenchesService()._prepare_inputs(
+        "kakao",
+        "existing_accounts",
+        {
+            "account_ids": [],
+            "options": {
+                "account_batch_target": 1,
+                "account_scan_limit": 200,
+                "smart_account_refill": True,
+            },
+        },
+    )
+
+    assert prepared[0]["account_id"] == account["id"]
+    assert prepared[0]["credential"]["inventory_source"] == "not_run"
+    assert prepared[0]["credential"]["needs_registration"] is False
+
+
 def test_upi_401_history_is_reported_as_banned_and_cannot_be_selected():
     account = _save_chatgpt_account("banned-401@example.com")
     with Session(engine) as session:
@@ -356,6 +408,9 @@ def test_upi_inventory_summary_counts_only_confirmed_free_as_free_stock():
     assert summary["scan_limit"] == 200
     assert summary["scanned_total"] == 2
     assert summary["eligible_in_window"] == 2
+    assert summary["invalid_in_window"] == 0
+    assert summary["subscribed_in_window"] == 0
+    assert summary["invalid_free_in_window"] == 0
     assert summary["newest_account_id"] == newest["id"]
     assert summary["selection_order"] == "created_at_desc"
 
@@ -377,10 +432,198 @@ def test_upi_inventory_rejects_selection_larger_than_fixed_batch_target():
         )
 
 
+def test_kakao_inventory_uses_the_same_account_library_dispatch_as_upi(client):
+    service = WorkbenchesService()
+    selected = _save_chatgpt_account("kakao-selected@example.com")
+    _record_workbench_attempt(selected, module_key="kakao", suffix="selected")
+    attempted = _save_chatgpt_account("kakao-attempted@example.com")
+    _record_workbench_attempt(attempted, module_key="kakao", suffix="attempted")
+    unused = _save_chatgpt_account("kakao-unused@example.com")
+    _save_chatgpt_account("kakao-invalid@example.com", status=AccountStatus.INVALID)
+
+    prepared = service._prepare_inputs(
+        "kakao",
+        "existing_accounts",
+        {
+            "account_ids": [selected["id"]],
+            "options": {
+                "account_batch_target": 4,
+                "account_scan_limit": 200,
+                "smart_account_refill": True,
+            },
+        },
+    )
+
+    assert [item["account_id"] for item in prepared] == [
+        selected["id"],
+        unused["id"],
+        None,
+        None,
+    ]
+    assert [item["credential"]["inventory_source"] for item in prepared] == [
+        "selected",
+        "not_run",
+        "registration",
+        "registration",
+    ]
+
+    response = client.get("/api/workbenches/kakao/inventory?scan_limit=200")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["selection_policy"] == "newest_never_run_after_skip_then_dynamic_refill"
+    assert body["accounts"]["banned_total"] == 0
+    assert body["dynamic_refill"] is True
+
+
+def test_account_list_can_sort_by_latest_workbench_activity():
+    older = _save_chatgpt_account("recently-active@example.com")
+    newer = _save_chatgpt_account("newer-registration@example.com")
+    _record_workbench_attempt(older, module_key="kakao", suffix="recent-activity")
+
+    listed = WorkbenchesService().list_accounts(
+        page=1,
+        page_size=20,
+        sort_by="recent_activity",
+        activity_module="kakao",
+    )
+
+    assert listed["items"][0]["id"] == older["id"]
+    assert listed["items"][0]["last_activity_at"] is not None
+    assert listed["items"][0]["id"] != newer["id"]
+
+
+def test_kakao_module_results_append_runs_in_persistent_order(client):
+    from core.account_graph import patch_account_graph
+
+    first = _save_chatgpt_account("history-first@example.com")
+    with Session(engine) as session:
+        model = session.get(AccountModel, first["id"])
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={"valid": True, "plan_state": "free", "plan_name": "Free"},
+        )
+        session.commit()
+    _record_workbench_attempt(first, module_key="kakao", suffix="history-first")
+    second = _save_chatgpt_account("history-second@example.com")
+    _record_workbench_attempt(second, module_key="kakao", suffix="history-second")
+
+    response = client.get("/api/workbenches/kakao/results?page=1&page_size=1000")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 2
+    assert [item["email"] for item in body["items"]] == [
+        "history-first@example.com",
+        "history-second@example.com",
+    ]
+    assert body["items"][0]["plan_state"] == "free"
+    assert body["items"][0]["run_id"] != body["items"][1]["run_id"]
+
+
+def test_clear_kakao_failed_results_keeps_successful_rows_and_links(client):
+    repository = WorkbenchesRepository()
+    run_id = "run_kakao_clear_mixed"
+    with Session(engine) as session:
+        run = WorkbenchRunModel(
+            id=run_id,
+            task_id="task_kakao_clear_mixed",
+            module_key="kakao",
+            entry_mode="existing_accounts",
+            status="partially_succeeded",
+            stage="completed",
+            total=2,
+            success_count=1,
+            error_count=1,
+        )
+        succeeded = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=1,
+            email="clear-success@example.com",
+            status="succeeded",
+            stage="completed",
+        )
+        failed = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=2,
+            email="clear-failed@example.com",
+            status="failed",
+            stage="completed",
+        )
+        session.add(run)
+        session.add(succeeded)
+        session.add(failed)
+        session.commit()
+        session.refresh(succeeded)
+        session.refresh(failed)
+        succeeded_id = int(succeeded.id or 0)
+        failed_id = int(failed.id or 0)
+
+    repository.save_link(
+        module_key="kakao",
+        run_id=run_id,
+        run_item_id=succeeded_id,
+        account_id=None,
+        url="https://pay.example/success",
+        details={},
+    )
+    repository.save_link(
+        module_key="kakao",
+        run_id=run_id,
+        run_item_id=failed_id,
+        account_id=None,
+        url="https://pay.example/failed",
+        details={},
+    )
+
+    response = client.post("/api/workbenches/kakao/results/clear-failed")
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "deleted_items": 1, "deleted_runs": 0}
+    with Session(engine) as session:
+        stored_run = session.get(WorkbenchRunModel, run_id)
+        assert stored_run is not None
+        assert stored_run.status == "succeeded"
+        assert stored_run.total == 1
+        assert stored_run.success_count == 1
+        assert stored_run.error_count == 0
+        remaining_items = session.exec(
+            select(WorkbenchRunItemModel).where(WorkbenchRunItemModel.run_id == run_id)
+        ).all()
+        assert [item.id for item in remaining_items] == [succeeded_id]
+        remaining_links = session.exec(
+            select(ExtractedLinkModel).where(ExtractedLinkModel.run_id == run_id)
+        ).all()
+        assert [link.run_item_id for link in remaining_links] == [succeeded_id]
+        assert remaining_links[0].url == "https://pay.example/success"
+
+
+def test_clear_kakao_failed_results_removes_an_empty_failed_run(client):
+    account = _save_chatgpt_account("clear-only-failed@example.com")
+    _record_workbench_attempt(account, module_key="kakao", suffix="clear-only-failed")
+    run_id = "run_kakao_inventory_clear-only-failed"
+
+    response = client.post("/api/workbenches/kakao/results/clear-failed")
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "deleted_items": 1, "deleted_runs": 1}
+    with Session(engine) as session:
+        assert session.get(WorkbenchRunModel, run_id) is None
+        remaining = session.exec(
+            select(WorkbenchRunItemModel).where(WorkbenchRunItemModel.run_id == run_id)
+        ).all()
+        assert remaining == []
+
+
 def test_manifest_profile_and_credential_parse_api(client):
     response = client.get("/api/workbenches")
     assert response.status_code == 200
-    assert [item["key"] for item in response.json()["items"]] == ["register", "pix", "upi"]
+    assert [item["key"] for item in response.json()["items"]] == [
+        "register",
+        "pix",
+        "upi",
+        "kakao",
+    ]
 
     saved = client.put(
         "/api/workbenches/upi/profile",
@@ -565,11 +808,19 @@ def test_upi_test_services_map_requests_to_the_isolated_bridge(monkeypatch):
             "sample_size": 2,
         }
     )
+    kakao_proxy = service.test_proxy_pool(
+        {
+            "proxy_pool": "http://user:pass@kr.example:8080",
+            "kind": "kakao",
+            "sample_size": 2,
+        }
+    )
     foarge = service.test_foarge({"credential": "publisher-token"})
 
     assert proxy["success_count"] == 1
     assert registration_proxy["success_count"] == 1
     assert promotion_proxy["success_count"] == 1
+    assert kakao_proxy["success_count"] == 1
     assert foarge["provider"] == "foarge"
     assert calls[0]["operation"] == "upi.proxy_test"
     assert calls[0]["run_item_id"] == 0
@@ -581,8 +832,11 @@ def test_upi_test_services_map_requests_to_the_isolated_bridge(monkeypatch):
     assert calls[2]["operation"] == "upi.proxy_test"
     assert calls[2]["input"]["kind"] == "promotion"
     assert calls[2]["input"]["local_proxy"] == "http://127.0.0.1:7899"
-    assert calls[3]["operation"] == "upi.foarge_test"
-    assert calls[3]["input"]["credential"] == "publisher-token"
+    assert calls[3]["operation"] == "upi.proxy_test"
+    assert calls[3]["input"]["kind"] == "kakao"
+    assert calls[3]["input"]["local_proxy"] == "http://127.0.0.1:7899"
+    assert calls[4]["operation"] == "upi.foarge_test"
+    assert calls[4]["input"]["credential"] == "publisher-token"
 
 
 def test_upi_test_services_reject_empty_required_values():

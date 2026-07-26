@@ -1,4 +1,4 @@
-"""Execution pipeline shared by the register, PIX and UPI workbenches."""
+"""Execution pipeline shared by the register, PIX, UPI and Kakao workbenches."""
 from __future__ import annotations
 
 import json
@@ -22,7 +22,8 @@ from infrastructure.workbenches_repository import (
 )
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 from workbenches.credential_parser import parse_credentials
-from workbenches.proxy_config import canonical_upi_config
+from workbenches.kakao_config import canonical_kakao_config
+from workbenches.proxy_config import canonical_upi_config, normalize_proxy_lines
 from workbenches.upi_state_machine import (
     UpiBridgeEvidence,
     UpiStateRecorder,
@@ -84,6 +85,18 @@ def _resolve_local_proxy(config: dict[str, Any]) -> str:
     return urlunsplit((parsed.scheme or "http", f"{auth}{host}:{raw_port}", parsed.path, parsed.query, parsed.fragment))
 
 
+def _masked_proxy(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    candidate = raw if "://" in raw else f"http://{raw}"
+    parsed = urlsplit(candidate)
+    if not parsed.hostname:
+        return "configured"
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{parsed.scheme or 'http'}://***@{parsed.hostname}{port}"
+
+
 def _credential_from_payload(item: dict[str, Any]) -> dict[str, Any]:
     nested = item.get("credential") if isinstance(item.get("credential"), dict) else {}
     return {**nested, **item}
@@ -123,6 +136,109 @@ def _account_id_by_email(email: str) -> int | None:
             .order_by(AccountModel.id.desc())
         ).first()
         return int(model.id) if model and model.id else None
+
+
+def _mailbox_material_from_graph(account_id: int) -> dict[str, Any]:
+    from core.account_graph import load_account_graphs
+
+    with Session(engine) as session:
+        graph = load_account_graphs(session, [int(account_id)]).get(int(account_id), {})
+    mailbox = next(
+        (
+            item
+            for item in graph.get("provider_accounts") or []
+            if str(item.get("provider_type") or "") == "mailbox"
+        ),
+        None,
+    )
+    if not mailbox:
+        return {}
+    credentials = dict(mailbox.get("credentials") or {})
+    return {
+        "source": str(mailbox.get("provider_name") or ""),
+        "email": str(mailbox.get("login_identifier") or ""),
+        **credentials,
+    }
+
+
+def _ensure_account_mailbox_material(account_id: int, email: str) -> dict[str, Any]:
+    existing = _mailbox_material_from_graph(account_id)
+    source = str(existing.get("source") or "").strip().lower()
+    if source == "outlook" and all(
+        str(existing.get(key) or "").strip()
+        for key in ("password", "client_id", "refresh_token")
+    ):
+        return existing
+    if source == "generic_api" and str(existing.get("code_url") or "").strip():
+        return existing
+
+    result = legacy_engine_bridge.run(
+        "email.pool-material",
+        run_item_id=0,
+        input_data={"email": str(email or "").strip()},
+        config={},
+        timeout=30.0,
+    )
+    material = (
+        dict(result.get("material") or {})
+        if isinstance(result.get("material"), dict)
+        else {}
+    )
+    source = str(material.get("source") or "").strip().lower()
+    if not result.get("ok") or source not in {"outlook", "generic_api"}:
+        return existing
+
+    resolved_email = str(material.get("email") or email or "").strip()
+    if source == "outlook":
+        original_line = "----".join(
+            str(material.get(key) or "").strip()
+            for key in ("email", "password", "client_id", "refresh_token")
+        )
+        credentials = {
+            key: str(material.get(key) or "").strip()
+            for key in ("password", "client_id", "refresh_token")
+        }
+    else:
+        original_line = "----".join(
+            [resolved_email, str(material.get("code_url") or "").strip()]
+        )
+        credentials = {"code_url": str(material.get("code_url") or "").strip()}
+    credentials["original_line"] = original_line
+
+    from core.account_graph import patch_account_graph
+
+    with Session(engine) as session:
+        model = session.get(AccountModel, int(account_id))
+        if not model:
+            return existing
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={"email_source": source, "mailbox_status": "used"},
+            provider_accounts=[
+                {
+                    "provider_type": "mailbox",
+                    "provider_name": source,
+                    "login_identifier": resolved_email,
+                    "display_name": resolved_email,
+                    "credentials": credentials,
+                    "metadata": {"source": source, "status": "used", "as_registered": True},
+                }
+            ],
+            provider_resources=[
+                {
+                    "provider_type": "mailbox",
+                    "provider_name": source,
+                    "resource_type": "mailbox",
+                    "resource_identifier": resolved_email,
+                    "handle": resolved_email,
+                    "display_name": resolved_email,
+                    "metadata": {"source": source, "status": "used", "as_registered": True},
+                }
+            ],
+        )
+        session.commit()
+    return {"source": source, "email": resolved_email, **credentials}
 
 
 def _persist_chatgpt_credential(
@@ -171,6 +287,12 @@ def _persist_chatgpt_credential(
                 "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
             },
         )
+    if str(registration.get("email_source") or "").strip():
+        try:
+            _ensure_account_mailbox_material(account_id, resolved_email)
+        except Exception:
+            # Mailbox export material must not turn a successful registration into a failure.
+            pass
     return account_id
 
 
@@ -267,6 +389,300 @@ def _mark_account_subscription(account_id: int | None, checked: dict[str, Any]) 
 
 def _mark_account_plus(account_id: int | None, postcheck: dict[str, Any]) -> None:
     _mark_account_subscription(account_id, {**postcheck, "plan": "plus"})
+
+
+def _mark_account_subscription_cancelled(
+    account_id: int | None,
+    cancellation: dict[str, Any],
+) -> None:
+    if not account_id:
+        return
+    from core.account_graph import patch_account_graph
+
+    cancelled_at = str(
+        cancellation.get("cancelled_at")
+        or _utcnow().isoformat().replace("+00:00", "Z")
+    )
+    with Session(engine) as session:
+        model = session.get(AccountModel, int(account_id))
+        if not model:
+            return
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={
+                "subscription_will_renew": False,
+                "subscription_cancellation": {
+                    "status": "cancelled",
+                    "already_cancelled": bool(cancellation.get("already_cancelled")),
+                    "will_renew": False,
+                    "cancellation_outcome": str(
+                        cancellation.get("cancellation_outcome") or "deactivate"
+                    ),
+                    "active_until": cancellation.get("active_until"),
+                    "route": str(cancellation.get("route") or "kakao_open_api"),
+                    "source": str(cancellation.get("source") or "kakao_open_api"),
+                    "job_id": str(cancellation.get("job_id") or ""),
+                    "message": str(cancellation.get("message") or ""),
+                    "cancelled_at": cancelled_at,
+                },
+            },
+        )
+        session.commit()
+
+
+def _kakao_cdk_codes(config: dict[str, Any]) -> list[str]:
+    payment = config.get("api_payment") if isinstance(config.get("api_payment"), dict) else {}
+    return [
+        line.strip()
+        for line in str(payment.get("cdk_pool") or "").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+
+
+def _kakao_at_verification_config(
+    config: dict[str, Any],
+    *,
+    item_index: int,
+    registration: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
+    registration = dict(registration or {})
+    explicit = str(registration.get("proxy_used") or "").strip()
+    proxies = normalize_proxy_lines(explicit) if explicit else normalize_proxy_lines(
+        str(config.get("registration_proxy_pool") or "")
+    )
+    if not proxies:
+        raise RuntimeError("韩国支付 AT 复验需要注册代理池，禁止使用本地 IP 直连")
+    start = 0 if explicit else max(0, int(item_index)) % len(proxies)
+    rotated = proxies[start:] + proxies[:start]
+    verification_config = dict(config)
+    verification_config["registration_proxy_pool"] = "\n".join(rotated)
+    verification_config["upi_inout_proxy_pool"] = "\n".join(rotated)
+    return verification_config, rotated[0]
+
+
+def _run_kakao_open_api_flow(
+    *,
+    item_index: int,
+    profile_id: int,
+    run_item_id: int,
+    account_id: int | None,
+    token: str,
+    link: str,
+    config: dict[str, Any],
+    registration: dict[str, Any] | None,
+    final_result: dict[str, Any],
+    repository: WorkbenchesRepository,
+    logger,
+) -> dict[str, Any]:
+    from workbenches.kakao_open_api import KakaoOpenApiError, get_cancel_job, submit_redeem
+
+    payment = dict(config.get("api_payment") or {})
+    codes = _kakao_cdk_codes(config)
+    if item_index >= len(codes):
+        raise RuntimeError(
+            f"Kakao CDK 数量不足：第 {item_index + 1} 个账号没有可用 CDK"
+        )
+    verification_config, verification_proxy = _kakao_at_verification_config(
+        config,
+        item_index=item_index,
+        registration=registration,
+    )
+    logger.log(
+        "正在提交 Kakao CDK，并启动 Plus 刷新与取消订阅任务",
+        event_type="state",
+        detail={"stage": "api_payment", "run_item_id": run_item_id},
+    )
+    submitted = submit_redeem(
+        codes[item_index],
+        link,
+        token,
+        api_base=str(payment.get("base_url") or ""),
+        timeout=float(payment.get("submit_timeout") or 75.0),
+    )
+    cdk_pool_state = repository.consume_kakao_cdks(
+        profile_id,
+        [codes[item_index]],
+    )
+    job_id = str(submitted.get("cancel_job_id") or "")
+    state: dict[str, Any] = {
+        "provider": "kakao_open_api",
+        "status": "refreshing",
+        "cancel_job_id": job_id,
+        "redeemed_at": submitted.get("redeemed_at"),
+        "message": str(submitted.get("message") or ""),
+        "cdk_pool": cdk_pool_state,
+        "verification_proxy": _masked_proxy(verification_proxy),
+        "verification_route": "registration_proxy",
+        "plus_confirmed": False,
+        "plus_sources": [],
+        "cancellation_confirmed": False,
+    }
+    final_result["payment"] = state
+    repository.update_item(run_item_id, result=final_result, stage="api_payment")
+
+    deadline = time.monotonic() + max(30.0, float(payment.get("cancel_timeout") or 1800.0))
+    next_at_check = 0.0
+    last_remote: dict[str, Any] = {}
+    last_at: dict[str, Any] = {}
+    last_remote_error = ""
+    while time.monotonic() < deadline:
+        if logger.is_cancel_requested():
+            raise LegacyBridgeError("任务已取消")
+        try:
+            remote = get_cancel_job(
+                job_id,
+                api_base=str(payment.get("base_url") or ""),
+                timeout=float(payment.get("status_timeout") or 30.0),
+            )
+            last_remote = remote
+            last_remote_error = ""
+        except KakaoOpenApiError as exc:
+            if not exc.uncertain:
+                raise
+            remote = last_remote
+            last_remote_error = str(exc)
+            logger.log(
+                f"Kakao 取消任务状态暂时不可用：{exc}",
+                level="warning",
+                event_type="state",
+                detail={"stage": "subscription_cancel", "run_item_id": run_item_id},
+            )
+
+        now = time.monotonic()
+        if now >= next_at_check:
+            try:
+                last_at = _verify_upi_subscription(
+                    run_item_id=run_item_id,
+                    token=token,
+                    config=verification_config,
+                    on_event=lambda event: _handle_bridge_event(
+                        repository,
+                        run_item_id,
+                        logger,
+                        event,
+                        final_result=final_result,
+                    ),
+                    should_cancel=logger.is_cancel_requested,
+                )
+            except Exception as exc:
+                last_at = {
+                    "plan": "unknown",
+                    "source": "access_token_verification",
+                    "route": "registration_proxy",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
+                }
+                logger.log(
+                    f"AT Plus 复验暂时失败：{type(exc).__name__}: {exc}",
+                    level="warning",
+                    event_type="state",
+                    detail={"stage": "plus_recheck", "run_item_id": run_item_id},
+                )
+            next_at_check = now + max(1.0, float(payment.get("at_verify_interval") or 15.0))
+
+        remote_plan = str(remote.get("plan") or "unknown").strip().lower()
+        at_plan = str(last_at.get("plan") or "unknown").strip().lower()
+        plus_sources: list[str] = []
+        if remote_plan == "plus":
+            plus_sources.append("kakao_open_api")
+        if at_plan == "plus":
+            plus_sources.append("access_token")
+        if plus_sources and not state["plus_confirmed"]:
+            state["plus_confirmed"] = True
+            state["plus_sources"] = plus_sources
+            _mark_account_plus(
+                account_id,
+                {
+                    "plan": "plus",
+                    "source": "+".join(plus_sources),
+                    "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
+                },
+            )
+            logger.log(
+                "Kakao API / AT 双源校验已有一方确认 Plus，账号已标记 Plus",
+                event_type="state",
+                detail={
+                    "stage": "plus_recheck",
+                    "run_item_id": run_item_id,
+                    "plus_sources": plus_sources,
+                },
+            )
+        elif plus_sources:
+            state["plus_sources"] = sorted(set(state["plus_sources"] + plus_sources))
+
+        state.update(
+            {
+                "status": str(remote.get("status") or state.get("status") or "refreshing"),
+                "remote_plan": remote_plan,
+                "remote_result": dict(remote.get("result") or {}),
+                "remote_error": last_remote_error,
+                "at_verification": last_at,
+            }
+        )
+        final_result["payment"] = state
+        repository.update_item(
+            run_item_id,
+            result=final_result,
+            stage=(
+                "subscription_cancel"
+                if state["status"] in {"cancelling", "done", "error"}
+                else "plus_recheck"
+            ),
+        )
+        logger.log(
+            f"Kakao 任务状态：{state['status']}，API={remote_plan}，AT={at_plan}",
+            event_type="state",
+            detail={
+                "stage": "subscription_cancel"
+                if state["status"] in {"cancelling", "done", "error"}
+                else "plus_recheck",
+                "run_item_id": run_item_id,
+                "status": state["status"],
+                "remote_plan": remote_plan,
+                "at_plan": at_plan,
+            },
+        )
+
+        if state["status"] == "error":
+            raise RuntimeError(
+                str(state.get("remote_result", {}).get("message") or "Kakao 取消订阅任务异常结束")
+            )
+        if state["status"] == "done":
+            if not state["plus_confirmed"]:
+                raise RuntimeError("Kakao 取消任务已结束，但 API 与 AT 均未确认 Plus")
+            remote_result = dict(state.get("remote_result") or {})
+            if remote_result.get("ok") is not True:
+                raise RuntimeError(
+                    str(remote_result.get("message") or "Kakao 取消订阅未确认成功")
+                )
+            cancelled_at = _utcnow().isoformat().replace("+00:00", "Z")
+            cancellation = {
+                "status": "cancelled",
+                "will_renew": False,
+                "cancellation_outcome": "deactivate",
+                "route": "kakao_open_api",
+                "source": "kakao_open_api",
+                "job_id": job_id,
+                "message": str(remote_result.get("message") or ""),
+                "cancelled_at": cancelled_at,
+            }
+            _mark_account_subscription_cancelled(account_id, cancellation)
+            state["cancellation_confirmed"] = True
+            state["cancellation"] = cancellation
+            final_result["payment"] = state
+            logger.log(
+                "Kakao 自动续订已取消，准备进入 Codex 补跑",
+                event_type="state",
+                detail={"stage": "subscription_cancel", "run_item_id": run_item_id},
+            )
+            return state
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(max(0.1, float(payment.get("poll_interval") or 15.0)), remaining))
+    raise RuntimeError("等待 Kakao Plus 到账和取消订阅超时，未启动 Codex 补跑")
 
 
 def _mark_account_upi_banned(
@@ -423,7 +839,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
     config["local_proxy"] = _resolve_local_proxy(config)
     raw_items = [dict(item) for item in payload.get("items") or [] if isinstance(item, dict)]
     concurrency = max(1, min(int(payload.get("concurrency") or 1), 10))
-    if not run_id or module_key not in {"register", "pix", "upi"}:
+    if not run_id or module_key not in {"register", "pix", "upi", "kakao"}:
         logger.finish("failed", error="工作台任务参数不完整")
         return
     if not raw_items:
@@ -454,6 +870,31 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             assignment.update({key: value for key, value in config.items() if key not in assignment})
             assignment["local_proxy"] = config.get("local_proxy") or ""
         logger.log("UPI 两池游标已原子领取", detail={"run_id": run_id, "proxy_usage": proxy_usage})
+    elif module_key == "kakao":
+        from workbenches.kakao_proxy_allocator import reserve_kakao_proxy_assignments
+
+        canonical = canonical_kakao_config(config)
+        if dict(canonical.get("api_payment") or {}).get("enabled"):
+            cdk_count = len(_kakao_cdk_codes(canonical))
+            if cdk_count < len(raw_items):
+                logger.finish(
+                    "failed",
+                    error=f"Kakao CDK 数量不足：需要 {len(raw_items)} 个，当前 {cdk_count} 个",
+                )
+                return
+        profile_id = int(payload.get("profile_id") or 1)
+        proxy_assignments, proxy_usage = reserve_kakao_proxy_assignments(
+            profile_id,
+            canonical,
+            len(raw_items),
+        )
+        for assignment in proxy_assignments:
+            assignment.update({key: value for key, value in config.items() if key not in assignment})
+            assignment["local_proxy"] = config.get("local_proxy") or ""
+        logger.log(
+            "韩国提链 KR/VN 两池游标已原子领取",
+            detail={"run_id": run_id, "proxy_usage": proxy_usage},
+        )
 
     def needs_registration(item: dict[str, Any]) -> bool:
         credential = _credential_from_payload(item)
@@ -555,7 +996,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 }
             )
             logger.log(
-                "注册凭证已入库，进入 UPI 就绪队列",
+                f"注册凭证已入库，进入 {module_key.upper()} 就绪队列",
                 event_type="state",
                 detail={
                     "stage": "credential_ready",
@@ -630,7 +1071,11 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             )
         upi_recorder: UpiStateRecorder | None = None
         upi_evidence: UpiBridgeEvidence | None = None
-        item_config = dict(proxy_assignments[index] if module_key == "upi" else config)
+        item_config = dict(
+            proxy_assignments[index]
+            if module_key in {"upi", "kakao"}
+            else config
+        )
         if module_key == "upi":
             upi_evidence = UpiBridgeEvidence()
 
@@ -665,8 +1110,8 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
 
             if needs_registration(item):
                 final_result["last_stage"] = "registering"
-                if module_key == "upi":
-                    raise RuntimeError("UPI 注册凭证尚未准备完成")
+                if module_key in {"upi", "kakao"}:
+                    raise RuntimeError(f"{module_key.upper()} 注册凭证尚未准备完成")
                 registration, token, email, account_id = perform_registration(index, item)
                 final_result["registration"] = registration
                 final_result["account_id"] = account_id
@@ -734,7 +1179,11 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     raise LegacyBridgeError("任务已取消")
                 final_result["last_stage"] = "extracting"
                 repository.update_item(item_id, stage="extracting")
-                operation = "upi.extract" if module_key == "upi" else "pix.extract"
+                operation = {
+                    "upi": "upi.extract",
+                    "pix": "pix.extract",
+                    "kakao": "kakao.extract",
+                }[module_key]
                 extraction_result: dict[str, Any] = {}
                 bridge_error: Exception | None = None
 
@@ -766,7 +1215,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 except Exception as exc:
                     bridge_error = exc
 
-                if module_key == "pix":
+                if module_key in {"pix", "kakao"}:
                     if bridge_error is not None:
                         raise bridge_error
                     final_result.update(extraction_result)
@@ -782,6 +1231,42 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         url=link,
                         details=extraction_result,
                     )
+                    if module_key == "kakao":
+                        payment_config = dict(item_config.get("api_payment") or {})
+                        if payment_config.get("enabled"):
+                            _run_kakao_open_api_flow(
+                                item_index=index,
+                                profile_id=int(payload.get("profile_id") or 0),
+                                run_item_id=item_id,
+                                account_id=account_id,
+                                token=token,
+                                link=link,
+                                config=item_config,
+                                registration=(
+                                    final_result.get("registration")
+                                    if isinstance(final_result.get("registration"), dict)
+                                    else None
+                                ),
+                                final_result=final_result,
+                                repository=repository,
+                                logger=logger,
+                            )
+                            repository.update_item(
+                                item_id,
+                                result=final_result,
+                                stage="codex_followup",
+                            )
+                            final_result["codex_followup"] = _schedule_codex_oauth_followup(
+                                item_config,
+                                account_id,
+                                logger,
+                                registration=(
+                                    final_result.get("registration")
+                                    if isinstance(final_result.get("registration"), dict)
+                                    else None
+                                ),
+                            )
+                            repository.update_item(item_id, result=final_result)
                 else:
                     assert upi_recorder is not None and upi_evidence is not None
                     if extraction_result:
@@ -1020,7 +1505,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
     ready_items: deque[tuple[int, dict[str, Any]]] = deque()
     registration_pending: deque[tuple[int, dict[str, Any]]] = deque()
     for index, item in enumerate(raw_items):
-        if module_key == "upi" and needs_registration(item):
+        if module_key in {"upi", "kakao"} and needs_registration(item):
             registration_pending.append((index, item))
         else:
             ready_items.append((index, item))

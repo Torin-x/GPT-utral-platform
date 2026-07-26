@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+import uuid
 from collections.abc import Iterable
 from typing import Any
 
@@ -12,6 +13,8 @@ from curl_cffi import requests as curl_requests
 
 
 CHECK_URL = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27"
+SUBSCRIPTIONS_URL = "https://chatgpt.com/backend-api/subscriptions"
+CANCEL_SUBSCRIPTION_URL = "https://chatgpt.com/backend-api/subscriptions/cancel"
 _TRANSIENT_PROXY_ERRORS = {
     "network_error",
     "http_403",
@@ -60,6 +63,211 @@ def _token_payload(access_token: str) -> dict[str, Any]:
 def validate_access_token(access_token: str) -> dict[str, Any]:
     """Validate JWT shape and expiry without making a network request."""
     return _token_payload(access_token)
+
+
+def _chatgpt_account_id(access_token: str, explicit_account_id: str = "") -> str:
+    explicit = str(explicit_account_id or "").strip()
+    if explicit:
+        return explicit
+    payload = _token_payload(access_token)
+    auth = payload.get("https://api.openai.com/auth")
+    if not isinstance(auth, dict):
+        auth = {}
+    account_id = str(auth.get("chatgpt_account_id") or "").strip()
+    if not account_id:
+        raise SubscriptionStatusError(
+            "账号 Access Token 缺少 ChatGPT account_id",
+            error_code="account_id_missing",
+        )
+    return account_id
+
+
+def _subscription_headers(
+    access_token: str,
+    account_id: str,
+    session_token: str = "",
+) -> dict[str, str]:
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "ChatGPT-Account-Id": account_id,
+        "OAI-Device-Id": str(uuid.uuid4()),
+        "Origin": "https://chatgpt.com",
+        "Referer": "https://chatgpt.com/",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+        ),
+    }
+    token = str(access_token or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    browser_session = str(session_token or "").strip()
+    if browser_session:
+        headers["Cookie"] = f"__Secure-next-auth.session-token={browser_session}"
+    return headers
+
+
+def _raise_subscription_http_error(response: Any, action: str) -> None:
+    status_code = int(response.status_code)
+    if 200 <= status_code < 300:
+        return
+    if status_code == 401:
+        raise SubscriptionStatusError(
+            "账号 Access Token 已失效",
+            error_code="unauthorized",
+            status_code=status_code,
+        )
+    if status_code == 403:
+        raise SubscriptionStatusError(
+            f"ChatGPT 拒绝{action}（HTTP 403）",
+            error_code="http_403",
+            status_code=status_code,
+        )
+    if status_code == 429:
+        raise SubscriptionStatusError(
+            f"ChatGPT {action}请求过于频繁，请稍后重试",
+            error_code="rate_limited",
+            status_code=status_code,
+        )
+    raise SubscriptionStatusError(
+        f"ChatGPT {action}失败（HTTP {status_code}）",
+        error_code=f"http_{status_code}",
+        status_code=status_code,
+    )
+
+
+def fetch_subscription_details(
+    access_token: str,
+    *,
+    account_id: str = "",
+    session_token: str = "",
+    timeout: float = 25.0,
+    proxy: str = "",
+) -> dict[str, Any]:
+    """Read the billing subscription record used by the ChatGPT settings page."""
+
+    token = str(access_token or "").strip()
+    resolved_account_id = _chatgpt_account_id(token, account_id)
+    request_kwargs: dict[str, Any] = {
+        "headers": _subscription_headers(token, resolved_account_id, session_token),
+        "params": {"account_id": resolved_account_id},
+        "impersonate": "chrome136",
+        "timeout": max(3.0, float(timeout)),
+    }
+    if str(proxy or "").strip():
+        request_kwargs["proxy"] = str(proxy).strip()
+    try:
+        response = curl_requests.get(SUBSCRIPTIONS_URL, **request_kwargs)
+    except Exception as exc:
+        raise SubscriptionStatusError(
+            f"ChatGPT 订阅详情查询网络失败：{type(exc).__name__}",
+            error_code="network_error",
+        ) from exc
+    _raise_subscription_http_error(response, "订阅详情查询")
+    try:
+        payload = response.json()
+    except Exception as exc:
+        raise SubscriptionStatusError(
+            "ChatGPT 返回了非 JSON 订阅详情",
+            error_code="invalid_response",
+            status_code=int(response.status_code),
+        ) from exc
+    if not isinstance(payload, dict):
+        raise SubscriptionStatusError(
+            "ChatGPT 返回了无效订阅详情",
+            error_code="invalid_response",
+            status_code=int(response.status_code),
+        )
+    return {
+        "account_id": resolved_account_id,
+        "plan_type": str(payload.get("plan_type") or "").strip().lower(),
+        "active_until": payload.get("active_until"),
+        "will_renew": payload.get("will_renew"),
+        "cancellation_outcome": payload.get("cancellation_outcome"),
+        "billing_currency": payload.get("billing_currency"),
+        "is_delinquent": payload.get("is_delinquent"),
+    }
+
+
+def cancel_subscription(
+    access_token: str,
+    *,
+    account_id: str = "",
+    session_token: str = "",
+    timeout: float = 25.0,
+    proxy: str = "",
+) -> dict[str, Any]:
+    """Cancel renewal idempotently and verify the post-cancel billing state."""
+
+    token = str(access_token or "").strip()
+    resolved_account_id = _chatgpt_account_id(token, account_id)
+    before = fetch_subscription_details(
+        token,
+        account_id=resolved_account_id,
+        session_token=session_token,
+        timeout=timeout,
+        proxy=proxy,
+    )
+    if before.get("will_renew") is False:
+        return {
+            "ok": True,
+            "already_cancelled": True,
+            "account_id": resolved_account_id,
+            "before": before,
+            "after": before,
+            "returned_amount": None,
+        }
+
+    request_kwargs: dict[str, Any] = {
+        "headers": _subscription_headers(token, resolved_account_id, session_token),
+        "json": {"account_id": resolved_account_id},
+        "impersonate": "chrome136",
+        "timeout": max(3.0, float(timeout)),
+    }
+    if str(proxy or "").strip():
+        request_kwargs["proxy"] = str(proxy).strip()
+    try:
+        response = curl_requests.post(CANCEL_SUBSCRIPTION_URL, **request_kwargs)
+    except Exception as exc:
+        raise SubscriptionStatusError(
+            f"ChatGPT 取消订阅网络失败：{type(exc).__name__}",
+            error_code="network_error",
+        ) from exc
+    _raise_subscription_http_error(response, "取消订阅")
+    try:
+        cancel_payload = response.json()
+    except Exception:
+        cancel_payload = {}
+    if not isinstance(cancel_payload, dict):
+        cancel_payload = {}
+
+    after: dict[str, Any] = {}
+    for attempt in range(4):
+        if attempt:
+            time.sleep(0.8)
+        after = fetch_subscription_details(
+            token,
+            account_id=resolved_account_id,
+            session_token=session_token,
+            timeout=timeout,
+            proxy=proxy,
+        )
+        if after.get("will_renew") is False:
+            break
+    if after.get("will_renew") is not False:
+        raise SubscriptionStatusError(
+            "取消请求已提交，但未确认到 will_renew=false",
+            error_code="cancellation_not_confirmed",
+        )
+    return {
+        "ok": True,
+        "already_cancelled": False,
+        "account_id": resolved_account_id,
+        "before": before,
+        "after": after,
+        "returned_amount": cancel_payload.get("returned_amount"),
+    }
 
 
 def _normalized_plan(value: Any) -> str:

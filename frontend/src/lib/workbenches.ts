@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { apiFetch } from '@/lib/utils'
 
-export type WorkbenchKey = 'register' | 'pix' | 'upi'
+export type WorkbenchKey = 'register' | 'pix' | 'upi' | 'kakao'
 export type WorkbenchEntryMode = 'auto_register' | 'existing_accounts' | 'manual_token'
 
 export type WorkbenchManifest = {
@@ -51,13 +51,21 @@ export const FALLBACK_WORKBENCHES: WorkbenchManifest[] = [
     route: '/workbench/upi',
     description: '自动注册、已有账号或手动凭证提取 UPI 链接',
     order: 30,
-    entry_modes: ['auto_register', 'existing_accounts', 'manual_token'],
+    entry_modes: ['existing_accounts', 'manual_token'],
+  },
+  {
+    key: 'kakao',
+    title: '韩国提链',
+    route: '/workbench/kakao',
+    description: '自动注册、已有账号或手动凭证提取 Kakao/Nicepay 跳转链接',
+    order: 40,
+    entry_modes: ['existing_accounts', 'manual_token'],
   },
 ]
 
 function normalizeManifest(item: any): WorkbenchManifest | null {
   const key = String(item?.key || item?.module_key || '') as WorkbenchKey
-  if (!['register', 'pix', 'upi'].includes(key)) return null
+  if (!['register', 'pix', 'upi', 'kakao'].includes(key)) return null
   const fallback = FALLBACK_WORKBENCHES.find((entry) => entry.key === key)!
   return {
     ...fallback,

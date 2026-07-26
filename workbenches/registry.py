@@ -44,6 +44,15 @@ _MANIFESTS = (
         route="/workbench/upi",
         description="印度通道池 + 中间促销池的批量 UPI 提链",
         order=30,
+        entry_modes=("existing_accounts", "manual_token"),
+    ),
+    WorkbenchManifest(
+        key="kakao",
+        title="韩国提链",
+        route="/workbench/kakao",
+        description="韩国 KR Checkout/Provider + VN Promotion 的 Kakao/Nicepay 批量提链",
+        order=40,
+        entry_modes=("existing_accounts", "manual_token"),
     ),
 )
 
@@ -58,4 +67,3 @@ def get_workbench(key: str) -> WorkbenchManifest:
         if item.key == normalized:
             return item
     raise KeyError(normalized)
-

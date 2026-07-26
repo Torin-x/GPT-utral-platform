@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timezone
+from threading import Lock
 
 from sqlalchemy import or_
 from sqlmodel import Session, func, select
@@ -24,6 +25,7 @@ def _utcnow():
 
 _TERMINAL_ITEM_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
 _TERMINAL_RUN_STATUSES = _TERMINAL_ITEM_STATUSES | {"partially_succeeded"}
+_KAKAO_CDK_LOCK = Lock()
 
 
 def _effective_finished_at(
@@ -46,7 +48,14 @@ def _is_claimable_upi_overview(overview: AccountOverviewModel | None) -> bool:
     plan_state = str(overview.plan_state or "").strip().lower()
     plan_name = str(overview.plan_name or "").strip().lower()
     if validity == "invalid":
-        return False
+        summary = overview.get_summary()
+        legacy_free = (
+            plan_state == "free"
+            and str(summary.get("plan_check_source") or "").strip().lower()
+            == "legacy_migration"
+        )
+        if not legacy_free:
+            return False
     if lifecycle in {"invalid", "expired", "subscribed", "trial"}:
         return False
     if plan_state in {"expired", "subscribed", "trial", "plus", "team"}:
@@ -110,9 +119,19 @@ def _public_run_config(value):
         public = {}
         for key, item in value.items():
             normalized = str(key).lower()
-            if normalized in {"credential", "cdk", "token", "password", "secret", "api_key"}:
+            if normalized in {
+                "credential",
+                "cdk",
+                "cdk_pool",
+                "token",
+                "password",
+                "secret",
+                "api_key",
+            }:
                 continue
-            if normalized.endswith(("_credential", "_token", "_password", "_secret", "_api_key")):
+            if normalized.endswith(
+                ("_credential", "_cdk", "_cdk_pool", "_token", "_password", "_secret", "_api_key")
+            ):
                 continue
             if normalized.endswith("_proxy_pool") or normalized in {"proxy_pool", "local_proxy"}:
                 continue
@@ -258,6 +277,65 @@ class WorkbenchesRepository:
             session.commit()
             session.refresh(item)
             return _profile_dict(item)
+
+    def consume_kakao_cdks(
+        self,
+        profile_id: int,
+        codes: list[str],
+    ) -> dict:
+        """Atomically move accepted CDKs from the available pool to the used pool."""
+
+        consumed = {
+            str(code or "").strip()
+            for code in codes
+            if str(code or "").strip()
+        }
+        if not consumed:
+            return {"removed": 0, "remaining": 0, "used": 0, "revision": 0}
+        with _KAKAO_CDK_LOCK:
+            with Session(engine) as session:
+                item = session.get(WorkbenchProfileModel, int(profile_id or 0))
+                if item is None or str(item.module_key or "").strip().lower() != "kakao":
+                    raise RuntimeError("kakao_profile_missing")
+                config = dict(item.get_config() or {})
+                payment = (
+                    dict(config.get("api_payment") or {})
+                    if isinstance(config.get("api_payment"), dict)
+                    else {}
+                )
+                current = [
+                    line.strip()
+                    for line in str(payment.get("cdk_pool") or "").splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")
+                ]
+                used = [
+                    line.strip()
+                    for line in str(payment.get("used_cdk_pool") or "").splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")
+                ]
+                remaining = [code for code in current if code not in consumed]
+                removed = len(current) - len(remaining)
+                if removed:
+                    used_set = set(used)
+                    for code in current:
+                        if code in consumed and code not in used_set:
+                            used.append(code)
+                            used_set.add(code)
+                    payment["cdk_pool"] = "\n".join(remaining)
+                    payment["used_cdk_pool"] = "\n".join(used)
+                    config["api_payment"] = payment
+                    item.set_config(config)
+                    item.revision = int(item.revision or 0) + 1
+                    item.updated_at = _utcnow()
+                    session.add(item)
+                    session.commit()
+                    session.refresh(item)
+                return {
+                    "removed": removed,
+                    "remaining": len(remaining),
+                    "used": len(used),
+                    "revision": int(item.revision or 0),
+                }
 
     def get_run_by_client_request(self, client_request_id: str) -> dict | None:
         if not client_request_id:
@@ -510,6 +588,198 @@ class WorkbenchesRepository:
                 results.append(serialized)
             return total, results
 
+    def list_module_results(
+        self,
+        module_key: str,
+        *,
+        page: int = 1,
+        page_size: int = 200,
+    ) -> tuple[int, list[dict]]:
+        normalized_module = str(module_key or "").strip().lower()
+        page = max(1, int(page or 1))
+        page_size = max(1, min(int(page_size or 200), 1000))
+        with Session(engine) as session:
+            total = int(
+                session.exec(
+                    select(func.count())
+                    .select_from(WorkbenchRunItemModel)
+                    .join(
+                        WorkbenchRunModel,
+                        WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
+                    )
+                    .where(WorkbenchRunModel.module_key == normalized_module)
+                ).one()
+                or 0
+            )
+            rows = session.exec(
+                select(WorkbenchRunItemModel, WorkbenchRunModel)
+                .join(
+                    WorkbenchRunModel,
+                    WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
+                )
+                .where(WorkbenchRunModel.module_key == normalized_module)
+                .order_by(
+                    WorkbenchRunModel.created_at.asc(),
+                    WorkbenchRunItemModel.sequence.asc(),
+                    WorkbenchRunItemModel.attempt_no.asc(),
+                    WorkbenchRunItemModel.id.asc(),
+                )
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            ).all()
+            items = [item for item, _run in rows]
+            item_ids = [int(item.id or 0) for item in items if int(item.id or 0) > 0]
+            account_ids = [
+                int(item.account_id or 0)
+                for item in items
+                if int(item.account_id or 0) > 0
+            ]
+            links = (
+                session.exec(
+                    select(ExtractedLinkModel)
+                    .where(ExtractedLinkModel.run_item_id.in_(item_ids))
+                    .order_by(ExtractedLinkModel.created_at.desc())
+                ).all()
+                if item_ids
+                else []
+            )
+            overviews = (
+                session.exec(
+                    select(AccountOverviewModel).where(
+                        AccountOverviewModel.account_id.in_(account_ids)
+                    )
+                ).all()
+                if account_ids
+                else []
+            )
+            link_by_item: dict[int, ExtractedLinkModel] = {}
+            for link in links:
+                link_by_item.setdefault(int(link.run_item_id), link)
+            overview_by_account = {
+                int(overview.account_id): overview for overview in overviews
+            }
+            results: list[dict] = []
+            for item, run in rows:
+                serialized = _item_dict(item)
+                link = link_by_item.get(int(item.id or 0))
+                overview = overview_by_account.get(int(item.account_id or 0))
+                item_result = item.get_result()
+                result_plan = str(
+                    item_result.get("preflight_plan")
+                    or item_result.get("plan")
+                    or ""
+                ).strip().lower()
+                plan_state = str(
+                    getattr(overview, "plan_state", "") or result_plan or "unknown"
+                ).strip().lower()
+                serialized.update(
+                    {
+                        "run_item_id": item.id,
+                        "module_key": run.module_key,
+                        "entry_mode": run.entry_mode,
+                        "run_status": run.status,
+                        "run_created_at": run.created_at,
+                        "url": link.url if link else "",
+                        "link_type": link.link_type if link else "",
+                        "url_fingerprint": link.url_fingerprint if link else "",
+                        "details": link.get_details() if link else {},
+                        "plan_state": plan_state,
+                        "plan_name": str(
+                            getattr(overview, "plan_name", "")
+                            or (plan_state.title() if plan_state != "unknown" else "")
+                        ),
+                        "plan_checked_at": getattr(overview, "checked_at", None),
+                    }
+                )
+                results.append(serialized)
+            return total, results
+
+    def clear_module_failed_results(self, module_key: str) -> dict[str, int]:
+        normalized_module = str(module_key or "").strip().lower()
+        terminal_failures = {"failed", "cancelled", "interrupted"}
+        with Session(engine) as session:
+            rows = session.exec(
+                select(WorkbenchRunItemModel, WorkbenchRunModel)
+                .join(
+                    WorkbenchRunModel,
+                    WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
+                )
+                .where(WorkbenchRunModel.module_key == normalized_module)
+            ).all()
+            failed_items = [
+                item
+                for item, run in rows
+                if str(item.status or "").strip().lower() in terminal_failures
+                or (
+                    str(run.status or "").strip().lower() in terminal_failures
+                    and str(item.status or "").strip().lower() != "succeeded"
+                )
+            ]
+            failed_ids = [
+                int(item.id or 0) for item in failed_items if int(item.id or 0) > 0
+            ]
+            affected_run_ids = {str(item.run_id) for item in failed_items}
+            if not failed_ids:
+                return {"deleted_items": 0, "deleted_runs": 0}
+
+            referenced_items = session.exec(
+                select(WorkbenchRunItemModel).where(
+                    WorkbenchRunItemModel.retry_of_item_id.in_(failed_ids)
+                )
+            ).all()
+            for item in referenced_items:
+                item.retry_of_item_id = None
+                session.add(item)
+            for link in session.exec(
+                select(ExtractedLinkModel).where(
+                    ExtractedLinkModel.run_item_id.in_(failed_ids)
+                )
+            ).all():
+                session.delete(link)
+            for item in failed_items:
+                session.delete(item)
+            session.flush()
+
+            deleted_runs = 0
+            for run_id in affected_run_ids:
+                run = session.get(WorkbenchRunModel, run_id)
+                if not run:
+                    continue
+                remaining = session.exec(
+                    select(WorkbenchRunItemModel).where(
+                        WorkbenchRunItemModel.run_id == run_id
+                    )
+                ).all()
+                if not remaining:
+                    session.delete(run)
+                    deleted_runs += 1
+                    continue
+                run.total = len(remaining)
+                run.success_count = sum(
+                    1 for item in remaining if item.status == "succeeded"
+                )
+                run.error_count = sum(
+                    1 for item in remaining if item.status == "failed"
+                )
+                if all(item.status in _TERMINAL_ITEM_STATUSES for item in remaining):
+                    run.status = (
+                        "partially_succeeded"
+                        if run.success_count and run.error_count
+                        else "succeeded"
+                        if run.success_count
+                        else "cancelled"
+                        if all(item.status == "cancelled" for item in remaining)
+                        else "failed"
+                    )
+                    run.stage = "completed"
+                run.updated_at = _utcnow()
+                session.add(run)
+            session.commit()
+            return {
+                "deleted_items": len(failed_ids),
+                "deleted_runs": deleted_runs,
+            }
+
     def list_accounts(
         self,
         *,
@@ -521,9 +791,17 @@ class WorkbenchesRepository:
         validity_status: str = "",
         display_status: str = "",
         codex_status: str = "",
+        sort_by: str = "created_at",
+        activity_module: str = "",
     ) -> tuple[int, list[AccountModel]]:
         page = max(1, int(page or 1))
         page_size = max(1, min(int(page_size or 50), 200))
+        normalized_sort = str(sort_by or "created_at").strip().lower()
+        if normalized_sort not in {"created_at", "recent_activity"}:
+            raise ValueError(f"unsupported account sort: {normalized_sort}")
+        normalized_activity_module = str(activity_module or "").strip().lower()
+        if normalized_activity_module not in {"", "register", "pix", "upi", "kakao"}:
+            raise ValueError(f"unsupported activity module: {normalized_activity_module}")
         with Session(engine) as session:
             query = select(AccountModel).join(
                 AccountOverviewModel,
@@ -608,8 +886,38 @@ class WorkbenchesRepository:
                 query = query.where(AccountOverviewModel.codex_status == normalized_codex)
                 total_query = total_query.where(AccountOverviewModel.codex_status == normalized_codex)
             total = int(session.exec(total_query).one() or 0)
+            if normalized_sort == "recent_activity":
+                activity_query = (
+                    select(
+                        WorkbenchRunItemModel.account_id.label("account_id"),
+                        func.max(WorkbenchRunItemModel.updated_at).label("last_activity_at"),
+                    )
+                    .where(WorkbenchRunItemModel.account_id.is_not(None))
+                    .group_by(WorkbenchRunItemModel.account_id)
+                )
+                if normalized_activity_module:
+                    activity_query = activity_query.join(
+                        WorkbenchRunModel,
+                        WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
+                    ).where(WorkbenchRunModel.module_key == normalized_activity_module)
+                activity = activity_query.subquery()
+                query = query.join(
+                    activity,
+                    activity.c.account_id == AccountModel.id,
+                    isouter=True,
+                )
+                order_by = (
+                    func.coalesce(
+                        activity.c.last_activity_at,
+                        AccountModel.updated_at,
+                        AccountModel.created_at,
+                    ).desc(),
+                    AccountModel.id.desc(),
+                )
+            else:
+                order_by = (AccountModel.created_at.desc(), AccountModel.id.desc())
             items = session.exec(
-                query.order_by(AccountModel.created_at.desc(), AccountModel.id.desc())
+                query.order_by(*order_by)
                 .offset((page - 1) * page_size)
                 .limit(page_size)
             ).all()
@@ -617,21 +925,26 @@ class WorkbenchesRepository:
                 session.expunge(item)
             return total, list(items)
 
-    def list_never_run_upi_accounts(
+    def list_never_run_workbench_accounts(
         self,
+        module_key: str,
         *,
         exclude_account_ids: list[int] | None = None,
         scan_limit: int = 200,
         limit: int = 100,
     ) -> list[dict]:
-        """Return eligible accounts from the newest never-run inventory window.
+        """Return eligible accounts from a module's newest never-run inventory window.
 
-        A queued or failed UPI item still counts as having run. This keeps the
+        A queued or failed item still counts as having run. This keeps the
         automatic inventory path from silently retrying accounts whose remote
         state may already have changed. The newest window is cut before known
         Plus/invalid accounts are filtered, so the caller's scan limit is a
         real upper bound instead of silently walking farther back in history.
         """
+
+        normalized_module = str(module_key or "").strip().lower()
+        if normalized_module not in {"upi", "kakao"}:
+            raise ValueError(f"unsupported inventory workbench: {normalized_module}")
 
         excluded = sorted(
             {
@@ -642,14 +955,14 @@ class WorkbenchesRepository:
         )
         normalized_limit = max(1, min(int(limit or 1), 1000))
         normalized_scan_limit = max(1, min(int(scan_limit or 200), 1_000_000))
-        upi_item_exists = (
+        workbench_item_exists = (
             select(WorkbenchRunItemModel.id)
             .join(
                 WorkbenchRunModel,
                 WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
             )
             .where(WorkbenchRunItemModel.account_id == AccountModel.id)
-            .where(WorkbenchRunModel.module_key == "upi")
+            .where(WorkbenchRunModel.module_key == normalized_module)
             .exists()
         )
         token_exists = (
@@ -680,7 +993,7 @@ class WorkbenchesRepository:
                 )
                 .where(AccountModel.platform == "chatgpt")
                 .where(token_exists)
-                .where(~upi_item_exists)
+                .where(~workbench_item_exists)
             )
             if excluded:
                 query = query.where(~AccountModel.id.in_(excluded))
@@ -745,6 +1058,20 @@ class WorkbenchesRepository:
                 for item in items
                 if int(item.id or 0) in token_by_account
             ]
+
+    def list_never_run_upi_accounts(
+        self,
+        *,
+        exclude_account_ids: list[int] | None = None,
+        scan_limit: int = 200,
+        limit: int = 100,
+    ) -> list[dict]:
+        return self.list_never_run_workbench_accounts(
+            "upi",
+            exclude_account_ids=exclude_account_ids,
+            scan_limit=scan_limit,
+            limit=limit,
+        )
 
     def get_upi_banned_account_ids(self) -> set[int]:
         with Session(engine) as session:
@@ -812,17 +1139,26 @@ class WorkbenchesRepository:
         normalized = int(account_id or 0)
         return normalized > 0 and normalized in self.get_upi_banned_account_ids()
 
-    def get_upi_inventory_summary(self, *, scan_limit: int = 200) -> dict:
-        """Summarize the newest bounded window of never-run UPI accounts."""
+    def get_workbench_inventory_summary(
+        self,
+        module_key: str,
+        *,
+        scan_limit: int = 200,
+    ) -> dict:
+        """Summarize a module's newest bounded window of never-run accounts."""
 
-        upi_item_exists = (
+        normalized_module = str(module_key or "").strip().lower()
+        if normalized_module not in {"upi", "kakao"}:
+            raise ValueError(f"unsupported inventory workbench: {normalized_module}")
+
+        workbench_item_exists = (
             select(WorkbenchRunItemModel.id)
             .join(
                 WorkbenchRunModel,
                 WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
             )
             .where(WorkbenchRunItemModel.account_id == AccountModel.id)
-            .where(WorkbenchRunModel.module_key == "upi")
+            .where(WorkbenchRunModel.module_key == normalized_module)
             .exists()
         )
         token_exists = (
@@ -853,7 +1189,7 @@ class WorkbenchesRepository:
                 )
                 .where(AccountModel.platform == "chatgpt")
                 .where(token_exists)
-                .where(~upi_item_exists)
+                .where(~workbench_item_exists)
                 .order_by(AccountModel.created_at.desc(), AccountModel.id.desc())
             ).all()
         normalized_scan_limit = max(1, min(int(scan_limit or 200), 1_000_000))
@@ -873,18 +1209,53 @@ class WorkbenchesRepository:
             for _account, overview in eligible_rows
             if str(getattr(overview, "plan_state", "") or "unknown").lower() == "free"
         )
+        invalid_in_window = sum(
+            1
+            for _account, overview in window_rows
+            if overview is not None
+            and not _is_claimable_upi_overview(overview)
+            and (
+                str(overview.validity_status or "").strip().lower() == "invalid"
+                or str(overview.lifecycle_status or "").strip().lower()
+                in {"invalid", "expired"}
+                or str(overview.plan_state or "").strip().lower() == "expired"
+            )
+        )
+        subscribed_in_window = sum(
+            1
+            for _account, overview in window_rows
+            if overview is not None
+            and (
+                str(overview.lifecycle_status or "").strip().lower()
+                in {"subscribed", "trial"}
+                or str(overview.plan_state or "").strip().lower()
+                in {"subscribed", "trial", "plus", "team"}
+                or str(overview.plan_name or "").strip().lower() in {"plus", "team"}
+            )
+        )
+        invalid_free_in_window = sum(
+            1
+            for _account, overview in window_rows
+            if overview is not None
+            and not _is_claimable_upi_overview(overview)
+            and str(overview.validity_status or "").strip().lower() == "invalid"
+            and str(overview.plan_state or "").strip().lower() == "free"
+        )
         newest = window_rows[0][0] if window_rows else None
         oldest = window_rows[-1][0] if window_rows else None
-        banned_items = self.list_upi_banned_accounts(limit=200)
+        banned_items = self.list_upi_banned_accounts(limit=200) if normalized_module == "upi" else []
         return {
             "unused_total": len(all_eligible_rows),
             "scan_limit": normalized_scan_limit,
             "scanned_total": len(window_rows),
             "eligible_in_window": len(eligible_rows),
             "skipped_in_window": len(window_rows) - len(eligible_rows),
+            "invalid_in_window": invalid_in_window,
+            "subscribed_in_window": subscribed_in_window,
+            "invalid_free_in_window": invalid_free_in_window,
             "unused_free": unused_free,
             "unused_unknown": len(eligible_rows) - unused_free,
-            "banned_total": len(self.get_upi_banned_account_ids()),
+            "banned_total": len(self.get_upi_banned_account_ids()) if normalized_module == "upi" else 0,
             "banned_items": banned_items,
             "newest_account_id": int(newest.id or 0) if newest else 0,
             "newest_registered_at": newest.created_at if newest else None,
@@ -892,6 +1263,9 @@ class WorkbenchesRepository:
             "oldest_scanned_registered_at": oldest.created_at if oldest else None,
             "selection_order": "created_at_desc",
         }
+
+    def get_upi_inventory_summary(self, *, scan_limit: int = 200) -> dict:
+        return self.get_workbench_inventory_summary("upi", scan_limit=scan_limit)
 
     def save_link(
         self,
@@ -904,7 +1278,7 @@ class WorkbenchesRepository:
         details: dict,
     ) -> dict:
         fingerprint = hashlib.sha256(url.encode("utf-8")).hexdigest()
-        link_type = "upi" if module_key == "upi" else "pix"
+        link_type = str(module_key or "link").strip().lower() or "link"
         with Session(engine) as session:
             existing = session.exec(
                 select(ExtractedLinkModel)

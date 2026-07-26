@@ -850,6 +850,173 @@ def run_subscription(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _kakao_proxy_lines(raw_pool: str, kakao_extract) -> list[str]:
+    proxies: list[str] = []
+    seen: set[str] = set()
+    for raw in str(raw_pool or "").splitlines():
+        proxy = kakao_extract.normalize_proxy_url(raw)
+        key = kakao_extract.proxy_chain_key(proxy)
+        if proxy and key and key not in seen:
+            seen.add(key)
+            proxies.append(proxy)
+    return proxies
+
+
+def run_kakao(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    token = str(data.get("access_token") or "").strip()
+    if not token:
+        raise ValueError("Kakao extraction requires an access token")
+
+    os.environ["KAKAO_OUTER_PROXY"] = str(
+        config.get("kakao_outer_proxy") or config.get("local_proxy") or "off"
+    ).strip()
+    os.environ["KAKAO_SEEDS_PER_ROUND"] = str(
+        max(1, min(100, int(config.get("kakao_max_attempts") or 5)))
+    )
+    os.environ["KAKAO_MAX_RETRY"] = "1"
+    os.environ["KAKAO_PREFLIGHT_WORKERS"] = str(
+        max(1, min(8, int(config.get("kakao_preflight_workers") or 3)))
+    )
+    os.environ["KAKAO_APPROVE_WORKERS"] = str(
+        max(1, min(12, int(config.get("kakao_approve_workers") or 6)))
+    )
+    os.environ["KAKAO_PAY_TIMEOUT"] = str(
+        max(5, min(120, int(config.get("kakao_timeout") or 30)))
+    )
+    os.environ["KAKAO_POLL_TIMEOUT"] = str(
+        max(15, min(300, int(config.get("kakao_poll_timeout") or 45)))
+    )
+
+    from core import kakao_extract
+
+    checkout_proxies = _kakao_proxy_lines(
+        str(config.get("kakao_kr_proxy_pool") or ""),
+        kakao_extract,
+    )
+    promotion_proxies = _kakao_proxy_lines(
+        str(config.get("kakao_vn_proxy_pool") or ""),
+        kakao_extract,
+    )
+    if not checkout_proxies:
+        raise ValueError("Kakao KR proxy pool is empty")
+    if not promotion_proxies:
+        raise ValueError("Kakao VN proxy pool is empty")
+
+    messages: list[str] = []
+    captured_links: list[str] = []
+
+    def bridge_log(message: str, prefix: str = "") -> None:
+        rendered = safe_message(f"{prefix}{message}")
+        messages.append(rendered)
+        del messages[:-100]
+        lowered = rendered.lower()
+        if "预检" in rendered or "/me" in lowered:
+            stage = "preflight"
+        elif "checkout/update" in lowered or "promotion" in lowered:
+            stage = "promotion"
+        elif "stripe confirm" in lowered or "payment_method" in lowered:
+            stage = "provider"
+        elif "approve" in lowered or "redirect" in lowered or "nicepay" in lowered:
+            stage = "approval"
+        else:
+            stage = "checkout"
+        emit("progress", stage=stage, message=rendered)
+
+    original_log = kakao_extract.log
+    original_save = kakao_extract.save_final_result
+    kakao_extract.log = bridge_log
+    kakao_extract.save_final_result = lambda final_url: captured_links.append(str(final_url or ""))
+    try:
+        code = kakao_extract.run_split_proxy_mode(
+            token,
+            checkout_proxies,
+            promotion_proxies,
+            stop_event=_CANCEL_REQUESTED,
+        )
+    finally:
+        kakao_extract.log = original_log
+        kakao_extract.save_final_result = original_save
+    link = next((value.strip() for value in reversed(captured_links) if value.strip()), "")
+    if code != 0 or not link:
+        detail = next(
+            (
+                message
+                for message in reversed(messages)
+                if "失败" in message or "error" in message.lower()
+            ),
+            messages[-1] if messages else "Kakao/Nicepay extraction failed",
+        )
+        raise BridgeProtocolError(detail, error_code="kakao_link_failed")
+    emit("progress", stage="saving", message="Kakao/Nicepay 跳转链接已提取")
+    return {
+        "ok": True,
+        "link": link,
+        "extraction": {
+            "provider_redirect_url": link,
+            "payment_method": "kakao_pay",
+            "checkout_country": "KR",
+            "promotion_country": "VN",
+        },
+    }
+
+
+def run_kakao_subscription_cancel(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    token = str(data.get("access_token") or "").strip()
+    if not token:
+        raise ValueError("Subscription cancellation requires an access token")
+
+    from core import kakao_extract
+    from core.subscription_status import cancel_subscription
+
+    registration_proxies = _kakao_proxy_lines(
+        str(config.get("registration_proxy_pool") or ""),
+        kakao_extract,
+    )
+    if not registration_proxies:
+        raise ValueError(
+            "Subscription cancellation requires a registration proxy; local/direct IP is forbidden"
+        )
+    upstream_proxy = registration_proxies[0]
+    local_proxy = str(config.get("local_proxy") or "").strip()
+    bridge_server = None
+    request_proxy = upstream_proxy
+    route = "registration_proxy"
+    try:
+        if upstream_proxy and local_proxy and upstream_proxy != local_proxy:
+            bridge_server, request_proxy = kakao_extract.start_chained_proxy_bridge(
+                upstream_proxy,
+                local_proxy,
+            )
+            route = "registration_proxy_via_local"
+        result = cancel_subscription(
+            token,
+            account_id=str(data.get("account_id") or ""),
+            session_token=str(data.get("session_token") or ""),
+            timeout=float(config.get("subscription_cancel_timeout") or 25),
+            proxy=request_proxy,
+        )
+    finally:
+        kakao_extract.close_proxy_bridge(bridge_server)
+    after = dict(result.get("after") or {})
+    return {
+        "ok": bool(result.get("ok")),
+        "already_cancelled": bool(result.get("already_cancelled")),
+        "route": route,
+        "returned_amount": result.get("returned_amount"),
+        "subscription": {
+            "plan_type": str(after.get("plan_type") or ""),
+            "active_until": after.get("active_until"),
+            "will_renew": after.get("will_renew"),
+            "cancellation_outcome": after.get("cancellation_outcome"),
+            "billing_currency": after.get("billing_currency"),
+        },
+    }
+
+
 def _public_foarge_payload(value: Any) -> Any:
     public_keys = {
         "ok",
@@ -910,8 +1077,8 @@ def run_upi_proxy_test(request: dict[str, Any]) -> dict[str, Any]:
     config = dict(request.get("config") or {})
     configure_legacy_runtime(config)
     kind = str(data.get("kind") or "upi").strip().lower()
-    if kind not in {"upi", "registration", "inout", "promotion"}:
-        raise ValueError("proxy test kind must be registration, inout, promotion, or upi")
+    if kind not in {"upi", "registration", "inout", "promotion", "kakao"}:
+        raise ValueError("proxy test kind must be registration, inout, promotion, upi, or kakao")
     raw_pool = str(data.get("proxy_pool") or "").strip()
     if not raw_pool:
         raise ValueError(f"{kind} proxy pool is empty")
@@ -919,7 +1086,7 @@ def run_upi_proxy_test(request: dict[str, Any]) -> dict[str, Any]:
     sample_size = max(1, min(int(data.get("sample_size") or 10), 10))
     from core.pix_trial import parse_proxy_pool, probe_proxy, proxy_label
 
-    registration_kind = kind == "registration"
+    registration_kind = kind in {"registration", "kakao"}
     role = "channel" if kind == "upi" else kind
 
     def route_name() -> str:
@@ -1566,6 +1733,42 @@ def run_email_pool_list(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def run_email_pool_material(request: dict[str, Any]) -> dict[str, Any]:
+    """Return one mailbox record to the trusted host for account persistence."""
+
+    data = dict(request.get("input") or {})
+    email = str(data.get("email") or "").strip()
+    if not email:
+        raise ValueError("email is required")
+    runtime = configure_legacy_runtime(dict(request.get("config") or {}))
+    from core import db as legacy_db
+
+    with legacy_email_pool_lock(runtime):
+        outlook = legacy_db._find_by_email(legacy_db._load_outlook(), email)
+        if outlook is not None:
+            return {
+                "ok": True,
+                "material": {
+                    "source": "outlook",
+                    "email": email,
+                    "password": str(outlook.get("password") or ""),
+                    "client_id": str(outlook.get("client_id") or ""),
+                    "refresh_token": str(outlook.get("refresh_token") or ""),
+                },
+            }
+        generic = legacy_db._find_by_email(legacy_db._load_generic_api_emails(), email)
+        if generic is not None:
+            return {
+                "ok": True,
+                "material": {
+                    "source": "generic_api",
+                    "email": email,
+                    "code_url": str(generic.get("code_url") or generic.get("url") or ""),
+                },
+            }
+    return {"ok": False, "material": {}, "error": "mailbox material not found"}
+
+
 def run_email_pool_status(request: dict[str, Any]) -> dict[str, Any]:
     """Update mailbox pool states through the source project's public DB helpers."""
     data = dict(request.get("input") or {})
@@ -1738,6 +1941,7 @@ OPERATIONS = {
     "email.import": run_email_import,
     "email.pool-summary": run_email_pool_summary,
     "email.pool-list": run_email_pool_list,
+    "email.pool-material": run_email_pool_material,
     "email.pool-status": run_email_pool_status,
     "codex.oauth": run_codex_oauth,
     "upi.extract": run_upi,
@@ -1745,6 +1949,8 @@ OPERATIONS = {
     "upi.proxy_test": run_upi_proxy_test,
     "upi.foarge_test": run_upi_foarge_test,
     "pix.extract": run_pix,
+    "kakao.extract": run_kakao,
+    "kakao.subscription_cancel": run_kakao_subscription_cancel,
     "register.headless": run_register,
 }
 

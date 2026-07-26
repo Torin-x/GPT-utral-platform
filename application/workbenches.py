@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlmodel import Session, select
+from sqlmodel import Session, func, select
 
 from application.account_exports import AccountExportsService, ExportArtifact
 from core.account_graph import normalize_codex_status
@@ -19,7 +19,8 @@ from infrastructure.workbenches_repository import (
 )
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 from workbenches.credential_parser import ParsedCredential, parse_credentials
-from workbenches.proxy_config import canonical_upi_config
+from workbenches.kakao_config import canonical_kakao_config
+from workbenches.proxy_config import canonical_upi_config, normalize_proxy_lines
 from workbenches.registry import get_workbench, list_workbenches
 
 
@@ -112,7 +113,7 @@ CODEX_STATUS_ALIASES = {
     "stopped": "cancelled",
     "canceled": "cancelled",
 }
-_UPI_INVENTORY_CREATE_LOCK = threading.Lock()
+_WORKBENCH_INVENTORY_CREATE_LOCK = threading.Lock()
 
 
 def reconcile_workbench_runs_after_restart() -> None:
@@ -506,10 +507,21 @@ class WorkbenchesService:
     def list_workbenches(self) -> dict:
         return {"items": list_workbenches()}
 
-    def get_upi_inventory(self, *, scan_limit: int = 200) -> dict[str, Any]:
+    def get_workbench_inventory(
+        self,
+        module_key: str,
+        *,
+        scan_limit: int = 200,
+    ) -> dict[str, Any]:
         from application.account_tools import AccountToolsService
 
-        accounts = self.repository.get_upi_inventory_summary(scan_limit=scan_limit)
+        key = _normalized_module(module_key)
+        if key not in {"upi", "kakao"}:
+            raise ValueError("该工作台不支持账号库存调度")
+        accounts = self.repository.get_workbench_inventory_summary(
+            key,
+            scan_limit=scan_limit,
+        )
         try:
             mailbox_pool = AccountToolsService().list_email_pool(
                 source="all",
@@ -533,6 +545,9 @@ class WorkbenchesService:
             "selection_policy": "newest_never_run_after_skip_then_dynamic_refill",
             "dynamic_refill": True,
         }
+
+    def get_upi_inventory(self, *, scan_limit: int = 200) -> dict[str, Any]:
+        return self.get_workbench_inventory("upi", scan_limit=scan_limit)
 
     def get_profile(self, module_key: str) -> dict:
         key = _normalized_module(module_key)
@@ -581,6 +596,8 @@ class WorkbenchesService:
         normalized_config = _canonical_followup_config(dict(config or {}))
         if key == "upi":
             normalized_config = canonical_upi_config(normalized_config)
+        elif key == "kakao":
+            normalized_config = canonical_kakao_config(normalized_config)
         try:
             profile = self.repository.save_profile(
                 key,
@@ -605,14 +622,228 @@ class WorkbenchesService:
             "items": [_public_credential(item) for item in parsed],
         }
 
+    def verify_account_subscription(self, account_id: int) -> dict[str, Any]:
+        normalized_account_id = int(account_id or 0)
+        if normalized_account_id <= 0:
+            raise ValueError("账号 ID 无效")
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if not model:
+                raise ValueError("账号不存在")
+            if str(model.platform or "").strip().lower() != "chatgpt":
+                raise ValueError("仅支持验证 ChatGPT 账号订阅")
+            account = build_platform_account(session, model)
+            token = str(account.token or "").strip()
+            email = str(model.email or "").strip()
+        if not token:
+            raise ValueError(f"账号缺少 Access Token: {email}")
+
+        profile = self.repository.get_profile("kakao")
+        config = canonical_kakao_config(dict((profile or {}).get("config") or {}))
+        from application.workbench_pipeline import _mark_account_subscription, _resolve_local_proxy
+
+        registration_proxies = normalize_proxy_lines(
+            str(account.extra.get("proxy_used") or config.get("registration_proxy_pool") or "")
+        )
+        if not registration_proxies:
+            raise ValueError("订阅验证需要注册代理池，禁止使用本地 IP 直连")
+        config["local_proxy"] = _resolve_local_proxy(config)
+        config["upi_inout_proxy_pool"] = registration_proxies[0]
+        try:
+            result = legacy_engine_bridge.run(
+                "upi.subscription",
+                run_item_id=0,
+                input_data={"access_token": token},
+                config=config,
+                timeout=max(
+                    35.0,
+                    float(config.get("subscription_check_timeout") or 25.0) + 10.0,
+                ),
+            )
+        except LegacyBridgeError as exc:
+            raise ValueError(f"订阅验证失败：{exc}") from exc
+
+        subscription = (
+            dict(result.get("subscription") or {})
+            if isinstance(result.get("subscription"), dict)
+            else {}
+        )
+        plan = str(subscription.get("status") or "unknown").strip().lower()
+        if plan not in {"free", "plus", "team"}:
+            raise ValueError("订阅验证未返回明确的 Free / Plus / Team 状态")
+        checked_at = _utcnow().isoformat().replace("+00:00", "Z")
+        checked = {
+            "plan": plan,
+            "source": str(subscription.get("source") or ""),
+            "account_id": str(subscription.get("account_id") or ""),
+            "active": subscription.get("active"),
+            "route": str(subscription.get("route") or result.get("route") or ""),
+            "checked_at": checked_at,
+        }
+        _mark_account_subscription(normalized_account_id, checked)
+        return {
+            "ok": True,
+            "account_id": normalized_account_id,
+            "email": email,
+            "plan": plan,
+            "plan_name": plan.title(),
+            "checked_at": checked_at,
+            "source": checked["source"],
+            "route": checked["route"],
+        }
+
+    def get_account_export_line(self, account_id: int) -> dict[str, Any]:
+        normalized_account_id = int(account_id or 0)
+        if normalized_account_id <= 0:
+            raise ValueError("账号 ID 无效")
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if not model:
+                raise ValueError("账号不存在")
+            if str(model.platform or "").strip().lower() != "chatgpt":
+                raise ValueError("仅支持导出 ChatGPT 账号")
+            account = build_platform_account(session, model)
+            token = str(account.token or "").strip()
+            email = str(model.email or "").strip()
+        if not token:
+            raise ValueError(f"账号缺少 Access Token: {email}")
+
+        from application.workbench_pipeline import _ensure_account_mailbox_material
+
+        try:
+            material = _ensure_account_mailbox_material(normalized_account_id, email)
+        except (LegacyBridgeError, ValueError) as exc:
+            raise ValueError(f"读取邮箱凭证失败：{exc}") from exc
+        source = str(material.get("source") or "").strip().lower()
+        if source == "outlook":
+            parts = [
+                email,
+                str(material.get("password") or "").strip(),
+                str(material.get("client_id") or "").strip(),
+                str(material.get("refresh_token") or "").strip(),
+                token,
+            ]
+            if not all(parts):
+                raise ValueError("Outlook 邮箱凭证不完整，缺少密码、Client ID 或 Refresh Token")
+        elif source == "generic_api":
+            parts = [email, str(material.get("code_url") or "").strip(), token]
+            if not all(parts):
+                raise ValueError("通用 API 邮箱凭证不完整，缺少取码地址")
+        else:
+            raise ValueError("未找到该账号对应的邮箱管理器凭证")
+        return {
+            "ok": True,
+            "account_id": normalized_account_id,
+            "source": source,
+            "field_count": len(parts),
+            "line": "----".join(parts),
+        }
+
+    def cancel_account_subscription(self, account_id: int) -> dict[str, Any]:
+        normalized_account_id = int(account_id or 0)
+        if normalized_account_id <= 0:
+            raise ValueError("账号 ID 无效")
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if not model:
+                raise ValueError("账号不存在")
+            if str(model.platform or "").strip().lower() != "chatgpt":
+                raise ValueError("仅支持取消 ChatGPT 账号订阅")
+            account = build_platform_account(session, model)
+            token = str(account.token or "").strip()
+            remote_account_id = str(
+                account.extra.get("account_id")
+                or account.extra.get("chatgpt_account_id")
+                or ""
+            ).strip()
+            session_token = str(
+                account.extra.get("session_token")
+                or account.extra.get("sessionToken")
+                or ""
+            ).strip()
+            email = str(model.email or "").strip()
+        if not token:
+            raise ValueError(f"账号缺少 Access Token: {email}")
+
+        profile = self.repository.get_profile("kakao")
+        config = canonical_kakao_config(dict((profile or {}).get("config") or {}))
+        from application.workbench_pipeline import _resolve_local_proxy
+
+        registration_proxies = normalize_proxy_lines(
+            str(account.extra.get("proxy_used") or config.get("registration_proxy_pool") or "")
+        )
+        if not registration_proxies:
+            raise ValueError("取消订阅需要注册代理池，禁止使用本地 IP 直连")
+        config["local_proxy"] = _resolve_local_proxy(config)
+        config["registration_proxy_pool"] = registration_proxies[0]
+        try:
+            result = legacy_engine_bridge.run(
+                "kakao.subscription_cancel",
+                run_item_id=0,
+                input_data={
+                    "access_token": token,
+                    "account_id": remote_account_id,
+                    "session_token": session_token,
+                },
+                config=config,
+                timeout=max(
+                    90.0,
+                    float(config.get("subscription_cancel_timeout") or 25.0) * 5 + 15.0,
+                ),
+            )
+        except LegacyBridgeError as exc:
+            raise ValueError(f"取消订阅失败：{exc}") from exc
+
+        subscription = (
+            dict(result.get("subscription") or {})
+            if isinstance(result.get("subscription"), dict)
+            else {}
+        )
+        if not result.get("ok") or subscription.get("will_renew") is not False:
+            raise ValueError("取消请求未确认成功，请稍后刷新订阅状态再试")
+        cancelled_at = _utcnow().isoformat().replace("+00:00", "Z")
+        from core.account_graph import patch_account_graph
+
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if model:
+                patch_account_graph(
+                    session,
+                    model,
+                    summary_updates={
+                        "subscription_will_renew": False,
+                        "subscription_cancellation": {
+                            "status": "cancelled",
+                            "already_cancelled": bool(result.get("already_cancelled")),
+                            "will_renew": False,
+                            "cancellation_outcome": str(
+                                subscription.get("cancellation_outcome") or "deactivate"
+                            ),
+                            "active_until": subscription.get("active_until"),
+                            "route": str(result.get("route") or ""),
+                            "cancelled_at": cancelled_at,
+                        },
+                    },
+                )
+                session.commit()
+        return {
+            "ok": True,
+            "account_id": normalized_account_id,
+            "email": email,
+            "already_cancelled": bool(result.get("already_cancelled")),
+            "route": str(result.get("route") or ""),
+            "subscription": subscription,
+            "cancelled_at": cancelled_at,
+        }
+
     def test_proxy_pool(self, payload: dict[str, Any]) -> dict:
         data = dict(payload or {})
         proxy_pool = str(data.get("proxy_pool") or "").strip()
         if not proxy_pool:
             raise ValueError("代理池不能为空")
         kind = str(data.get("kind") or "upi").strip().lower()
-        if kind not in {"registration", "upi", "inout", "promotion"}:
-            raise ValueError("代理测试类型必须是 registration / inout / promotion / upi")
+        if kind not in {"registration", "upi", "inout", "promotion", "kakao"}:
+            raise ValueError("代理测试类型必须是 registration / inout / promotion / upi / kakao")
         local_proxy = str(data.get("local_proxy") or "").strip()
         if not local_proxy:
             from application.workbench_pipeline import _resolve_local_proxy
@@ -636,7 +867,7 @@ class WorkbenchesService:
                 timeout=max(30.0, min(90.0, 20.0 + ((sample_size + 4) // 5) * 15.0)),
             )
         except LegacyBridgeError as exc:
-            raise ValueError(f"UPI 代理测试未能完成：{exc}") from exc
+            raise ValueError(f"代理测试未能完成：{exc}") from exc
         return dict(result or {})
 
     def test_foarge(self, payload: dict[str, Any]) -> dict:
@@ -675,6 +906,8 @@ class WorkbenchesService:
         upi_status: str = "",
         codex_status: str = "",
         codex_export_status: str = "",
+        sort_by: str = "created_at",
+        activity_module: str = "",
     ) -> dict:
         normalized_upi_status = str(workflow_status or upi_status or "").strip().lower()
         normalized_upi_status = UPI_WORKFLOW_ALIASES.get(normalized_upi_status, normalized_upi_status)
@@ -700,6 +933,8 @@ class WorkbenchesService:
             validity_status=validity_status,
             display_status=display_status,
             codex_status=normalized_codex_status,
+            sort_by=sort_by,
+            activity_module=activity_module,
         )
 
         def load_all_base_matches() -> list[AccountModel]:
@@ -716,6 +951,8 @@ class WorkbenchesService:
                     validity_status=validity_status,
                     display_status=display_status,
                     codex_status=normalized_codex_status,
+                    sort_by=sort_by,
+                    activity_module=activity_module,
                 )
                 if not page_models:
                     break
@@ -738,6 +975,8 @@ class WorkbenchesService:
                     validity_status=validity_status,
                     display_status=display_status,
                     codex_status=normalized_codex_status,
+                    sort_by=sort_by,
+                    activity_module=activity_module,
                 )
                 if not page_models:
                     break
@@ -817,6 +1056,26 @@ class WorkbenchesService:
                 int(item.account_id): item
                 for item in session.exec(select(AccountOverviewModel)).all()
             }
+            page_account_ids = [int(model.id or 0) for model in models if int(model.id or 0) > 0]
+            activity_query = (
+                select(
+                    WorkbenchRunItemModel.account_id,
+                    func.max(WorkbenchRunItemModel.updated_at),
+                )
+                .where(WorkbenchRunItemModel.account_id.in_(page_account_ids))
+                .group_by(WorkbenchRunItemModel.account_id)
+            )
+            normalized_activity_module = str(activity_module or "").strip().lower()
+            if normalized_activity_module:
+                activity_query = activity_query.join(
+                    WorkbenchRunModel,
+                    WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
+                ).where(WorkbenchRunModel.module_key == normalized_activity_module)
+            latest_activity_by_id = {
+                int(account_id): activity_at
+                for account_id, activity_at in session.exec(activity_query).all()
+                if account_id is not None
+            } if page_account_ids else {}
             credential_keys_by_id: dict[int, set[str]] = {}
             has_token_by_id: set[int] = set()
             for credential in session.exec(
@@ -872,6 +1131,10 @@ class WorkbenchesService:
             for detached in models:
                 model = detached
                 overview = overview_by_id.get(int(model.id or 0))
+                overview_summary = overview.get_summary() if overview else {}
+                cancellation = overview_summary.get("subscription_cancellation")
+                if not isinstance(cancellation, dict):
+                    cancellation = {}
                 items.append(
                     {
                         "id": int(model.id or 0),
@@ -893,6 +1156,10 @@ class WorkbenchesService:
                                 credential_keys_by_id.get(int(model.id or 0), set())
                             ),
                         ),
+                        "subscription_cancellation": dict(cancellation),
+                        "last_activity_at": latest_activity_by_id.get(int(model.id or 0))
+                        or model.updated_at
+                        or model.created_at,
                         "created_at": model.created_at,
                         "updated_at": model.updated_at,
                     }
@@ -1035,6 +1302,8 @@ class WorkbenchesService:
         config_snapshot = _canonical_followup_config(config_snapshot)
         if key == "upi":
             config_snapshot = canonical_upi_config(config_snapshot)
+        elif key == "kakao":
+            config_snapshot = canonical_kakao_config(config_snapshot)
 
         def prepare_and_create() -> dict:
             if client_request_id:
@@ -1059,8 +1328,8 @@ class WorkbenchesService:
                 client_request_id=client_request_id,
             )
 
-        if key == "upi" and entry_mode == ENTRY_EXISTING_ACCOUNTS:
-            with _UPI_INVENTORY_CREATE_LOCK:
+        if key in {"upi", "kakao"} and entry_mode == ENTRY_EXISTING_ACCOUNTS:
+            with _WORKBENCH_INVENTORY_CREATE_LOCK:
                 return prepare_and_create()
         return prepare_and_create()
 
@@ -1101,6 +1370,29 @@ class WorkbenchesService:
             return None
         total, items = self.repository.list_results(run["id"], page=page, page_size=page_size)
         return {"total": total, "page": max(1, int(page or 1)), "items": items}
+
+    def list_module_results(
+        self,
+        module_key: str,
+        *,
+        page: int = 1,
+        page_size: int = 200,
+    ) -> dict[str, Any]:
+        key = _normalized_module(module_key)
+        total, items = self.repository.list_module_results(
+            key,
+            page=page,
+            page_size=page_size,
+        )
+        return {"total": total, "page": max(1, int(page or 1)), "items": items}
+
+    def clear_module_failed_results(self, module_key: str) -> dict[str, Any]:
+        key = _normalized_module(module_key)
+        result = self.repository.clear_module_failed_results(key)
+        from services.workbench_backup import workbench_backup
+
+        workbench_backup.request_snapshot("workbench_failed_results_cleared")
+        return {"ok": True, **result}
 
     def cancel_run(self, run_id: str) -> dict | None:
         run = self.repository.get_run(str(run_id or ""))
@@ -1224,8 +1516,8 @@ class WorkbenchesService:
                 if account_id > 0 and account_id not in seen:
                     seen.add(account_id)
                     account_ids.append(account_id)
-            if module_key == "upi":
-                return self._prepare_upi_inventory_inputs(account_ids, payload)
+            if module_key in {"upi", "kakao"}:
+                return self._prepare_inventory_inputs(module_key, account_ids, payload)
             if not account_ids:
                 raise ValueError("请选择至少一个已有账号")
             prepared: list[dict] = []
@@ -1262,7 +1554,7 @@ class WorkbenchesService:
                 for key, value in source.items()
                 if value not in (None, "")
             }
-            if module_key == "upi":
+            if module_key in {"upi", "kakao"}:
                 credential.setdefault("inventory_source", "registration")
                 credential.setdefault("needs_registration", True)
             prepared.append(
@@ -1274,8 +1566,9 @@ class WorkbenchesService:
             )
         return prepared
 
-    def _prepare_upi_inventory_inputs(
+    def _prepare_inventory_inputs(
         self,
+        module_key: str,
         selected_account_ids: list[int],
         payload: dict,
     ) -> list[dict]:
@@ -1300,13 +1593,13 @@ class WorkbenchesService:
         prepared: list[dict] = []
         with Session(engine) as session:
             for account_id in selected_account_ids:
-                if self.repository.is_upi_account_banned(account_id):
+                if module_key == "upi" and self.repository.is_upi_account_banned(account_id):
                     raise ValueError(f"账号已因 HTTP 401 标记封禁，不能继续提链: {account_id}")
                 model = session.get(AccountModel, account_id)
                 if not model:
                     raise ValueError(f"账号不存在: {account_id}")
                 if model.platform != "chatgpt":
-                    raise ValueError(f"UPI 仅支持 ChatGPT 账号: {model.email}")
+                    raise ValueError(f"{module_key.upper()} 仅支持 ChatGPT 账号: {model.email}")
                 account = build_platform_account(session, model)
                 token = str(account.token or "").strip()
                 if not token:
@@ -1326,7 +1619,8 @@ class WorkbenchesService:
 
         inventory_needed = max(0, target - len(prepared))
         if inventory_needed:
-            inventory = self.repository.list_never_run_upi_accounts(
+            inventory = self.repository.list_never_run_workbench_accounts(
+                module_key,
                 exclude_account_ids=selected_account_ids,
                 scan_limit=scan_limit,
                 limit=inventory_needed,

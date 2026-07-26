@@ -205,7 +205,7 @@ function GeneralTab({
       <SettingGroup
         title={language === 'zh-CN' ? '全局本地代理' : 'Global local proxy'}
         desc={language === 'zh-CN'
-          ? '注册、PIX、UPI 等工作台默认继承该地址；各工作台任务快照仍可保存自己的覆盖配置。'
+          ? '注册、PIX、UPI、韩国提链等工作台默认继承该地址；各工作台任务快照仍可保存自己的覆盖配置。'
           : 'Registration, PIX, and UPI workbenches inherit this address by default; run snapshots may still contain overrides.'}
       >
         <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] divide-y divide-[var(--border)]/50">
