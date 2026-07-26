@@ -10,7 +10,7 @@ from sqlmodel import Session, func, select
 
 from application.account_exports import AccountExportsService, ExportArtifact
 from core.account_graph import normalize_codex_status
-from core.db import AccountCredentialModel, AccountModel, AccountOverviewModel, TaskModel, WorkbenchRunItemModel, WorkbenchRunModel, engine
+from core.db import AccountCredentialModel, AccountModel, AccountOverviewModel, TaskEventModel, TaskModel, WorkbenchRunItemModel, WorkbenchRunModel, engine
 from core.platform_accounts import build_platform_account
 from domain.accounts import AccountExportSelection
 from infrastructure.workbenches_repository import (
@@ -622,6 +622,173 @@ class WorkbenchesService:
             "items": [_public_credential(item) for item in parsed],
         }
 
+    def _record_account_action(
+        self,
+        account_id: int,
+        *,
+        action_id: str,
+        action: str,
+        status: str,
+        message: str,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        from core.account_graph import patch_account_graph
+
+        with Session(engine) as session:
+            model = session.get(AccountModel, int(account_id))
+            if not model:
+                return
+            overview = session.get(AccountOverviewModel, int(account_id))
+            summary = overview.get_summary() if overview else {}
+            history = [
+                dict(item)
+                for item in summary.get("account_action_history") or []
+                if isinstance(item, dict)
+            ]
+            history.append(
+                {
+                    "id": f"{action_id}:{status}:{len(history) + 1}",
+                    "action_id": action_id,
+                    "action": str(action or "manual_action"),
+                    "status": str(status or "info"),
+                    "message": str(message or "")[:1000],
+                    "details": dict(details or {}),
+                    "created_at": _utcnow().isoformat().replace("+00:00", "Z"),
+                }
+            )
+            patch_account_graph(
+                session,
+                model,
+                summary_updates={"account_action_history": history[-500:]},
+            )
+            session.commit()
+
+    def get_account_activity(self, account_id: int, *, limit: int = 1000) -> dict[str, Any]:
+        normalized_account_id = int(account_id or 0)
+        if normalized_account_id <= 0:
+            raise ValueError("账号 ID 无效")
+        normalized_limit = max(1, min(int(limit or 1000), 5000))
+        with Session(engine) as session:
+            account = session.get(AccountModel, normalized_account_id)
+            if not account:
+                raise ValueError("账号不存在")
+            overview = session.get(AccountOverviewModel, normalized_account_id)
+            summary = overview.get_summary() if overview else {}
+            rows = session.exec(
+                select(WorkbenchRunItemModel, WorkbenchRunModel)
+                .join(
+                    WorkbenchRunModel,
+                    WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
+                )
+                .where(WorkbenchRunItemModel.account_id == normalized_account_id)
+            ).all()
+            run_item_ids = {int(item.id or 0) for item, _run in rows if int(item.id or 0) > 0}
+            run_task_ids = {str(run.task_id or "") for _item, run in rows if str(run.task_id or "")}
+            codex_tasks: list[TaskModel] = []
+            for task in session.exec(
+                select(TaskModel).where(TaskModel.type == "codex_oauth")
+            ).all():
+                payload = task.get_payload()
+                ids = {
+                    int(raw or 0)
+                    for raw in list(payload.get("ids") or []) + [payload.get("account_id")]
+                    if int(raw or 0) > 0
+                }
+                if normalized_account_id in ids:
+                    codex_tasks.append(task)
+            all_task_ids = run_task_ids | {str(task.id) for task in codex_tasks}
+            task_events = (
+                session.exec(
+                    select(TaskEventModel)
+                    .where(TaskEventModel.task_id.in_(all_task_ids))
+                    .order_by(TaskEventModel.created_at, TaskEventModel.id)
+                ).all()
+                if all_task_ids
+                else []
+            )
+
+        email = str(account.email or "")
+        events: list[dict[str, Any]] = []
+        for event in task_events:
+            detail = event.get_detail()
+            event_run_item_id = int(detail.get("run_item_id") or 0)
+            label = str(detail.get("subtask_label") or detail.get("email") or "")
+            event_account_id = int(detail.get("account_id") or 0)
+            message = str(event.message or "")
+            belongs = (
+                event_run_item_id in run_item_ids
+                or event_account_id == normalized_account_id
+                or (email and label.casefold() == email.casefold())
+                or (
+                    event.task_id in {str(task.id) for task in codex_tasks}
+                    and (str(normalized_account_id) in label or str(normalized_account_id) in message or email in message)
+                )
+            )
+            if not belongs:
+                continue
+            events.append(
+                {
+                    "id": f"task-event-{event.id}",
+                    "task_id": event.task_id,
+                    "type": event.type,
+                    "level": event.level,
+                    "message": message,
+                    "line": message,
+                    "detail": {**detail, "account_id": normalized_account_id, "email": email},
+                    "created_at": event.created_at,
+                }
+            )
+        for item, run in rows:
+            events.append(
+                {
+                    "id": f"workbench-item-{item.id}",
+                    "task_id": run.task_id,
+                    "type": "summary",
+                    "level": "error" if item.status == "failed" else "warning" if item.status in {"cancelled", "interrupted"} else "success" if item.status == "succeeded" else "info",
+                    "message": f"{run.module_key.upper()} 账号流程状态：{item.status}{f'；{item.error_message}' if item.error_message else ''}",
+                    "line": "",
+                    "detail": {"stage": item.stage, "run_item_id": item.id, "account_id": normalized_account_id, "email": email, "source": "workbench_summary"},
+                    "created_at": item.finished_at or item.updated_at,
+                }
+            )
+        for task in codex_tasks:
+            events.append(
+                {
+                    "id": f"codex-task-{task.id}",
+                    "task_id": task.id,
+                    "type": "summary",
+                    "level": "success" if task.status == "succeeded" else "error" if task.status == "failed" else "warning" if task.status in {"cancelled", "interrupted"} else "info",
+                    "message": f"Codex 补跑状态：{task.status}{f'；{task.error}' if task.error else ''}",
+                    "line": "",
+                    "detail": {"stage": "codex_followup", "account_id": normalized_account_id, "email": email, "source": "codex_summary"},
+                    "created_at": task.finished_at or task.updated_at,
+                }
+            )
+        for action in summary.get("account_action_history") or []:
+            if not isinstance(action, dict):
+                continue
+            status = str(action.get("status") or "info")
+            action_name = str(action.get("action") or "manual_action")
+            events.append(
+                {
+                    "id": f"account-action-{action.get('id') or uuid.uuid4().hex}",
+                    "task_id": str(action.get("action_id") or ""),
+                    "type": "account_action",
+                    "level": "success" if status == "succeeded" else "error" if status == "failed" else "info",
+                    "message": str(action.get("message") or action_name),
+                    "line": "",
+                    "detail": {"stage": action_name, "account_id": normalized_account_id, "email": email, "source": "manual_action", **dict(action.get("details") or {})},
+                    "created_at": action.get("created_at"),
+                }
+            )
+        events.sort(key=lambda item: str(item.get("created_at") or ""))
+        return {
+            "account_id": normalized_account_id,
+            "email": email,
+            "total": len(events),
+            "items": events[-normalized_limit:],
+        }
+
     def verify_account_subscription(self, account_id: int) -> dict[str, Any]:
         normalized_account_id = int(account_id or 0)
         if normalized_account_id <= 0:
@@ -635,7 +802,22 @@ class WorkbenchesService:
             account = build_platform_account(session, model)
             token = str(account.token or "").strip()
             email = str(model.email or "").strip()
+        action_id = f"verify_subscription_{uuid.uuid4().hex[:12]}"
+        self._record_account_action(
+            normalized_account_id,
+            action_id=action_id,
+            action="subscription_verify",
+            status="started",
+            message="已手动提交订阅验证，正在通过注册代理检查 Free / Plus",
+        )
         if not token:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_verify",
+                status="failed",
+                message=f"订阅验证失败：账号缺少 Access Token: {email}",
+            )
             raise ValueError(f"账号缺少 Access Token: {email}")
 
         profile = self.repository.get_profile("kakao")
@@ -646,6 +828,13 @@ class WorkbenchesService:
             str(account.extra.get("proxy_used") or config.get("registration_proxy_pool") or "")
         )
         if not registration_proxies:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_verify",
+                status="failed",
+                message="订阅验证失败：注册代理池为空，已禁止本地 IP 直连",
+            )
             raise ValueError("订阅验证需要注册代理池，禁止使用本地 IP 直连")
         config["local_proxy"] = _resolve_local_proxy(config)
         config["upi_inout_proxy_pool"] = registration_proxies[0]
@@ -661,6 +850,13 @@ class WorkbenchesService:
                 ),
             )
         except LegacyBridgeError as exc:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_verify",
+                status="failed",
+                message=f"订阅验证失败：{exc}",
+            )
             raise ValueError(f"订阅验证失败：{exc}") from exc
 
         subscription = (
@@ -670,6 +866,13 @@ class WorkbenchesService:
         )
         plan = str(subscription.get("status") or "unknown").strip().lower()
         if plan not in {"free", "plus", "team"}:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_verify",
+                status="failed",
+                message="订阅验证失败：没有返回明确的 Free / Plus / Team 状态",
+            )
             raise ValueError("订阅验证未返回明确的 Free / Plus / Team 状态")
         checked_at = _utcnow().isoformat().replace("+00:00", "Z")
         checked = {
@@ -681,6 +884,14 @@ class WorkbenchesService:
             "checked_at": checked_at,
         }
         _mark_account_subscription(normalized_account_id, checked)
+        self._record_account_action(
+            normalized_account_id,
+            action_id=action_id,
+            action="subscription_verify",
+            status="succeeded",
+            message=f"订阅验证完成：{plan.title()}",
+            details={"plan": plan, "source": checked["source"], "route": checked["route"]},
+        )
         return {
             "ok": True,
             "account_id": normalized_account_id,
@@ -750,6 +961,11 @@ class WorkbenchesService:
             if str(model.platform or "").strip().lower() != "chatgpt":
                 raise ValueError("仅支持取消 ChatGPT 账号订阅")
             account = build_platform_account(session, model)
+            overview = session.get(AccountOverviewModel, normalized_account_id)
+            overview_summary = overview.get_summary() if overview else {}
+            existing_cancellation = overview_summary.get("subscription_cancellation")
+            if not isinstance(existing_cancellation, dict):
+                existing_cancellation = {}
             token = str(account.token or "").strip()
             remote_account_id = str(
                 account.extra.get("account_id")
@@ -762,7 +978,39 @@ class WorkbenchesService:
                 or ""
             ).strip()
             email = str(model.email or "").strip()
+        action_id = f"cancel_subscription_{uuid.uuid4().hex[:12]}"
+        if existing_cancellation.get("status") == "cancelled" or existing_cancellation.get("will_renew") is False:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_cancel",
+                status="succeeded",
+                message="取消订阅已确认，跳过重复执行",
+                details={"already_cancelled": True},
+            )
+            return {
+                **dict(existing_cancellation),
+                "ok": True,
+                "account_id": normalized_account_id,
+                "email": email,
+                "already_cancelled": True,
+                "will_renew": False,
+            }
+        self._record_account_action(
+            normalized_account_id,
+            action_id=action_id,
+            action="subscription_cancel",
+            status="started",
+            message="已手动提交取消订阅，正在使用注册代理关闭自动续订",
+        )
         if not token:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_cancel",
+                status="failed",
+                message=f"取消订阅失败：账号缺少 Access Token: {email}",
+            )
             raise ValueError(f"账号缺少 Access Token: {email}")
 
         profile = self.repository.get_profile("kakao")
@@ -773,6 +1021,13 @@ class WorkbenchesService:
             str(account.extra.get("proxy_used") or config.get("registration_proxy_pool") or "")
         )
         if not registration_proxies:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_cancel",
+                status="failed",
+                message="取消订阅失败：注册代理池为空，已禁止本地 IP 直连",
+            )
             raise ValueError("取消订阅需要注册代理池，禁止使用本地 IP 直连")
         config["local_proxy"] = _resolve_local_proxy(config)
         config["registration_proxy_pool"] = registration_proxies[0]
@@ -792,6 +1047,13 @@ class WorkbenchesService:
                 ),
             )
         except LegacyBridgeError as exc:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_cancel",
+                status="failed",
+                message=f"取消订阅失败：{exc}",
+            )
             raise ValueError(f"取消订阅失败：{exc}") from exc
 
         subscription = (
@@ -800,6 +1062,13 @@ class WorkbenchesService:
             else {}
         )
         if not result.get("ok") or subscription.get("will_renew") is not False:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_cancel",
+                status="failed",
+                message="取消请求未确认成功，请稍后刷新订阅状态再试",
+            )
             raise ValueError("取消请求未确认成功，请稍后刷新订阅状态再试")
         cancelled_at = _utcnow().isoformat().replace("+00:00", "Z")
         from core.account_graph import patch_account_graph
@@ -826,6 +1095,19 @@ class WorkbenchesService:
                     },
                 )
                 session.commit()
+        self._record_account_action(
+            normalized_account_id,
+            action_id=action_id,
+            action="subscription_cancel",
+            status="succeeded",
+            message="自动续订已取消并持久化",
+            details={
+                "already_cancelled": bool(result.get("already_cancelled")),
+                "will_renew": False,
+                "route": str(result.get("route") or ""),
+                "cancelled_at": cancelled_at,
+            },
+        )
         return {
             "ok": True,
             "account_id": normalized_account_id,

@@ -1901,8 +1901,30 @@ function StageProgress({ stages, currentStage, status, language, stageResults = 
   )
 }
 
+function structuredLogFromPayload(payload: any): StructuredLog | null {
+  const detail = payload?.detail && typeof payload.detail === 'object' ? payload.detail : {}
+  const rawLine = String(payload?.line || payload?.message || detail?.message || '')
+  if (!rawLine) return null
+  const levelMatch = rawLine.match(/^\s*\[?(debug|info|warn|warning|error|success)\]?/i)
+  return {
+    id: payload?.id ?? `${Date.now()}-${Math.random()}`,
+    time: String(payload?.created_at || payload?.time || detail?.time || new Date().toISOString()),
+    level: String(detail?.level || payload?.level || levelMatch?.[1] || 'info').toLowerCase(),
+    stage: normalizeStage(detail?.stage || payload?.stage || detail?.phase || ''),
+    item: String(detail?.subtask_label || detail?.email || detail?.account || detail?.subtask_id || ''),
+    subtaskId: String(detail?.subtask_id || ''),
+    runItemId: String(detail?.run_item_id || ''),
+    accountId: String(detail?.account_id || ''),
+    message: rawLine,
+    elapsed: String(detail?.elapsed || payload?.elapsed || ''),
+  }
+}
+
 function StructuredLogPanel({ taskId, runId, terminal = false, language, selectedItem, accountScope = 'all', onAccountScopeChange }: { taskId?: string; runId?: string; terminal?: boolean; language: string; selectedItem?: any; accountScope?: LogAccountScope; onAccountScopeChange?: (scope: LogAccountScope) => void }) {
   const [logs, setLogs] = useState<StructuredLog[]>([])
+  const [accountHistoryLogs, setAccountHistoryLogs] = useState<StructuredLog[]>([])
+  const [accountHistoryLoaded, setAccountHistoryLoaded] = useState(false)
+  const [accountHistoryAccountId, setAccountHistoryAccountId] = useState('')
   const [connection, setConnection] = useState<LogConnection>(taskId ? 'connecting' : 'idle')
   const [levelFilter, setLevelFilter] = useState('')
   const [stageFilter, setStageFilter] = useState('')
@@ -1912,32 +1934,22 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
   const seenRef = useRef(new Set<string>())
   const bottomRef = useRef<HTMLDivElement>(null)
   const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const selectedRunItemId = String(selectedItem?.id || selectedItem?.run_item_id || '')
+  const selectedAccountId = String(selectedItem?.account_id || runItemResult(selectedItem).account_id || '')
+  const selectedAccountLabel = String(selectedItem?.email || selectedItem?.account_email || selectedItem?.subject || '')
 
   const append = useCallback((payload: any) => {
-    const detail = payload?.detail && typeof payload.detail === 'object' ? payload.detail : {}
     const rawId = payload?.id ?? `${Date.now()}-${Math.random()}`
     const id = String(rawId)
     if (seenRef.current.has(id)) return
     seenRef.current.add(id)
     const numeric = Number(payload?.id || 0)
     if (numeric) cursorRef.current = Math.max(cursorRef.current, numeric)
-    const rawLine = String(payload?.line || payload?.message || detail?.message || '')
-    if (!rawLine) return
-    const levelMatch = rawLine.match(/^\s*\[?(debug|info|warn|warning|error|success)\]?/i)
+    const normalized = structuredLogFromPayload(payload)
+    if (!normalized) return
     setLogs((current) => [
       ...current.slice(-1499),
-      {
-        id: rawId,
-        time: String(payload?.created_at || payload?.time || detail?.time || new Date().toISOString()),
-        level: String(detail?.level || payload?.level || levelMatch?.[1] || 'info').toLowerCase(),
-        stage: normalizeStage(detail?.stage || payload?.stage || detail?.phase || ''),
-        item: String(detail?.subtask_label || detail?.email || detail?.account || detail?.subtask_id || ''),
-        subtaskId: String(detail?.subtask_id || ''),
-        runItemId: String(detail?.run_item_id || ''),
-        accountId: String(detail?.account_id || ''),
-        message: rawLine,
-        elapsed: String(detail?.elapsed || payload?.elapsed || ''),
-      },
+      normalized,
     ])
   }, [])
 
@@ -1983,18 +1995,43 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
     }
   }, [append, taskId, runId, terminal])
 
-  const selectedRunItemId = String(selectedItem?.id || selectedItem?.run_item_id || '')
-  const selectedAccountId = String(selectedItem?.account_id || runItemResult(selectedItem).account_id || '')
-  const selectedAccountLabel = String(selectedItem?.email || selectedItem?.account_email || selectedItem?.subject || '')
+  const loadAccountHistory = useCallback(async () => {
+    if (!selectedAccountId) return
+    try {
+      const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(selectedAccountId)}/activity?limit=3000`)
+      const next = normalizeList(response).map(structuredLogFromPayload).filter(Boolean) as StructuredLog[]
+      setAccountHistoryLogs(next)
+      setAccountHistoryAccountId(selectedAccountId)
+      setAccountHistoryLoaded(true)
+    } catch {
+      setAccountHistoryLoaded(false)
+    }
+  }, [selectedAccountId])
+
+  useEffect(() => {
+    if (accountScope !== 'selected' || !selectedAccountId) return undefined
+    const initial = window.setTimeout(() => {
+      void loadAccountHistory()
+    }, 0)
+    const timer = window.setInterval(() => {
+      void loadAccountHistory()
+    }, 2500)
+    return () => {
+      window.clearTimeout(initial)
+      window.clearInterval(timer)
+    }
+  }, [accountScope, loadAccountHistory, selectedAccountId])
+
   const accountScopedLogs = useMemo(() => {
     if (accountScope === 'all' || !selectedItem) return logs
+    if (accountHistoryLoaded && accountHistoryAccountId === selectedAccountId) return accountHistoryLogs
     const normalizedLabel = selectedAccountLabel.trim().toLowerCase()
     return logs.filter((log) => (
       (selectedRunItemId && (log.runItemId === selectedRunItemId || log.subtaskId === `workbench_item_${selectedRunItemId}`))
       || (selectedAccountId && log.accountId === selectedAccountId)
       || (normalizedLabel && log.item.trim().toLowerCase() === normalizedLabel)
     ))
-  }, [accountScope, logs, selectedAccountId, selectedAccountLabel, selectedItem, selectedRunItemId])
+  }, [accountHistoryAccountId, accountHistoryLoaded, accountHistoryLogs, accountScope, logs, selectedAccountId, selectedAccountLabel, selectedItem, selectedRunItemId])
   const stages = Array.from(new Set(accountScopedLogs.map((log) => log.stage).filter(Boolean)))
   const effectiveStageFilter = stages.includes(stageFilter) ? stageFilter : ''
   const filtered = useMemo(() => accountScopedLogs.filter((log) => {
@@ -2116,6 +2153,7 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
   const [verifyingAccountId, setVerifyingAccountId] = useState('')
   const [codexAccountId, setCodexAccountId] = useState('')
   const [clearingFailed, setClearingFailed] = useState(false)
+  const [cancelledAccounts, setCancelledAccounts] = useState<Set<string>>(new Set())
   const [verifiedPlans, setVerifiedPlans] = useState<Record<string, string>>({})
   const [codexByAccount, setCodexByAccount] = useState<Record<string, any>>({})
   const [subscriptionMessage, setSubscriptionMessage] = useState('')
@@ -2203,12 +2241,14 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
     const accountLabel = String(item?.email || item?.account_email || accountId)
     if (!window.confirm(text(language, `确认使用注册代理取消 ${accountLabel} 的自动续订？`, `Cancel auto-renewal for ${accountLabel} through the registration proxy?`))) return
     setCancellingAccountId(accountId)
-    setSubscriptionMessage('')
+    setSubscriptionMessage(text(language, `${accountLabel} 正在使用注册代理取消自动续订…`, `${accountLabel} is cancelling auto-renewal through the registration proxy…`))
     try {
       const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(accountId)}/subscription/cancel`, { method: 'POST' })
+      setCancelledAccounts((current) => new Set(current).add(accountId))
       setSubscriptionMessage(response?.already_cancelled
         ? text(language, `${accountLabel} 已经取消续订。`, `${accountLabel} was already set not to renew.`)
         : text(language, `${accountLabel} 已取消续订。`, `${accountLabel} auto-renewal was cancelled.`))
+      await onHistoryChanged?.()
     } catch (caught) {
       const message = caught instanceof Error ? caught.message : String(caught)
       setSubscriptionMessage(text(language, `取消订阅失败：${message}`, `Subscription cancellation failed: ${message}`))
@@ -2354,6 +2394,8 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
               const latestCodex = codexByAccount[accountId]
               const codexStatus = getCodexFollowupStatus(latestCodex?.status)
               const codexActive = ['queued', 'running'].includes(codexStatus.value)
+              const cancellation = item?.subscription_cancellation && typeof item.subscription_cancellation === 'object' ? item.subscription_cancellation : {}
+              const subscriptionCancelled = cancelledAccounts.has(accountId) || cancellation.status === 'cancelled' || cancellation.will_renew === false
               const belongsToCurrentRun = !currentRunId || String(item.run_id || '') === currentRunId
               const progressSelectable = Boolean(onSelectItem && belongsToCurrentRun)
               const progressSelected = selectedItemId === id
@@ -2382,7 +2424,7 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
                       <div className={cn('h-full rounded-full', status === 'failed' || status === 'banned' ? 'bg-red-500' : status === 'succeeded' ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${itemProgressPercent(item, moduleKey, itemStages)}%` }} />
                     </div>
                   </td>
-                  <td className="px-4 py-3"><Badge variant={statusVariant(status)}>{statusLabel(status, language)}</Badge>{item.error_message || item.error ? <div className="mt-1 max-w-60 truncate text-[10px] text-red-500" title={String(item.error_message || item.error)}>{String(item.error_message || item.error)}</div> : null}{moduleKey === 'kakao' && latestCodex ? <div className="mt-2 max-w-64 border-t border-[var(--border)]/60 pt-2"><div className="flex flex-wrap items-center gap-1.5"><Badge variant={codexStatus.variant}>Codex · {text(language, codexStatus.zh, codexStatus.en)}</Badge>{codexActive ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> : null}</div><div className={cn('mt-1 text-[10px] leading-4', codexStatus.value === 'failed' ? 'text-red-500' : 'text-[var(--text-muted)]')} title={String(latestCodex.error || latestCodex.message || '')}>{latestCodex.error || latestCodex.message || '-'}</div>{latestCodex.task_id ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]" title={String(latestCodex.task_id)}>Task {shortId(latestCodex.task_id)}</div> : null}</div> : null}</td>
+                  <td className="px-4 py-3"><div className="flex flex-wrap items-center gap-1.5"><Badge variant={statusVariant(status)}>{statusLabel(status, language)}</Badge>{cancellingAccountId === accountId ? <Badge variant="warning"><Loader2 className="mr-1 h-3 w-3 animate-spin" />{text(language, '取消续订处理中', 'Cancelling renewal')}</Badge> : subscriptionCancelled ? <Badge variant="success"><Check className="mr-1 h-3 w-3" />{text(language, '已取消续订', 'Renewal cancelled')}</Badge> : null}</div>{item.error_message || item.error ? <div className="mt-1 max-w-60 truncate text-[10px] text-red-500" title={String(item.error_message || item.error)}>{String(item.error_message || item.error)}</div> : null}{moduleKey === 'kakao' && latestCodex ? <div className="mt-2 max-w-64 border-t border-[var(--border)]/60 pt-2"><div className="flex flex-wrap items-center gap-1.5"><Badge variant={codexStatus.variant}>Codex · {text(language, codexStatus.zh, codexStatus.en)}</Badge>{codexActive ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> : null}</div><div className={cn('mt-1 text-[10px] leading-4', codexStatus.value === 'failed' ? 'text-red-500' : 'text-[var(--text-muted)]')} title={String(latestCodex.error || latestCodex.message || '')}>{latestCodex.error || latestCodex.message || '-'}</div>{latestCodex.task_id ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]" title={String(latestCodex.task_id)}>Task {shortId(latestCodex.task_id)}</div> : null}</div> : null}</td>
                   {moduleKey !== 'kakao' ? <td className="px-4 py-3 text-[var(--text-muted)]">{item.proxy_label || item.proxy_group || '-'}</td> : null}
                   <td className="px-4 py-3"><div className="max-w-72 truncate font-mono text-[10px] text-[var(--text-accent)]" title={url}>{url || item.result_summary || '-'}</div></td>
                   <td className="px-4 py-3 whitespace-nowrap text-[var(--text-muted)]">{item.elapsed || formatDuration(item.started_at, effectiveFinishedAt(status, item.finished_at, item.updated_at))}</td>
@@ -2399,7 +2441,7 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
                           {moduleKey === 'kakao' ? <>
                             <ResultActionMenuItem icon={<ShieldCheck className="h-4 w-4" />} title={text(language, '验证订阅', 'Verify subscription')} description={text(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!accountId || Boolean(verifyingAccountId)} onSelect={() => { void verifyRunItemSubscription(item) }} />
                             <ResultActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? text(language, 'Codex 补跑中', 'Codex follow-up running') : text(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? text(language, '页面会自动刷新成功或失败结果', 'The page will refresh the success or failure result automatically') : text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!accountId || Boolean(codexAccountId) || codexActive} onSelect={() => { void rerunCodex(item) }} />
-                            <ResultActionMenuItem icon={cancellingAccountId === accountId ? <Loader2 className="h-4 w-4 animate-spin" /> : <CircleStop className="h-4 w-4" />} title={text(language, '取消订阅', 'Cancel subscription')} description={text(language, '韩国提链专属：使用注册代理关闭自动续订', 'Kakao only: disable auto-renewal through the registration proxy')} tone="red" disabled={!accountId || Boolean(cancellingAccountId)} onSelect={() => { void cancelRunItemSubscription(item) }} />
+                            <ResultActionMenuItem icon={cancellingAccountId === accountId ? <Loader2 className="h-4 w-4 animate-spin" /> : subscriptionCancelled ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={subscriptionCancelled ? text(language, '已取消续订', 'Renewal cancelled') : text(language, '取消订阅', 'Cancel subscription')} description={subscriptionCancelled ? text(language, '取消结果已持久化，无需重复操作', 'The cancellation is persisted; no further action is needed') : text(language, '韩国提链专属：使用注册代理关闭自动续订', 'Kakao only: disable auto-renewal through the registration proxy')} tone={subscriptionCancelled ? 'emerald' : 'red'} disabled={!accountId || Boolean(cancellingAccountId) || subscriptionCancelled} onSelect={() => { void cancelRunItemSubscription(item) }} />
                           </> : null}
                           <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
                           <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '复制与打开', 'Copy and open')}</DropdownMenu.Label>

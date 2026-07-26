@@ -752,7 +752,10 @@ def test_manual_account_cancellation_persists_directory_status(monkeypatch):
         session.commit()
         account_id = int(account.id)
 
+    bridge_calls = []
+
     def fake_bridge_run(operation, **kwargs):
+        bridge_calls.append(operation)
         assert operation == "kakao.subscription_cancel"
         assert kwargs["input_data"]["access_token"] == "access-token"
         assert kwargs["config"]["registration_proxy_pool"] == (
@@ -779,15 +782,27 @@ def test_manual_account_cancellation_persists_directory_status(monkeypatch):
 
     assert response["ok"] is True
     assert response["subscription"]["will_renew"] is False
+    repeated = WorkbenchesService().cancel_account_subscription(account_id)
+    assert repeated["already_cancelled"] is True
+    assert bridge_calls == ["kakao.subscription_cancel"]
     with Session(db_module.engine) as session:
         overview = session.get(AccountOverviewModel, account_id)
         assert overview is not None
-        cancellation = overview.get_summary()["subscription_cancellation"]
+        summary = overview.get_summary()
+        cancellation = summary["subscription_cancellation"]
         assert cancellation["status"] == "cancelled"
         assert cancellation["will_renew"] is False
+        action_messages = [item["message"] for item in summary["account_action_history"]]
+        assert "已手动提交取消订阅" in action_messages[0]
+        assert "自动续订已取消并持久化" in action_messages[1]
+        assert "取消订阅已确认，跳过重复执行" in action_messages[2]
     directory = WorkbenchesService().list_accounts(page=1, page_size=20)
     item = next(entry for entry in directory["items"] if entry["id"] == account_id)
     assert item["subscription_cancellation"]["will_renew"] is False
+    activity = WorkbenchesService().get_account_activity(account_id)
+    messages = [entry["message"] for entry in activity["items"]]
+    assert "已手动提交取消订阅，正在使用注册代理关闭自动续订" in messages
+    assert "自动续订已取消并持久化" in messages
 
 
 def test_manual_subscription_verification_persists_plan(monkeypatch):
@@ -849,6 +864,10 @@ def test_manual_subscription_verification_persists_plan(monkeypatch):
         assert overview.plan_state == "subscribed"
         assert overview.plan_name == "Plus"
         assert overview.validity_status == "valid"
+        action_history = overview.get_summary()["account_action_history"]
+        assert [item["status"] for item in action_history] == ["started", "succeeded"]
+    activity = WorkbenchesService().get_account_activity(account_id)
+    assert any(item["message"] == "订阅验证完成：Plus" for item in activity["items"])
 
 
 def test_export_line_backfills_mailbox_material_and_uses_five_field_order(monkeypatch):

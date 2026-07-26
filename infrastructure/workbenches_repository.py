@@ -855,6 +855,10 @@ class WorkbenchesRepository:
                 serialized = _item_dict(item)
                 link = link_by_item.get(int(item.id or 0))
                 overview = overview_by_account.get(int(item.account_id or 0))
+                overview_summary = overview.get_summary() if overview else {}
+                cancellation = overview_summary.get("subscription_cancellation")
+                if not isinstance(cancellation, dict):
+                    cancellation = {}
                 item_result = item.get_result()
                 result_plan = str(
                     item_result.get("preflight_plan")
@@ -881,6 +885,7 @@ class WorkbenchesRepository:
                             or (plan_state.title() if plan_state != "unknown" else "")
                         ),
                         "plan_checked_at": getattr(overview, "checked_at", None),
+                        "subscription_cancellation": dict(cancellation),
                     }
                 )
                 results.append(serialized)

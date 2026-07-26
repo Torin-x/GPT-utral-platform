@@ -156,6 +156,17 @@ def cancel_account_subscription(account_id: int):
         _raise_validation(exc)
 
 
+@router.get("/accounts/{account_id}/activity")
+def get_account_activity(
+    account_id: int,
+    limit: int = Query(1000, ge=1, le=5000),
+):
+    try:
+        return service.get_account_activity(account_id, limit=limit)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
 @router.post("/accounts/{account_id}/subscription/verify")
 def verify_account_subscription(account_id: int):
     try:
