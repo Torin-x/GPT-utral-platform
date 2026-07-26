@@ -240,7 +240,6 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
       submit_timeout: 75,
       status_timeout: 30,
       poll_interval: 15,
-      cancel_timeout: 1800,
       at_verify_interval: 15,
     },
     codex_followup: {
@@ -596,7 +595,7 @@ function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
 function resolveItemStage(item: any, moduleKey: WorkbenchKey, stages: string[]) {
   const result = runItemResult(item)
   const status = String(item?.status || '')
-  const persistedFailureStage = status === 'failed' ? result.failed_stage || result.last_stage : ''
+  const persistedFailureStage = ['failed', 'cancelled', 'interrupted'].includes(status) ? result.failed_stage || result.last_stage : ''
   const stage = normalizeWorkbenchStage(persistedFailureStage || item?.stage || stages[0], moduleKey)
   if (stages.includes(stage)) return stage
   if (moduleKey === 'upi') {
@@ -1105,11 +1104,10 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
                   <div><FieldLabel>{text(language, 'API 地址', 'API base URL')}</FieldLabel><input value={draft.base_url || 'http://kakao.sunny1023.tech'} onChange={(event) => update('base_url', event.target.value)} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '提交超时（秒）', 'Submit timeout (s)')}</FieldLabel><input type="number" min="5" max="300" value={draft.submit_timeout || 75} onChange={(event) => update('submit_timeout', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '状态轮询间隔（秒）', 'Status poll interval (s)')}</FieldLabel><input type="number" min="1" max="60" value={draft.poll_interval || 15} onChange={(event) => update('poll_interval', Number(event.target.value))} className="control-surface" /></div>
-                  <div><FieldLabel>{text(language, '取消流程总超时（秒）', 'Cancellation timeout (s)')}</FieldLabel><input type="number" min="30" max="7200" value={draft.cancel_timeout || 1800} onChange={(event) => update('cancel_timeout', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, 'AT 复验间隔（秒）', 'AT verify interval (s)')}</FieldLabel><input type="number" min="1" max="60" value={draft.at_verify_interval || 15} onChange={(event) => update('at_verify_interval', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '单次状态请求超时（秒）', 'Status request timeout (s)')}</FieldLabel><input type="number" min="5" max="120" value={draft.status_timeout || 30} onChange={(event) => update('status_timeout', Number(event.target.value))} className="control-surface" /></div>
                 </div>
-                <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, 'AT 复验和本地订阅访问强制使用注册代理池；任一来源确认 Plus 即标记，取消续订明确完成后才补跑 Codex。', 'AT verification and local subscription access are forced through the registration proxy pool. Either Plus signal marks the account; Codex starts only after cancellation is confirmed.')}</div>
+                <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, 'AT 复验和本地订阅访问强制使用注册代理池；任一来源确认 Plus 即标记。提交成功后不设总超时，会持续等待远端明确返回 done/error，确认取消续订完成后才补跑 Codex。', 'AT verification and local subscription access are forced through the registration proxy pool. Either Plus signal marks the account. After submission, polling has no overall timeout and waits for an explicit done/error result before Codex follow-up.')}</div>
               </div>
             ) : <><div className="grid gap-3 sm:grid-cols-2"><div><FieldLabel>{text(language, '执行流程', 'Execution flow')}</FieldLabel><select value={draft.browser_mode || 'legacy_cloak'} onChange={(event) => update('browser_mode', event.target.value)} className="control-surface"><option value="legacy_cloak">{text(language, '旧项目原流程（Cloak）', 'Legacy source flow (Cloak)')}</option><option value="camoufox_headed">Camoufox 前台</option><option value="camoufox_headless">Camoufox 后台</option><option value="bitbrowser_headed">BitBrowser 前台</option><option value="bitbrowser_hidden">BitBrowser 隐藏</option><option value="bitbrowser_headless">BitBrowser 后台</option></select></div><div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={draft.concurrency || 1} onChange={(event) => update('concurrency', Number(event.target.value))} className="control-surface" /></div></div><div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, '默认直接复用旧项目 .env 中的 Cloak、邮箱 OTP、接码平台和国家配置。', 'By default this reuses the source project .env for Cloak, email OTP, SMS provider, and country settings.')}</div></>}
             {testMessage ? <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">{testMessage}</div> : null}
@@ -1544,13 +1542,16 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const codexUpdatedAt = latestCodex.finished_at || latestCodex.updated_at || latestCodex.started_at || latestCodex.queued_at
                 const cancellation = item.subscription_cancellation && typeof item.subscription_cancellation === 'object' ? item.subscription_cancellation : {}
                 const subscriptionCancelled = cancellation.status === 'cancelled' || cancellation.will_renew === false
+                const workbenchFailures = item.link_workbench_failures && typeof item.link_workbench_failures === 'object' ? item.link_workbench_failures : {}
+                const moduleFailure = activityModule ? workbenchFailures[activityModule] : null
+                const linkSelectionFailed = Boolean(moduleFailure?.failed)
                 return (
-                  <tr key={id} className="border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]">
+                  <tr key={id} className={cn('border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]', linkSelectionFailed && 'bg-red-500/[0.035]')}>
                     <td className="px-3 py-2.5">
                       <input
                         type="checkbox"
                         checked={selected.has(id)}
-                        disabled={disabled || !selectable}
+                        disabled={disabled || !selectable || linkSelectionFailed}
                         onChange={() => toggle(id)}
                         className="checkbox-accent"
                         aria-label={text(language, `选择账号 ${item.email || id}`, `Select account ${item.email || id}`)}
@@ -1562,7 +1563,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                     </td>
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'success' : 'secondary'}>{String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'Plus' : String(item.plan_state || 'Unknown')}</Badge></td> : null}
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge></td> : null}
-                    <td className="px-3 py-2.5"><Badge variant="secondary">{item.display_status || item.plan_state || '-'}</Badge></td>
+                    <td className="px-3 py-2.5"><Badge variant={linkSelectionFailed ? 'danger' : 'secondary'}>{linkSelectionFailed ? text(language, '提链失败', 'Link failed') : item.display_status || item.plan_state || '-'}</Badge>{linkSelectionFailed ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(moduleFailure?.error || '')}>{String(moduleFailure?.error || text(language, '已禁止再次选择', 'Selection disabled'))}</div> : null}</td>
                     {allowCodexFollowup ? (
                       <td className="px-3 py-2.5 align-top">
                         <Badge variant={codexStatus.variant}>{text(language, codexStatus.zh, codexStatus.en)}</Badge>
@@ -2060,7 +2061,7 @@ function ResultActionMenuItem({ icon, title, description, tone, disabled = false
   )
 }
 
-function ResultsTable({ items, loading, language, moduleKey, entryMode, onHistoryChanged }: { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; onHistoryChanged?: () => void | Promise<void> }) {
+function ResultsTable({ items, loading, language, moduleKey, entryMode, currentRunId = '', selectedItemId = '', onSelectItem, onHistoryChanged }: { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; currentRunId?: string; selectedItemId?: string; onSelectItem?: (item: any) => void; onHistoryChanged?: () => void | Promise<void> }) {
   const [filter, setFilter] = useState(moduleKey === 'kakao' ? 'linked' : 'all')
   const [copied, setCopied] = useState('')
   const [cancellingAccountId, setCancellingAccountId] = useState('')
@@ -2229,9 +2230,22 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, onHistor
               const itemStages = getStages(moduleKey, itemEntryMode)
               const rawPlan = String(verifiedPlans[accountId] || item.plan_name || item.plan_state || runItemResult(item).preflight_plan || 'unknown').toLowerCase()
               const planLabel = rawPlan === 'plus' || rawPlan === 'subscribed' ? 'Plus' : rawPlan === 'free' ? 'Free' : rawPlan === 'team' ? 'Team' : text(language, '待验证', 'Unverified')
+              const belongsToCurrentRun = !currentRunId || String(item.run_id || '') === currentRunId
+              const progressSelectable = Boolean(onSelectItem && belongsToCurrentRun)
+              const progressSelected = selectedItemId === id
               return (
-                <tr key={id} className="border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]">
-                  <td className="px-4 py-3 font-mono text-[var(--text-muted)]">{moduleKey === 'kakao' ? index + 1 : item.sequence || index + 1}</td>
+                <tr
+                  key={id}
+                  onClick={() => { if (progressSelectable) onSelectItem?.(item) }}
+                  aria-selected={progressSelected}
+                  title={progressSelectable ? text(language, '点击在上方查看该账号的实时进度', 'Click to show this account progress above') : undefined}
+                  className={cn(
+                    'border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]',
+                    progressSelectable && 'cursor-pointer',
+                    progressSelected && 'bg-[var(--accent-soft)] ring-1 ring-inset ring-[var(--accent)]/45',
+                  )}
+                >
+                  <td className="px-4 py-3 font-mono text-[var(--text-muted)]"><span className="inline-flex items-center gap-2">{progressSelectable ? <span className={cn('h-2 w-2 rounded-full border', progressSelected ? 'border-[var(--accent)] bg-[var(--accent)]' : 'border-[var(--text-muted)]')} /> : null}{moduleKey === 'kakao' ? index + 1 : item.sequence || index + 1}</span></td>
                   <td className="px-4 py-3"><div className="max-w-56 truncate font-medium text-[var(--text-primary)]">{item.email || item.account_email || item.subject || '-'}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{shortId(item.account_id || item.credential_input_id || id)}</div></td>
                   {moduleKey === 'kakao' ? <td className="px-4 py-3"><Badge variant={planLabel === 'Plus' ? 'success' : planLabel === 'Free' ? 'secondary' : 'warning'}>{planLabel}</Badge>{item.plan_checked_at ? <div className="mt-1 whitespace-nowrap text-[10px] text-[var(--text-muted)]">{formatTime(item.plan_checked_at)}</div> : null}</td> : null}
                   {moduleKey !== 'kakao' ? <td className="px-4 py-3"><Badge variant="secondary">{item.entry_mode || item.mode || '-'}</Badge></td> : null}
@@ -2248,7 +2262,7 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, onHistor
                   {moduleKey !== 'kakao' ? <td className="px-4 py-3 text-[var(--text-muted)]">{item.proxy_label || item.proxy_group || '-'}</td> : null}
                   <td className="px-4 py-3"><div className="max-w-72 truncate font-mono text-[10px] text-[var(--text-accent)]" title={url}>{url || item.result_summary || '-'}</div></td>
                   <td className="px-4 py-3 whitespace-nowrap text-[var(--text-muted)]">{item.elapsed || formatDuration(item.started_at, effectiveFinishedAt(status, item.finished_at, item.updated_at))}</td>
-                  <td className="sticky right-0 bg-[var(--bg-card)] px-4 py-3 text-right">
+                  <td onClick={(event) => event.stopPropagation()} className={cn('sticky right-0 px-4 py-3 text-right', progressSelected ? 'bg-[var(--accent-soft)]' : 'bg-[var(--bg-card)]')}>
                     <DropdownMenu.Root>
                       <DropdownMenu.Trigger asChild>
                         <button type="button" className="table-action-btn h-8 w-8" aria-label={text(language, '打开账号操作', 'Open account actions')} title={text(language, '账号操作', 'Account actions')}>
@@ -2475,6 +2489,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const [run, setRun] = useState<any>(null)
   const [task, setTask] = useState<any>(null)
   const [runItems, setRunItems] = useState<any[]>([])
+  const [selectedProgressItemId, setSelectedProgressItemId] = useState('')
   const [resultsLoading, setResultsLoading] = useState(false)
   const [starting, setStarting] = useState(false)
   const [runActionLoading, setRunActionLoading] = useState(false)
@@ -2788,19 +2803,28 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
   const runEntryMode = String(run?.entry_mode || mode) as WorkbenchEntryMode
   const stages = getStages(moduleKey, runEntryMode)
-  const activeItem = runItems.find((item) => !TERMINAL_RUN_STATUSES.has(String(item.status || '')))
+  const currentRunItems = runId
+    ? runItems.filter((item) => String(item?.run_id || '') === runId)
+    : runItems
+  const progressItems = currentRunItems.length > 0 ? currentRunItems : runItems
+  const selectedProgressItem = progressItems.find(
+    (item) => String(item?.id || item?.run_item_id || '') === selectedProgressItemId,
+  )
+  const activeItem = selectedProgressItem
+    || progressItems.find((item) => !TERMINAL_RUN_STATUSES.has(String(item.status || '')))
     || (run?.current_item && typeof run.current_item === 'object' ? run.current_item : null)
-    || runItems[0]
+    || progressItems[0]
     || null
   const itemResult = activeItem?.result && typeof activeItem.result === 'object'
     ? activeItem.result
     : activeItem?.result_summary_json && typeof activeItem.result_summary_json === 'object'
       ? activeItem.result_summary_json
       : {}
-  const persistedFailureStage = runStatus === 'failed' ? itemResult.failed_stage || itemResult.last_stage : ''
-  let currentStage = normalizeWorkbenchStage(persistedFailureStage || run?.stage || run?.current_stage || task?.stage || activeItem?.stage || stages[0], moduleKey)
+  const activeItemStatus = String(activeItem?.status || runStatus || '')
+  const persistedFailureStage = ['failed', 'cancelled', 'interrupted'].includes(activeItemStatus) ? itemResult.failed_stage || itemResult.last_stage : ''
+  let currentStage = normalizeWorkbenchStage(persistedFailureStage || activeItem?.stage || run?.current_stage || task?.stage || run?.stage || stages[0], moduleKey)
   if (moduleKey === 'upi' && !stages.includes(currentStage)) {
-    if (runStatus === 'succeeded') currentStage = 'upi_complete'
+    if (activeItemStatus === 'succeeded') currentStage = 'upi_complete'
     else if (itemResult.postflight_plan) currentStage = 'upi_plus_recheck'
     else if (itemResult.payment_task_id || itemResult.remote_status) currentStage = 'upi_api_payment'
     else if (itemResult.link_expires_at) currentStage = 'upi_countdown'
@@ -2808,8 +2832,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     else currentStage = 'upi_free_preflight'
   }
   if (moduleKey !== 'upi' && !stages.includes(currentStage)) {
-    if (runStatus === 'succeeded' || runStatus === 'partially_succeeded') currentStage = stages[stages.length - 1]
-    else if (runStatus === 'failed') currentStage = moduleKey === 'pix' ? 'extracting' : mode === 'manual_token' ? 'parse_credentials' : 'registering'
+    if (activeItemStatus === 'succeeded' || activeItemStatus === 'partially_succeeded') currentStage = stages[stages.length - 1]
+    else if (activeItemStatus === 'failed') currentStage = moduleKey === 'pix' ? 'extracting' : mode === 'manual_token' ? 'parse_credentials' : 'registering'
     else currentStage = stages[0]
   }
   const total = Number(run?.total || task?.total || runItems.length || 0)
@@ -2817,6 +2841,15 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const failed = Number(run?.error_count ?? run?.failed_count ?? task?.error_count ?? runItems.filter((item) => item.status === 'failed').length)
   const completed = Math.min(total || success + failed, success + failed)
   const progressPercent = total > 0 ? Math.round((completed / total) * 100) : runStatus === 'succeeded' ? 100 : 0
+  const selectedProgressPercent = activeItem
+    ? itemProgressPercent(activeItem, moduleKey, stages)
+    : progressPercent
+  const selectedProgressAccount = String(
+    activeItem?.email
+    || activeItem?.account_email
+    || activeItem?.subject
+    || '',
+  )
   const runningItems = runItems.filter((item) => {
     const status = String(item?.status || '')
     return !TERMINAL_RUN_STATUSES.has(status) && Boolean(item?.started_at || ['running', 'claimed'].includes(status))
@@ -2836,6 +2869,18 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       ? runPaymentConfig.enabled
       : config.api_payment?.enabled,
   )
+
+  useEffect(() => {
+    if (progressItems.length === 0) {
+      if (selectedProgressItemId) setSelectedProgressItemId('')
+      return
+    }
+    if (selectedProgressItem) return
+    const next = progressItems.find(
+      (item) => !TERMINAL_RUN_STATUSES.has(String(item?.status || '')),
+    ) || progressItems[0]
+    setSelectedProgressItemId(String(next?.id || next?.run_item_id || ''))
+  }, [progressItems, selectedProgressItem, selectedProgressItemId])
 
   return (
     <div className="workbench-page space-y-5 text-[15px]">
@@ -3121,13 +3166,13 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 <div className={cn('flex h-10 w-10 shrink-0 items-center justify-center rounded-lg', runActive ? 'bg-sky-500/12 text-sky-500' : runStatus === 'succeeded' ? 'bg-emerald-500/12 text-emerald-500' : runStatus === 'failed' ? 'bg-red-500/12 text-red-500' : 'bg-[var(--chip-bg)] text-[var(--text-muted)]')}>
                   {runActive ? <Activity className="h-5 w-5 animate-pulse" /> : runStatus === 'succeeded' ? <CheckCircle2 className="h-5 w-5" /> : runStatus === 'failed' ? <AlertCircle className="h-5 w-5" /> : <Clock3 className="h-5 w-5" />}
                 </div>
-                <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h2 className="text-base font-semibold text-[var(--text-primary)]">{run ? statusLabel(runStatus, language) : text(language, '等待开始', 'Ready to start')}</h2>{runId ? <span className="font-mono text-[11px] text-[var(--text-muted)]">{shortId(runId)}</span> : null}</div><p className="mt-0.5 truncate text-xs text-[var(--text-muted)]">{run ? activeProgressItems.length > 1 ? text(language, `当前 ${activeProgressItems.length} 个账号并发运行`, `${activeProgressItems.length} accounts running concurrently`) : `${text(language, '当前阶段', 'Current stage')}: ${STAGE_LABELS[currentStage]?.[language === 'zh-CN' ? 0 : 1] || currentStage}` : moduleKey === 'upi' ? text(language, '配置完成后在顶部启动 UPI 流程', 'Configure the workbench and start the UPI flow above') : text(language, '配置完成后开始任务', 'Configure the workbench and start the run')}</p></div>
+                <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h2 className="text-base font-semibold text-[var(--text-primary)]">{run ? statusLabel(activeItemStatus || runStatus, language) : text(language, '等待开始', 'Ready to start')}</h2>{runId ? <span className="font-mono text-[11px] text-[var(--text-muted)]">{shortId(runId)}</span> : null}</div><p className="mt-0.5 truncate text-xs text-[var(--text-muted)]">{run ? `${selectedProgressAccount ? `${selectedProgressAccount} · ` : ''}${text(language, '当前阶段', 'Current stage')}: ${STAGE_LABELS[currentStage]?.[language === 'zh-CN' ? 0 : 1] || currentStage}` : moduleKey === 'upi' ? text(language, '配置完成后在顶部启动 UPI 流程', 'Configure the workbench and start the UPI flow above') : text(language, '配置完成后开始任务', 'Configure the workbench and start the run')}</p></div>
               </div>
               <div className="grid grid-cols-3 gap-2 text-center sm:grid-cols-6">
-                {[[text(language, '进度', 'Progress'), `${progressPercent}%`], [text(language, '运行中', 'Running'), runningCount], [text(language, '等待', 'Waiting'), waitingCount], [text(language, '成功', 'Success'), success], [text(language, '失败', 'Failed'), failed], [text(language, '耗时', 'Elapsed'), formatDuration(run?.started_at, effectiveFinishedAt(runStatus, run?.finished_at, run?.updated_at))]].map(([label, value]) => <div key={String(label)} className="min-w-16 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2 py-2"><div className="text-[11px] text-[var(--text-muted)]">{label}</div><div className="mt-0.5 truncate text-sm font-semibold text-[var(--text-primary)]">{value}</div></div>)}
+                {[[text(language, activeItem ? '账号进度' : '进度', activeItem ? 'Account progress' : 'Progress'), `${selectedProgressPercent}%`], [text(language, '运行中', 'Running'), runningCount], [text(language, '等待', 'Waiting'), waitingCount], [text(language, '成功', 'Success'), success], [text(language, '失败', 'Failed'), failed], [text(language, '耗时', 'Elapsed'), formatDuration(activeItem?.started_at || run?.started_at, effectiveFinishedAt(activeItemStatus || runStatus, activeItem?.finished_at || run?.finished_at, activeItem?.updated_at || run?.updated_at))]].map(([label, value]) => <div key={String(label)} className="min-w-16 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2 py-2"><div className="text-[11px] text-[var(--text-muted)]">{label}</div><div className="mt-0.5 truncate text-sm font-semibold text-[var(--text-primary)]">{value}</div></div>)}
               </div>
             </div>
-            <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-[var(--bg-input)]"><div className={cn('h-full rounded-full transition-all duration-500', runStatus === 'failed' ? 'bg-red-500' : runStatus === 'succeeded' ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${Math.max(runActive ? 3 : 0, progressPercent)}%` }} /></div>
+            <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-[var(--bg-input)]"><div className={cn('h-full rounded-full transition-all duration-500', activeItemStatus === 'failed' ? 'bg-red-500' : activeItemStatus === 'succeeded' ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${Math.max(runActive ? 3 : 0, selectedProgressPercent)}%` }} /></div>
             {moduleKey === 'upi' ? activeProgressItems.length > 0 ? (
               <div className="mt-4 grid gap-3 2xl:grid-cols-2">
                 {activeProgressItems.map((item, index) => {
@@ -3166,7 +3211,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             ) : (
               <div className="mt-4 rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">{run ? text(language, '当前没有正在执行的账号；可在下方结果表查看每个账号的进度与结果。', 'No account is active; review per-account progress and results in the table below.') : text(language, '任务启动后，这里会按并发账号分别显示进度。', 'Per-account progress will appear here after the run starts.')}</div>
             ) : (
-              <div className="mt-4"><StageProgress stages={stages} currentStage={currentStage} status={runStatus} language={language} /></div>
+              <div className="mt-4"><StageProgress stages={stages} currentStage={currentStage} status={activeItemStatus || runStatus} language={language} /></div>
             )}
           </Card>
         </div>
@@ -3174,7 +3219,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
       {moduleKey === 'register'
         ? <RecentRegistrationSuccesses language={language} refreshKey={`${runStatus}-${success}-${run?.updated_at || ''}`} />
-        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : undefined} />}
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} onSelectItem={(item) => setSelectedProgressItemId(String(item?.id || item?.run_item_id || ''))} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : undefined} />}
 
       {moduleKey === 'register' ? null : moduleKey === 'upi' ? (
         <UpiRunReviewPanel items={runItems} historicalBanned={Array.isArray(workbenchInventory?.accounts?.banned_items) ? workbenchInventory.accounts.banned_items : []} language={language} />

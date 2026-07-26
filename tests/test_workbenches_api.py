@@ -14,6 +14,7 @@ from application.workbenches import WorkbenchesService, _serialize_latest_upi_wo
 from core.base_platform import Account, AccountStatus
 from core.db import (
     AccountModel,
+    AccountOverviewModel,
     ExtractedLinkModel,
     WorkbenchRunItemModel,
     WorkbenchRunModel,
@@ -613,6 +614,19 @@ def test_clear_kakao_failed_results_removes_an_empty_failed_run(client):
             select(WorkbenchRunItemModel).where(WorkbenchRunItemModel.run_id == run_id)
         ).all()
         assert remaining == []
+        overview = session.get(AccountOverviewModel, int(account["id"]))
+        assert overview is not None
+        failure = overview.get_summary()["link_workbench_failures"]["kakao"]
+        assert failure["failed"] is True
+        assert failure["error_code"] == "test_failure"
+    selectable = WorkbenchesRepository().list_never_run_workbench_accounts(
+        "kakao",
+        scan_limit=200,
+        limit=100,
+    )
+    assert int(account["id"]) not in {
+        int(item["account_id"]) for item in selectable
+    }
 
 
 def test_manifest_profile_and_credential_parse_api(client):

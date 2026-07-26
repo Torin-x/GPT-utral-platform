@@ -170,6 +170,88 @@ def test_failed_kakao_submit_does_not_move_cdk_to_used_pool(monkeypatch):
     assert repository.consumed is False
 
 
+def test_kakao_waits_for_explicit_terminal_callback_without_total_timeout(monkeypatch):
+    from application import workbench_pipeline as pipeline
+    from workbenches import kakao_open_api
+
+    class Repository:
+        def consume_kakao_cdks(self, *_args, **_kwargs):
+            return {"removed": 1, "remaining": 0, "used": 1, "revision": 2}
+
+        def update_item(self, *_args, **_kwargs):
+            return None
+
+    class Logger:
+        def log(self, *_args, **_kwargs):
+            return None
+
+        def is_cancel_requested(self):
+            return False
+
+    statuses = ["refreshing", "cancelling", "done"]
+    calls = []
+    monkeypatch.setattr(
+        kakao_open_api,
+        "submit_redeem",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "cancel_job_id": "slow-job",
+            "message": "accepted",
+            "redeemed_at": "2026-07-26T13:15:10Z",
+        },
+    )
+
+    def fake_get_cancel_job(*_args, **_kwargs):
+        status = statuses.pop(0)
+        calls.append(status)
+        return {
+            "ok": True,
+            "job_id": "slow-job",
+            "status": status,
+            "plan": "plus" if status != "refreshing" else "unknown",
+            "result": (
+                {"ok": True, "message": "renewal cancelled"}
+                if status == "done"
+                else {"ok": None, "message": ""}
+            ),
+        }
+
+    monkeypatch.setattr(kakao_open_api, "get_cancel_job", fake_get_cancel_job)
+    monkeypatch.setattr(
+        pipeline,
+        "_verify_upi_subscription",
+        lambda **_kwargs: {"plan": "free", "source": "subscriptions"},
+    )
+    monkeypatch.setattr(pipeline.time, "sleep", lambda _seconds: None)
+
+    final_result = {}
+    result = pipeline._run_kakao_open_api_flow(
+        item_index=0,
+        profile_id=1,
+        run_item_id=1,
+        account_id=None,
+        token="AT",
+        link="https://pay.nicepay.co.kr/demo",
+        config={
+            "registration_proxy_pool": "http://register.example:8080",
+            "api_payment": {
+                "enabled": True,
+                "cdk_pool": "AAAA-BBBB-CCCC-DDDD",
+                "cancel_timeout": 1,
+                "poll_interval": 15,
+            },
+        },
+        registration=None,
+        final_result=final_result,
+        repository=Repository(),
+        logger=Logger(),
+    )
+
+    assert calls == ["refreshing", "cancelling", "done"]
+    assert result["cancellation_confirmed"] is True
+    assert final_result["payment"]["status"] == "done"
+
+
 def _load_subscription_module():
     target = (
         ROOT

@@ -1156,6 +1156,9 @@ class WorkbenchesService:
                                 credential_keys_by_id.get(int(model.id or 0), set())
                             ),
                         ),
+                        "link_workbench_failures": dict(
+                            overview_summary.get("link_workbench_failures") or {}
+                        ),
                         "subscription_cancellation": dict(cancellation),
                         "last_activity_at": latest_activity_by_id.get(int(model.id or 0))
                         or model.updated_at
@@ -1593,6 +1596,8 @@ class WorkbenchesService:
         prepared: list[dict] = []
         with Session(engine) as session:
             for account_id in selected_account_ids:
+                if self.repository.is_workbench_account_failed(module_key, account_id):
+                    continue
                 if module_key == "upi" and self.repository.is_upi_account_banned(account_id):
                     raise ValueError(f"账号已因 HTTP 401 标记封禁，不能继续提链: {account_id}")
                 model = session.get(AccountModel, account_id)

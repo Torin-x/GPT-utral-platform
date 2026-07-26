@@ -93,11 +93,12 @@ def submit_redeem(
 
     body = _body(response)
     if response.status_code != 200 or body.get("ok") is not True:
+        transient = response.status_code in {404, 409, 425, 429} or response.status_code >= 500
         raise KakaoOpenApiError(
             f"redeem_http_{response.status_code}",
             _error_message(body, f"Kakao CDK 提交失败（HTTP {response.status_code}）"),
             status_code=int(response.status_code),
-            uncertain=response.status_code >= 500,
+            uncertain=transient,
             details={"status_code": response.status_code},
         )
     job_id = str(body.get("cancelJobId") or "").strip()
@@ -146,11 +147,12 @@ def get_cancel_job(
 
     body = _body(response)
     if response.status_code != 200 or body.get("ok") is not True:
+        transient = response.status_code in {404, 409, 425, 429} or response.status_code >= 500
         raise KakaoOpenApiError(
             f"status_http_{response.status_code}",
             _error_message(body, f"查询 Kakao 取消订阅状态失败（HTTP {response.status_code}）"),
             status_code=int(response.status_code),
-            uncertain=response.status_code >= 500,
+            uncertain=transient,
             details={"status_code": response.status_code},
         )
     result = dict(body.get("result") or {}) if isinstance(body.get("result"), dict) else {}

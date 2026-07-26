@@ -84,14 +84,12 @@ def canonical_kakao_config(config: dict[str, Any]) -> dict[str, Any]:
     api_payment["poll_interval"] = _bounded_int(
         api_payment.get("poll_interval"), 15, 1, 60
     )
-    api_payment["cancel_timeout"] = _bounded_int(
-        api_payment.get("cancel_timeout"), 1800, 30, 7200
-    )
     api_payment["at_verify_interval"] = _bounded_int(
         api_payment.get("at_verify_interval"), 15, 1, 60
     )
     api_payment.pop("codes", None)
     api_payment.pop("code", None)
+    api_payment.pop("cancel_timeout", None)
     data["api_payment"] = api_payment
     data["smart_account_refill"] = _normalized_bool(
         data.get("smart_account_refill"), True

@@ -6,7 +6,14 @@ import time
 import pytest
 from sqlmodel import Session
 
-from core.db import AccountModel, AccountOverviewModel, WorkbenchRunItemModel, WorkbenchRunModel, engine
+from core.db import (
+    AccountCredentialModel,
+    AccountModel,
+    AccountOverviewModel,
+    WorkbenchRunItemModel,
+    WorkbenchRunModel,
+    engine,
+)
 from infrastructure.workbenches_repository import WorkbenchesRepository
 
 
@@ -462,6 +469,109 @@ def test_kakao_api_marks_plus_from_either_source_cancels_then_queues_codex(
         "USED-0000-0000-0000",
         "AAAA-BBBB-CCCC-DDDD",
     ]
+
+
+def test_failed_kakao_account_stays_excluded_after_failed_history_is_cleared(
+    monkeypatch,
+):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from services import workbench_backup
+    from workbenches import kakao_proxy_allocator
+
+    with Session(engine) as session:
+        account = AccountModel(
+            platform="chatgpt",
+            email="persistent-kakao-failure@example.com",
+            password="password",
+        )
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        account_id = int(account.id)
+        session.add(
+            AccountCredentialModel(
+                account_id=account_id,
+                scope="platform",
+                provider_name="chatgpt",
+                credential_type="token",
+                key="access_token",
+                value="FAILED_KAKAO_AT",
+                is_primary=True,
+            )
+        )
+        session.commit()
+
+    repository, run, stored = _seed_run("kakao", "existing_accounts", 1)
+    item = stored[0]
+    repository.update_item(
+        int(item["id"]),
+        account_id=account_id,
+        credential={"access_token": "FAILED_KAKAO_AT", "needs_registration": False},
+    )
+    monkeypatch.setattr(
+        bridge_module.legacy_engine_bridge,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("provider rejected checkout")
+        ),
+    )
+    monkeypatch.setattr(
+        kakao_proxy_allocator,
+        "reserve_kakao_proxy_assignments",
+        lambda _profile_id, config, count: (
+            [dict(config) for _ in range(count)],
+            {
+                "channel": {"start": 0, "nodes_per_account": 1},
+                "promotion": {"start": 0, "nodes_per_account": 1},
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        workbench_backup.workbench_backup,
+        "request_snapshot",
+        lambda *_args, **_kwargs: None,
+    )
+
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "kakao",
+            "entry_mode": "existing_accounts",
+            "concurrency": 1,
+            "config_snapshot": {
+                "kakao_kr_proxy_pool": "http://kr.example:8080",
+                "kakao_vn_proxy_pool": "http://vn.example:8080",
+            },
+            "items": [
+                {
+                    "run_item_id": item["id"],
+                    "sequence": item["sequence"],
+                    "account_id": account_id,
+                    "email": "persistent-kakao-failure@example.com",
+                    "access_token": "FAILED_KAKAO_AT",
+                }
+            ],
+        },
+        FakeLogger(),
+    )
+
+    assert repository.is_workbench_account_failed("kakao", account_id) is True
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        failure = overview.get_summary()["link_workbench_failures"]["kakao"]
+        assert failure["failed"] is True
+        assert failure["stage"] == "extracting"
+
+    cleared = repository.clear_module_failed_results("kakao")
+    assert cleared["deleted_items"] == 1
+    selectable = repository.list_never_run_workbench_accounts(
+        "kakao",
+        scan_limit=200,
+        limit=100,
+    )
+    assert account_id not in {int(entry["account_id"]) for entry in selectable}
 
 
 def test_upi_registration_pool_prepares_and_persists_before_main_flow(monkeypatch):

@@ -14,7 +14,7 @@ from urllib.parse import urlsplit, urlunsplit
 from sqlmodel import Session, select
 
 from core.base_platform import Account, AccountStatus
-from core.db import AccountModel, TaskModel, engine, save_account
+from core.db import AccountModel, AccountOverviewModel, TaskModel, engine, save_account
 from infrastructure.config_repository import ConfigRepository
 from infrastructure.workbenches_repository import (
     WorkbenchesRepository,
@@ -521,12 +521,11 @@ def _run_kakao_open_api_flow(
     final_result["payment"] = state
     repository.update_item(run_item_id, result=final_result, stage="api_payment")
 
-    deadline = time.monotonic() + max(30.0, float(payment.get("cancel_timeout") or 1800.0))
     next_at_check = 0.0
     last_remote: dict[str, Any] = {}
     last_at: dict[str, Any] = {}
     last_remote_error = ""
-    while time.monotonic() < deadline:
+    while True:
         if logger.is_cancel_requested():
             raise LegacyBridgeError("任务已取消")
         try:
@@ -678,11 +677,7 @@ def _run_kakao_open_api_flow(
             )
             return state
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(max(0.1, float(payment.get("poll_interval") or 15.0)), remaining))
-    raise RuntimeError("等待 Kakao Plus 到账和取消订阅超时，未启动 Codex 补跑")
+        time.sleep(max(0.1, float(payment.get("poll_interval") or 15.0)))
 
 
 def _mark_account_upi_banned(
@@ -710,6 +705,51 @@ def _mark_account_upi_banned(
                 "ban_reason": str(reason or "HTTP 401 / unauthorized")[:500],
                 "ban_status_code": int(status_code or 401),
                 "banned_at": _utcnow().isoformat().replace("+00:00", "Z"),
+            },
+        )
+        session.commit()
+
+
+def _mark_account_link_workbench_failed(
+    account_id: int | None,
+    *,
+    module_key: str,
+    run_id: str,
+    run_item_id: int,
+    error_code: str,
+    error_message: str,
+    failed_stage: str,
+) -> None:
+    if not account_id or module_key not in {"upi", "kakao"}:
+        return
+    from core.account_graph import patch_account_graph
+
+    failed_at = _utcnow().isoformat().replace("+00:00", "Z")
+    with Session(engine) as session:
+        model = session.get(AccountModel, int(account_id))
+        if not model:
+            return
+        overview = session.get(AccountOverviewModel, int(account_id))
+        summary = overview.get_summary() if overview is not None else {}
+        failures = dict(summary.get("link_workbench_failures") or {})
+        failures[module_key] = {
+            "failed": True,
+            "module_key": module_key,
+            "run_id": str(run_id or ""),
+            "run_item_id": int(run_item_id or 0),
+            "stage": str(failed_stage or "completed"),
+            "error_code": str(error_code or "workflow_failed")[:200],
+            "error": str(error_message or "提链失败")[:1000],
+            "failed_at": failed_at,
+        }
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={
+                "link_workbench_failures": failures,
+                "link_workbench_status": "failed",
+                "link_workbench_failed_module": module_key,
+                "link_workbench_failed_at": failed_at,
             },
         )
         session.commit()
@@ -1478,6 +1518,20 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     "banned_at": _utcnow().isoformat().replace("+00:00", "Z"),
                 }
                 _mark_account_upi_banned(account_id, reason=error_text)
+            if status == "failed" and module_key in {"upi", "kakao"}:
+                _mark_account_link_workbench_failed(
+                    account_id,
+                    module_key=module_key,
+                    run_id=run_id,
+                    run_item_id=item_id,
+                    error_code=error_code,
+                    error_message=error_text,
+                    failed_stage=str(
+                        final_result.get("failed_stage")
+                        or final_result.get("last_stage")
+                        or "completed"
+                    ),
+                )
             repository.update_item(
                 item_id,
                 result=final_result,

@@ -40,15 +40,36 @@ def _effective_finished_at(
     return None
 
 
-def _is_claimable_upi_overview(overview: AccountOverviewModel | None) -> bool:
+def _link_workbench_failure(
+    overview: AccountOverviewModel | None,
+    module_key: str,
+) -> dict:
+    if overview is None:
+        return {}
+    summary = overview.get_summary()
+    failures = summary.get("link_workbench_failures")
+    if not isinstance(failures, dict):
+        return {}
+    failure = failures.get(str(module_key or "").strip().lower())
+    return dict(failure) if isinstance(failure, dict) else {}
+
+
+def _is_claimable_upi_overview(
+    overview: AccountOverviewModel | None,
+    module_key: str = "",
+) -> bool:
     if overview is None:
         return True
+    normalized_module = str(module_key or "").strip().lower()
+    summary = overview.get_summary()
+    module_failure = _link_workbench_failure(overview, normalized_module)
+    if module_failure.get("failed") is True:
+        return False
     validity = str(overview.validity_status or "").strip().lower()
     lifecycle = str(overview.lifecycle_status or "").strip().lower()
     plan_state = str(overview.plan_state or "").strip().lower()
     plan_name = str(overview.plan_name or "").strip().lower()
     if validity == "invalid":
-        summary = overview.get_summary()
         legacy_free = (
             plan_state == "free"
             and str(summary.get("plan_check_source") or "").strip().lower()
@@ -61,6 +82,49 @@ def _is_claimable_upi_overview(overview: AccountOverviewModel | None) -> bool:
     if plan_state in {"expired", "subscribed", "trial", "plus", "team"}:
         return False
     return plan_name not in {"plus", "team"}
+
+
+def _persist_cleared_link_failure(
+    session: Session,
+    module_key: str,
+    item: WorkbenchRunItemModel,
+) -> None:
+    account_id = int(item.account_id or 0)
+    if account_id <= 0 or module_key not in {"upi", "kakao"}:
+        return
+    overview = session.get(AccountOverviewModel, account_id)
+    if overview is None:
+        overview = AccountOverviewModel(account_id=account_id)
+    summary = overview.get_summary()
+    failures = dict(summary.get("link_workbench_failures") or {})
+    result = item.get_result()
+    failed_at = item.finished_at or item.updated_at or _utcnow()
+    failures[module_key] = {
+        "failed": True,
+        "module_key": module_key,
+        "run_id": str(item.run_id or ""),
+        "run_item_id": int(item.id or 0),
+        "stage": str(
+            result.get("failed_stage")
+            or result.get("last_stage")
+            or item.stage
+            or "completed"
+        ),
+        "error_code": str(item.error_code or "workflow_failed")[:200],
+        "error": str(item.error_message or "提链失败")[:1000],
+        "failed_at": failed_at.isoformat(),
+    }
+    summary.update(
+        {
+            "link_workbench_failures": failures,
+            "link_workbench_status": "failed",
+            "link_workbench_failed_module": module_key,
+            "link_workbench_failed_at": failed_at.isoformat(),
+        }
+    )
+    overview.set_summary(summary)
+    overview.updated_at = _utcnow()
+    session.add(overview)
 
 
 def is_upi_unauthorized_failure(
@@ -706,8 +770,8 @@ class WorkbenchesRepository:
                 )
                 .where(WorkbenchRunModel.module_key == normalized_module)
             ).all()
-            failed_items = [
-                item
+            failed_rows = [
+                (item, run)
                 for item, run in rows
                 if str(item.status or "").strip().lower() in terminal_failures
                 or (
@@ -715,12 +779,26 @@ class WorkbenchesRepository:
                     and str(item.status or "").strip().lower() != "succeeded"
                 )
             ]
+            failed_items = [item for item, _run in failed_rows]
             failed_ids = [
                 int(item.id or 0) for item in failed_items if int(item.id or 0) > 0
             ]
             affected_run_ids = {str(item.run_id) for item in failed_items}
             if not failed_ids:
                 return {"deleted_items": 0, "deleted_runs": 0}
+
+            for item, run in failed_rows:
+                item_status = str(item.status or "").strip().lower()
+                run_status = str(run.status or "").strip().lower()
+                if item_status == "failed" or (
+                    run_status == "failed"
+                    and item_status not in {"succeeded", "cancelled", "interrupted"}
+                ):
+                    _persist_cleared_link_failure(
+                        session,
+                        normalized_module,
+                        item,
+                    )
 
             referenced_items = session.exec(
                 select(WorkbenchRunItemModel).where(
@@ -1004,7 +1082,7 @@ class WorkbenchesRepository:
             items = [
                 account
                 for account, overview in window_rows
-                if _is_claimable_upi_overview(overview)
+                if _is_claimable_upi_overview(overview, normalized_module)
             ][:normalized_limit]
             account_ids = [int(item.id or 0) for item in items if int(item.id or 0) > 0]
             credentials = (
@@ -1139,6 +1217,18 @@ class WorkbenchesRepository:
         normalized = int(account_id or 0)
         return normalized > 0 and normalized in self.get_upi_banned_account_ids()
 
+    def is_workbench_account_failed(self, module_key: str, account_id: int) -> bool:
+        normalized_module = str(module_key or "").strip().lower()
+        normalized_account_id = int(account_id or 0)
+        if normalized_module not in {"upi", "kakao"} or normalized_account_id <= 0:
+            return False
+        with Session(engine) as session:
+            overview = session.get(AccountOverviewModel, normalized_account_id)
+            if overview is None:
+                return False
+        failure = _link_workbench_failure(overview, normalized_module)
+        return failure.get("failed") is True
+
     def get_workbench_inventory_summary(
         self,
         module_key: str,
@@ -1197,12 +1287,12 @@ class WorkbenchesRepository:
         eligible_rows = [
             (account, overview)
             for account, overview in window_rows
-            if _is_claimable_upi_overview(overview)
+            if _is_claimable_upi_overview(overview, normalized_module)
         ]
         all_eligible_rows = [
             (account, overview)
             for account, overview in rows
-            if _is_claimable_upi_overview(overview)
+            if _is_claimable_upi_overview(overview, normalized_module)
         ]
         unused_free = sum(
             1
@@ -1213,7 +1303,7 @@ class WorkbenchesRepository:
             1
             for _account, overview in window_rows
             if overview is not None
-            and not _is_claimable_upi_overview(overview)
+            and not _is_claimable_upi_overview(overview, normalized_module)
             and (
                 str(overview.validity_status or "").strip().lower() == "invalid"
                 or str(overview.lifecycle_status or "").strip().lower()
@@ -1237,9 +1327,14 @@ class WorkbenchesRepository:
             1
             for _account, overview in window_rows
             if overview is not None
-            and not _is_claimable_upi_overview(overview)
+            and not _is_claimable_upi_overview(overview, normalized_module)
             and str(overview.validity_status or "").strip().lower() == "invalid"
             and str(overview.plan_state or "").strip().lower() == "free"
+        )
+        failed_in_window = sum(
+            1
+            for _account, overview in window_rows
+            if _link_workbench_failure(overview, normalized_module).get("failed") is True
         )
         newest = window_rows[0][0] if window_rows else None
         oldest = window_rows[-1][0] if window_rows else None
@@ -1253,6 +1348,7 @@ class WorkbenchesRepository:
             "invalid_in_window": invalid_in_window,
             "subscribed_in_window": subscribed_in_window,
             "invalid_free_in_window": invalid_free_in_window,
+            "failed_in_window": failed_in_window,
             "unused_free": unused_free,
             "unused_unknown": len(eligible_rows) - unused_free,
             "banned_total": len(self.get_upi_banned_account_ids()) if normalized_module == "upi" else 0,
