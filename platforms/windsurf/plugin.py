@@ -68,9 +68,21 @@ class WindsurfPlatform(BasePlatform):
         },
     }
 
+    _ACTION_ALIASES = {
+        "generate_trial_link": "generate_link",
+        "payment_link": "generate_link",
+        "payment_link_browser": "generate_link_browser",
+    }
+
     def __init__(self, config: RegisterConfig = None, mailbox: BaseMailbox = None):
         super().__init__(config)
         self.mailbox = mailbox
+
+    def execute_action(self, action_id: str, account: Account, params: dict) -> dict:
+        # Keep task/API action IDs stable while exposing only canonical
+        # capabilities in the platform action menu.
+        canonical_action = self._ACTION_ALIASES.get(action_id, action_id)
+        return super().execute_action(canonical_action, account, params)
 
     def _map_windsurf_result(self, result: dict) -> RegistrationResult:
         overview = dict(result.get("account_overview") or {})
@@ -311,14 +323,35 @@ class WindsurfPlatform(BasePlatform):
         except Exception as exc:
             self.log(f"Windsurf trial eligibility check failed, continuing with link generation: {exc}")
 
+        def _subscribe(
+            session_token: str,
+            *,
+            account_id: str,
+            org_id: str,
+            auth1_token: str,
+        ) -> dict:
+            kwargs = {
+                "account_id": account_id,
+                "org_id": org_id,
+                "turnstile_token": turnstile_token,
+            }
+            if auth1_token:
+                kwargs["auth1_token"] = auth1_token
+            try:
+                return client.subscribe_to_plan(session_token, **kwargs)
+            except TypeError as exc:
+                if "auth1_token" not in kwargs or "auth1_token" not in str(exc):
+                    raise
+                kwargs.pop("auth1_token")
+                return client.subscribe_to_plan(session_token, **kwargs)
+
         refreshed_auth: dict[str, str] = {}
         try:
-            checkout = client.subscribe_to_plan(
+            checkout = _subscribe(
                 context["session_token"],
                 account_id=context["account_id"],
                 org_id=context["org_id"],
                 auth1_token=context.get("auth_token", ""),
-                turnstile_token=turnstile_token,
             )
         except RuntimeError as exc:
             if "HTTP 401" not in str(exc):
@@ -342,12 +375,11 @@ class WindsurfPlatform(BasePlatform):
                     self.log(f"Password login also failed: {login_exc}")
             if not refreshed_auth.get("session_token"):
                 raise RuntimeError(f"Windsurf session refresh failed, original error: {exc}") from exc
-            checkout = client.subscribe_to_plan(
+            checkout = _subscribe(
                 refreshed_auth["session_token"],
                 account_id=refreshed_auth.get("account_id", "") or context["account_id"],
                 org_id=refreshed_auth.get("org_id", "") or context["org_id"],
                 auth1_token=refreshed_auth.get("auth_token", "") or context.get("auth_token", ""),
-                turnstile_token=turnstile_token,
             )
         checkout_url = str(checkout.get("checkout_url") or "").strip()
         payment_channel = "checkout"

@@ -1,0 +1,61 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class WorkbenchManifest:
+    key: str
+    title: str
+    route: str
+    description: str
+    order: int
+    entry_modes: tuple[str, ...] = (
+        "auto_register",
+        "existing_accounts",
+        "manual_token",
+    )
+
+    def serialize(self) -> dict:
+        data = asdict(self)
+        data["entry_modes"] = list(self.entry_modes)
+        return data
+
+
+_MANIFESTS = (
+    WorkbenchManifest(
+        key="register",
+        title="注册",
+        route="/workbench/register",
+        description="省流无头注册与 AT/Session 导入",
+        order=10,
+        entry_modes=("auto_register", "manual_token"),
+    ),
+    WorkbenchManifest(
+        key="pix",
+        title="PIX 提链",
+        route="/workbench/pix",
+        description="自动注册、已有账号或多 AT 批量提取 PIX 链接",
+        order=20,
+    ),
+    WorkbenchManifest(
+        key="upi",
+        title="UPI 提链",
+        route="/workbench/upi",
+        description="印度通道池 + 中间促销池的批量 UPI 提链",
+        order=30,
+    ),
+)
+
+
+def list_workbenches() -> list[dict]:
+    return [item.serialize() for item in sorted(_MANIFESTS, key=lambda item: item.order)]
+
+
+def get_workbench(key: str) -> WorkbenchManifest:
+    normalized = str(key or "").strip().lower()
+    for item in _MANIFESTS:
+        if item.key == normalized:
+            return item
+    raise KeyError(normalized)
+

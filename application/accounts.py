@@ -56,14 +56,21 @@ class AccountsService:
         return self._serialize(item) if item else None
 
     def create_account(self, command: AccountCreateCommand) -> dict:
-        return self._serialize(self.repository.create(command))
+        item = self.repository.create(command)
+        self._request_backup("account_created")
+        return self._serialize(item)
 
     def update_account(self, account_id: int, command: AccountUpdateCommand) -> dict | None:
         item = self.repository.update(account_id, command)
+        if item:
+            self._request_backup("account_updated")
         return self._serialize(item) if item else None
 
     def delete_account(self, account_id: int) -> dict:
-        return {"ok": self.repository.delete(account_id)}
+        deleted = self.repository.delete(account_id)
+        if deleted:
+            self._request_backup("account_deleted")
+        return {"ok": deleted}
 
     def import_accounts(self, platform: str, lines: list[str]) -> dict:
         parsed: list[AccountImportLine] = []
@@ -116,7 +123,19 @@ class AccountsService:
                 except Exception:
                     extra = {"cashier_url": _decode_import_token(payload)}
             parsed.append(AccountImportLine(email=email, password=password, extra=extra))
-        return {"created": self.repository.import_lines(platform, parsed)}
+        created = self.repository.import_lines(platform, parsed)
+        if created:
+            self._request_backup("accounts_imported")
+        return {"created": created}
+
+    @staticmethod
+    def _request_backup(reason: str) -> None:
+        try:
+            from services.workbench_backup import workbench_backup
+
+            workbench_backup.request_snapshot(reason)
+        except Exception:
+            pass
 
     def export_csv(self, query: AccountQuery) -> str:
         return self.repository.export_csv(query)

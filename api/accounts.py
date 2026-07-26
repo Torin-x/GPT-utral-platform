@@ -144,6 +144,43 @@ def export_accounts_json(body: BatchExportRequest):
     return _stream_artifact(artifact)
 
 
+def _chatgpt_selection(body: BatchExportRequest) -> AccountExportSelection:
+    return AccountExportSelection(
+        platform=body.platform,
+        ids=body.ids,
+        select_all=body.select_all,
+        status_filter=body.status_filter or "",
+        search_filter=body.search_filter or "",
+    )
+
+
+@router.post("/export/emails")
+def export_account_emails(body: BatchExportRequest):
+    try:
+        artifact = exports_service.export_chatgpt_emails(_chatgpt_selection(body))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _stream_artifact(artifact)
+
+
+@router.post("/export/tokens")
+def export_account_tokens(body: BatchExportRequest):
+    try:
+        artifact = exports_service.export_chatgpt_tokens(_chatgpt_selection(body))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _stream_artifact(artifact)
+
+
+@router.post("/export/lines")
+def export_account_lines(body: BatchExportRequest):
+    try:
+        artifact = exports_service.export_chatgpt_lines(_chatgpt_selection(body))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _stream_artifact(artifact)
+
+
 @router.post("/export/csv")
 def export_accounts_csv(body: BatchExportRequest):
     try:

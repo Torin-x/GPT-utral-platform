@@ -1,0 +1,518 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import threading
+from typing import Any
+
+from sqlalchemy import func
+from sqlmodel import Session, select
+
+from core.account_graph import load_account_graphs, patch_account_graph
+from core.db import AccountModel, engine
+from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
+
+
+EMAIL_IMPORT_SOURCES = {"outlook", "generic_api"}
+MAX_EMAIL_IMPORT_LINES = 5000
+_EMAIL_IMPORT_LOCK = threading.Lock()
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso_z(value: datetime) -> str:
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def _is_email(value: str) -> bool:
+    email = str(value or "").strip()
+    if not email or " " in email or email.count("@") != 1:
+        return False
+    local, domain = email.rsplit("@", 1)
+    return bool(local and domain and "." in domain)
+
+
+def _parse_line(source: str, raw: str) -> tuple[dict[str, str] | None, str, str]:
+    delimiter = "----" if "----" in raw else "====" if "====" in raw else ""
+    if not delimiter:
+        return None, "delimiter_missing", "需要使用 ---- 或 ==== 分隔字段"
+    parts = [part.strip() for part in raw.split(delimiter)]
+    if source == "outlook":
+        if len(parts) < 4 or not all(parts[index] for index in range(4)):
+            return None, "outlook_fields_incomplete", "Outlook 每行至少需要 4 个非空字段"
+        email, password, client_id, refresh_token = parts[:4]
+        if not _is_email(email):
+            return None, "email_invalid", "邮箱格式无效"
+        return {
+            "email": email,
+            "password": password,
+            "client_id": client_id,
+            "refresh_token": refresh_token,
+            "access_token": parts[4] if len(parts) > 4 else "",
+            "totp_secret": parts[5] if len(parts) > 5 else "",
+            "delimiter": delimiter,
+            "original_line": raw,
+        }, "", ""
+
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        return None, "generic_api_fields_incomplete", "通用 API 每行至少需要邮箱和取码地址"
+    if not _is_email(parts[0]):
+        return None, "email_invalid", "邮箱格式无效"
+    return {
+        "email": parts[0],
+        "code_url": parts[1],
+        "access_token": parts[2] if len(parts) > 2 else "",
+        "totp_secret": parts[3] if len(parts) > 3 else "",
+        "delimiter": delimiter,
+        "original_line": raw,
+    }, "", ""
+
+
+def _provider_credentials(source: str, record: dict[str, str]) -> dict[str, str]:
+    keys = (
+        ("password", "client_id", "refresh_token", "access_token", "totp_secret")
+        if source == "outlook"
+        else ("code_url", "access_token", "totp_secret")
+    )
+    credentials = {
+        key: str(record.get(key) or "").strip()
+        for key in keys
+        if str(record.get(key) or "").strip()
+    }
+    # Keep the source-compatible line in the provider credential vault rather
+    # than exposing it through overview metadata or the import response.
+    credentials["original_line"] = str(record.get("original_line") or "")
+    return credentials
+
+
+def _platform_credentials(
+    source: str,
+    record: dict[str, str],
+    *,
+    as_registered: bool,
+) -> dict[str, str]:
+    credentials: dict[str, str] = {}
+    if as_registered:
+        if record.get("access_token"):
+            credentials["access_token"] = record["access_token"]
+        if record.get("totp_secret"):
+            credentials["totp_secret"] = record["totp_secret"]
+        return credentials
+
+    keys = (
+        ("client_id", "refresh_token", "access_token", "totp_secret")
+        if source == "outlook"
+        else ("code_url", "access_token", "totp_secret")
+    )
+    for key in keys:
+        value = str(record.get(key) or "").strip()
+        if value:
+            credentials[key] = value
+    return credentials
+
+
+def _find_provider_account(graph: dict[str, Any], source: str, email: str) -> dict[str, Any]:
+    expected = email.casefold()
+    return next(
+        (
+            item
+            for item in graph.get("provider_accounts") or []
+            if str(item.get("provider_type") or "") == "mailbox"
+            and str(item.get("provider_name") or "") == source
+            and str(item.get("login_identifier") or "").casefold() == expected
+        ),
+        {},
+    )
+
+
+def _find_provider_resource(graph: dict[str, Any], source: str, email: str) -> dict[str, Any]:
+    expected = email.casefold()
+    return next(
+        (
+            item
+            for item in graph.get("provider_resources") or []
+            if str(item.get("provider_type") or "") == "mailbox"
+            and str(item.get("provider_name") or "") == source
+            and str(item.get("resource_type") or "") == "mailbox"
+            and str(item.get("handle") or item.get("resource_identifier") or "").casefold()
+            == expected
+        ),
+        {},
+    )
+
+
+def _has_changes(
+    *,
+    model: AccountModel,
+    graph: dict[str, Any],
+    source: str,
+    record: dict[str, str],
+    as_registered: bool,
+    provider_credentials: dict[str, str],
+    resource_metadata: dict[str, Any],
+    platform_credentials: dict[str, str],
+) -> bool:
+    incoming_password = str(record.get("password") or "")
+    if incoming_password and model.password != incoming_password:
+        return True
+    overview = dict(graph.get("overview") or {})
+    if bool(overview.get("imported_registered")) != as_registered:
+        return True
+    if str(overview.get("email_source") or "") != source:
+        return True
+
+    existing_provider = _find_provider_account(graph, source, record["email"])
+    existing_provider_credentials = dict(existing_provider.get("credentials") or {})
+    if any(existing_provider_credentials.get(key) != value for key, value in provider_credentials.items()):
+        return True
+
+    existing_resource = _find_provider_resource(graph, source, record["email"])
+    existing_resource_metadata = dict(existing_resource.get("metadata") or {})
+    if any(existing_resource_metadata.get(key) != value for key, value in resource_metadata.items()):
+        return True
+
+    existing_platform = {
+        str(item.get("key") or ""): str(item.get("value") or "")
+        for item in graph.get("credentials") or []
+        if item.get("scope") == "platform"
+    }
+    return any(existing_platform.get(key) != value for key, value in platform_credentials.items())
+
+
+class AccountToolsService:
+    def list_email_pool(
+        self,
+        *,
+        source: str = "all",
+        status: str = "available",
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        normalized_source = str(source or "all").strip().lower()
+        if normalized_source not in {"all", *EMAIL_IMPORT_SOURCES}:
+            raise ValueError("source 必须是 all、outlook 或 generic_api")
+        normalized_status = str("available" if status is None else status).strip().lower()
+        if normalized_status not in {"available", "used", "failed", "disabled", ""}:
+            raise ValueError("邮箱状态无效")
+        sources = sorted(EMAIL_IMPORT_SOURCES) if normalized_source == "all" else [normalized_source]
+        items: list[dict[str, Any]] = []
+        summary = {"available": 0, "used": 0, "failed": 0, "disabled": 0, "total": 0}
+        source_summaries: dict[str, dict[str, int]] = {}
+        safe_limit = max(1, min(int(limit or 500), 5000))
+        for current_source in sources:
+            result = legacy_engine_bridge.run(
+                "email.pool-list",
+                run_item_id=0,
+                input_data={
+                    "source": current_source,
+                    "status": normalized_status,
+                    "limit": safe_limit,
+                },
+                config={},
+                timeout=30,
+            )
+            rows = [dict(item) for item in result.get("items") or [] if isinstance(item, dict)]
+            items.extend(rows)
+            current_summary = {
+                key: int((result.get("pool_summary") or {}).get(key) or 0)
+                for key in summary
+            }
+            source_summaries[current_source] = current_summary
+            for key in summary:
+                summary[key] += current_summary[key]
+        items.sort(
+            key=lambda item: (str(item.get("imported_at") or ""), int(item.get("id") or 0)),
+            reverse=True,
+        )
+        return {
+            "items": items[:safe_limit],
+            "total": len(items),
+            "status": normalized_status or "all",
+            "summary": summary,
+            "source_summaries": source_summaries,
+        }
+
+    def update_email_pool_status(self, payload: dict[str, Any]) -> dict[str, Any]:
+        data = dict(payload or {})
+        email = str(data.get("email") or "").strip()
+        source = str(data.get("source") or "outlook").strip().lower()
+        status = str(data.get("status") or "").strip().lower()
+        note = data.get("note")
+        if not email or not _is_email(email):
+            raise ValueError("邮箱格式无效")
+        if source not in EMAIL_IMPORT_SOURCES:
+            raise ValueError("source 必须是 outlook 或 generic_api")
+        if status not in {"available", "used", "failed", "disabled"}:
+            raise ValueError("邮箱状态无效")
+
+        result = legacy_engine_bridge.run(
+            "email.pool-status",
+            run_item_id=0,
+            input_data={
+                "email": email,
+                "source": source,
+                "status": status,
+                "note": note,
+            },
+            config={},
+            timeout=30,
+        )
+
+        with Session(engine) as session:
+            model = session.exec(
+                select(AccountModel)
+                .where(AccountModel.platform == "mailbox")
+                .where(func.lower(AccountModel.email) == email.lower())
+            ).first()
+            if model is not None:
+                graph = load_account_graphs(session, [int(model.id or 0)]).get(
+                    int(model.id or 0),
+                    {},
+                )
+                resources = list(graph.get("provider_resources") or [])
+                for resource in resources:
+                    if (
+                        str(resource.get("provider_name") or "") == source
+                        and str(resource.get("resource_type") or "") == "mailbox"
+                    ):
+                        metadata = dict(resource.get("metadata") or {})
+                        metadata["status"] = status
+                        if status == "available":
+                            metadata["used_at"] = None
+                        elif not metadata.get("used_at"):
+                            metadata["used_at"] = _iso_z(_utcnow())
+                        if note is not None:
+                            metadata["note"] = note
+                        resource["metadata"] = metadata
+                patch_account_graph(
+                    session,
+                    model,
+                    lifecycle_status=status,
+                    summary_updates={"mailbox_status": status},
+                    provider_resources=resources,
+                    replace_provider_resources=True,
+                )
+                session.commit()
+        try:
+            from services.workbench_backup import workbench_backup
+
+            workbench_backup.request_snapshot("email_pool_status_changed")
+        except Exception:
+            pass
+        return dict(result or {})
+
+    def import_email_materials(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with _EMAIL_IMPORT_LOCK:
+            return self._import_email_materials_unlocked(payload)
+
+    def _import_email_materials_unlocked(self, payload: dict[str, Any]) -> dict[str, Any]:
+        data = dict(payload or {})
+        source = str(data.get("source") or "").strip().lower()
+        if source not in EMAIL_IMPORT_SOURCES:
+            raise ValueError("source 必须是 outlook 或 generic_api")
+        text = str(data.get("text") or "")
+        as_registered = bool(data.get("as_registered", False))
+        source_lines = text.splitlines()
+        if len(source_lines) > MAX_EMAIL_IMPORT_LINES:
+            raise ValueError(f"单次最多导入 {MAX_EMAIL_IMPORT_LINES} 行")
+
+        records: list[dict[str, str]] = []
+        errors: list[dict[str, Any]] = []
+        skipped = 0
+        seen: set[str] = set()
+        for line_number, value in enumerate(source_lines, start=1):
+            raw = value.strip()
+            if not raw or raw.startswith("#"):
+                continue
+            record, code, message = _parse_line(source, raw)
+            if not record:
+                errors.append({"line": line_number, "code": code, "message": message})
+                continue
+            key = record["email"].casefold()
+            if key in seen:
+                skipped += 1
+                continue
+            seen.add(key)
+            record["line_number"] = str(line_number)
+            records.append(record)
+
+        if not records:
+            raise ValueError("没有解析到有效邮箱素材")
+
+        try:
+            legacy_engine_bridge.run(
+                "email.import",
+                run_item_id=0,
+                input_data={
+                    "source": source,
+                    "as_registered": as_registered,
+                    "records": [
+                        {
+                            key: value
+                            for key, value in record.items()
+                            if key != "line_number"
+                        }
+                        for record in records
+                    ],
+                },
+                config={},
+                timeout=60,
+            )
+        except LegacyBridgeError as exc:
+            raise ValueError(
+                f"邮箱素材同步到注册运行时失败: {type(exc).__name__}"
+            ) from exc
+
+        inserted = 0
+        updated = 0
+        now = _utcnow()
+        now_iso = _iso_z(now)
+        with Session(engine) as session:
+            for record in records:
+                email = record["email"]
+                models_by_platform = {
+                    platform_name: session.exec(
+                        select(AccountModel)
+                        .where(AccountModel.platform == platform_name)
+                        .where(func.lower(AccountModel.email) == email.lower())
+                        .order_by(AccountModel.id.desc())
+                    ).first()
+                    for platform_name in ("chatgpt", "mailbox")
+                }
+                primary_platform = "chatgpt" if as_registered else "mailbox"
+                primary_model = models_by_platform[primary_platform]
+                primary_created = primary_model is None
+                if primary_model is None:
+                    primary_model = AccountModel(
+                        platform=primary_platform,
+                        email=email,
+                        password=str(record.get("password") or ""),
+                    )
+                    session.add(primary_model)
+                    session.flush()
+                    models_by_platform[primary_platform] = primary_model
+
+                effective_registered = as_registered or models_by_platform["chatgpt"] is not None
+                sync_models = [primary_model]
+                counterpart_platform = "mailbox" if primary_platform == "chatgpt" else "chatgpt"
+                counterpart = models_by_platform[counterpart_platform]
+                if counterpart is not None and int(counterpart.id or 0) != int(primary_model.id or 0):
+                    sync_models.append(counterpart)
+
+                primary_changed = False
+                for model in sync_models:
+                    account_id = int(model.id or 0)
+                    graph = load_account_graphs(session, [account_id]).get(account_id, {})
+                    existing_resource = _find_provider_resource(graph, source, email)
+                    existing_metadata = dict(existing_resource.get("metadata") or {})
+                    existing_status = str(
+                        existing_metadata.get("status")
+                        or (graph.get("overview") or {}).get("mailbox_status")
+                        or graph.get("lifecycle_status")
+                        or ""
+                    ).strip().lower()
+                    if existing_status not in {"available", "used", "failed", "disabled"}:
+                        existing_status = "available"
+                    status_value = "used" if effective_registered else existing_status
+                    resource_metadata: dict[str, Any] = {
+                        "email": email,
+                        "source": source,
+                        "status": status_value,
+                        "as_registered": effective_registered,
+                        "imported_at": existing_metadata.get("imported_at") or now_iso,
+                        "delimiter": record.get("delimiter") or "----",
+                    }
+                    if effective_registered:
+                        resource_metadata["used_at"] = existing_metadata.get("used_at") or now_iso
+                        resource_metadata["completed_at"] = existing_metadata.get("completed_at") or now_iso
+
+                    provider_credentials = _provider_credentials(source, record)
+                    platform_credentials = _platform_credentials(
+                        source,
+                        record,
+                        as_registered=model.platform == "chatgpt",
+                    )
+                    changed = primary_created if model is primary_model else False
+                    changed = changed or _has_changes(
+                        model=model,
+                        graph=graph,
+                        source=source,
+                        record=record,
+                        as_registered=effective_registered,
+                        provider_credentials=provider_credentials,
+                        resource_metadata=resource_metadata,
+                        platform_credentials=platform_credentials,
+                    )
+                    if model is primary_model:
+                        primary_changed = changed
+                    if not changed:
+                        continue
+
+                    incoming_password = str(record.get("password") or "")
+                    if incoming_password:
+                        model.password = incoming_password
+                    model.updated_at = now
+                    session.add(model)
+                    patch_account_graph(
+                        session,
+                        model,
+                        lifecycle_status=(
+                            "registered"
+                            if model.platform == "chatgpt"
+                            else status_value
+                        ),
+                        summary_updates={
+                            "email_source": source,
+                            "imported_registered": effective_registered,
+                            "mailbox_status": status_value,
+                            "mailbox_imported_at": resource_metadata["imported_at"],
+                        },
+                        credential_updates=platform_credentials or None,
+                        provider_accounts=[
+                            {
+                                "provider_type": "mailbox",
+                                "provider_name": source,
+                                "login_identifier": email,
+                                "display_name": email,
+                                "credentials": provider_credentials,
+                                "metadata": {
+                                    "source": source,
+                                    "status": status_value,
+                                    "as_registered": effective_registered,
+                                },
+                            }
+                        ],
+                        provider_resources=[
+                            {
+                                "provider_type": "mailbox",
+                                "provider_name": source,
+                                "resource_type": "mailbox",
+                                "resource_identifier": email,
+                                "handle": email,
+                                "display_name": email,
+                                "metadata": resource_metadata,
+                            }
+                        ],
+                    )
+
+                if primary_created:
+                    inserted += 1
+                elif primary_changed:
+                    updated += 1
+                else:
+                    skipped += 1
+            session.commit()
+
+        from services.workbench_backup import workbench_backup
+
+        workbench_backup.request_snapshot("email_materials_imported")
+        return {
+            "ok": True,
+            "source": source,
+            "as_registered": as_registered,
+            "parsed": len(records),
+            "inserted": inserted,
+            "updated": updated,
+            "skipped": skipped,
+            "errors": errors,
+        }

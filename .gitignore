@@ -65,9 +65,19 @@ docs/
 # AI 工具 & 设计文档
 AGENTS.md
 .claude/
+.codex_session_*.txt
+.playwright-cli/
 .trellis/
 .windsurf/
 docs/REFACTOR-PLAN.md
+
+# Vendored runtime artifacts and exported credentials
+vendor/**/.run/
+vendor/**/codex_accounts/
+
+# 本地验收产物
+output/playwright/
+tools/captures/
 
 # 敏感文件
 *.har

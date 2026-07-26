@@ -1,0 +1,61 @@
+{
+  "generated_at": "2026-07-24",
+  "source": {
+    "path": "E:\\Project\\gpt-resister\\turb-gpt-free-register",
+    "commit": "48aefea978136c3bbcf75ec20cb07ae95932ce80",
+    "tracked_files_modified": 0,
+    "untracked_runtime_directories": [
+      ".playwright-cli",
+      "artifacts",
+      "logs",
+      "output"
+    ]
+  },
+  "target": {
+    "path": "E:\\Project\\GPT超级集成项目",
+    "commit": "0f23cc09c5aeaa9f786ce97e23df00d407b27bb7",
+    "database_file_exists_at_audit": false,
+    "backend": "FastAPI + SQLModel + SQLite",
+    "frontend": "React + TypeScript + Vite"
+  },
+  "data_inventory": {
+    "registered_accounts": 965,
+    "registration_mail_materials": 1202,
+    "registration_api_mail_materials": 0,
+    "registration_jobs": 0,
+    "pix_batches": 79,
+    "pix_config_top_level_fields": 23,
+    "codex_export_state_entries": 350
+  },
+  "upi_proxy_inventory": {
+    "checkout_pool_count": 500,
+    "provider_pool_count": 500,
+    "checkout_provider_content_equal": true,
+    "promotion_pool_count": 500,
+    "checkout_cursor_total": 6180,
+    "promotion_cursor_total": 6180,
+    "provider_cursor_total": 0,
+    "canonical_roles": [
+      "channel",
+      "promotion"
+    ]
+  },
+  "large_source_files": {
+    "registered_accounts_json_bytes": 17570034,
+    "registration_mail_materials_json_bytes": 3694416,
+    "pix_config_json_bytes": 186788,
+    "pix_results_json_bytes": 19681895
+  },
+  "frozen_manifest": "migration/turb-gpt-free-register-core.sha256",
+  "review": {
+    "frontend_ux": "completed",
+    "backend_migration": "completed",
+    "upi_proxy_mapping": "completed",
+    "upi_related_tests_passed": 24
+  },
+  "notes": [
+    "No secret values are stored in this baseline file.",
+    "JSON/TXT runtime data is imported through an idempotent ETL step, not copied into Git.",
+    "The source .env file is not copied; only named settings are mapped."
+  ]
+}

@@ -132,9 +132,13 @@ class CtfPlusAccountsService:
         self,
         *,
         account_id: int,
-        browser_mode: str = "camoufox_headed",
+        browser_mode: str = "legacy_cloak",
         bit_profile_id: str = "",
+        sms_provider: str = "",
+        sms_service: str = "",
+        sms_country: str = "",
         log_fn: Callable[[str], Any] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         account = self.repository.get(int(account_id))
         if not account:
@@ -142,12 +146,101 @@ class CtfPlusAccountsService:
         if not account.password:
             raise ValueError("account password is empty")
         log = log_fn or (lambda _message: None)
+        normalized_browser_mode = str(browser_mode or "legacy_cloak").strip().lower()
+        if normalized_browser_mode in {"legacy", "legacy_cloak", "old_project", "source_project"}:
+            from services.legacy_engine_bridge import legacy_engine_bridge
+
+            log(f"准备为 {account.email} 执行旧项目 Codex OAuth（Cloak）")
+            result = legacy_engine_bridge.run(
+                "codex.oauth",
+                run_item_id=int(account_id),
+                input_data={"email": account.email},
+                config={},
+                on_event=lambda event: log(
+                    str(event.get("message") or event.get("line") or "")
+                ) if str(event.get("message") or event.get("line") or "").strip() else None,
+                should_cancel=should_cancel,
+                timeout=1800,
+            )
+            status = str(result.get("status") or "failed").strip().lower()
+            if not result.get("ok"):
+                if status in {"stopped", "cancelled", "canceled"}:
+                    raise RuntimeError("用户请求停止 Codex 补跑")
+                raise ValueError(str(result.get("message") or f"Codex OAuth failed: {status}"))
+            credentials = dict(result.get("credentials") or {})
+            if not credentials.get("access_token"):
+                raise ValueError("旧项目 Codex OAuth 已完成，但本地未取得可导出的授权文件")
+            self._persist_codex_tokens(account_id=int(account_id), payload=credentials)
+            log(f"旧项目 Codex OAuth 成功，已保存 token: {account.email}")
+            return {"ok": True, "account_id": int(account_id), "email": account.email}
+
         acquired_profile_id = ""
+        phone_cleanup: Callable[[], Any] | None = None
         from application.bitbrowser_profiles import acquire_profile_for_browser_mode, release_acquired_profile
+        from core.base_sms import HERO_SMS_DEFAULT_SERVICE, create_phone_callbacks
+        from infrastructure.provider_settings_repository import ProviderSettingsRepository
         from platforms._browser_backend import parse_checkout_mode
         from platforms.chatgpt.browser_register import ChatGPTBrowserRegister
 
         try:
+            settings_repository = ProviderSettingsRepository()
+            provider_key = str(sms_provider or "").strip()
+            provider_source = "task override"
+            if not provider_key:
+                provider_key = str(
+                    settings_repository.get_default_provider_key("sms") or ""
+                ).strip()
+                provider_source = "global default"
+            if not provider_key:
+                raise ValueError("SMS provider is not configured")
+            overrides = {
+                key: value
+                for key, value in {
+                    "sms_service": str(sms_service or "").strip(),
+                    "sms_country": str(sms_country or "").strip(),
+                }.items()
+                if value
+            }
+            sms_settings = settings_repository.resolve_runtime_settings(
+                "sms",
+                provider_key,
+                overrides,
+            )
+            resolved_service = str(
+                sms_service
+                or sms_settings.get("sms_service")
+                or sms_settings.get("herosms_service")
+                or sms_settings.get("herosms_default_service")
+                or sms_settings.get("smsbower_service")
+                or sms_settings.get("smsbower_default_service")
+                or sms_settings.get("sms_activate_service")
+                or sms_settings.get("sms_activate_default_service")
+                or HERO_SMS_DEFAULT_SERVICE
+            ).strip() or HERO_SMS_DEFAULT_SERVICE
+            resolved_country = str(
+                sms_country
+                or sms_settings.get("sms_country")
+                or sms_settings.get("phone_country")
+                or sms_settings.get("herosms_country")
+                or sms_settings.get("herosms_default_country")
+                or sms_settings.get("smsbower_country")
+                or sms_settings.get("smsbower_default_country")
+                or sms_settings.get("sms_activate_country")
+                or sms_settings.get("sms_activate_default_country")
+                or ""
+            ).strip()
+            phone_callback, phone_cleanup = create_phone_callbacks(
+                provider_key,
+                sms_settings,
+                service=resolved_service,
+                country=resolved_country,
+                log_fn=log,
+            )
+            log(
+                "Codex OAuth SMS callback ready: "
+                f"provider={provider_key} source={provider_source} "
+                f"service={resolved_service} country={resolved_country or 'default'}"
+            )
             if str(browser_mode or "").startswith("bitbrowser_"):
                 bit_profile_id, acquired_profile_id = acquire_profile_for_browser_mode(
                     browser_mode,
@@ -158,6 +251,7 @@ class CtfPlusAccountsService:
             log(f"准备为 {account.email} 执行 Codex OAuth，浏览器模式 {browser_mode}")
             worker = ChatGPTBrowserRegister(
                 headless=backend_config.is_headless,
+                phone_callback=phone_callback,
                 log_fn=log,
                 backend_config=backend_config,
             )
@@ -168,6 +262,11 @@ class CtfPlusAccountsService:
             log(f"Codex OAuth 成功，已保存 token: {account.email}")
             return {"ok": True, "account_id": int(account_id), "email": account.email}
         finally:
+            if callable(phone_cleanup):
+                try:
+                    phone_cleanup()
+                except Exception as exc:
+                    log(f"Codex OAuth SMS cleanup failed: {type(exc).__name__}")
             if acquired_profile_id:
                 release_acquired_profile(acquired_profile_id, log_fn=log)
 
@@ -190,18 +289,20 @@ class CtfPlusAccountsService:
         }
         if not credential_updates:
             raise ValueError("callback url did not contain usable tokens")
+        codex_overview = dict((account.overview or {}).get("codex_oauth") or {})
+        codex_overview.update(
+            {
+                "refreshed_at": _utcnow_iso(),
+                "email": str(payload.get("email") or account.email),
+                "expired": str(payload.get("expired") or payload.get("expires_at") or ""),
+            }
+        )
         self.repository.update(
             int(account_id),
             AccountUpdateCommand(
                 user_id=str(credential_updates.get("account_id") or "") or None,
                 credentials=credential_updates,
                 primary_token=credential_updates.get("access_token"),
-                overview={
-                    "codex_oauth": {
-                        "refreshed_at": _utcnow_iso(),
-                        "email": str(payload.get("email") or account.email),
-                        "expired": str(payload.get("expired") or payload.get("expires_at") or ""),
-                    }
-                },
+                overview={"codex_oauth": codex_overview},
             ),
         )

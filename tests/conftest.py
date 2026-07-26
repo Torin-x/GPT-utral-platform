@@ -6,19 +6,23 @@ so that the app's background threads (scheduler, task_runtime) can share it.
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 
 # Create a temp DB file BEFORE any application code imports core.db
 _tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
 _tmp.close()
 _TEST_DB_PATH = _tmp.name
+_TEST_DATA_DIR = tempfile.mkdtemp(prefix="account-manager-tests-")
 os.environ["ACCOUNT_MANAGER_DATABASE_URL"] = f"sqlite:///{_TEST_DB_PATH}"
+os.environ["APP_DATA_DIR"] = _TEST_DATA_DIR
 
 import pytest
 from sqlmodel import SQLModel, create_engine
 
 # Patch the engine before the app is created
 from core import db as _db_module
+from core import config_store as _config_store  # noqa: F401 - register ConfigItem metadata
 
 _db_module.engine = create_engine(
     f"sqlite:///{_TEST_DB_PATH}",
@@ -53,3 +57,4 @@ def pytest_sessionfinish(session, exitstatus):
         os.unlink(_TEST_DB_PATH)
     except OSError:
         pass
+    shutil.rmtree(_TEST_DATA_DIR, ignore_errors=True)

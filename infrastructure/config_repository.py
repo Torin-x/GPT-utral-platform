@@ -12,6 +12,7 @@ class ConfigRepository:
         "cpa_api_url", "cpa_api_key",
         "team_manager_url", "team_manager_key",
         "any2api_url", "any2api_password",
+        "global_local_proxy_url", "global_local_proxy_port",
     }
 
     def __init__(self, definitions: ProviderDefinitionsRepository | None = None):

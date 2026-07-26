@@ -4963,12 +4963,18 @@ def _fill_paypal_unified_guest_form(page, identity: dict, *, log: Callable[[str]
       #firstName/#lastName（漢字）
     """
     log_fn = log or (lambda _msg: None)
-    # 判定统一表单：必须有 #cardNumber（卡号框）
+    # 判定统一表单：必须有精确的 #cardNumber DOM 节点，而且当前 page
+    # 支持这条分支依赖的 evaluate 写入。仅凭 locator.count() 会把宽松的
+    # selector 适配层误判成统一表单，随后所有 JS 填值都失败却跳过旧填表路径。
     try:
         has_card = page.locator("#cardNumber").first.count() > 0
+        has_card_dom = page.evaluate(
+            "() => Boolean(document.getElementById('cardNumber'))"
+        )
     except Exception:
         has_card = False
-    if not has_card:
+        has_card_dom = False
+    if not has_card or has_card_dom is not True:
         return False
 
     log_fn("PayPal 统一 guest 表单：按 GuJumpgate 方式逐 id JS 填值")

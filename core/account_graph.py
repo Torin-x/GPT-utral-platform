@@ -232,6 +232,34 @@ def _parse_checked_at(value: Any) -> datetime | None:
     return None
 
 
+def normalize_codex_status(value: Any) -> str:
+    raw = _text(value).lower()
+    aliases = {
+        "": "not_run",
+        "missing": "not_run",
+        "never_run": "not_run",
+        "pending": "queued",
+        "retrying": "running",
+        "stopping": "running",
+        "cancel_requested": "running",
+        "success": "succeeded",
+        "stopped": "cancelled",
+        "canceled": "cancelled",
+    }
+    normalized = aliases.get(raw, raw)
+    return normalized if normalized in {
+        "not_run",
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "interrupted",
+        "skipped",
+        "deactivated",
+    } else "not_run"
+
+
 def _infer_credential_type(key: str) -> str:
     if key in PLATFORM_CREDENTIAL_TYPES:
         return PLATFORM_CREDENTIAL_TYPES[key]
@@ -561,7 +589,10 @@ def _serialize_overview_model(model: AccountOverviewModel) -> dict[str, Any]:
             "plan_name": model.plan_name,
             "display_status": model.display_status,
             "remote_email": model.remote_email,
-            "checked_at": model.checked_at,
+            "checked_at": serialize_datetime(model.checked_at),
+            "codex_status": model.codex_status,
+            "codex_task_id": model.codex_task_id,
+            "codex_updated_at": serialize_datetime(model.codex_updated_at),
         }
     )
     return payload
@@ -697,6 +728,14 @@ def _persist_account_graph(
     overview.display_status = normalized_summary["display_status"]
     overview.remote_email = _text(normalized_summary.get("remote_email"))
     overview.checked_at = _parse_checked_at(normalized_summary.get("checked_at"))
+    codex = _safe_dict(normalized_summary.get("codex_oauth"))
+    overview.codex_status = normalize_codex_status(
+        codex.get("status") or normalized_summary.get("codex_status")
+    )
+    overview.codex_task_id = _text(codex.get("task_id") or normalized_summary.get("codex_task_id"))
+    overview.codex_updated_at = _parse_checked_at(
+        codex.get("updated_at") or normalized_summary.get("codex_updated_at")
+    )
     overview.set_summary(normalized_summary)
     overview.updated_at = _utcnow()
     session.add(overview)

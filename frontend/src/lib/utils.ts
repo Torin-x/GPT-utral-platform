@@ -32,6 +32,16 @@ export async function apiFetch(path: string, opts?: RequestInit) {
     throw new Error('Unauthorized')
   }
   if (!res.ok) throw new Error(await res.text())
+  const contentType = (res.headers.get('Content-Type') || '').toLowerCase()
+  if (!contentType.includes('application/json')) {
+    const body = await res.text()
+    const preview = body.replace(/\s+/g, ' ').trim().slice(0, 160)
+    throw new Error(
+      preview.startsWith('<!doctype') || preview.startsWith('<html')
+        ? `API route returned the web page instead of JSON: ${path}. Restart the backend so its API routes match the frontend build.`
+        : `API route returned ${contentType || 'an unknown content type'} instead of JSON: ${path}${preview ? ` (${preview})` : ''}`,
+    )
+  }
   return res.json()
 }
 

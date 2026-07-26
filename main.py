@@ -27,13 +27,27 @@ if sys.stderr is not None and getattr(sys.stderr, "encoding", "").lower() not in
     except Exception:
         pass
 
+# PyInstaller worker entry must run before importing the main application's
+# ``core`` package. The vendored project also owns a package named ``core``;
+# importing the target package first would bind the wrong modules in
+# ``sys.modules`` and break the isolated Bridge contract.
+if len(sys.argv) > 1 and sys.argv[1] == "--legacy-worker":
+    import runpy
+    from pathlib import Path
+
+    bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    legacy_root = bundle_root / "vendor" / "turb_gpt_free_register"
+    sys.path.insert(0, str(legacy_root))
+    runpy.run_path(str(legacy_root / "bridge_runner.py"), run_name="__main__")
+    raise SystemExit(0)
+
 from core.server_guard import guard_duplicate_start
 
 guard_duplicate_start()
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 # PyInstaller 静态分析钩子 — 让 modulefinder 跟踪到 Solver 子进程依赖（quart 等）
@@ -45,6 +59,7 @@ if False:  # pragma: no cover
     import rich  # noqa: F401
 
 from api.account_checks import router as account_checks_router
+from api.account_tools import router as account_tools_router
 from api.accounts import router as accounts_router
 from api.actions import router as actions_router
 from api.auth import router as auth_router
@@ -64,6 +79,7 @@ from api.stats import router as stats_router
 from api.system import router as system_router
 from api.task_commands import router as task_commands_router
 from api.task_logs import router as task_logs_router
+from api.workbenches import router as workbenches_router
 from api.tasks import router as tasks_router
 from core.db import init_db
 from core.registry import load_all
@@ -73,6 +89,8 @@ from providers.registry import load_all as load_providers
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    from services.workbench_backup import workbench_backup
+    workbench_backup.start()
     load_all()
     load_providers()
     print("[OK] 数据库初始化完成")
@@ -95,6 +113,7 @@ async def lifespan(app: FastAPI):
     _task_runtime.stop()
     from services.solver_manager import stop
     stop()
+    workbench_backup.stop()
 
 
 app = FastAPI(title="Account Manager", version="2.0.0", lifespan=lifespan)
@@ -109,6 +128,7 @@ app.add_middleware(
 
 app.include_router(accounts_router, prefix="/api")
 app.include_router(account_checks_router, prefix="/api")
+app.include_router(account_tools_router, prefix="/api")
 app.include_router(actions_router, prefix="/api")
 app.include_router(auth_router, prefix="/api")
 app.include_router(bitbrowser_profiles_router, prefix="/api")
@@ -126,12 +146,30 @@ app.include_router(stats_router, prefix="/api")
 app.include_router(tasks_router, prefix="/api")
 app.include_router(task_commands_router, prefix="/api")
 app.include_router(task_logs_router, prefix="/api")
+app.include_router(workbenches_router, prefix="/api")
 app.include_router(system_router, prefix="/api")
 
 
 _static_dir = os.path.join(os.path.dirname(__file__), "static")
 if os.path.isdir(_static_dir):
     app.mount("/assets", StaticFiles(directory=os.path.join(_static_dir, "assets")), name="assets")
+
+    @app.api_route(
+        "/api/{full_path:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        include_in_schema=False,
+    )
+    def missing_api_route(full_path: str):
+        # Never let a missing/stale API route fall through to index.html.  The
+        # frontend expects JSON and otherwise reports the misleading
+        # ``Unexpected token '<'`` parser error.
+        return JSONResponse(
+            status_code=404,
+            content={
+                "detail": f"API route not found: /api/{full_path}",
+                "code": "api_route_not_found",
+            },
+        )
 
     @app.get("/{full_path:path}", include_in_schema=False)
     def spa_fallback(full_path: str):

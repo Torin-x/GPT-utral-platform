@@ -193,6 +193,12 @@ body {
   font-size: 0.75rem;
 }
 
+.workbench-page .control-surface {
+  min-height: 44px;
+  padding: 0.625rem 0.8rem;
+  font-size: 0.9375rem;
+}
+
 .checkbox-accent {
   accent-color: var(--accent);
 }

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from sqlalchemy import UniqueConstraint, inspect
+from sqlalchemy import UniqueConstraint, event, inspect
 from sqlmodel import Field, SQLModel, Session, create_engine, select
 
 
@@ -14,12 +14,36 @@ def _utcnow():
 
 
 def _default_database_url() -> str:
-    database_path = Path(__file__).resolve().parent.parent / "account_manager.db"
+    data_root = Path(
+        os.getenv("APP_DATA_DIR")
+        or (Path(__file__).resolve().parent.parent / "data")
+    ).expanduser().resolve()
+    database_dir = data_root / "db"
+    database_dir.mkdir(parents=True, exist_ok=True)
+    database_path = database_dir / "account_manager.db"
     return f"sqlite:///{database_path}"
 
 
 DATABASE_URL = os.getenv("ACCOUNT_MANAGER_DATABASE_URL", _default_database_url())
-engine = create_engine(DATABASE_URL)
+engine = create_engine(
+    DATABASE_URL,
+    connect_args=(
+        {"check_same_thread": False, "timeout": 30}
+        if DATABASE_URL.startswith("sqlite")
+        else {}
+    ),
+    pool_pre_ping=True,
+)
+
+
+if DATABASE_URL.startswith("sqlite"):
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite_connection(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.close()
 
 
 class AccountModel(SQLModel, table=True):
@@ -45,6 +69,9 @@ class AccountOverviewModel(SQLModel, table=True):
     display_status: str = Field(default="registered", index=True)
     remote_email: str = ""
     checked_at: Optional[datetime] = None
+    codex_status: str = Field(default="not_run", index=True)
+    codex_task_id: str = Field(default="", index=True)
+    codex_updated_at: Optional[datetime] = None
     summary_json: str = "{}"
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)
@@ -288,6 +315,127 @@ class TaskEventModel(SQLModel, table=True):
         self.detail_json = json.dumps(data or {}, ensure_ascii=False)
 
 
+class WorkbenchProfileModel(SQLModel, table=True):
+    __tablename__ = "workbench_profiles"
+    __table_args__ = (
+        UniqueConstraint("module_key", "name", name="uq_workbench_profile_module_name"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    module_key: str = Field(index=True)
+    name: str = Field(default="default", index=True)
+    is_default: bool = Field(default=True, index=True)
+    revision: int = 1
+    config_json: str = "{}"
+    created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow)
+
+    def get_config(self) -> dict:
+        return json.loads(self.config_json or "{}")
+
+    def set_config(self, data: dict):
+        self.config_json = json.dumps(data or {}, ensure_ascii=False)
+
+
+class WorkbenchRunModel(SQLModel, table=True):
+    __tablename__ = "workbench_runs"
+    __table_args__ = (
+        UniqueConstraint("task_id", name="uq_workbench_runs_task_id"),
+        UniqueConstraint("client_request_id", name="uq_workbench_runs_client_request_id"),
+    )
+
+    id: str = Field(primary_key=True)
+    task_id: str = Field(index=True)
+    client_request_id: Optional[str] = Field(default=None, index=True)
+    module_key: str = Field(index=True)
+    entry_mode: str = Field(index=True)
+    profile_id: Optional[int] = Field(default=None, foreign_key="workbench_profiles.id")
+    status: str = Field(default="pending", index=True)
+    stage: str = Field(default="queued", index=True)
+    concurrency: int = 1
+    total: int = 0
+    success_count: int = 0
+    error_count: int = 0
+    config_snapshot_json: str = "{}"
+    created_at: datetime = Field(default_factory=_utcnow)
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    updated_at: datetime = Field(default_factory=_utcnow)
+
+    def get_config_snapshot(self) -> dict:
+        return json.loads(self.config_snapshot_json or "{}")
+
+    def set_config_snapshot(self, data: dict):
+        self.config_snapshot_json = json.dumps(data or {}, ensure_ascii=False)
+
+
+class WorkbenchRunItemModel(SQLModel, table=True):
+    __tablename__ = "workbench_run_items"
+    __table_args__ = (
+        UniqueConstraint("run_id", "sequence", "attempt_no", name="uq_workbench_item_attempt"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    run_id: str = Field(index=True, foreign_key="workbench_runs.id")
+    sequence: int = Field(index=True)
+    attempt_no: int = 1
+    retry_of_item_id: Optional[int] = Field(default=None, foreign_key="workbench_run_items.id")
+    account_id: Optional[int] = Field(default=None, foreign_key="accounts.id", index=True)
+    email: str = Field(default="", index=True)
+    credential_json: str = "{}"
+    status: str = Field(default="queued", index=True)
+    stage: str = Field(default="queued", index=True)
+    result_json: str = "{}"
+    error_code: str = ""
+    error_message: str = ""
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    updated_at: datetime = Field(default_factory=_utcnow)
+
+    def get_credential(self) -> dict:
+        return json.loads(self.credential_json or "{}")
+
+    def set_credential(self, data: dict):
+        self.credential_json = json.dumps(data or {}, ensure_ascii=False)
+
+    def get_result(self) -> dict:
+        return json.loads(self.result_json or "{}")
+
+    def set_result(self, data: dict):
+        self.result_json = json.dumps(data or {}, ensure_ascii=False)
+
+
+class ExtractedLinkModel(SQLModel, table=True):
+    __tablename__ = "extracted_links"
+    __table_args__ = (
+        UniqueConstraint(
+            "run_item_id",
+            "link_type",
+            "url_fingerprint",
+            name="uq_extracted_link_item_type_fingerprint",
+        ),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    module_key: str = Field(index=True)
+    run_id: str = Field(index=True, foreign_key="workbench_runs.id")
+    run_item_id: int = Field(index=True, foreign_key="workbench_run_items.id")
+    account_id: Optional[int] = Field(default=None, foreign_key="accounts.id", index=True)
+    link_type: str = Field(default="link", index=True)
+    url: str = ""
+    url_fingerprint: str = Field(index=True)
+    status: str = Field(default="active", index=True)
+    details_json: str = "{}"
+    created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow)
+
+    def get_details(self) -> dict:
+        return json.loads(self.details_json or "{}")
+
+    def set_details(self, data: dict):
+        self.details_json = json.dumps(data or {}, ensure_ascii=False)
+
+
 class ProxyModel(SQLModel, table=True):
     __tablename__ = "proxies"
 
@@ -449,12 +597,25 @@ def _migrate_legacy_accounts_schema() -> None:
 
 
 def init_db():
+    # Import table modules whose models live outside core.db before create_all.
+    # API startup normally imports them already, but migration/CLI entrypoints
+    # also need a complete schema.
+    from core import config_store as _config_store  # noqa: F401
+
+    if DATABASE_URL.startswith("sqlite"):
+        with engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA journal_mode=WAL")
     SQLModel.metadata.create_all(engine)
     from core.account_graph import sync_all_account_graphs
     from infrastructure.provider_definitions_repository import ProviderDefinitionsRepository
 
     _migrate_legacy_accounts_schema()
     _ensure_column("provider_definitions", "category", "TEXT DEFAULT ''")
+    _ensure_column("account_overviews", "codex_status", "TEXT NOT NULL DEFAULT 'not_run'")
+    _ensure_column("account_overviews", "codex_task_id", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column("account_overviews", "codex_updated_at", "DATETIME")
+    _ensure_index("account_overviews", "ix_account_overviews_codex_status", "codex_status")
+    _ensure_index("account_overviews", "ix_account_overviews_codex_task_id", "codex_task_id")
     SQLModel.metadata.create_all(engine)
 
     with Session(engine) as session:
@@ -478,6 +639,17 @@ def _ensure_column(table: str, column: str, col_type: str):
     with engine.begin() as conn:
         conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
     print(f"[DB] 已添加列 {table}.{column}")
+
+
+def _ensure_index(table: str, name: str, column: str) -> None:
+    inspector = inspect(engine)
+    if table not in set(inspector.get_table_names()):
+        return
+    existing = {item["name"] for item in inspector.get_indexes(table)}
+    if name in existing:
+        return
+    with engine.begin() as conn:
+        conn.exec_driver_sql(f'CREATE INDEX "{name}" ON "{table}" ("{column}")')
 
 
 def _cleanup_empty_provider_settings():

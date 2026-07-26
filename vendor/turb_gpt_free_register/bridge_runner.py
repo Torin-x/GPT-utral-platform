@@ -1,0 +1,1828 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import signal
+import sys
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+PROTOCOL_VERSION = 1
+PROXY_SECRET_RE = re.compile(r"(?P<scheme>https?|socks5h?)://[^\s/@:]+:[^\s/@]+@", re.I)
+_CURRENT_REQUEST: dict[str, Any] = {}
+_CANCEL_REQUESTED = threading.Event()
+_EMIT_LOCK = threading.Lock()
+
+
+class BridgeProtocolError(RuntimeError):
+    def __init__(self, message: str, *, error_code: str, task: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.error_code = str(error_code or "bridge_protocol_error")
+        self.status_code = None
+        self.task = dict(task or {})
+
+
+def _request_cancel(_signum=None, _frame=None) -> None:
+    _CANCEL_REQUESTED.set()
+
+
+for _signal_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+    _signal_value = getattr(signal, _signal_name, None)
+    if _signal_value is not None:
+        try:
+            signal.signal(_signal_value, _request_cancel)
+        except (OSError, RuntimeError, ValueError):
+            pass
+
+
+def emit(event_type: str, **payload: Any) -> None:
+    frame = {"protocol_version": PROTOCOL_VERSION, "type": event_type, **payload}
+    with _EMIT_LOCK:
+        sys.__stdout__.write(json.dumps(frame, ensure_ascii=False, default=str) + "\n")
+        sys.__stdout__.flush()
+
+
+def safe_message(value: Any) -> str:
+    text = str(value or "")
+    return PROXY_SECRET_RE.sub(lambda m: f"{m.group('scheme')}://***:***@", text)[:4000]
+
+
+def log(message: str, *, stage: str = "engine", level: str = "info") -> None:
+    emit("log", level=level, stage=stage, message=safe_message(message))
+
+
+class _RegistrationProgress:
+    def __init__(self, *, attempt: int, attempts: int, heartbeat_seconds: float) -> None:
+        self.attempt = int(attempt)
+        self.attempts = int(attempts)
+        self.heartbeat_seconds = max(5.0, min(60.0, float(heartbeat_seconds)))
+        self.started = time.monotonic()
+        self.current_stage = "registration_preparing"
+        self._seen: set[str] = set()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def transition(self, stage: str, message: str, **data: Any) -> None:
+        with self._lock:
+            self.current_stage = str(stage)
+        emit(
+            "progress",
+            stage=stage,
+            message=message,
+            data={
+                "attempt": self.attempt,
+                "attempts": self.attempts,
+                "elapsed_seconds": round(time.monotonic() - self.started, 1),
+                **data,
+            },
+        )
+
+    def once(self, key: str, stage: str, message: str, **data: Any) -> None:
+        with self._lock:
+            if key in self._seen:
+                return
+            self._seen.add(key)
+        self.transition(stage, message, **data)
+
+    def start(self, *, auth_timeout: int, page_timeout: int, otp_timeout: int) -> None:
+        self.transition(
+            "registration_preparing",
+            f"准备注册尝试 {self.attempt}/{self.attempts}",
+            auth_timeout_seconds=int(auth_timeout),
+            page_timeout_seconds=int(page_timeout),
+            otp_timeout_seconds=int(otp_timeout),
+        )
+
+        def heartbeat() -> None:
+            while not self._stop.wait(self.heartbeat_seconds):
+                with self._lock:
+                    stage = self.current_stage
+                emit(
+                    "progress",
+                    stage=stage,
+                    message="注册步骤仍在运行",
+                    data={
+                        "attempt": self.attempt,
+                        "attempts": self.attempts,
+                        "heartbeat": True,
+                        "elapsed_seconds": round(time.monotonic() - self.started, 1),
+                    },
+                )
+
+        self._thread = threading.Thread(
+            target=heartbeat,
+            name=f"registration-progress-{self.attempt}",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+
+
+@contextmanager
+def _instrument_headless_registration(headless_registration, reporter: _RegistrationProgress):
+    """Expose source registration phases without changing its decision logic."""
+
+    patches: list[tuple[Any, str, Any]] = []
+
+    def patch(owner: Any, name: str, replacement: Any) -> None:
+        patches.append((owner, name, getattr(owner, name)))
+        setattr(owner, name, replacement)
+
+    original_chain = headless_registration.BrowserProxyChain
+
+    def instrumented_chain(*args: Any, **kwargs: Any):
+        chain = original_chain(*args, **kwargs)
+        original_start = chain.start
+
+        def start():
+            reporter.transition("registration_proxy_starting", "正在建立注册代理链")
+            result = original_start()
+            reporter.transition("registration_proxy_ready", "注册代理链已就绪")
+            return result
+
+        chain.start = start
+        return chain
+
+    patch(headless_registration, "BrowserProxyChain", instrumented_chain)
+
+    original_sync_playwright = headless_registration.sync_playwright if hasattr(
+        headless_registration, "sync_playwright"
+    ) else None
+    # sync_playwright is imported inside the source function, so instrument the
+    # provider module that supplies it before the function imports the symbol.
+    import playwright.sync_api as playwright_sync_api
+
+    source_sync_playwright = playwright_sync_api.sync_playwright
+
+    class PlaywrightProxy:
+        def __init__(self, target: Any) -> None:
+            self._target = target
+
+        @property
+        def chromium(self):
+            chromium = self._target.chromium
+
+            class ChromiumProxy:
+                def launch(self, **kwargs: Any):
+                    reporter.transition("browser_launching", "正在启动注册浏览器")
+                    browser = chromium.launch(**kwargs)
+                    reporter.transition("browser_ready", "注册浏览器已启动")
+                    return browser
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(chromium, name)
+
+            return ChromiumProxy()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._target, name)
+
+    class PlaywrightManagerProxy:
+        def __init__(self, target: Any) -> None:
+            self._target = target
+
+        def start(self):
+            reporter.transition("playwright_starting", "正在初始化浏览器运行时")
+            target = self._target.start()
+            reporter.transition("playwright_ready", "浏览器运行时已就绪")
+            return PlaywrightProxy(target)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._target, name)
+
+    def instrumented_sync_playwright():
+        return PlaywrightManagerProxy(source_sync_playwright())
+
+    patch(playwright_sync_api, "sync_playwright", instrumented_sync_playwright)
+    if original_sync_playwright is not None:
+        patch(headless_registration, "sync_playwright", instrumented_sync_playwright)
+
+    original_create_signin_url = headless_registration._create_signin_url
+
+    def create_signin_url(*args: Any, **kwargs: Any):
+        reporter.transition("auth_bootstrap", "正在创建注册认证会话")
+        result = original_create_signin_url(*args, **kwargs)
+        reporter.transition("auth_page_loading", "认证会话已创建，正在打开注册页面")
+        return result
+
+    patch(headless_registration, "_create_signin_url", create_signin_url)
+
+    original_browser_session = headless_registration._browser_session
+
+    def browser_session(*args: Any, **kwargs: Any):
+        reporter.once("auth_page_ready", "auth_page_ready", "注册页面已打开，正在识别页面状态")
+        return original_browser_session(*args, **kwargs)
+
+    patch(headless_registration, "_browser_session", browser_session)
+
+    original_fill_email = headless_registration._fill_email_if_visible
+
+    def fill_email(*args: Any, **kwargs: Any):
+        result = original_fill_email(*args, **kwargs)
+        if result:
+            reporter.once("email_submitted", "email_submitted", "注册邮箱已提交")
+        return result
+
+    patch(headless_registration, "_fill_email_if_visible", fill_email)
+
+    original_password_page = headless_registration._ui._is_password_page
+
+    def password_page(*args: Any, **kwargs: Any):
+        result = original_password_page(*args, **kwargs)
+        if result:
+            reporter.once("password_page", "password_page", "已进入密码步骤")
+        return result
+
+    patch(headless_registration._ui, "_is_password_page", password_page)
+
+    original_fill_password = headless_registration._ui._fill_password_if_present
+
+    def fill_password(*args: Any, **kwargs: Any):
+        reporter.transition("password_submitting", "正在提交注册密码")
+        result = original_fill_password(*args, **kwargs)
+        reporter.transition("password_submitted", "注册密码已提交")
+        return result
+
+    patch(headless_registration._ui, "_fill_password_if_present", fill_password)
+
+    original_email_verification = headless_registration._ui._is_email_verification_page
+
+    def email_verification(*args: Any, **kwargs: Any):
+        result = original_email_verification(*args, **kwargs)
+        if result:
+            reporter.once("otp_page", "otp_page", "已进入邮箱验证码步骤")
+        return result
+
+    patch(headless_registration._ui, "_is_email_verification_page", email_verification)
+
+    original_wait_for_otp = headless_registration.wait_for_otp
+
+    def wait_for_otp(*args: Any, **kwargs: Any):
+        reporter.transition("otp_waiting", "正在等待邮箱验证码")
+        result = original_wait_for_otp(*args, **kwargs)
+        reporter.transition("otp_received", "邮箱验证码已获取")
+        return result
+
+    patch(headless_registration, "wait_for_otp", wait_for_otp)
+
+    original_submit_otp = headless_registration._submit_otp_in_browser
+
+    def submit_otp(*args: Any, **kwargs: Any):
+        reporter.transition("otp_submitting", "正在提交邮箱验证码")
+        result = original_submit_otp(*args, **kwargs)
+        reporter.transition("otp_submitted", "邮箱验证码已提交")
+        return result
+
+    patch(headless_registration, "_submit_otp_in_browser", submit_otp)
+
+    original_profile_page = headless_registration._looks_like_profile_page
+
+    def profile_page(*args: Any, **kwargs: Any):
+        result = original_profile_page(*args, **kwargs)
+        if result:
+            reporter.once("profile_page", "profile_page", "已进入账号资料步骤")
+        return result
+
+    patch(headless_registration, "_looks_like_profile_page", profile_page)
+
+    original_complete_profile = headless_registration._ui._complete_profile_page
+
+    def complete_profile(*args: Any, **kwargs: Any):
+        reporter.transition("profile_submitting", "正在提交账号资料")
+        result = original_complete_profile(*args, **kwargs)
+        reporter.transition("profile_submitted", "账号资料已提交")
+        return result
+
+    patch(headless_registration._ui, "_complete_profile_page", complete_profile)
+
+    original_fetch_session = headless_registration._fetch_browser_session
+
+    def fetch_session(*args: Any, **kwargs: Any):
+        reporter.transition("session_fetching", "正在获取注册会话")
+        result = original_fetch_session(*args, **kwargs)
+        reporter.transition("session_ready", "注册会话已获取")
+        return result
+
+    patch(headless_registration, "_fetch_browser_session", fetch_session)
+
+    original_verify_token = headless_registration._verify_token_health
+
+    def verify_token(*args: Any, **kwargs: Any):
+        reporter.transition("token_verifying", "正在校验注册凭证")
+        result = original_verify_token(*args, **kwargs)
+        reporter.transition("token_verified", "注册凭证校验通过")
+        return result
+
+    patch(headless_registration, "_verify_token_health", verify_token)
+
+    original_codex_followup = headless_registration._codex_after_registration
+
+    def codex_followup(*args: Any, **kwargs: Any):
+        reporter.transition("codex_followup", "正在处理注册后的 Codex 步骤")
+        result = original_codex_followup(*args, **kwargs)
+        reporter.transition("codex_followup_completed", "注册后的 Codex 步骤已结束")
+        return result
+
+    patch(headless_registration, "_codex_after_registration", codex_followup)
+
+    try:
+        yield
+    finally:
+        for owner, name, original in reversed(patches):
+            setattr(owner, name, original)
+
+
+def _first_line(value: str) -> str:
+    return next((line.strip() for line in str(value or "").splitlines() if line.strip()), "")
+
+
+def _extract_link(result: dict[str, Any]) -> str:
+    fields = result.get("fields") if isinstance(result.get("fields"), dict) else {}
+    for value in (
+        fields.get("hosted_instructions_url"),
+        result.get("upi_url"),
+        result.get("provider_redirect_url"),
+        result.get("long_url"),
+        result.get("link"),
+    ):
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _checkout_event(checkout: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(checkout or {})
+    fields = dict(normalized.get("fields") or {}) if isinstance(normalized.get("fields"), dict) else {}
+    link = _extract_link(normalized)
+    expires_at = str(fields.get("expires_at") or "").strip()
+    expiry_source = "checkout_fields" if expires_at else ""
+    if link and not expires_at:
+        try:
+            from core.upi_status import fetch_upi_status
+
+            status = fetch_upi_status(link, timeout=5.0)
+            expires_at = str(status.get("expires_at") or "").strip()
+            if expires_at:
+                fields["expires_at"] = expires_at
+                normalized["fields"] = fields
+                expiry_source = "stripe_instructions"
+        except Exception as exc:
+            log(
+                f"UPI link expiry probe failed: {type(exc).__name__}: {exc}",
+                stage="link_ready",
+                level="warning",
+            )
+    return {
+        "checkout": normalized,
+        "link": link,
+        "expires_at": expires_at,
+        "expiry_source": expiry_source or "fallback_5m",
+    }
+
+
+def _validate_foarge_payment_result(
+    payment: Any,
+    updates: list[dict[str, Any]],
+) -> dict[str, Any]:
+    success = {"completed", "succeeded", "paid", "payment_verified"}
+    if not isinstance(payment, dict):
+        raise BridgeProtocolError(
+            "Foarge payment result is missing",
+            error_code="api_payment_result_missing",
+        )
+    job_id = str(payment.get("job_id") or payment.get("task_id") or "").strip()
+    provider = str(payment.get("provider") or "").strip().lower()
+    local_status = str(payment.get("status") or "").strip().lower()
+    remote_status = str(payment.get("remote_status") or "").strip().lower()
+    if not job_id or provider != "foarge" or local_status != "paid" or remote_status not in success:
+        raise BridgeProtocolError(
+            "Foarge payment result failed strict validation: "
+            f"job_id={job_id!r}, provider={provider!r}, status={local_status!r}, "
+            f"remote_status={remote_status!r}",
+            error_code="api_payment_result_invalid",
+            task=payment,
+        )
+    callback = next(
+        (
+            dict(update)
+            for update in reversed(updates)
+            if str(update.get("job_id") or "").strip() == job_id
+            and str(update.get("provider") or "").strip().lower() == "foarge"
+            and str(update.get("status") or "").strip().lower() == "paid"
+            and str(update.get("remote_status") or "").strip().lower() in success
+        ),
+        None,
+    )
+    if callback is None:
+        raise BridgeProtocolError(
+            "Foarge payment result has no matching paid callback",
+            error_code="api_payment_callback_mismatch",
+            task=payment,
+        )
+    return {
+        "job_id": job_id,
+        "provider": provider,
+        "status": local_status,
+        "remote_status": remote_status,
+        "callback_valid": True,
+    }
+
+
+def _artifact_path(run_item_id: int) -> Path:
+    data_root = Path(
+        os.getenv("APP_DATA_DIR")
+        or (ROOT.parent.parent / "data")
+    ).expanduser().resolve()
+    folder = data_root / "runtime-artifacts" / str(int(run_item_id))
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / "bridge-result.json"
+
+
+def write_artifact(request: dict[str, Any], payload: dict[str, Any]) -> str:
+    run_item_id = int(request.get("run_item_id") or 0)
+    if run_item_id <= 0:
+        return ""
+    target = _artifact_path(run_item_id)
+    temporary = target.with_name(f"{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
+    os.replace(temporary, target)
+    return str(target)
+
+
+def legacy_runtime_root() -> Path:
+    return _artifact_path(1).parents[2] / "legacy" / "turb-gpt-free-register"
+
+
+def _apply_runtime_env(runtime_env: dict[str, Any]) -> None:
+    """Expose the migrated source-project .env to legacy config modules."""
+
+    for key, value in runtime_env.items():
+        text = str(value)
+        # Windows environment values are capped at 32767 characters. Large
+        # pools are bound directly to their config modules further below.
+        if len(text) > 32767:
+            continue
+        try:
+            os.environ[str(key)] = text
+        except (OSError, ValueError):
+            continue
+
+
+@contextmanager
+def legacy_email_pool_lock(runtime: Path, *, timeout: float = 60.0):
+    """Serialize pool imports and claims across isolated worker processes."""
+    lock_path = runtime / ".run" / "email-pool.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(b"0")
+        handle.flush()
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    acquired = False
+    try:
+        while not acquired:
+            handle.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except (OSError, BlockingIOError):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("legacy email pool lock timed out")
+                time.sleep(0.05)
+        yield
+    finally:
+        if acquired:
+            handle.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+def configure_legacy_runtime(config: dict[str, Any]) -> Path:
+    """Redirect every mutable legacy seam outside the read-only vendor tree."""
+
+    runtime = legacy_runtime_root()
+    runtime.mkdir(parents=True, exist_ok=True)
+    (runtime / "logs").mkdir(exist_ok=True)
+    (runtime / "artifacts" / "headless_failures").mkdir(parents=True, exist_ok=True)
+    (runtime / ".run" / "upi_reference").mkdir(parents=True, exist_ok=True)
+
+    from core import db as legacy_db
+
+    path_bindings = {
+        "_PROJECT_ROOT": runtime,
+        "_DATA_DIR": runtime,
+        "_LEGACY_DATA_DIR": runtime / "data",
+        "_LOG_DIR": runtime / "logs",
+        "_OUTLOOK_JSON": runtime / "用于注册的邮箱.json",
+        "_OUTLOOK_TXT": runtime / "用于注册的邮箱.txt",
+        "_GENERIC_API_EMAIL_JSON": runtime / "用于注册的API邮箱.json",
+        "_GENERIC_API_EMAIL_TXT": runtime / "用于注册的API邮箱.txt",
+        "_ACCOUNTS_JSON": runtime / "注册成功的邮箱.json",
+        "_ACCOUNTS_TXT": runtime / "注册成功的邮箱.txt",
+        "_TOKENS_TXT": runtime / "注册成功的token.txt",
+        "_JOBS_JSON": runtime / "注册任务.json",
+        "_VIEWER_HTML": runtime / "accounts_viewer.html",
+        "_CODEX_DIR": runtime / "codex_accounts",
+        "_CODEX_EXPORT_STATE": runtime / "codex_导出状态.json",
+        "_DOMAIN_EMAIL_JSON": runtime / "用于注册的域名邮箱.json",
+    }
+    for key, value in path_bindings.items():
+        if hasattr(legacy_db, key):
+            setattr(legacy_db, key, value)
+
+    import config as legacy_config
+    from config import email as email_config
+    from config import proxy as proxy_config
+
+    runtime_env: dict[str, Any] = {}
+    runtime_env_path = runtime / ".env"
+    if runtime_env_path.is_file():
+        try:
+            from dotenv import dotenv_values
+
+            runtime_env = {
+                str(key): value
+                for key, value in dotenv_values(runtime_env_path).items()
+                if key and value is not None
+            }
+        except Exception:
+            runtime_env = {}
+
+    _apply_runtime_env(runtime_env)
+
+    email_config.OUTLOOK_ACCOUNTS_FILE = str(path_bindings["_OUTLOOK_TXT"])
+    legacy_config.OUTLOOK_ACCOUNTS_FILE = email_config.OUTLOOK_ACCOUNTS_FILE
+    email_keys = {
+        "legacy_email_source": "EMAIL_SOURCE",
+        "legacy_gptmail_api_key": "GPTMAIL_API_KEY",
+        "legacy_mailnest_api_key": "MAIL_NEST_API_KEY",
+        "legacy_mailnest_project_code": "MAIL_NEST_PROJECT_CODE",
+        "legacy_cloudmail_api_base": "CLOUDMAIL_API_BASE",
+        "legacy_cloudmail_admin_email": "CLOUDMAIL_ADMIN_EMAIL",
+        "legacy_cloudmail_password": "CLOUDMAIL_PASSWORD",
+        "legacy_cloudmail_auth_token": "CLOUDMAIL_AUTH_TOKEN",
+        "legacy_email_domain": "EMAIL_DOMAIN",
+        "legacy_qq_email": "QQ_EMAIL",
+        "legacy_qq_imap_password": "QQ_IMAP_PASSWORD",
+    }
+    original_email_keys = {
+        "EMAIL_SOURCE": "EMAIL_SOURCE",
+        "GPTMAIL_API_KEY": "GPTMAIL_API_KEY",
+        "MAIL_NEST_API_KEY": "MAIL_NEST_API_KEY",
+        "MAIL_NEST_PROJECT_CODE": "MAIL_NEST_PROJECT_CODE",
+        "CLOUDMAIL_API_BASE": "CLOUDMAIL_API_BASE",
+        "CLOUDMAIL_ADMIN_EMAIL": "CLOUDMAIL_ADMIN_EMAIL",
+        "CLOUDMAIL_PASSWORD": "CLOUDMAIL_PASSWORD",
+        "CLOUDMAIL_AUTH_TOKEN": "CLOUDMAIL_AUTH_TOKEN",
+        "EMAIL_DOMAIN": "EMAIL_DOMAIN",
+        "QQ_EMAIL": "QQ_EMAIL",
+        "QQ_IMAP_PASSWORD": "QQ_IMAP_PASSWORD",
+    }
+    for source_key, target_key in original_email_keys.items():
+        if source_key in runtime_env:
+            setattr(email_config, target_key, runtime_env[source_key])
+            setattr(legacy_config, target_key, runtime_env[source_key])
+    for source_key, target_key in email_keys.items():
+        if source_key in config:
+            setattr(email_config, target_key, config.get(source_key))
+            setattr(legacy_config, target_key, config.get(source_key))
+    available_materials = path_bindings["_OUTLOOK_JSON"].is_file() or path_bindings["_OUTLOOK_TXT"].is_file()
+    use_email_service = config.get("legacy_use_email_service")
+    if use_email_service is None:
+        env_value = str(runtime_env.get("USE_EMAIL_SERVICE") or "").strip().lower()
+        use_email_service = (
+            env_value in {"1", "true", "yes", "on"}
+            if env_value
+            else available_materials
+        )
+    email_config.USE_EMAIL_SERVICE = bool(use_email_service)
+    legacy_config.USE_EMAIL_SERVICE = bool(use_email_service)
+    proxy_config._PROXY_STATE_FILE = runtime / "注册代理状态.json"
+    registration_pool = str(config.get("registration_proxy_pool") or "").strip()
+    if not registration_pool:
+        registration_pool = str(runtime_env.get("PROXY_POOL") or "").strip()
+    if registration_pool:
+        try:
+            decoded_pool = json.loads(registration_pool)
+        except Exception:
+            decoded_pool = None
+        raw_proxy_items = decoded_pool if isinstance(decoded_pool, list) else registration_pool.splitlines()
+        proxy_config.PROXY_POOL = [
+            str(line).strip()
+            for line in raw_proxy_items
+            if str(line).strip() and not str(line).lstrip().startswith("#")
+        ]
+        proxy_config.PROXY = (
+            proxy_config.normalize_proxy_url(proxy_config.PROXY_POOL[0])
+            if proxy_config.PROXY_POOL
+            else ""
+        )
+    return runtime
+
+
+def run_upi(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    runtime = configure_legacy_runtime(config)
+    from core import upi_core, upi_exe_engine, upi_status, upi_worker
+
+    upi_exe_engine._RUN_ROOT = runtime / ".run" / "upi_reference"
+    token = str(data.get("access_token") or "").strip()
+    channel = str(config.get("upi_inout_proxy_pool") or "").strip()
+    promotion = str(config.get("upi_promotion_proxy_pool") or "").strip()
+    local_proxy = str(config.get("local_proxy") or "").strip()
+    payload = {
+        "account_id": int(data.get("account_id") or 0),
+        "access_token": token,
+        "local_proxy": local_proxy,
+        "checkout_proxy_pool": channel,
+        "provider_proxy_pool": channel,
+        "promotion_proxy_pool": promotion,
+        "reuse_checkout_for_provider": True,
+    }
+
+    def extract() -> dict[str, Any]:
+        latest_progress: dict[str, Any] = {}
+
+        def progress(stage: str, message: str, data: Any = None) -> None:
+            if isinstance(data, dict):
+                latest_progress.update(data)
+            emit("progress", stage=stage, message=safe_message(message), data=data or {})
+
+        # Keep the source proxy-chain allocator and the source Mode5 state
+        # machine intact, while running them in this already-isolated Bridge
+        # process so their run directory can be redirected outside vendor/.
+        with ExitStack() as stack:
+            checkout_pool, promotion_pool, provider_pool = upi_worker._chain_worker_proxy_pools(
+                payload,
+                stack,
+                lambda message: progress("proxy", message),
+            )
+            result = upi_core.generate_opll_upi_long_link(
+                token,
+                _first_line(checkout_pool),
+                _first_line(promotion_pool),
+                _first_line(provider_pool),
+                cancel_check=_CANCEL_REQUESTED.is_set,
+                progress=progress,
+                exit_country="IN",
+                promotion_country="BR",
+                checkout_country="IN",
+                billing_mode="trial",
+                checkout_proxy_pool=checkout_pool,
+                promotion_proxy_pool=promotion_pool,
+                provider_proxy_pool=provider_pool,
+            )
+        normalized = upi_worker.normalize_result(result)
+        normalized.update({key: value for key, value in latest_progress.items() if key not in normalized})
+        link = _extract_link(normalized)
+        if link:
+            try:
+                live_status = upi_status.fetch_upi_status(
+                    link,
+                    timeout=float(config.get("upi_status_timeout") or 12),
+                )
+            except Exception as exc:
+                log(
+                    f"UPI 状态与剩余时长读取失败：{type(exc).__name__}: {exc}",
+                    stage="link_status",
+                    level="warning",
+                )
+            else:
+                fields = normalized.get("fields")
+                if not isinstance(fields, dict):
+                    fields = {}
+                    normalized["fields"] = fields
+                if live_status.get("expires_at"):
+                    fields["expires_at"] = live_status["expires_at"]
+                    normalized["expires_at"] = live_status["expires_at"]
+                normalized["payment_status"] = live_status.get("status") or ""
+                normalized["intent_state"] = live_status.get("intent_state") or ""
+                normalized["expiry_source"] = "stripe_instructions"
+                emit(
+                    "link_status",
+                    stage="link_ready",
+                    status=normalized["payment_status"],
+                    intent_state=normalized["intent_state"],
+                    expires_at=fields.get("expires_at") or "",
+                    message="已读取 Stripe UPI 实时状态与剩余时长",
+                )
+        return normalized
+
+    payment = dict(config.get("api_payment") or {})
+    if payment.get("enabled"):
+        credential = str(payment.get("credential") or "").strip()
+        if not credential:
+            raise ValueError("Foarge API payment is enabled but credential is empty")
+        from core.foarge_client import FoargeClient
+        from core.foarge_payment import run_upi_payment
+
+        captured: dict[str, Any] = {}
+        payment_updates: list[dict[str, Any]] = []
+        client = FoargeClient(
+            credential,
+            base_url=str(payment.get("base_url") or "https://foarge.com/api/publisher/v1"),
+            timeout=5.0,
+            max_retries=0,
+        )
+
+        def extract_checkout() -> dict[str, Any]:
+            result = extract()
+            captured["extraction"] = result
+            return result
+
+        def on_payment_update(update: dict[str, Any]) -> None:
+            public = dict(update or {})
+            payment_updates.append(public)
+            del payment_updates[:-50]
+            emit("payment", stage="api_payment", update=public)
+
+        def on_checkout(checkout: dict[str, Any]) -> None:
+            event = _checkout_event(checkout)
+            captured["extraction"] = dict(event["checkout"])
+            emit("checkout", stage="link_ready", **event)
+
+        pay_result = run_upi_payment(
+            client,
+            account_email=str(data.get("email") or ""),
+            access_token=token,
+            external_ref=str(request.get("run_item_id") or ""),
+            extract_checkout=extract_checkout,
+            markup_cny=float(payment.get("markup_cny") or 0),
+            log=lambda message: log(message, stage="api_payment"),
+            on_update=on_payment_update,
+            on_checkout=on_checkout,
+            poll_interval=float(payment.get("poll_interval") or 10),
+            queue_timeout=float(payment.get("queue_timeout") or 1800),
+            payment_timeout=max(1.0, float(payment.get("payment_timeout") or 1800)),
+            existing_task_id=str(payment.get("existing_task_id") or ""),
+            should_cancel=_CANCEL_REQUESTED.is_set,
+        )
+        payment_verification = _validate_foarge_payment_result(pay_result, payment_updates)
+        extraction = dict(captured.get("extraction") or {})
+        return {
+            "ok": True,
+            "link": _extract_link(extraction),
+            "extraction": extraction,
+            "payment": pay_result,
+            "payment_verification": payment_verification,
+        }
+
+    extraction = extract()
+    return {"ok": True, "link": _extract_link(extraction), "extraction": extraction}
+
+
+def run_subscription(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    configure_legacy_runtime(config)
+    token = str(data.get("access_token") or "").strip()
+    channel_proxy = _first_line(str(config.get("upi_inout_proxy_pool") or ""))
+    local_proxy = str(config.get("local_proxy") or "").strip()
+    chain = None
+    request_proxy = channel_proxy or local_proxy
+    route = "channel" if channel_proxy else "local" if local_proxy else "direct"
+    try:
+        if channel_proxy and local_proxy and channel_proxy != local_proxy:
+            from core.proxy_chain import LocalProxyChain
+
+            chain = LocalProxyChain(channel_proxy, local_proxy)
+            request_proxy = chain.start()
+            route = "channel_via_local"
+        from core.subscription_status import verify_subscription
+
+        checked = verify_subscription(
+            token,
+            timeout=float(config.get("subscription_check_timeout") or 25),
+            proxy=request_proxy,
+        )
+    finally:
+        if chain is not None:
+            chain.close()
+    return {
+        "ok": True,
+        "subscription": {
+            "status": str(checked.get("plan_type") or "unknown").strip().lower(),
+            "source": str(checked.get("source") or ""),
+            "account_id": str(checked.get("account_id") or ""),
+            "active": checked.get("active"),
+            "route": route,
+        },
+    }
+
+
+def _public_foarge_payload(value: Any) -> Any:
+    public_keys = {
+        "ok",
+        "data",
+        "publisher",
+        "capacity",
+        "id",
+        "publisher_id",
+        "email",
+        "name",
+        "status",
+        "payment_method",
+        "available",
+        "available_slots",
+        "remaining",
+        "limit",
+        "total",
+        "used",
+        "queued",
+        "active",
+        "active_tasks",
+        "in_flight",
+        "max_in_flight",
+        "balance",
+        "credits",
+        "currency",
+        "message",
+    }
+    if isinstance(value, dict):
+        return {
+            str(key): _public_foarge_payload(item)
+            for key, item in value.items()
+            if str(key).strip().lower() in public_keys
+        }
+    if isinstance(value, list):
+        return [_public_foarge_payload(item) for item in value]
+    if isinstance(value, str):
+        return value[:1000]
+    return value
+
+
+def _uniform_proxy_sample(proxies: list[str], sample_size: int) -> list[tuple[int, str]]:
+    total = len(proxies)
+    size = max(1, min(int(sample_size or 1), 10))
+    if total <= size:
+        return list(enumerate(proxies))
+    if size == 1:
+        return [(0, proxies[0])]
+    indexes = [
+        round(position * (total - 1) / (size - 1))
+        for position in range(size)
+    ]
+    return [(index, proxies[index]) for index in indexes]
+
+
+def run_upi_proxy_test(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    configure_legacy_runtime(config)
+    kind = str(data.get("kind") or "upi").strip().lower()
+    if kind not in {"upi", "registration", "inout", "promotion"}:
+        raise ValueError("proxy test kind must be registration, inout, promotion, or upi")
+    raw_pool = str(data.get("proxy_pool") or "").strip()
+    if not raw_pool:
+        raise ValueError(f"{kind} proxy pool is empty")
+    local_proxy = str(data.get("local_proxy") or config.get("local_proxy") or "").strip()
+    sample_size = max(1, min(int(data.get("sample_size") or 10), 10))
+    from core.pix_trial import parse_proxy_pool, probe_proxy, proxy_label
+
+    registration_kind = kind == "registration"
+    role = "channel" if kind == "upi" else kind
+
+    def route_name() -> str:
+        return f"{role}_via_local" if local_proxy else role
+
+    if registration_kind:
+        proxies = parse_proxy_pool(raw_pool)
+    else:
+        from core.upi_proxy import UpiProxyChainServer, infer_country, parse_proxy_lines, relay_alias
+
+        proxies = parse_proxy_lines(raw_pool)
+    if not proxies:
+        raise ValueError(f"{kind} proxy pool has no usable records")
+    pool_total = len(proxies)
+    selected = _uniform_proxy_sample(proxies, sample_size)
+
+    def probe_one(source_index: int, upstream_proxy: str) -> dict[str, Any]:
+        started = time.monotonic()
+        if registration_kind:
+            result = probe_proxy(upstream_proxy, local_proxy=local_proxy, timeout=12.0)
+            return {
+                "index": source_index + 1,
+                "route": route_name(),
+                **dict(result or {}),
+                "host": proxy_label(upstream_proxy),
+                "upstream": proxy_label(upstream_proxy),
+            }
+        if not local_proxy:
+            result = probe_proxy(upstream_proxy, timeout=12.0)
+            return {
+                "index": source_index + 1,
+                "route": route_name(),
+                **dict(result or {}),
+                "host": proxy_label(upstream_proxy),
+                "upstream": proxy_label(upstream_proxy),
+            }
+        try:
+            with UpiProxyChainServer(local_proxy, upstream_proxy) as chain:
+                chained_proxy = relay_alias(
+                    chain.url or local_proxy,
+                    infer_country(upstream_proxy, "BR" if kind == "promotion" else "IN"),
+                )
+                result = probe_proxy(chained_proxy, timeout=12.0)
+        except Exception:
+            result = {
+                "ok": False,
+                "status_code": None,
+                "ip": "",
+                "country": "",
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "error": "代理链测试失败",
+            }
+        return {
+            "index": source_index + 1,
+            "route": route_name(),
+            **dict(result or {}),
+            "host": proxy_label(upstream_proxy),
+            "upstream": proxy_label(upstream_proxy),
+        }
+
+    results: list[dict[str, Any] | None] = [None] * len(selected)
+    worker_count = min(5, len(selected))
+    with ThreadPoolExecutor(max_workers=max(1, worker_count), thread_name_prefix="upi-probe") as pool:
+        futures = {
+            pool.submit(probe_one, source_index, proxy): (slot, source_index, proxy)
+            for slot, (source_index, proxy) in enumerate(selected)
+        }
+        for future in as_completed(futures):
+            slot, source_index, upstream_proxy = futures[future]
+            try:
+                results[slot] = future.result()
+            except Exception:
+                results[slot] = {
+                    "index": source_index + 1,
+                    "route": route_name(),
+                    "host": proxy_label(upstream_proxy),
+                    "upstream": proxy_label(upstream_proxy),
+                    "ok": False,
+                    "status_code": None,
+                    "ip": "",
+                    "country": "",
+                    "latency_ms": None,
+                    "error": "代理测试失败",
+                }
+    items = [item for item in results if item is not None]
+    success_count = sum(1 for item in items if item.get("ok"))
+    return {
+        "ok": success_count == len(items),
+        "kind": kind,
+        "route": route_name(),
+        "pool_total": pool_total,
+        "total": len(items),
+        "success_count": success_count,
+        "failure_count": len(items) - success_count,
+        "results": items,
+    }
+
+
+def run_upi_foarge_test(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    credential = str(data.get("credential") or "").strip()
+    if not credential:
+        raise ValueError("Foarge credential is empty")
+    from core.foarge_client import FoargeClient
+
+    client = FoargeClient(
+        credential,
+        base_url=str(data.get("base_url") or "https://foarge.com/api/publisher/v1"),
+        timeout=5.0,
+        max_retries=0,
+    )
+    publisher = _public_foarge_payload(client.get_me())
+    capacity = _public_foarge_payload(client.get_capacity())
+    return {
+        "ok": True,
+        "provider": "foarge",
+        "publisher": publisher,
+        "capacity": capacity,
+    }
+
+
+def run_pix(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    configure_legacy_runtime(config)
+    token = str(data.get("access_token") or "").strip()
+    mode = str(config.get("pix_extract_mode") or "local").strip().lower()
+    if mode == "cdk_api":
+        from core.pix_cdk import run_extraction
+
+        result = run_extraction(
+            token,
+            str(config.get("extraction_cdk") or ""),
+            api_base=str(config.get("pix_cdk_api_base") or "https://pix.olimap.top"),
+            request_timeout=float(config.get("pix_cdk_request_timeout") or 30),
+            job_timeout=float(config.get("pix_cdk_job_timeout") or 300),
+            poll_interval=float(config.get("pix_cdk_poll_interval") or 1.5),
+            log=lambda message: log(message, stage="pix_cdk"),
+            on_update=lambda update: emit("progress", stage="pix_cdk", data=update),
+        )
+    else:
+        from core.pix_trial import PixJobConfig, generate_pix_trial
+
+        result = generate_pix_trial(
+            PixJobConfig(
+                access_token=token,
+                local_proxy=str(config.get("local_proxy") or ""),
+                proxy_pool=str(config.get("pix_proxy_pool") or ""),
+                max_attempts=int(config.get("max_attempts") or config.get("pix_max_attempts") or 5),
+            ),
+            log=lambda message: log(message, stage="pix"),
+        )
+    return {"ok": True, "link": _extract_link(result), "extraction": result}
+
+
+def run_register(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    emit("progress", stage="registration_preparing", message="正在准备注册运行环境")
+    runtime = configure_legacy_runtime(config)
+    from core import headless_registration
+    from config import email as email_config
+
+    captured: dict[str, Any] = {}
+    active_reporter: _RegistrationProgress | None = None
+
+    def capture_account(**kwargs):
+        captured.update(kwargs)
+        if active_reporter is not None:
+            active_reporter.transition("account_persisting", "正在整理注册凭证")
+        return int(data.get("sequence") or 1)
+
+    headless_registration.save_account_data = capture_account
+    headless_registration._cfg.HEADLESS_BROWSER_HEADLESS = bool(config.get("headless", True))
+    headless_registration._cfg.HEADLESS_BROWSER_LOW_TRAFFIC = bool(config.get("low_traffic", True))
+    headless_registration._cfg.HEADLESS_BROWSER_STATIC_CACHE = bool(config.get("static_cache", True))
+    headless_registration._cfg.HEADLESS_BROWSER_PROXY_CHAIN_CLASH_URL = str(
+        config.get("local_proxy") or ""
+    )
+    page_timeout = max(
+        30,
+        min(
+            600,
+            int(
+                config.get("registration_page_timeout")
+                or getattr(headless_registration._cfg, "HEADLESS_BROWSER_TIMEOUT", 120)
+                or 120
+            ),
+        ),
+    )
+    auth_timeout = max(
+        120,
+        min(
+            1800,
+            int(
+                config.get("registration_auth_timeout")
+                or getattr(headless_registration._cfg, "HEADLESS_BROWSER_AUTH_TIMEOUT", 600)
+                or 600
+            ),
+        ),
+    )
+    otp_timeout = max(
+        30,
+        min(
+            600,
+            int(
+                config.get("registration_otp_timeout")
+                or getattr(email_config, "OTP_MAX_WAIT", 90)
+                or 90
+            ),
+        ),
+    )
+    headless_registration._cfg.HEADLESS_BROWSER_TIMEOUT = page_timeout
+    headless_registration._cfg.HEADLESS_BROWSER_AUTH_TIMEOUT = auth_timeout
+    email_config.OTP_MAX_WAIT = otp_timeout
+
+    def failure_artifacts(page, email_value: str) -> dict[str, str]:
+        folder = runtime / "artifacts" / "headless_failures"
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        safe_email = re.sub(r"[^A-Za-z0-9_.-]+", "_", email_value)[:80]
+        base = folder / f"{stamp}-{safe_email}"
+        screenshot = base.with_suffix(".png")
+        html = base.with_suffix(".html")
+        screenshot_path = ""
+        html_path = ""
+        try:
+            page.screenshot(path=str(screenshot), full_page=True)
+            screenshot_path = str(screenshot)
+        except Exception:
+            pass
+        try:
+            html.write_text(page.content(), encoding="utf-8")
+            html_path = str(html)
+        except Exception:
+            pass
+        return {"screenshot": screenshot_path, "html": html_path}
+
+    headless_registration._failure_artifacts = failure_artifacts
+    email = str(data.get("email") or "").strip()
+    name = str(data.get("name") or "").strip()
+    birthday = str(data.get("birthday") or "").strip()
+    if not email:
+        # Reuse the source project's original material selection rules without
+        # copying or rewriting its email-pool and OTP core.
+        from core.registration_service import _prepare_registration_args
+
+        emit("progress", stage="registration_material", message="正在领取注册邮箱材料")
+        with legacy_email_pool_lock(runtime):
+            acquired_email, acquired_name, acquired_birthday = _prepare_registration_args()
+        email = acquired_email
+        name = name or acquired_name
+        birthday = birthday or acquired_birthday
+        emit("progress", stage="registration_material_ready", message="注册邮箱材料已就绪")
+    explicit_registration_proxy = str(data.get("proxy") or "").strip()
+    from config.proxy import pick_proxy
+
+    retry_value = config.get("max_retries")
+    retry_count = 2 if retry_value in (None, "") else max(0, int(retry_value))
+    attempts = 1 if explicit_registration_proxy else retry_count + 1
+    result: dict[str, Any] = {}
+    for attempt in range(1, attempts + 1):
+        emit(
+            "progress",
+            stage="registration_proxy_selecting",
+            message="正在选择注册代理",
+            data={"attempt": attempt, "attempts": attempts},
+        )
+        resolved_registration_proxy = explicit_registration_proxy or pick_proxy()
+        reporter = _RegistrationProgress(
+            attempt=attempt,
+            attempts=attempts,
+            heartbeat_seconds=float(config.get("registration_heartbeat_seconds") or 15),
+        )
+        active_reporter = reporter
+        reporter.start(
+            auth_timeout=auth_timeout,
+            page_timeout=page_timeout,
+            otp_timeout=otp_timeout,
+        )
+        reporter.transition(
+            "registration_proxy_selected",
+            "注册代理已选择" if resolved_registration_proxy else "注册流程使用直连",
+            proxy_configured=bool(resolved_registration_proxy),
+        )
+        try:
+            with _instrument_headless_registration(headless_registration, reporter):
+                result = headless_registration.run_headless_registration(
+                    email=email,
+                    name=name or "User",
+                    birthday=birthday or "1995-05-15",
+                    proxy=resolved_registration_proxy or None,
+                )
+        finally:
+            reporter.close()
+            active_reporter = None
+        if result.get("success"):
+            reporter.transition("registration_completed", "注册流程已完成")
+            break
+        reporter.transition(
+            "registration_attempt_failed",
+            "注册尝试失败，正在按重试策略处理",
+            failed_stage=reporter.current_stage,
+        )
+        if attempt < attempts:
+            log(str(result.get("error") or "registration failed"), stage="registering", level="warning")
+    if not result.get("success"):
+        raise RuntimeError(str(result.get("error") or "registration failed"))
+    return {"ok": True, "registration": {**captured, **result}}
+
+
+def run_bridge_ping(_request: dict[str, Any]) -> dict[str, Any]:
+    return {"ok": True, "protocol_version": PROTOCOL_VERSION}
+
+
+def _upsert_registered_email_accounts(
+    legacy_db: Any,
+    records: list[dict[str, Any]],
+    *,
+    source: str,
+) -> tuple[int, int, int]:
+    """Update existing registered rows in place, then use the source importer for new rows."""
+    accounts = legacy_db._load_accounts()
+    pools = (
+        legacy_db._load_outlook()
+        if source == "outlook"
+        else legacy_db._load_generic_api_emails()
+    )
+    new_records: list[dict[str, Any]] = []
+    updated = 0
+    skipped = 0
+    accounts_changed = False
+    pools_changed = False
+
+    for raw in records:
+        email = str(raw.get("email") or "").strip()
+        account = legacy_db._find_by_email(accounts, email) if email else None
+        if account is None:
+            new_records.append(raw)
+            continue
+
+        now = legacy_db._now()
+        pool = legacy_db._find_by_email(pools, email)
+        if pool is None:
+            pool = {
+                "id": legacy_db._next_id(pools),
+                "email": email,
+                "status": "used",
+                "used_at": now,
+                "completed_at": now,
+                "note": "Imported as a registered account for Codex OAuth",
+                "imported_at": now,
+            }
+            pools.append(pool)
+            pools_changed = True
+
+        changed = False
+
+        def assign(target: dict[str, Any], key: str, value: Any, *, allow_empty: bool = False) -> None:
+            nonlocal changed
+            text = str(value or "").strip()
+            if not text and not allow_empty:
+                return
+            if target.get(key) != text:
+                target[key] = text
+                changed = True
+
+        if source == "outlook":
+            for key in ("password", "client_id", "refresh_token"):
+                assign(pool, key, raw.get(key))
+                assign(account, key, raw.get(key))
+            original_line = legacy_db._outlook_line(
+                {
+                    "email": email,
+                    "password": raw.get("password"),
+                    "client_id": raw.get("client_id"),
+                    "refresh_token": raw.get("refresh_token"),
+                }
+            )
+        else:
+            assign(pool, "code_url", raw.get("code_url") or raw.get("url"))
+            original_line = legacy_db._generic_api_email_line(
+                {"email": email, "code_url": raw.get("code_url") or raw.get("url")}
+            )
+        assign(pool, "original_line", str(raw.get("original_line") or original_line))
+
+        access_token = str(raw.get("access_token") or raw.get("token") or "").strip()
+        totp_secret = str(raw.get("totp_secret") or raw.get("totp") or "").strip()
+        if access_token:
+            assign(account, "access_token", access_token)
+            assign(pool, "access_token", access_token)
+        if totp_secret:
+            assign(account, "totp_secret", totp_secret)
+            assign(pool, "totp_secret", totp_secret)
+        assign(account, "original_email_line", original_line)
+        assign(account, "email_source", source)
+        if pool.get("registered_account_id") != account.get("id"):
+            pool["registered_account_id"] = account.get("id")
+            changed = True
+        for key in ("status",):
+            if pool.get(key) != "used":
+                pool[key] = "used"
+                changed = True
+        for key in ("used_at", "completed_at"):
+            if not pool.get(key):
+                pool[key] = now
+                changed = True
+        if changed:
+            account["updated_at"] = now
+            if source == "outlook":
+                pool["copy_line"] = legacy_db._outlook_line(pool)
+            else:
+                pool["copy_line"] = legacy_db._generic_api_email_line(pool)
+            account["copy_line"] = legacy_db._account_line(account)
+            accounts_changed = True
+            pools_changed = True
+            updated += 1
+        else:
+            skipped += 1
+
+    if accounts_changed:
+        legacy_db._save_accounts(accounts)
+    if pools_changed:
+        if source == "outlook":
+            legacy_db._save_outlook(pools)
+        else:
+            legacy_db._save_generic_api_emails(pools)
+
+    inserted = 0
+    if new_records:
+        inserted, source_skipped = legacy_db.import_registered_email_accounts(
+            new_records,
+            source=source,
+        )
+        skipped += int(source_skipped)
+    return int(inserted), int(updated), int(skipped)
+
+
+def _upsert_email_pool_records(
+    legacy_db: Any,
+    records: list[dict[str, Any]],
+    *,
+    source: str,
+) -> tuple[int, int, int]:
+    """Update mailbox material in place without reviving used/failed rows."""
+    pools = (
+        legacy_db._load_outlook()
+        if source == "outlook"
+        else legacy_db._load_generic_api_emails()
+    )
+    new_records: list[dict[str, Any]] = []
+    updated = 0
+    skipped = 0
+    changed_any = False
+    for raw in records:
+        email = str(raw.get("email") or "").strip()
+        pool = legacy_db._find_by_email(pools, email) if email else None
+        if pool is None:
+            new_records.append(raw)
+            continue
+        changed = False
+        keys = (
+            ("password", "client_id", "refresh_token", "access_token", "totp_secret")
+            if source == "outlook"
+            else ("code_url", "access_token", "totp_secret")
+        )
+        for key in keys:
+            value = str(raw.get(key) or "").strip()
+            if value and pool.get(key) != value:
+                pool[key] = value
+                changed = True
+        original_line = str(raw.get("original_line") or "").strip()
+        if original_line and pool.get("original_line") != original_line:
+            pool["original_line"] = original_line
+            changed = True
+        if changed:
+            pool["copy_line"] = (
+                legacy_db._outlook_line(pool)
+                if source == "outlook"
+                else legacy_db._generic_api_email_line(pool)
+            )
+            changed_any = True
+            updated += 1
+        else:
+            skipped += 1
+    if changed_any:
+        if source == "outlook":
+            legacy_db._save_outlook(pools)
+        else:
+            legacy_db._save_generic_api_emails(pools)
+    inserted = 0
+    if new_records:
+        if source == "outlook":
+            inserted, source_skipped = legacy_db.import_outlook_accounts(new_records)
+        else:
+            inserted, source_skipped = legacy_db.import_generic_api_emails(new_records)
+        skipped += int(source_skipped)
+    return int(inserted), int(updated), int(skipped)
+
+
+def run_email_import(request: dict[str, Any]) -> dict[str, Any]:
+    """Persist imported mailbox material through the source project's DB core."""
+    data = dict(request.get("input") or {})
+    source = str(data.get("source") or "").strip().lower()
+    if source not in {"outlook", "generic_api"}:
+        raise ValueError("source must be outlook or generic_api")
+    records = [dict(item) for item in data.get("records") or [] if isinstance(item, dict)]
+    if not records:
+        raise ValueError("records must not be empty")
+    if len(records) > 5000:
+        raise ValueError("too many email records")
+    as_registered = bool(data.get("as_registered", False))
+    runtime = configure_legacy_runtime(dict(request.get("config") or {}))
+    from core import db as legacy_db
+
+    with legacy_email_pool_lock(runtime):
+        if as_registered:
+            inserted, updated, skipped = _upsert_registered_email_accounts(
+                legacy_db,
+                records,
+                source=source,
+            )
+        else:
+            registered_emails = {
+                str(record.get("email") or "").strip().casefold()
+                for record in records
+                if legacy_db.get_account_by_email(str(record.get("email") or "").strip())
+            }
+            registered_records = [
+                record
+                for record in records
+                if str(record.get("email") or "").strip().casefold() in registered_emails
+            ]
+            pool_records = [
+                record
+                for record in records
+                if str(record.get("email") or "").strip().casefold() not in registered_emails
+            ]
+            inserted = 0
+            updated = 0
+            skipped = 0
+            if registered_records:
+                reg_inserted, reg_updated, reg_skipped = _upsert_registered_email_accounts(
+                    legacy_db,
+                    registered_records,
+                    source=source,
+                )
+                inserted += reg_inserted
+                updated += reg_updated
+                skipped += reg_skipped
+            pool_inserted, pool_updated, pool_skipped = _upsert_email_pool_records(
+                legacy_db,
+                pool_records,
+                source=source,
+            )
+            inserted += int(pool_inserted)
+            updated += int(pool_updated)
+            skipped += int(pool_skipped)
+        summary = (
+            legacy_db.outlook_pool_summary()
+            if source == "outlook"
+            else legacy_db.generic_api_email_pool_summary()
+        )
+        registered_count = len(legacy_db.list_accounts(limit=100000))
+    return {
+        "ok": True,
+        "source": source,
+        "as_registered": as_registered,
+        "inserted": int(inserted),
+        "updated": int(updated),
+        "skipped": int(skipped),
+        "pool_summary": summary,
+        "registered_count": registered_count,
+    }
+
+
+def run_email_pool_summary(request: dict[str, Any]) -> dict[str, Any]:
+    """Read the redirected source pool in a fresh worker process."""
+    data = dict(request.get("input") or {})
+    source = str(data.get("source") or "").strip().lower()
+    if source not in {"outlook", "generic_api"}:
+        raise ValueError("source must be outlook or generic_api")
+    runtime = configure_legacy_runtime(dict(request.get("config") or {}))
+    from core import db as legacy_db
+
+    with legacy_email_pool_lock(runtime):
+        summary = (
+            legacy_db.outlook_pool_summary()
+            if source == "outlook"
+            else legacy_db.generic_api_email_pool_summary()
+        )
+        registered_count = len(legacy_db.list_accounts(limit=100000))
+    return {
+        "ok": True,
+        "source": source,
+        "pool_summary": summary,
+        "registered_count": registered_count,
+    }
+
+
+def run_email_pool_list(request: dict[str, Any]) -> dict[str, Any]:
+    """Return a public, status-filtered view of the redirected source pool."""
+    data = dict(request.get("input") or {})
+    source = str(data.get("source") or "").strip().lower()
+    if source not in {"outlook", "generic_api"}:
+        raise ValueError("source must be outlook or generic_api")
+    raw_status = data.get("status")
+    status = str("available" if raw_status is None else raw_status).strip().lower()
+    if status not in {"available", "used", "failed", "disabled", ""}:
+        raise ValueError("unsupported email pool status")
+    limit = max(1, min(int(data.get("limit") or 500), 5000))
+    runtime = configure_legacy_runtime(dict(request.get("config") or {}))
+    from core import db as legacy_db
+
+    with legacy_email_pool_lock(runtime):
+        rows = (
+            legacy_db.list_outlook_pool(status=status or None, limit=limit)
+            if source == "outlook"
+            else legacy_db.list_generic_api_email_pool(status=status or None, limit=limit)
+        )
+        summary = (
+            legacy_db.outlook_pool_summary()
+            if source == "outlook"
+            else legacy_db.generic_api_email_pool_summary()
+        )
+    public_rows = [
+        {
+            "id": int(row.get("id") or 0),
+            "email": str(row.get("email") or ""),
+            "source": source,
+            "status": str(row.get("status") or "available"),
+            "imported_at": row.get("imported_at"),
+            "used_at": row.get("used_at"),
+        }
+        for row in rows
+    ]
+    return {
+        "ok": True,
+        "source": source,
+        "status": status or "all",
+        "items": public_rows,
+        "total": len(public_rows),
+        "pool_summary": summary,
+    }
+
+
+def run_email_pool_status(request: dict[str, Any]) -> dict[str, Any]:
+    """Update mailbox pool states through the source project's public DB helpers."""
+    data = dict(request.get("input") or {})
+    default_source = str(data.get("source") or "outlook").strip().lower()
+    default_status = str(data.get("status") or "").strip().lower()
+    note = data.get("note")
+    raw_items = data.get("items")
+    if raw_items is None:
+        raw_items = [
+            {
+                "email": data.get("email"),
+                "source": default_source,
+                "status": default_status,
+                "note": note,
+            }
+        ]
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("items must not be empty")
+    if len(raw_items) > 5000:
+        raise ValueError("too many email status updates")
+
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        item = dict(raw) if isinstance(raw, dict) else {"email": raw}
+        email = str(item.get("email") or "").strip()
+        source = str(item.get("source") or default_source).strip().lower()
+        status = str(item.get("status") or default_status).strip().lower()
+        if not email:
+            raise ValueError("email must not be empty")
+        if source not in {"outlook", "generic_api"}:
+            raise ValueError("source must be outlook or generic_api")
+        if status not in {"available", "used", "failed", "disabled"}:
+            raise ValueError("unsupported email pool status")
+        key = f"{source}:{email.casefold()}"
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(
+            {
+                "email": email,
+                "source": source,
+                "status": status,
+                "note": item.get("note", note),
+            }
+        )
+
+    runtime = configure_legacy_runtime(dict(request.get("config") or {}))
+    from core import db as legacy_db
+
+    updated: list[dict[str, str]] = []
+    with legacy_email_pool_lock(runtime):
+        for source in ("outlook", "generic_api"):
+            source_items = [item for item in normalized if item["source"] == source]
+            if not source_items:
+                continue
+            rows = (
+                legacy_db._load_outlook()
+                if source == "outlook"
+                else legacy_db._load_generic_api_emails()
+            )
+            changed = False
+            for item in source_items:
+                row = legacy_db._find_by_email(rows, item["email"])
+                if row is None:
+                    continue
+                row["status"] = item["status"]
+                if item["status"] == "available":
+                    row["used_at"] = None
+                elif item["status"] in {"used", "failed", "disabled"}:
+                    row["used_at"] = row.get("used_at") or legacy_db._now()
+                if item["note"] is not None:
+                    row["note"] = item["note"]
+                row["copy_line"] = (
+                    legacy_db._outlook_line(row)
+                    if source == "outlook"
+                    else legacy_db._generic_api_email_line(row)
+                )
+                changed = True
+                updated.append(
+                    {
+                        "email": item["email"],
+                        "source": source,
+                        "status": item["status"],
+                    }
+                )
+            if changed:
+                if source == "outlook":
+                    legacy_db._save_outlook(rows)
+                else:
+                    legacy_db._save_generic_api_emails(rows)
+    return {"ok": True, "updated": updated, "updated_count": len(updated)}
+
+
+class _BridgeLoggingHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            level = "warning" if record.levelno >= logging.WARNING else "info"
+            if record.levelno >= logging.ERROR:
+                level = "error"
+            log(self.format(record), stage="codex_oauth", level=level)
+        except Exception:
+            pass
+
+
+def run_codex_oauth(request: dict[str, Any]) -> dict[str, Any]:
+    """Execute the source project's Codex OAuth entrypoint unchanged."""
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    runtime = configure_legacy_runtime(config)
+    email = str(data.get("email") or "").strip()
+    if not email:
+        raise ValueError("email is required")
+
+    from core.codex_oauth import run_codex_oauth as source_run_codex_oauth
+
+    handler = _BridgeLoggingHandler()
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    root_logger = logging.getLogger()
+    previous_level = root_logger.level
+    root_logger.addHandler(handler)
+    if previous_level > logging.INFO:
+        root_logger.setLevel(logging.INFO)
+    try:
+        result = source_run_codex_oauth(
+            email,
+            force=True,
+            cancel_event=_CANCEL_REQUESTED,
+        )
+    finally:
+        root_logger.removeHandler(handler)
+        root_logger.setLevel(previous_level)
+
+    if not isinstance(result, dict):
+        raise ValueError("Codex OAuth returned an invalid result")
+    public = {
+        "ok": bool(result.get("ok")),
+        "status": str(result.get("status") or "failed"),
+        "email": str(result.get("email") or email),
+        "message": str(result.get("message") or ""),
+        "file_path": str(result.get("file_path") or ""),
+    }
+    credentials: dict[str, Any] = {}
+    path_value = str(result.get("file_path") or "").strip()
+    path = Path(path_value) if path_value else None
+    if path is not None and path.is_file():
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict) and payload.get("access_token"):
+            credentials = {
+                key: payload.get(key) or ""
+                for key in (
+                    "access_token",
+                    "refresh_token",
+                    "id_token",
+                    "account_id",
+                    "email",
+                    "expired",
+                    "last_refresh",
+                )
+            }
+    public["credentials"] = credentials
+    return public
+
+
+OPERATIONS = {
+    "bridge.ping": run_bridge_ping,
+    "email.import": run_email_import,
+    "email.pool-summary": run_email_pool_summary,
+    "email.pool-list": run_email_pool_list,
+    "email.pool-status": run_email_pool_status,
+    "codex.oauth": run_codex_oauth,
+    "upi.extract": run_upi,
+    "upi.subscription": run_subscription,
+    "upi.proxy_test": run_upi_proxy_test,
+    "upi.foarge_test": run_upi_foarge_test,
+    "pix.extract": run_pix,
+    "register.headless": run_register,
+}
+
+
+def main() -> int:
+    global _CURRENT_REQUEST
+    request_line = sys.stdin.readline()
+    request = json.loads(request_line or "{}")
+    _CURRENT_REQUEST = request
+    operation = str(request.get("operation") or "")
+    request_id = str(request.get("request_id") or "")
+    emit("started", request_id=request_id, operation=operation, pid=os.getpid())
+    started = time.time()
+    handler = OPERATIONS.get(operation)
+    if handler is None:
+        raise ValueError(f"unknown operation: {operation}")
+    result = handler(request)
+    artifact_path = write_artifact(
+        request,
+        {
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": request_id,
+            "run_item_id": request.get("run_item_id"),
+            "operation": operation,
+            "status": "succeeded",
+            "result": result,
+        },
+    )
+    emit(
+        "result",
+        request_id=request_id,
+        run_item_id=request.get("run_item_id"),
+        elapsed=round(time.time() - started, 3),
+        artifact_path=artifact_path,
+        result=result,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        request = dict(_CURRENT_REQUEST or {})
+        error_task = dict(getattr(exc, "task", {}) or {})
+        error_task_id = str(
+            error_task.get("task_id") or error_task.get("job_id") or error_task.get("id") or ""
+        )
+        error_detail = {
+            "error_code": str(getattr(exc, "error_code", type(exc).__name__)),
+            "status_code": getattr(exc, "status_code", None),
+            "task": error_task,
+            "task_id": error_task_id,
+        }
+        try:
+            artifact_path = write_artifact(
+                request,
+                {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "request_id": request.get("request_id"),
+                    "run_item_id": request.get("run_item_id"),
+                    "operation": request.get("operation"),
+                    "status": "failed",
+                    "error_type": type(exc).__name__,
+                    "message": safe_message(exc),
+                    **error_detail,
+                },
+            )
+        except Exception:
+            artifact_path = ""
+        emit(
+            "error",
+            request_id=request.get("request_id"),
+            run_item_id=request.get("run_item_id"),
+            error_type=type(exc).__name__,
+            message=safe_message(exc),
+            **error_detail,
+            traceback=safe_message(traceback.format_exc()),
+            artifact_path=artifact_path,
+        )
+        raise SystemExit(1)

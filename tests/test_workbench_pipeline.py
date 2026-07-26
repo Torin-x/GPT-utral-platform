@@ -1,0 +1,524 @@
+from __future__ import annotations
+
+import threading
+import time
+
+from sqlmodel import Session
+
+from core.db import AccountModel, AccountOverviewModel, WorkbenchRunItemModel, WorkbenchRunModel, engine
+from infrastructure.workbenches_repository import WorkbenchesRepository
+
+
+class FakeLogger:
+    def __init__(self):
+        self.cancelled = False
+        self.success = 0
+        self.errors: list[str] = []
+        self.progress: list[tuple[int, int]] = []
+        self.finished = ""
+
+    def set_subtask(self, *_args, **_kwargs):
+        pass
+
+    def clear_subtask(self):
+        pass
+
+    def log(self, *_args, **_kwargs):
+        pass
+
+    def is_cancel_requested(self):
+        return self.cancelled
+
+    def record_success(self):
+        self.success += 1
+
+    def record_error(self, error):
+        self.errors.append(str(error))
+
+    def set_progress(self, current, total=None):
+        self.progress.append((int(current), int(total or 0)))
+
+    def finish(self, status, *, error=""):
+        self.finished = status
+
+
+def _seed_run(module_key: str, entry_mode: str, total: int):
+    repository = WorkbenchesRepository()
+    run = WorkbenchRunModel(
+        id=f"run_{module_key}_{time.time_ns()}",
+        task_id=f"task_{time.time_ns()}",
+        module_key=module_key,
+        entry_mode=entry_mode,
+        total=total,
+        concurrency=2,
+    )
+    run.set_config_snapshot({})
+    items = []
+    for index in range(total):
+        item = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=index + 1,
+            email=f"item{index + 1}@example.com",
+        )
+        item.set_credential({"access_token": f"TOKEN_{index + 1}"})
+        items.append(item)
+    repository.create_run(run, items)
+    stored = repository.list_items(run.id, include_secret=True)
+    return repository, run, stored
+
+
+def test_concurrency_slot_covers_complete_account_flow(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import workbench_backup
+    from services import legacy_engine_bridge as bridge_module
+
+    repository, run, stored = _seed_run("pix", "manual_token", 5)
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    bridge_calls = 0
+    first_pair = threading.Barrier(2)
+    completed: list[int] = []
+
+    def fake_bridge(operation, *, run_item_id, **_kwargs):
+        nonlocal active, peak, bridge_calls
+        assert operation == "pix.extract"
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            bridge_calls += 1
+            call_number = bridge_calls
+        if call_number <= 2:
+            first_pair.wait(timeout=5)
+        time.sleep(0.04)
+        with lock:
+            active -= 1
+            completed.append(run_item_id)
+        return {"ok": True, "link": f"https://example.test/{run_item_id}"}
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(workbench_backup.workbench_backup, "request_snapshot", lambda *_a, **_k: None)
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "pix",
+            "entry_mode": "manual_token",
+            "concurrency": 2,
+            "items": [
+                {
+                    "run_item_id": item["id"],
+                    "sequence": item["sequence"],
+                    "email": item["email"],
+                    "access_token": item["credential"]["access_token"],
+                }
+                for item in stored
+            ],
+        },
+        logger,
+    )
+
+    assert peak == 2
+    assert len(completed) == 5
+    assert logger.success == 5
+    assert logger.finished == "succeeded"
+    assert repository.get_run(run.id)["success_count"] == 5
+
+
+def test_failed_item_persists_the_stage_that_failed(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from services import workbench_backup
+
+    repository, run, stored = _seed_run("pix", "manual_token", 1)
+
+    def fail_bridge(*_args, **_kwargs):
+        raise RuntimeError("promo unavailable")
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fail_bridge)
+    monkeypatch.setattr(workbench_backup.workbench_backup, "request_snapshot", lambda *_a, **_k: None)
+
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "pix",
+            "entry_mode": "manual_token",
+            "concurrency": 1,
+            "items": [
+                {
+                    "run_item_id": stored[0]["id"],
+                    "sequence": stored[0]["sequence"],
+                    "email": stored[0]["email"],
+                    "access_token": stored[0]["credential"]["access_token"],
+                }
+            ],
+        },
+        FakeLogger(),
+    )
+
+    failed = repository.list_items(run.id, include_secret=True)[0]
+    assert failed["status"] == "failed"
+    assert failed["result"]["failed_stage"] == "extracting"
+
+
+def test_auto_register_extracts_before_next_account_gets_slot(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import workbench_backup
+    from services import legacy_engine_bridge as bridge_module
+
+    repository, run, stored = _seed_run("pix", "auto_register", 2)
+    operations: list[tuple[str, int]] = []
+
+    def fake_bridge(operation, *, run_item_id, **_kwargs):
+        operations.append((operation, run_item_id))
+        if operation == "register.headless":
+            return {
+                "ok": True,
+                "registration": {
+                    "success": True,
+                    "email": f"registered-{run_item_id}@example.com",
+                    "access_token": f"REGISTERED_TOKEN_{run_item_id}",
+                    "extra": {"registration_password": "pw"},
+                },
+            }
+        return {"ok": True, "link": f"https://example.test/{run_item_id}"}
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(workbench_backup.workbench_backup, "request_snapshot", lambda *_a, **_k: None)
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "pix",
+            "entry_mode": "auto_register",
+            "concurrency": 1,
+            "items": [
+                {"run_item_id": item["id"], "sequence": item["sequence"]}
+                for item in stored
+            ],
+        },
+        logger,
+    )
+
+    first_id = stored[0]["id"]
+    second_id = stored[1]["id"]
+    assert operations == [
+        ("register.headless", first_id),
+        ("pix.extract", first_id),
+        ("register.headless", second_id),
+        ("pix.extract", second_id),
+    ]
+    assert logger.finished == "succeeded"
+
+
+def test_upi_registration_pool_prepares_and_persists_before_main_flow(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import workbench_backup
+    from services import legacy_engine_bridge as bridge_module
+    from workbenches import proxy_allocator
+
+    repository, run, stored = _seed_run("upi", "existing_accounts", 2)
+    existing = stored[0]
+    placeholder = stored[1]
+    repository.update_item(
+        int(placeholder["id"]),
+        account_id=None,
+        email="",
+        credential={
+            "inventory_source": "registration",
+            "needs_registration": True,
+        },
+    )
+    upi_started = threading.Event()
+    registration_finished = threading.Event()
+    operations: list[tuple[str, int]] = []
+
+    def fake_bridge(operation, *, run_item_id, input_data=None, **_kwargs):
+        operations.append((operation, run_item_id))
+        if operation == "register.headless":
+            assert upi_started.wait(timeout=5)
+            registration_finished.set()
+            return {
+                "ok": True,
+                "registration": {
+                    "success": True,
+                    "email": "registered-upi@example.com",
+                    "access_token": "REGISTERED_UPI_TOKEN",
+                    "extra": {"registration_password": "pw"},
+                },
+            }
+        assert operation == "upi.extract"
+        if run_item_id == int(existing["id"]):
+            upi_started.set()
+            assert registration_finished.wait(timeout=5)
+        if run_item_id == int(placeholder["id"]):
+            persisted = {
+                int(item["id"]): item
+                for item in repository.list_items(run.id, include_secret=True)
+            }[int(placeholder["id"])]
+            assert persisted["credential"]["access_token"] == "REGISTERED_UPI_TOKEN"
+            assert persisted["credential"]["needs_registration"] is False
+            assert input_data["access_token"] == "REGISTERED_UPI_TOKEN"
+        return {
+            "ok": True,
+            "link": f"https://payments.example.test/upi/{run_item_id}",
+        }
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(
+        "application.workbench_pipeline._verify_upi_subscription",
+        lambda **_kwargs: {"plan": "free", "source": "test"},
+    )
+    monkeypatch.setattr(
+        proxy_allocator,
+        "reserve_upi_proxy_assignments",
+        lambda _profile_id, _config, count: (
+            [{} for _ in range(count)],
+            {
+                "channel": {"start": 0, "nodes_per_account": 0},
+                "promotion": {"start": 0, "nodes_per_account": 0},
+            },
+        ),
+    )
+    monkeypatch.setattr(workbench_backup.workbench_backup, "request_snapshot", lambda *_a, **_k: None)
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "upi",
+            "entry_mode": "existing_accounts",
+            "concurrency": 1,
+            "config_snapshot": {"account_inventory_target": 1},
+            "items": [
+                {
+                    "run_item_id": existing["id"],
+                    "sequence": existing["sequence"],
+                    "email": existing["email"],
+                    "access_token": existing["credential"]["access_token"],
+                    "inventory_source": "selected",
+                    "needs_registration": False,
+                },
+                {
+                    "run_item_id": placeholder["id"],
+                    "sequence": placeholder["sequence"],
+                    "inventory_source": "registration",
+                    "needs_registration": True,
+                },
+            ],
+        },
+        logger,
+    )
+
+    assert operations.index(("register.headless", int(placeholder["id"]))) < operations.index(
+        ("upi.extract", int(placeholder["id"]))
+    )
+    assert logger.success == 2
+    assert logger.finished == "succeeded"
+
+
+def test_upi_registration_failure_is_terminal_and_not_resubmitted(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import workbench_backup
+    from services import legacy_engine_bridge as bridge_module
+    from workbenches import proxy_allocator
+
+    repository, run, stored = _seed_run("upi", "existing_accounts", 1)
+    placeholder = stored[0]
+    repository.update_item(
+        int(placeholder["id"]),
+        account_id=None,
+        email="",
+        credential={
+            "inventory_source": "registration",
+            "needs_registration": True,
+        },
+    )
+    operations: list[str] = []
+
+    def fake_bridge(operation, **_kwargs):
+        operations.append(operation)
+        raise RuntimeError("registration failed")
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(
+        proxy_allocator,
+        "reserve_upi_proxy_assignments",
+        lambda _profile_id, _config, count: (
+            [{} for _ in range(count)],
+            {
+                "channel": {"start": 0, "nodes_per_account": 0},
+                "promotion": {"start": 0, "nodes_per_account": 0},
+            },
+        ),
+    )
+    monkeypatch.setattr(workbench_backup.workbench_backup, "request_snapshot", lambda *_a, **_k: None)
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "upi",
+            "entry_mode": "existing_accounts",
+            "concurrency": 1,
+            "items": [
+                {
+                    "run_item_id": placeholder["id"],
+                    "sequence": placeholder["sequence"],
+                    "inventory_source": "registration",
+                    "needs_registration": True,
+                }
+            ],
+        },
+        logger,
+    )
+
+    assert operations == ["register.headless"]
+    failed = repository.list_items(run.id, include_secret=True)[0]
+    assert failed["status"] == "failed"
+    assert failed["error_message"] == "registration failed"
+    assert logger.finished == "failed"
+
+
+def test_upi_subscription_preflight_writes_back_free_and_plus_states():
+    from application.workbench_pipeline import _mark_account_subscription
+
+    with Session(engine) as session:
+        free = AccountModel(platform="chatgpt", email="free-plan@example.com", password="pw")
+        plus = AccountModel(platform="chatgpt", email="plus-plan@example.com", password="pw")
+        session.add(free)
+        session.add(plus)
+        session.commit()
+        session.refresh(free)
+        session.refresh(plus)
+        free_id = int(free.id or 0)
+        plus_id = int(plus.id or 0)
+
+    _mark_account_subscription(
+        free_id,
+        {"plan": "free", "source": "test", "checked_at": "2026-07-25T00:00:00Z"},
+    )
+    _mark_account_subscription(
+        plus_id,
+        {"plan": "plus", "source": "test", "checked_at": "2026-07-25T00:00:00Z"},
+    )
+
+    with Session(engine) as session:
+        free_overview = session.get(AccountOverviewModel, free_id)
+        plus_overview = session.get(AccountOverviewModel, plus_id)
+        assert free_overview is not None
+        assert plus_overview is not None
+        assert (free_overview.plan_state, free_overview.validity_status) == ("free", "valid")
+        assert (plus_overview.plan_state, plus_overview.validity_status) == ("subscribed", "valid")
+
+
+def test_mark_upi_banned_projects_401_into_account_graph():
+    from application.workbench_pipeline import _mark_account_upi_banned
+
+    with Session(engine) as session:
+        account = AccountModel(platform="chatgpt", email="pipeline-banned@example.com", password="pw")
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        account_id = int(account.id or 0)
+
+    _mark_account_upi_banned(account_id, reason="HTTP 401")
+
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        assert overview.lifecycle_status == "invalid"
+        assert overview.validity_status == "invalid"
+        summary = overview.get_summary()
+        assert summary["upi_banned"] is True
+        assert summary["upi_eligible"] is False
+        assert summary["ban_status_code"] == 401
+
+
+def test_global_local_proxy_port_overrides_url_port(monkeypatch):
+    from application.workbench_pipeline import _resolve_local_proxy
+
+    monkeypatch.setattr(
+        "application.workbench_pipeline.ConfigRepository.get_flat",
+        lambda _self: {
+            "global_local_proxy_url": "socks5h://user:pass@127.0.0.1:7890",
+            "global_local_proxy_port": "8899",
+        },
+    )
+    assert _resolve_local_proxy({}) == "socks5h://user:pass@127.0.0.1:8899"
+
+
+def test_auto_register_followup_queues_codex_oauth_not_phone_bind(monkeypatch):
+    from application.workbench_pipeline import _schedule_codex_oauth_followup
+    from application import tasks as tasks_module
+    from services import task_runtime as runtime_module
+
+    queued = {}
+    def create_oauth(payload):
+        queued["payload"] = payload
+        return {"task_id": "oauth-1"}
+
+    monkeypatch.setattr(
+        tasks_module,
+        "create_codex_oauth_task",
+        create_oauth,
+    )
+    monkeypatch.setattr(runtime_module.task_runtime, "wake_up", lambda: queued.setdefault("woke", True))
+
+    followup = _schedule_codex_oauth_followup(
+        {
+            "codex_followup": {
+                "enabled": True,
+                "phone_lines": "ignored-by-codex-followup",
+                "browser_mode": "bitbrowser_hidden",
+                "bit_profile_id": "profile-1",
+            }
+        },
+        42,
+        FakeLogger(),
+    )
+
+    assert queued["payload"] == {
+        "platform": "chatgpt",
+        "ids": [42],
+        "browser_mode": "bitbrowser_hidden",
+        "bit_profile_id": "profile-1",
+        "concurrency": 1,
+    }
+    assert queued["woke"] is True
+    assert followup == {"queued": True, "task_id": "oauth-1", "reused": False}
+
+
+def test_codex_followup_skips_when_source_registration_already_completed(monkeypatch):
+    from application.workbench_pipeline import _schedule_codex_oauth_followup
+    from application import tasks as tasks_module
+
+    monkeypatch.setattr(
+        tasks_module,
+        "create_codex_oauth_task",
+        lambda _payload: (_ for _ in ()).throw(AssertionError("unexpected task")),
+    )
+    _schedule_codex_oauth_followup(
+        {"codex_followup": {"enabled": True}},
+        42,
+        FakeLogger(),
+        registration={"codex": {"ok": True, "status": "succeeded"}},
+    )
+
+
+def test_codex_followup_queue_failure_does_not_fail_primary_flow(monkeypatch):
+    from application.workbench_pipeline import _schedule_codex_oauth_followup
+    from application import tasks as tasks_module
+
+    monkeypatch.setattr(
+        tasks_module,
+        "create_codex_oauth_task",
+        lambda _payload: (_ for _ in ()).throw(RuntimeError("queue unavailable")),
+    )
+    logger = FakeLogger()
+    _schedule_codex_oauth_followup(
+        {"ENABLE_CODEX_AUTO": "true"},
+        42,
+        logger,
+    )
+    assert logger.errors == []

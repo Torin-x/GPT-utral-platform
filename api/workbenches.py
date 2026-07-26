@@ -1,0 +1,299 @@
+from __future__ import annotations
+
+import io
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from application.workbenches import WorkbenchesService
+
+
+router = APIRouter(prefix="/workbenches", tags=["workbenches"])
+service = WorkbenchesService()
+
+
+class WorkbenchProfileSaveRequest(BaseModel):
+    config: dict[str, Any] = Field(default_factory=dict)
+    expected_revision: int | None = None
+
+
+class CredentialParseRequest(BaseModel):
+    value: str
+
+
+class WorkbenchRunCreateRequest(BaseModel):
+    entry_mode: str = "auto_register"
+    profile_id: int | None = None
+    client_request_id: str | None = None
+    concurrency: int = 1
+    count: int = 1
+    account_ids: list[int] = Field(default_factory=list)
+    account_batch_target: int | None = None
+    account_inventory_target: int | None = None
+    account_scan_limit: int | None = None
+    smart_account_refill: bool | None = None
+    credential_text: str = ""
+    inputs: list[dict[str, Any]] = Field(default_factory=list)
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class RetryFailedRequest(BaseModel):
+    concurrency: int | None = None
+
+
+class ProxyPoolTestRequest(BaseModel):
+    proxy_pool: str
+    local_proxy: str = ""
+    kind: str = "upi"
+    sample_size: int = 10
+
+
+class FoargeTestRequest(BaseModel):
+    credential: str
+    base_url: str = "https://foarge.com/api/publisher/v1"
+
+
+class CodexAccountExportRequest(BaseModel):
+    format: str = "cpa"
+    ids: list[int] = Field(default_factory=list)
+    select_all_filtered: bool = False
+    search: str = ""
+    plan: str = ""
+    validity_status: str = ""
+    display_status: str = ""
+    codex_status: str = "succeeded"
+    codex_export_status: str = ""
+
+
+def _raise_validation(exc: ValueError) -> None:
+    detail = str(exc)
+    if detail == "profile_revision_conflict":
+        raise HTTPException(status.HTTP_409_CONFLICT, detail) from exc
+    raise HTTPException(status.HTTP_400_BAD_REQUEST, detail) from exc
+
+
+@router.get("")
+def list_workbenches():
+    return service.list_workbenches()
+
+
+@router.post("/credentials/parse")
+def parse_workbench_credentials(body: CredentialParseRequest):
+    return service.parse_credentials(body.value)
+
+
+@router.get("/accounts")
+def list_workbench_accounts(
+    search: str = "",
+    page: int = 1,
+    page_size: int = 50,
+    platform: str = "chatgpt",
+    plan: str = "",
+    validity_status: str = "",
+    display_status: str = "",
+    workflow_status: str = "",
+    codex_status: str = "",
+    codex_export_status: str = "",
+):
+    try:
+        return service.list_accounts(
+            search=search,
+            page=page,
+            page_size=page_size,
+            platform=platform,
+            plan=plan,
+            validity_status=validity_status,
+            display_status=display_status,
+            workflow_status=workflow_status,
+            codex_status=codex_status,
+            codex_export_status=codex_export_status,
+        )
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.post("/accounts/codex-export")
+def export_codex_accounts(body: CodexAccountExportRequest):
+    try:
+        artifact = service.export_codex_accounts(body.model_dump())
+    except ValueError as exc:
+        _raise_validation(exc)
+    content = artifact.content
+    if isinstance(content, io.BytesIO):
+        content.seek(0)
+        body_stream = content
+    elif isinstance(content, bytes):
+        body_stream = iter([content])
+    else:
+        body_stream = iter([content])
+    return StreamingResponse(
+        body_stream,
+        media_type=artifact.media_type,
+        headers={"Content-Disposition": f'attachment; filename="{artifact.filename}"'},
+    )
+
+
+@router.post("/upi/proxy-test")
+def test_upi_proxy_pool(body: ProxyPoolTestRequest):
+    try:
+        return service.test_proxy_pool(body.model_dump())
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.post("/upi/foarge-test")
+def test_upi_foarge(body: FoargeTestRequest):
+    try:
+        return service.test_foarge(body.model_dump())
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.get("/upi/inventory")
+def get_upi_inventory(
+    scan_limit: int = Query(200, ge=1, le=1_000_000),
+):
+    return service.get_upi_inventory(scan_limit=scan_limit)
+
+
+@router.get("/{module_key}/profile")
+def get_workbench_profile(module_key: str):
+    try:
+        return service.get_profile(module_key)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.get("/{module_key}/recent-successes")
+def list_recent_workbench_successes(
+    module_key: str,
+    limit: int = Query(20, ge=1, le=100),
+):
+    try:
+        return service.list_recent_successes(module_key, limit=limit)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.put("/{module_key}/profile")
+def save_workbench_profile(module_key: str, body: WorkbenchProfileSaveRequest):
+    try:
+        return service.save_profile(
+            module_key,
+            body.config,
+            expected_revision=body.expected_revision,
+        )
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.get("/{module_key}/profiles")
+def list_workbench_profiles(module_key: str):
+    try:
+        return service.list_profiles(module_key)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.post("/{module_key}/profiles")
+def create_workbench_profile(module_key: str, body: WorkbenchProfileSaveRequest):
+    try:
+        return service.save_profile(
+            module_key,
+            body.config,
+            expected_revision=body.expected_revision,
+        )
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.patch("/{module_key}/profiles/{profile_id}")
+def update_workbench_profile(
+    module_key: str,
+    profile_id: int,
+    body: WorkbenchProfileSaveRequest,
+):
+    current = service.repository.get_profile_by_id(profile_id)
+    if not current or current["module_key"] != str(module_key or "").strip().lower():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "工作台配置不存在")
+    expected = body.expected_revision
+    if expected is None:
+        expected = int(current["revision"])
+    try:
+        return service.save_profile(module_key, body.config, expected_revision=expected)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.get("/{module_key}/runs/active")
+def get_active_workbench_run(module_key: str):
+    try:
+        return service.get_active_run(module_key)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.post("/{module_key}/runs", status_code=status.HTTP_202_ACCEPTED)
+def create_workbench_run(module_key: str, body: WorkbenchRunCreateRequest):
+    try:
+        return service.create_run(module_key, body.model_dump())
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.get("/{module_key}/runs")
+def list_workbench_runs(
+    module_key: str,
+    run_status: str = Query(default="", alias="status"),
+    page: int = 1,
+    page_size: int = 30,
+):
+    try:
+        return service.list_runs(
+            module_key,
+            status=run_status,
+            page=page,
+            page_size=page_size,
+        )
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.get("/runs/{run_id}")
+def get_workbench_run(run_id: str):
+    result = service.get_run(run_id)
+    if not result:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "工作台运行不存在")
+    return result
+
+
+@router.get("/runs/{run_id}/results")
+def list_workbench_results(run_id: str, page: int = 1, page_size: int = 50):
+    result = service.list_results(run_id, page=page, page_size=page_size)
+    if not result:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "工作台运行不存在")
+    return result
+
+
+@router.post("/runs/{run_id}/cancel")
+def cancel_workbench_run(run_id: str):
+    result = service.cancel_run(run_id)
+    if not result:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "工作台运行不存在")
+    return result
+
+
+@router.post("/runs/{run_id}/retry-failed", status_code=status.HTTP_202_ACCEPTED)
+def retry_failed_workbench_items(run_id: str, body: RetryFailedRequest | None = None):
+    try:
+        result = service.retry_failed(
+            run_id,
+            concurrency=(body.concurrency if body else None),
+        )
+    except ValueError as exc:
+        _raise_validation(exc)
+    if not result:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "工作台运行不存在")
+    return result

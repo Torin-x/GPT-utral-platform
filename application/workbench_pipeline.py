@@ -1,0 +1,1255 @@
+"""Execution pipeline shared by the register, PIX and UPI workbenches."""
+from __future__ import annotations
+
+import json
+import os
+import time
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+from sqlmodel import Session, select
+
+from core.base_platform import Account, AccountStatus
+from core.db import AccountModel, TaskModel, engine, save_account
+from infrastructure.config_repository import ConfigRepository
+from infrastructure.workbenches_repository import (
+    WorkbenchesRepository,
+    is_upi_unauthorized_failure,
+)
+from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
+from workbenches.credential_parser import parse_credentials
+from workbenches.proxy_config import canonical_upi_config
+from workbenches.upi_state_machine import (
+    UpiBridgeEvidence,
+    UpiStateRecorder,
+    UpiWorkflowError,
+    extract_link_window,
+    poll_plus_subscription,
+    reconcile_payment_and_subscription,
+    require_free_subscription,
+    validate_foarge_terminal,
+)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _app_data_dir() -> Path:
+    return Path(
+        os.getenv("APP_DATA_DIR")
+        or (Path(__file__).resolve().parent.parent / "data")
+    ).expanduser().resolve()
+
+
+def _write_result_artifact(run_item_id: int, payload: dict[str, Any]) -> Path:
+    folder = _app_data_dir() / "runtime-artifacts" / str(int(run_item_id))
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / "result.json"
+    temporary = folder / f"result.{os.getpid()}.{time.time_ns()}.tmp"
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
+    os.replace(temporary, target)
+    return target
+
+
+def _resolve_local_proxy(config: dict[str, Any]) -> str:
+    explicit = str(config.get("local_proxy") or config.get("global_local_proxy") or "").strip()
+    if explicit:
+        return explicit
+    global_config = ConfigRepository().get_flat()
+    raw_url = str(global_config.get("global_local_proxy_url") or "").strip()
+    raw_port = str(global_config.get("global_local_proxy_port") or "").strip()
+    if not raw_url and raw_port:
+        return f"http://127.0.0.1:{raw_port}"
+    if not raw_url or not raw_port:
+        return raw_url
+    candidate = raw_url if "://" in raw_url else f"http://{raw_url}"
+    parsed = urlsplit(candidate)
+    host = parsed.hostname or "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    auth = ""
+    if parsed.username:
+        auth = parsed.username
+        if parsed.password:
+            auth += f":{parsed.password}"
+        auth += "@"
+    return urlunsplit((parsed.scheme or "http", f"{auth}{host}:{raw_port}", parsed.path, parsed.query, parsed.fragment))
+
+
+def _credential_from_payload(item: dict[str, Any]) -> dict[str, Any]:
+    nested = item.get("credential") if isinstance(item.get("credential"), dict) else {}
+    return {**nested, **item}
+
+
+def _token_from_payload(item: dict[str, Any]) -> str:
+    credential = _credential_from_payload(item)
+    return str(
+        credential.get("access_token")
+        or credential.get("accessToken")
+        or credential.get("token")
+        or ""
+    ).strip()
+
+
+def _bool_from_payload(value: Any, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "on", "enabled"}:
+        return True
+    if normalized in {"0", "false", "no", "off", "disabled", ""}:
+        return False
+    return default
+
+
+def _account_id_by_email(email: str) -> int | None:
+    with Session(engine) as session:
+        model = session.exec(
+            select(AccountModel)
+            .where(AccountModel.platform == "chatgpt")
+            .where(AccountModel.email == email)
+            .order_by(AccountModel.id.desc())
+        ).first()
+        return int(model.id) if model and model.id else None
+
+
+def _persist_chatgpt_credential(
+    *,
+    token: str,
+    email: str,
+    name: str = "",
+    password: str = "",
+    registration: dict[str, Any] | None = None,
+) -> int:
+    parsed = parse_credentials(token)
+    claims = parsed[0] if parsed else None
+    resolved_email = str(email or (claims.email if claims else "") or "unknown@local.invalid")
+    registration = dict(registration or {})
+    extra = dict(registration.get("extra") or {})
+    extra.update(
+        {
+            "access_token": token,
+            "profile_name": name or (claims.name if claims else ""),
+            "credential_subject": claims.subject if claims else "",
+            "chatgpt_account_id": claims.account_id if claims else "",
+            "token_expires_at": claims.expires_at if claims else 0,
+            "email_source": registration.get("email_source") or "",
+            "proxy_used": registration.get("proxy_used") or "",
+        }
+    )
+    account = Account(
+        platform="chatgpt",
+        email=resolved_email,
+        password=password or str(extra.get("registration_password") or ""),
+        user_id=(claims.account_id or claims.subject) if claims else "",
+        token=token,
+        status=AccountStatus.REGISTERED,
+        extra=extra,
+    )
+    save_account(account)
+    account_id = _account_id_by_email(resolved_email)
+    if not account_id:
+        raise RuntimeError("registered account was not persisted")
+    if claims and claims.plan_type:
+        _mark_account_subscription(
+            account_id,
+            {
+                "plan": claims.plan_type,
+                "source": "access_token_claim",
+                "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
+            },
+        )
+    return account_id
+
+
+def _bridge_timeout(config: dict[str, Any]) -> float:
+    base = float(config.get("worker_timeout") or 3600)
+    payment = config.get("api_payment") if isinstance(config.get("api_payment"), dict) else {}
+    if payment.get("enabled"):
+        base = max(
+            base,
+            float(payment.get("queue_timeout") or 1800)
+            + float(payment.get("payment_timeout") or 1800)
+            + 300,
+        )
+    return base
+
+
+def _upi_item_config(config: dict[str, Any]) -> dict[str, Any]:
+    item_config = dict(config or {})
+    payment = dict(item_config.get("api_payment") or {})
+    if payment.get("enabled"):
+        if not str(payment.get("credential") or "").strip():
+            raise UpiWorkflowError(
+                "Foarge API payment is enabled but credential is empty",
+                code="api_payment_credential_missing",
+                stage="preflight",
+            )
+        payment["payment_timeout"] = max(
+            1.0,
+            float(payment.get("payment_timeout") or 1800.0),
+        )
+        item_config["api_payment"] = payment
+    return item_config
+
+
+def _verify_upi_subscription(
+    *,
+    run_item_id: int,
+    token: str,
+    config: dict[str, Any],
+    on_event,
+    should_cancel,
+) -> dict[str, Any]:
+    result = legacy_engine_bridge.run(
+        "upi.subscription",
+        run_item_id=run_item_id,
+        input_data={"access_token": token},
+        config=config,
+        on_event=on_event,
+        should_cancel=should_cancel,
+        timeout=max(35.0, float(config.get("subscription_check_timeout") or 25.0) + 10.0),
+    )
+    checked = result.get("subscription") if isinstance(result.get("subscription"), dict) else {}
+    plan = str(checked.get("status") or "unknown").strip().lower()
+    if plan not in {"free", "plus", "team"}:
+        plan = "unknown"
+    return {
+        "plan": plan,
+        "source": str(checked.get("source") or ""),
+        "account_id": str(checked.get("account_id") or ""),
+        "active": checked.get("active"),
+        "route": str(checked.get("route") or ""),
+        "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
+    }
+
+
+def _mark_account_subscription(account_id: int | None, checked: dict[str, Any]) -> None:
+    if not account_id:
+        return
+    plan = str(checked.get("plan") or "").strip().lower()
+    if plan not in {"free", "plus", "team"}:
+        return
+    from core.account_graph import patch_account_graph
+
+    with Session(engine) as session:
+        model = session.get(AccountModel, int(account_id))
+        if not model:
+            return
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={
+                "valid": True,
+                "plan_state": plan,
+                "plan_name": plan.title(),
+                "plan": plan,
+                "membership_type": plan,
+                "individual_membership_type": plan,
+                "subscription_source": str(checked.get("source") or ""),
+                "checked_at": str(checked.get("checked_at") or ""),
+            },
+        )
+        session.commit()
+
+
+def _mark_account_plus(account_id: int | None, postcheck: dict[str, Any]) -> None:
+    _mark_account_subscription(account_id, {**postcheck, "plan": "plus"})
+
+
+def _mark_account_upi_banned(
+    account_id: int | None,
+    *,
+    reason: str,
+    status_code: int = 401,
+) -> None:
+    if not account_id:
+        return
+    from core.account_graph import patch_account_graph
+
+    with Session(engine) as session:
+        model = session.get(AccountModel, int(account_id))
+        if not model:
+            return
+        patch_account_graph(
+            session,
+            model,
+            lifecycle_status="invalid",
+            summary_updates={
+                "valid": False,
+                "upi_banned": True,
+                "upi_eligible": False,
+                "ban_reason": str(reason or "HTTP 401 / unauthorized")[:500],
+                "ban_status_code": int(status_code or 401),
+                "banned_at": _utcnow().isoformat().replace("+00:00", "Z"),
+            },
+        )
+        session.commit()
+
+
+def _schedule_codex_oauth_followup(
+    config: dict[str, Any],
+    account_id: int | None,
+    logger,
+    *,
+    registration: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Queue the source-equivalent fresh-browser Codex OAuth supplemental run."""
+
+    def enabled_value(value: Any) -> bool:
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on"}
+        return bool(value)
+
+    followup = (
+        config.get("codex_followup")
+        if isinstance(config.get("codex_followup"), dict)
+        else config.get("codex_oauth_followup")
+        if isinstance(config.get("codex_oauth_followup"), dict)
+        else config.get("sms_followup")
+        if isinstance(config.get("sms_followup"), dict)
+        else {}
+    )
+    enabled = any(
+        enabled_value(value)
+        for value in (
+            followup.get("enabled"),
+            config.get("enable_codex_auto"),
+            config.get("ENABLE_CODEX_AUTO"),
+        )
+    )
+    if not enabled or not account_id:
+        return {
+            "queued": False,
+            "task_id": "",
+            "reason": "disabled" if not enabled else "account_missing",
+        }
+    codex = dict((registration or {}).get("codex") or {})
+    if codex.get("ok") or str(codex.get("status") or "").lower() in {"succeeded", "success"}:
+        return {"queued": False, "task_id": "", "reason": "source_completed"}
+    # Source registration runs Codex OAuth in a new browser session after the
+    # account is created. Keep it persistent and out of the workbench slot so
+    # slow OAuth/SMS work cannot stall link extraction for the next account.
+    try:
+        with Session(engine) as session:
+            active_tasks = session.exec(
+                select(TaskModel)
+                .where(TaskModel.type == "codex_oauth")
+                .where(TaskModel.status.in_(["pending", "claimed", "running", "cancel_requested"]))
+                .order_by(TaskModel.created_at.desc())
+            ).all()
+        existing = next(
+            (
+                task
+                for task in active_tasks
+                if int(account_id) in {
+                    int(value)
+                    for value in (
+                        task.get_payload().get("ids")
+                        or [task.get_payload().get("account_id")]
+                    )
+                    if int(value or 0) > 0
+                }
+            ),
+            None,
+        )
+        if existing is not None:
+            logger.log(
+                "Codex OAuth 补跑已在队列中",
+                event_type="followup",
+                detail={
+                    "account_id": account_id,
+                    "followup_task_id": existing.id,
+                    "type": "codex_oauth",
+                    "reused": True,
+                },
+            )
+            return {
+                "queued": True,
+                "task_id": str(existing.id or ""),
+                "reused": True,
+            }
+        from application.tasks import create_codex_oauth_task
+        from services.task_runtime import task_runtime
+
+        task = create_codex_oauth_task(
+            {
+                "platform": "chatgpt",
+                "ids": [int(account_id)],
+                "browser_mode": str(followup.get("browser_mode") or "legacy_cloak"),
+                "bit_profile_id": str(followup.get("bit_profile_id") or ""),
+                "concurrency": 1,
+            }
+        )
+        task_runtime.wake_up()
+    except Exception as exc:
+        logger.log(
+            f"Codex OAuth 补跑排队失败：{type(exc).__name__}: {exc}",
+            level="warning",
+            event_type="followup",
+            detail={"account_id": account_id, "type": "codex_oauth", "queued": False},
+        )
+        return {"queued": False, "task_id": "", "reason": "queue_failed"}
+    logger.log(
+        "Codex OAuth 补跑已进入独立队列",
+        event_type="followup",
+        detail={"account_id": account_id, "followup_task_id": task.get("task_id"), "type": "codex_oauth"},
+    )
+    return {
+        "queued": True,
+        "task_id": str(task.get("task_id") or task.get("id") or ""),
+        "reused": False,
+    }
+
+
+def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
+    repository = WorkbenchesRepository()
+    run_id = str(payload.get("run_id") or "").strip()
+    module_key = str(payload.get("module_key") or "").strip().lower()
+    entry_mode = str(payload.get("entry_mode") or "").strip().lower()
+    config = dict(payload.get("config_snapshot") or payload.get("profile") or {})
+    config["local_proxy"] = _resolve_local_proxy(config)
+    raw_items = [dict(item) for item in payload.get("items") or [] if isinstance(item, dict)]
+    concurrency = max(1, min(int(payload.get("concurrency") or 1), 10))
+    if not run_id or module_key not in {"register", "pix", "upi"}:
+        logger.finish("failed", error="工作台任务参数不完整")
+        return
+    if not raw_items:
+        repository.update_run(run_id, status="failed", stage="completed", finished_at=_utcnow())
+        logger.finish("failed", error="没有可运行的账号或凭证")
+        return
+
+    repository.update_run(run_id, status="running", stage="running", started_at=_utcnow())
+    logger.log(
+        f"工作台开始：{module_key} / {entry_mode}，并发 {concurrency}",
+        event_type="state",
+        detail={"run_id": run_id, "module_key": module_key, "entry_mode": entry_mode, "concurrency": concurrency},
+    )
+
+    proxy_assignments: list[dict[str, Any]] = [dict(config) for _ in raw_items]
+    proxy_usage: dict[str, Any] = {}
+    if module_key == "upi":
+        from workbenches.proxy_allocator import reserve_upi_proxy_assignments
+
+        canonical = canonical_upi_config(config)
+        profile_id = int(payload.get("profile_id") or 1)
+        proxy_assignments, proxy_usage = reserve_upi_proxy_assignments(
+            profile_id,
+            canonical,
+            len(raw_items),
+        )
+        for assignment in proxy_assignments:
+            assignment.update({key: value for key, value in config.items() if key not in assignment})
+            assignment["local_proxy"] = config.get("local_proxy") or ""
+        logger.log("UPI 两池游标已原子领取", detail={"run_id": run_id, "proxy_usage": proxy_usage})
+
+    def needs_registration(item: dict[str, Any]) -> bool:
+        credential = _credential_from_payload(item)
+        explicit = credential.get("needs_registration")
+        if explicit is not None:
+            return _bool_from_payload(explicit)
+        return entry_mode == "auto_register" and not _token_from_payload(item)
+
+    def perform_registration(
+        index: int,
+        item: dict[str, Any],
+    ) -> tuple[dict[str, Any], str, str, int]:
+        item_id = int(item.get("run_item_id") or item.get("id") or 0)
+        sequence = int(item.get("sequence") or index + 1)
+        email = str(item.get("email") or "").strip()
+        repository.update_item(item_id, stage="registering")
+        logger.log(
+            "开始省流无头注册",
+            detail={"stage": "registering", "run_item_id": item_id},
+        )
+        registration_result = legacy_engine_bridge.run(
+            "register.headless",
+            run_item_id=item_id,
+            input_data={
+                "sequence": sequence,
+                "email": email,
+                "name": str(item.get("name") or ""),
+                "birthday": str(item.get("birthday") or ""),
+                "proxy": str(item.get("proxy") or ""),
+            },
+            config=config,
+            on_event=lambda event: _handle_bridge_event(repository, item_id, logger, event),
+            should_cancel=logger.is_cancel_requested,
+            timeout=_bridge_timeout(config),
+        )
+        registration = dict(registration_result.get("registration") or {})
+        token = str(registration.get("access_token") or "").strip()
+        email = str(registration.get("email") or email).strip()
+        if not token:
+            raise RuntimeError("注册完成但未取得 access token")
+        account_id = _persist_chatgpt_credential(
+            token=token,
+            email=email,
+            name=str(item.get("name") or ""),
+            registration=registration,
+        )
+        credential = {
+            key: value
+            for key, value in _credential_from_payload(item).items()
+            if key
+            not in {
+                "id",
+                "run_item_id",
+                "sequence",
+                "account_id",
+                "_registration",
+            }
+        }
+        credential.update(
+            {
+                "access_token": token,
+                "email": email,
+                "inventory_source": credential.get("inventory_source") or "registration",
+                "needs_registration": False,
+            }
+        )
+        repository.update_item(
+            item_id,
+            account_id=account_id,
+            email=email,
+            credential=credential,
+            stage="credential_ready",
+        )
+        return registration, token, email, account_id
+
+    def prepare_registered_item(index: int, item: dict[str, Any]) -> dict[str, Any]:
+        item_id = int(item.get("run_item_id") or item.get("id") or 0)
+        sequence = int(item.get("sequence") or index + 1)
+        label = str(item.get("email") or f"账号 #{sequence}")
+        logger.set_subtask(f"workbench_item_{item_id}", label)
+        repository.update_item(
+            item_id,
+            status="running",
+            stage="registering",
+            started_at=_utcnow(),
+        )
+        try:
+            if logger.is_cancel_requested():
+                raise LegacyBridgeError("任务已取消")
+            registration, token, email, account_id = perform_registration(index, item)
+            ready = dict(item)
+            ready.update(
+                {
+                    "account_id": account_id,
+                    "email": email,
+                    "access_token": token,
+                    "needs_registration": False,
+                    "_registration": registration,
+                }
+            )
+            logger.log(
+                "注册凭证已入库，进入 UPI 就绪队列",
+                event_type="state",
+                detail={
+                    "stage": "credential_ready",
+                    "run_item_id": item_id,
+                    "account_id": account_id,
+                },
+            )
+            return {"status": "ready", "index": index, "item": ready}
+        except Exception as exc:
+            cancelled = logger.is_cancel_requested() or "取消" in str(exc)
+            status = "cancelled" if cancelled else "failed"
+            error_text = str(exc)[:1000]
+            repository.update_item(
+                item_id,
+                status=status,
+                stage="completed",
+                finished_at=_utcnow(),
+                error_code=str(getattr(exc, "error_code", type(exc).__name__)),
+                error_message=error_text,
+            )
+            _write_result_artifact(
+                item_id,
+                {
+                    "version": 1,
+                    "run_id": run_id,
+                    "run_item_id": item_id,
+                    "status": status,
+                    "error": error_text,
+                    "result": {
+                        "module_key": module_key,
+                        "entry_mode": entry_mode,
+                        "sequence": sequence,
+                        "inventory_source": "registration",
+                    },
+                },
+            )
+            if not cancelled:
+                logger.record_error(error_text)
+            logger.log(
+                f"注册准备{('已取消' if cancelled else '失败')}: {error_text}",
+                level="warning" if cancelled else "error",
+                detail={"stage": "completed", "run_item_id": item_id},
+            )
+            return {"status": status, "index": index, "item": item, "error": error_text}
+        finally:
+            logger.clear_subtask()
+
+    def run_one(index: int, item: dict[str, Any]) -> dict[str, Any]:
+        item_id = int(item.get("run_item_id") or item.get("id") or 0)
+        if item_id <= 0:
+            return {"status": "failed", "error": "run_item_id missing"}
+        sequence = int(item.get("sequence") or index + 1)
+        label = str(item.get("email") or f"账号 #{sequence}")
+        logger.set_subtask(f"workbench_item_{item_id}", label)
+        repository.update_item(item_id, status="running", stage="preflight", started_at=_utcnow())
+        account_id = int(item.get("account_id") or 0) or None
+        email = str(item.get("email") or "").strip()
+        token = _token_from_payload(item)
+        final_result: dict[str, Any] = {
+            "module_key": module_key,
+            "entry_mode": entry_mode,
+            "sequence": sequence,
+        }
+        registration = item.get("_registration")
+        if isinstance(registration, dict):
+            final_result.update(
+                {
+                    "registration": registration,
+                    "account_id": account_id,
+                    "email": email,
+                }
+            )
+        upi_recorder: UpiStateRecorder | None = None
+        upi_evidence: UpiBridgeEvidence | None = None
+        item_config = dict(proxy_assignments[index] if module_key == "upi" else config)
+        if module_key == "upi":
+            upi_evidence = UpiBridgeEvidence()
+
+            def persist_upi_state(state: dict[str, Any], stage: str) -> None:
+                final_result["upi_state"] = state
+                for key in (
+                    "payment_task_id",
+                    "remote_status",
+                    "link_expires_at",
+                    "link_remaining_seconds",
+                    "preflight_plan",
+                    "postflight_plan",
+                ):
+                    final_result[key] = state.get(key)
+                repository.update_item(item_id, result=final_result, stage=stage)
+
+            def emit_upi_state(stage: str, message: str, detail: dict[str, Any]) -> None:
+                logger.log(
+                    message or stage,
+                    event_type="state",
+                    detail={
+                        "stage": stage,
+                        "run_item_id": item_id,
+                        "upi_state": detail,
+                    },
+                )
+
+            upi_recorder = UpiStateRecorder(persist=persist_upi_state, emit=emit_upi_state)
+        try:
+            if logger.is_cancel_requested():
+                raise LegacyBridgeError("任务已取消")
+
+            if needs_registration(item):
+                final_result["last_stage"] = "registering"
+                if module_key == "upi":
+                    raise RuntimeError("UPI 注册凭证尚未准备完成")
+                registration, token, email, account_id = perform_registration(index, item)
+                final_result["registration"] = registration
+                final_result["account_id"] = account_id
+                final_result["email"] = email
+            elif not token:
+                raise RuntimeError("账号缺少 access token")
+
+            if module_key == "upi":
+                item_config = _upi_item_config(item_config)
+                final_result["proxy_allocation"] = {
+                    "channel_start": proxy_usage.get("channel", {}).get("start", 0)
+                    + index * proxy_usage.get("channel", {}).get("nodes_per_account", 0),
+                    "promotion_start": proxy_usage.get("promotion", {}).get("start", 0)
+                    + index * proxy_usage.get("promotion", {}).get("nodes_per_account", 0),
+                    "provider_reuses_channel": True,
+                }
+                assert upi_recorder is not None
+                upi_recorder.transition(
+                    "preflight_checking",
+                    "正在提链前检查 AT 套餐",
+                )
+                try:
+                    precheck = _verify_upi_subscription(
+                        run_item_id=item_id,
+                        token=token,
+                        config=item_config,
+                        on_event=lambda event: _handle_bridge_event(
+                            repository,
+                            item_id,
+                            logger,
+                            event,
+                            final_result=final_result,
+                        ),
+                        should_cancel=logger.is_cancel_requested,
+                    )
+                except Exception as exc:
+                    raise UpiWorkflowError(
+                        f"AT 提链预检异常：{exc}",
+                        code="preflight_uncertain",
+                        stage="preflight_checking",
+                        terminal="cancelled" if logger.is_cancel_requested() else "unknown",
+                        details={"error_type": type(exc).__name__},
+                    ) from exc
+                upi_recorder.set_evidence(
+                    "precheck",
+                    precheck,
+                    stage="preflight_free",
+                    message=f"AT 预检套餐：{precheck.get('plan') or 'unknown'}",
+                )
+                _mark_account_subscription(account_id, precheck)
+                require_free_subscription(precheck)
+
+            if module_key == "register":
+                final_result["last_stage"] = "save_account"
+                if not account_id:
+                    account_id = _persist_chatgpt_credential(
+                        token=token,
+                        email=email,
+                        name=str(item.get("name") or ""),
+                    )
+                    repository.update_item(item_id, account_id=account_id, email=email)
+                final_result.update({"account_id": account_id, "email": email, "imported": True})
+            else:
+                if logger.is_cancel_requested():
+                    raise LegacyBridgeError("任务已取消")
+                final_result["last_stage"] = "extracting"
+                repository.update_item(item_id, stage="extracting")
+                operation = "upi.extract" if module_key == "upi" else "pix.extract"
+                extraction_result: dict[str, Any] = {}
+                bridge_error: Exception | None = None
+
+                def handle_extraction_event(event: dict[str, Any]) -> None:
+                    _handle_bridge_event(
+                        repository,
+                        item_id,
+                        logger,
+                        event,
+                        final_result=final_result,
+                        upi_evidence=upi_evidence,
+                        upi_recorder=upi_recorder,
+                    )
+
+                try:
+                    extraction_result = legacy_engine_bridge.run(
+                        operation,
+                        run_item_id=item_id,
+                        input_data={
+                            "account_id": account_id or 0,
+                            "email": email,
+                            "access_token": token,
+                        },
+                        config=item_config,
+                        on_event=handle_extraction_event,
+                        should_cancel=logger.is_cancel_requested,
+                        timeout=_bridge_timeout(item_config),
+                    )
+                except Exception as exc:
+                    bridge_error = exc
+
+                if module_key == "pix":
+                    if bridge_error is not None:
+                        raise bridge_error
+                    final_result.update(extraction_result)
+                    link = str(extraction_result.get("link") or "").strip()
+                    if not link:
+                        raise RuntimeError("提链完成但结果中没有链接")
+                    repository.update_item(item_id, stage="saving")
+                    repository.save_link(
+                        module_key=module_key,
+                        run_id=run_id,
+                        run_item_id=item_id,
+                        account_id=account_id,
+                        url=link,
+                        details=extraction_result,
+                    )
+                else:
+                    assert upi_recorder is not None and upi_evidence is not None
+                    if extraction_result:
+                        final_result.update(extraction_result)
+                    upi_recorder.set_evidence(
+                        "bridge_evidence",
+                        upi_evidence.serialize(),
+                        stage="bridge_terminal" if bridge_error is None else "bridge_uncertain",
+                        message=(
+                            "UPI Bridge 已返回"
+                            if bridge_error is None
+                            else "UPI Bridge 异常，已保留当前支付证据"
+                        ),
+                    )
+
+                    link = str(final_result.get("link") or "").strip()
+                    if not link:
+                        checkout = dict(upi_evidence.checkout_event or {})
+                        link = str(checkout.get("link") or "").strip()
+                    if not link and extraction_result:
+                        extraction = extraction_result.get("extraction")
+                        link_payload = dict(extraction) if isinstance(extraction, dict) else extraction_result
+                        link = str(extraction_result.get("link") or "").strip()
+                    if link and not upi_recorder.state.get("link_window"):
+                        extraction = extraction_result.get("extraction")
+                        link_payload = dict(extraction) if isinstance(extraction, dict) else dict(extraction_result)
+                        link_payload.setdefault("link", link)
+                        try:
+                            link_window = extract_link_window(link_payload)
+                        except UpiWorkflowError:
+                            link_window = extract_link_window({"link": link})
+                        upi_recorder.set_evidence(
+                            "link_window",
+                            link_window,
+                            stage="link_ready",
+                            message="UPI 链接有效期已记录",
+                        )
+                    if link:
+                        final_result["link"] = link
+                        repository.save_link(
+                            module_key=module_key,
+                            run_id=run_id,
+                            run_item_id=item_id,
+                            account_id=account_id,
+                            url=link,
+                            details={
+                                **extraction_result,
+                                "upi_state": upi_recorder.snapshot(),
+                            },
+                        )
+
+                    payment_config = dict(item_config.get("api_payment") or {})
+                    if payment_config.get("enabled"):
+                        payment_result = extraction_result.get("payment")
+                        try:
+                            payment_validation = validate_foarge_terminal(payment_result, upi_evidence)
+                            payment_state = "paid_remote"
+                            payment_detail = {"valid": True, **payment_validation}
+                        except UpiWorkflowError as payment_exc:
+                            payment_state = "payment_uncertain"
+                            payment_detail = {
+                                "valid": False,
+                                "error_code": payment_exc.code,
+                                "error": str(payment_exc),
+                                "details": payment_exc.details,
+                            }
+                        upi_recorder.set_evidence(
+                            "payment_verification",
+                            payment_detail,
+                            stage=payment_state,
+                            message=(
+                                "Foarge 远端支付已确认，开始 AT Plus 强复验"
+                                if payment_state == "paid_remote"
+                                else "Foarge 结果待核对，仍执行 AT Plus 强复验"
+                            ),
+                        )
+                        upi_recorder.transition(
+                            "postflight_checking",
+                            "正在复检 AT Plus 套餐",
+                        )
+                        postcheck = poll_plus_subscription(
+                            lambda: _verify_upi_subscription(
+                                run_item_id=item_id,
+                                token=token,
+                                config=item_config,
+                                on_event=lambda event: _handle_bridge_event(
+                                    repository,
+                                    item_id,
+                                    logger,
+                                    event,
+                                    final_result=final_result,
+                                ),
+                                should_cancel=logger.is_cancel_requested,
+                            ),
+                            timeout_seconds=min(
+                                300.0,
+                                max(0.0, float(payment_config.get("plus_verify_timeout") or 90.0)),
+                            ),
+                            interval_seconds=max(
+                                0.0,
+                                float(payment_config.get("plus_verify_interval") or 5.0),
+                            ),
+                            should_cancel=logger.is_cancel_requested,
+                        )
+                        upi_recorder.set_evidence(
+                            "postcheck",
+                            postcheck,
+                            stage=(
+                                "plus_confirmed"
+                                if postcheck.get("verified") and postcheck.get("plan") == "plus"
+                                else "plus_not_confirmed"
+                            ),
+                            message=f"AT 复检套餐：{postcheck.get('plan') or 'unknown'}",
+                        )
+                        reconciliation = reconcile_payment_and_subscription(
+                            payment=payment_result,
+                            evidence=upi_evidence,
+                            postcheck=postcheck,
+                            bridge_error=bridge_error,
+                        )
+                        final_result["reconciliation"] = reconciliation
+                        upi_recorder.transition(
+                            "terminal_plus_confirmed",
+                            "AT Plus 强复验通过",
+                            detail=reconciliation,
+                            terminal="plus_confirmed",
+                        )
+                        _mark_account_plus(account_id, postcheck)
+                        final_result["codex_followup"] = _schedule_codex_oauth_followup(
+                            config,
+                            account_id,
+                            logger,
+                            registration=(
+                                final_result.get("registration")
+                                if isinstance(final_result.get("registration"), dict)
+                                else None
+                            ),
+                        )
+                        repository.update_item(item_id, result=final_result)
+                    else:
+                        if bridge_error is not None:
+                            raise bridge_error
+                        if not link:
+                            raise UpiWorkflowError(
+                                "提链完成但结果中没有链接",
+                                code="upi_link_missing",
+                                stage="link_ready",
+                            )
+                        upi_recorder.transition(
+                            "terminal_link_ready",
+                            "UPI 链接已提取并保存",
+                            terminal="link_ready",
+                        )
+
+            artifact = _write_result_artifact(
+                item_id,
+                {"version": 1, "run_id": run_id, "run_item_id": item_id, "status": "succeeded", "result": final_result},
+            )
+            final_result["artifact_path"] = str(artifact)
+            repository.update_item(
+                item_id,
+                result=final_result,
+                status="succeeded",
+                stage="completed",
+                finished_at=_utcnow(),
+                error_code="",
+                error_message="",
+            )
+            logger.record_success()
+            logger.log("账号流程完成", detail={"stage": "completed", "run_item_id": item_id, "account_id": account_id})
+            return {"status": "succeeded", "item_id": item_id}
+        except Exception as exc:
+            if final_result.get("last_stage"):
+                final_result["failed_stage"] = final_result["last_stage"]
+            if module_key == "upi" and upi_recorder is not None:
+                workflow_error = (
+                    exc
+                    if isinstance(exc, UpiWorkflowError)
+                    else UpiWorkflowError(
+                        str(exc),
+                        code=str(getattr(exc, "error_code", type(exc).__name__)),
+                        stage=str(upi_recorder.state.get("current_stage") or "upi"),
+                        terminal="cancelled" if logger.is_cancel_requested() else "failed",
+                    )
+                )
+                if not str(upi_recorder.state.get("terminal") or ""):
+                    upi_recorder.fail(workflow_error)
+            error_code = exc.code if isinstance(exc, UpiWorkflowError) else str(
+                getattr(exc, "error_code", type(exc).__name__)
+            )
+            cancelled = (
+                logger.is_cancel_requested()
+                or "取消" in str(exc)
+                or (isinstance(exc, UpiWorkflowError) and exc.terminal == "cancelled")
+            )
+            status = "cancelled" if cancelled else "failed"
+            error_text = str(exc)[:1000]
+            if module_key == "upi" and account_id and is_upi_unauthorized_failure(
+                error_code=error_code,
+                error_message=error_text,
+                result=final_result,
+            ):
+                error_code = "account_banned_401"
+                error_text = "账号返回 HTTP 401，已标记封禁并禁止再次提链"
+                final_result["account_banned"] = {
+                    "banned": True,
+                    "status_code": 401,
+                    "reason": error_text,
+                    "banned_at": _utcnow().isoformat().replace("+00:00", "Z"),
+                }
+                _mark_account_upi_banned(account_id, reason=error_text)
+            repository.update_item(
+                item_id,
+                result=final_result,
+                status=status,
+                stage="completed",
+                finished_at=_utcnow(),
+                error_code=error_code,
+                error_message=error_text,
+            )
+            _write_result_artifact(
+                item_id,
+                {"version": 1, "run_id": run_id, "run_item_id": item_id, "status": status, "error": error_text, "result": final_result},
+            )
+            if not cancelled:
+                logger.record_error(error_text)
+            logger.log(
+                f"账号流程{('已取消' if cancelled else '失败')}: {error_text}",
+                level="warning" if cancelled else "error",
+                detail={"stage": "completed", "run_item_id": item_id, "error_code": error_code},
+            )
+            return {"status": status, "item_id": item_id, "error": error_text}
+        finally:
+            logger.clear_subtask()
+
+    ready_items: deque[tuple[int, dict[str, Any]]] = deque()
+    registration_pending: deque[tuple[int, dict[str, Any]]] = deque()
+    for index, item in enumerate(raw_items):
+        if module_key == "upi" and needs_registration(item):
+            registration_pending.append((index, item))
+        else:
+            ready_items.append((index, item))
+
+    raw_inventory_target = config.get("account_inventory_target")
+    try:
+        configured_inventory_target = int(raw_inventory_target or concurrency)
+    except (TypeError, ValueError):
+        configured_inventory_target = concurrency
+    inventory_target = max(concurrency, configured_inventory_target, 1)
+    registration_workers = max(1, min(inventory_target, 10))
+    main_futures: dict[Future, tuple[int, dict[str, Any]]] = {}
+    registration_futures: dict[Future, tuple[int, dict[str, Any]]] = {}
+    completed = 0
+    logger.log(
+        "账号库存调度已启动",
+        event_type="state",
+        detail={
+            "stage": "inventory_scheduling",
+            "run_id": run_id,
+            "ready": len(ready_items),
+            "registration_placeholders": len(registration_pending),
+            "inventory_target": inventory_target,
+            "upi_concurrency": concurrency,
+            "registration_concurrency": registration_workers,
+        },
+    )
+
+    with (
+        ThreadPoolExecutor(
+            max_workers=concurrency,
+            thread_name_prefix=f"workbench-{module_key}",
+        ) as main_pool,
+        ThreadPoolExecutor(
+            max_workers=registration_workers,
+            thread_name_prefix=f"workbench-{module_key}-registration",
+        ) as registration_pool,
+    ):
+        while main_futures or registration_futures or ready_items or registration_pending:
+            if not logger.is_cancel_requested():
+                while ready_items and len(main_futures) < concurrency:
+                    index, item = ready_items.popleft()
+                    main_futures[main_pool.submit(run_one, index, item)] = (index, item)
+
+                available_supply = len(ready_items) + len(registration_futures)
+                while registration_pending and available_supply < inventory_target:
+                    index, item = registration_pending.popleft()
+                    future = registration_pool.submit(prepare_registered_item, index, item)
+                    registration_futures[future] = (index, item)
+                    available_supply += 1
+
+            active_futures = tuple([*main_futures, *registration_futures])
+            if not active_futures:
+                break
+            done, _ = wait(active_futures, timeout=0.25, return_when=FIRST_COMPLETED)
+            if not done:
+                continue
+            for future in done:
+                if future in main_futures:
+                    main_futures.pop(future, None)
+                    future.result()
+                    completed += 1
+                    logger.set_progress(completed, len(raw_items))
+                    continue
+
+                registration_futures.pop(future, None)
+                prepared_result = future.result()
+                if prepared_result.get("status") == "ready":
+                    ready_items.append(
+                        (
+                            int(prepared_result["index"]),
+                            dict(prepared_result["item"]),
+                        )
+                    )
+                else:
+                    completed += 1
+                    logger.set_progress(completed, len(raw_items))
+
+        if logger.is_cancel_requested():
+            unstarted = [*ready_items, *registration_pending]
+            for _index, item in unstarted:
+                item_id = int(item.get("run_item_id") or item.get("id") or 0)
+                if item_id:
+                    repository.update_item(
+                        item_id,
+                        status="cancelled",
+                        stage="completed",
+                        finished_at=_utcnow(),
+                        error_message="任务在排队期间被取消",
+                    )
+                    completed += 1
+            logger.set_progress(completed, len(raw_items))
+
+    run = repository.summarize_run(run_id) or {}
+    from services.workbench_backup import workbench_backup
+    workbench_backup.request_snapshot("workbench_run_completed")
+    if logger.is_cancel_requested():
+        repository.update_run(run_id, status="cancelled", stage="completed", finished_at=_utcnow())
+        logger.finish("cancelled", error="工作台任务已取消")
+    elif int(run.get("success_count") or 0) > 0:
+        logger.finish("succeeded")
+    else:
+        logger.finish("failed", error="工作台所有账号流程均未成功")
+
+
+def _handle_bridge_event(
+    repository: WorkbenchesRepository,
+    item_id: int,
+    logger,
+    event: dict[str, Any],
+    *,
+    final_result: dict[str, Any] | None = None,
+    upi_evidence: UpiBridgeEvidence | None = None,
+    upi_recorder: UpiStateRecorder | None = None,
+) -> None:
+    event_type = str(event.get("type") or "")
+    stage = str(event.get("stage") or "").strip()
+    if event_type == "payment":
+        stage = "api_payment"
+
+    if upi_evidence is not None:
+        upi_evidence.record(event)
+
+    if event_type == "checkout":
+        try:
+            link_window = extract_link_window(event)
+        except UpiWorkflowError as exc:
+            link_window = {}
+            if final_result is not None:
+                final_result["link_window_error"] = {
+                    "error_code": exc.code,
+                    "error": str(exc),
+                    "details": exc.details,
+                }
+            if upi_recorder is not None:
+                upi_recorder.transition(
+                    "link_invalid",
+                    str(exc),
+                    detail={"error_code": exc.code, **exc.details},
+                )
+        if link_window:
+            if final_result is not None:
+                final_result.update(
+                    {
+                        "link": link_window["link"],
+                        "link_expires_at": link_window["link_expires_at"],
+                        "link_remaining_seconds": link_window["link_remaining_seconds"],
+                        "deadline_at": link_window["deadline_at"],
+                    }
+                )
+            if upi_recorder is not None:
+                upi_recorder.set_evidence(
+                    "link_window",
+                    link_window,
+                    stage="link_ready",
+                    message="UPI 链接与有效期已记录",
+                )
+
+    if event_type == "payment":
+        update = event.get("update") if isinstance(event.get("update"), dict) else {}
+        if final_result is not None:
+            final_result.update(
+                {
+                    "payment_task_id": str(update.get("job_id") or final_result.get("payment_task_id") or ""),
+                    "remote_status": str(update.get("remote_status") or final_result.get("remote_status") or ""),
+                    "payment_status": str(update.get("status") or final_result.get("payment_status") or ""),
+                }
+            )
+        if upi_recorder is not None and upi_evidence is not None:
+            upi_recorder.set_evidence(
+                "bridge_evidence",
+                upi_evidence.serialize(),
+                stage="paid_remote" if str(update.get("status") or "").lower() == "paid" else "api_payment",
+                message=str(update.get("message") or update.get("status") or "Foarge 支付状态更新"),
+            )
+
+    if event_type == "error":
+        bridge_error = {
+            "error_type": str(event.get("error_type") or ""),
+            "error_code": str(event.get("error_code") or ""),
+            "status_code": event.get("status_code"),
+            "task_id": str(event.get("task_id") or ""),
+            "task": dict(event.get("task") or {}) if isinstance(event.get("task"), dict) else {},
+            "message": str(event.get("message") or "")[:1000],
+        }
+        if final_result is not None:
+            final_result["bridge_error"] = bridge_error
+            if bridge_error["task_id"]:
+                final_result["payment_task_id"] = bridge_error["task_id"]
+        if upi_recorder is not None and upi_evidence is not None:
+            upi_recorder.set_evidence(
+                "bridge_evidence",
+                upi_evidence.serialize(),
+                stage="bridge_uncertain",
+                message=bridge_error["message"] or bridge_error["error_code"] or "Bridge 异常",
+            )
+
+    if stage:
+        repository.update_item(item_id, result=final_result, stage=stage)
+    elif final_result is not None and event_type in {"checkout", "payment", "error"}:
+        repository.update_item(item_id, result=final_result)
+    if event_type in {"log", "progress", "payment", "checkout", "error", "started"}:
+        message = str(event.get("message") or "")
+        if not message and event_type == "payment":
+            update = event.get("update") if isinstance(event.get("update"), dict) else {}
+            message = str(update.get("message") or update.get("status") or "API 支付状态更新")
+        if not message and event_type == "checkout":
+            message = "UPI 链接已生成"
+        if not message and event_type == "error":
+            message = str(event.get("error_code") or event.get("error_type") or "Bridge 异常")
+        if not message and event_type == "started":
+            message = "Legacy Worker 已启动"
+        logger.log(
+            message or event_type,
+            level=str(event.get("level") or ("error" if event_type == "error" else "info")),
+            event_type="progress" if event_type != "log" else "log",
+            detail={
+                "stage": stage or "legacy",
+                "run_item_id": item_id,
+                "bridge_event": event_type,
+                "payment": event.get("update") if event_type == "payment" else None,
+                "checkout": (
+                    {
+                        "link": event.get("link"),
+                        "expires_at": event.get("expires_at"),
+                        "expiry_source": event.get("expiry_source"),
+                    }
+                    if event_type == "checkout"
+                    else None
+                ),
+            },
+        )

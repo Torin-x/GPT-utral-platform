@@ -4,6 +4,12 @@ from infrastructure.provider_definitions_repository import ProviderDefinitionsRe
 
 
 class ProviderDefinitionsService:
+    _RUNTIME_VALUES = {
+        ("sms", "herosms_api"): "herosms",
+        ("sms", "sms_activate_api"): "sms_activate",
+        ("sms", "smsbower_api"): "smsbower",
+    }
+
     def __init__(self, repository: ProviderDefinitionsRepository | None = None):
         self.repository = repository or ProviderDefinitionsRepository()
 
@@ -35,11 +41,15 @@ class ProviderDefinitionsService:
         return self._serialize(item) if item else None
 
     def _serialize(self, item) -> dict:
+        runtime_value = self._RUNTIME_VALUES.get(
+            (str(item.provider_type or ""), str(item.provider_key or "")),
+            item.provider_key,
+        )
         return {
             "id": int(item.id or 0),
             "provider_type": item.provider_type,
             "provider_key": item.provider_key,
-            "value": item.provider_key,
+            "value": runtime_value,
             "label": item.label,
             "description": item.description,
             "driver_type": item.driver_type,

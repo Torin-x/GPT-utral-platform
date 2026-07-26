@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import threading
 import time
 import uuid
@@ -33,6 +34,7 @@ TASK_TYPE_PLATFORM_ACTION = "platform_action"
 TASK_TYPE_PHONE_BIND = "phone_bind"
 TASK_TYPE_CODEX_OAUTH = "codex_oauth"
 TASK_TYPE_GOPAY_PAY_CHATGPT = "gopay_pay_chatgpt"
+TASK_TYPE_WORKBENCH_PIPELINE = "workbench_pipeline"
 
 TASK_STATUS_PENDING = "pending"
 TASK_STATUS_CLAIMED = "claimed"
@@ -142,6 +144,13 @@ def _task_account_keys(task_type: str, payload: dict[str, Any]) -> list[str]:
         if not ids and int(payload.get("account_id") or 0) > 0:
             ids = [int(payload.get("account_id") or 0)]
         return [f"account:{account_id}" for account_id in ids]
+    if task_type == TASK_TYPE_WORKBENCH_PIPELINE:
+        ids = {
+            int(item.get("account_id") or 0)
+            for item in payload.get("items") or []
+            if isinstance(item, dict) and int(item.get("account_id") or 0) > 0
+        }
+        return [f"account:{account_id}" for account_id in sorted(ids)]
     return []
 
 
@@ -227,6 +236,16 @@ def create_register_task(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def create_workbench_pipeline_task(payload: dict[str, Any]) -> dict[str, Any]:
+    items = [item for item in payload.get("items") or [] if isinstance(item, dict)]
+    return create_task(
+        task_type=TASK_TYPE_WORKBENCH_PIPELINE,
+        platform=str(payload.get("platform") or "chatgpt"),
+        payload=payload,
+        progress_total=len(items),
+    )
+
+
 def create_account_check_task(account_id: int) -> dict[str, Any]:
     platform = ""
     with Session(engine) as session:
@@ -272,15 +291,54 @@ def create_phone_bind_task(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def create_codex_oauth_task(payload: dict[str, Any]) -> dict[str, Any]:
-    ids = [int(item) for item in payload.get("ids") or [] if int(item or 0) > 0]
+    normalized_payload = dict(payload or {})
+    ids: list[int] = []
+    seen: set[int] = set()
+    for raw in normalized_payload.get("ids") or []:
+        account_id_value = int(raw or 0)
+        if account_id_value > 0 and account_id_value not in seen:
+            seen.add(account_id_value)
+            ids.append(account_id_value)
     account_id = int(payload.get("account_id") or 0)
+    if account_id > 0 and account_id not in seen:
+        ids.append(account_id)
+    active_by_account: dict[int, TaskModel] = {}
+    with Session(engine) as session:
+        active_tasks = session.exec(
+            select(TaskModel)
+            .where(TaskModel.type == TASK_TYPE_CODEX_OAUTH)
+            .where(TaskModel.status.in_([TASK_STATUS_PENDING, *ACTIVE_TASK_STATUSES]))
+            .order_by(TaskModel.created_at)
+        ).all()
+        for active_task in active_tasks:
+            for key in _task_account_keys(active_task.type, active_task.get_payload()):
+                if key.startswith("account:"):
+                    active_by_account[int(key.split(":", 1)[1])] = active_task
+    skipped_ids = [item for item in ids if item in active_by_account]
+    ids = [item for item in ids if item not in active_by_account]
+    if not ids and skipped_ids:
+        reused = serialize_task(active_by_account[skipped_ids[0]])
+        reused["reused"] = True
+        reused["skipped_ids"] = skipped_ids
+        return reused
+    normalized_payload["ids"] = ids
+    normalized_payload["account_id"] = 0
     total = len(ids) if ids else (1 if account_id > 0 else 0)
-    return create_task(
+    task = create_task(
         task_type=TASK_TYPE_CODEX_OAUTH,
-        platform=str(payload.get("platform", "chatgpt") or "chatgpt"),
-        payload=payload,
+        platform=str(normalized_payload.get("platform", "chatgpt") or "chatgpt"),
+        payload=normalized_payload,
         progress_total=max(total, 1),
     )
+    for account_id_value in ids:
+        _update_codex_oauth_graph(
+            account_id_value,
+            status="queued",
+            task_id=str(task.get("task_id") or task.get("id") or ""),
+        )
+    if skipped_ids:
+        task["skipped_ids"] = skipped_ids
+    return task
 
 
 def create_gopay_pay_chatgpt_task(payload: dict[str, Any]) -> dict[str, Any]:
@@ -357,36 +415,76 @@ def append_task_event(task_id: str, message: str, *, event_type: str = "log", le
 
 
 def mark_incomplete_tasks_interrupted() -> None:
-    interrupted_ids: list[str] = []
+    recovered: list[tuple[str, str, str, dict[str, Any]]] = []
     with Session(engine) as session:
-        non_terminal = [TASK_STATUS_PENDING] + list(ACTIVE_TASK_STATUSES)
+        # Pending tasks have not acquired any external resources and remain safe
+        # to execute after a restart. Only tasks that had already been claimed
+        # can have an ambiguous browser/subprocess state.
+        non_terminal = list(ACTIVE_TASK_STATUSES)
         tasks = session.exec(
             select(TaskModel).where(TaskModel.status.in_(non_terminal))
         ).all()
         for task in tasks:
-            task.status = TASK_STATUS_INTERRUPTED
-            task.error = task.error or "任务在服务重启后被中断"
+            previous_status = task.status
+            task.status = (
+                TASK_STATUS_CANCELLED
+                if previous_status == TASK_STATUS_CANCEL_REQUESTED
+                else TASK_STATUS_INTERRUPTED
+            )
+            task.error = task.error or (
+                "取消请求已在服务重启时完成"
+                if task.status == TASK_STATUS_CANCELLED
+                else "任务在服务重启后被中断"
+            )
             task.finished_at = _utcnow()
             task.updated_at = _utcnow()
             session.add(task)
-            interrupted_ids.append(task.id)
+            recovered.append((task.id, task.status, task.type, task.get_payload()))
         session.commit()
-    for task_id in interrupted_ids:
+    for task_id, status, task_type, payload in recovered:
+        if task_type == TASK_TYPE_CODEX_OAUTH:
+            for account_id in _codex_account_ids(payload):
+                _update_codex_oauth_graph(
+                    account_id,
+                    status="cancelled" if status == TASK_STATUS_CANCELLED else "interrupted",
+                    task_id=task_id,
+                    message="服务重启时任务已取消" if status == TASK_STATUS_CANCELLED else "服务重启后任务已中断",
+                )
         append_task_event(
             task_id,
-            "任务在服务重启后被标记为中断",
+            "任务在服务重启后被标记为取消" if status == TASK_STATUS_CANCELLED else "任务在服务重启后被标记为中断",
             event_type="state",
             level="warning",
         )
 
 
 def request_cancel(task_id: str) -> Optional[dict[str, Any]]:
+    task_type = ""
+    payload: dict[str, Any] = {}
+    with Session(engine) as session:
+        current = session.get(TaskModel, task_id)
+        if current:
+            task_type = current.type
+            payload = current.get_payload()
     task = _mutate_task(
         task_id,
         lambda model: _request_cancel_mutation(model),
     )
     if not task:
         return None
+    if task_type == TASK_TYPE_CODEX_OAUTH:
+        account_status = (
+            "cancelled"
+            if task.status == TASK_STATUS_CANCELLED
+            else "cancel_requested"
+        )
+        for account_id in _codex_account_ids(payload):
+            _update_codex_oauth_graph(
+                account_id,
+                status=account_status,
+                task_id=task_id,
+                message="用户请求取消补跑任务",
+            )
     append_task_event(task_id, "已请求取消任务", event_type="state", level="warning")
     return serialize_task(task)
 
@@ -487,7 +585,8 @@ class TaskLogger:
 
     def mark_running(self) -> None:
         def _update(task: TaskModel) -> None:
-            task.status = TASK_STATUS_RUNNING
+            if task.status != TASK_STATUS_CANCEL_REQUESTED:
+                task.status = TASK_STATUS_RUNNING
             task.started_at = task.started_at or _utcnow()
 
         _mutate_task(self.task_id, _update)
@@ -691,6 +790,14 @@ def execute_task(task_id: str) -> None:
     logger.mark_running()
 
     if logger.is_cancel_requested():
+        if task_type == TASK_TYPE_CODEX_OAUTH:
+            for account_id in _codex_account_ids(payload):
+                _update_codex_oauth_graph(
+                    account_id,
+                    status="cancelled",
+                    task_id=task_id,
+                    message="任务在执行前被取消",
+                )
         logger.finish(TASK_STATUS_CANCELLED, error="任务在启动后立即被取消")
         return
 
@@ -702,20 +809,59 @@ def execute_task(task_id: str) -> None:
         TASK_TYPE_PHONE_BIND: _execute_phone_bind_task,
         TASK_TYPE_CODEX_OAUTH: _execute_codex_oauth_task,
         TASK_TYPE_GOPAY_PAY_CHATGPT: _execute_gopay_pay_chatgpt_task,
+        TASK_TYPE_WORKBENCH_PIPELINE: _execute_workbench_pipeline_task,
     }
     handler = handlers.get(task_type)
     if not handler:
         logger.finish(TASK_STATUS_FAILED, error=f"未知任务类型: {task_type}")
         return
-    handler(payload, logger)
+    try:
+        handler(payload, logger)
+    except Exception as exc:
+        error = _safe_codex_text(exc) if task_type == TASK_TYPE_CODEX_OAUTH else str(exc)[:1000]
+        if task_type == TASK_TYPE_CODEX_OAUTH:
+            for account_id in _codex_account_ids(payload):
+                _update_codex_oauth_graph(
+                    account_id,
+                    status="failed",
+                    task_id=task_id,
+                    message=error,
+                )
+        logger.record_error(error)
+        logger.finish(TASK_STATUS_FAILED, error=error)
+
+
+def _execute_workbench_pipeline_task(payload: dict[str, Any], logger: TaskLogger) -> None:
+    # Kept in a dedicated module so the regular task runtime stays lightweight
+    # and the vendored engine is imported only inside isolated bridge workers.
+    from application.workbench_pipeline import execute_workbench_pipeline
+
+    try:
+        execute_workbench_pipeline(payload, logger)
+    except Exception as exc:
+        error = str(exc)[:1000]
+        logger.record_error(error)
+        run_id = str(payload.get("run_id") or "")
+        if run_id:
+            try:
+                from infrastructure.workbenches_repository import WorkbenchesRepository
+
+                WorkbenchesRepository().update_run(
+                    run_id,
+                    status="failed",
+                    stage="completed",
+                    error_count=max(1, len(payload.get("items") or [])),
+                    finished_at=_utcnow(),
+                )
+            except Exception:
+                pass
+        logger.finish(TASK_STATUS_FAILED, error=error)
 
 
 def _resolve_sms_provider_for_task(extra: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    from infrastructure.provider_definitions_repository import ProviderDefinitionsRepository
     from infrastructure.provider_settings_repository import ProviderSettingsRepository
 
     settings_repo = ProviderSettingsRepository()
-    definitions_repo = ProviderDefinitionsRepository()
     provider_key = str(
         extra.get("sms_provider")
         or extra.get("phone_provider")
@@ -724,8 +870,15 @@ def _resolve_sms_provider_for_task(extra: dict[str, Any]) -> tuple[str, dict[str
     ).strip()
     if not provider_key:
         provider_key = "sms_activate" if extra.get("sms_activate_api_key") else ""
-    definition = definitions_repo.get_by_key("sms", provider_key) if provider_key else None
-    settings = settings_repo.resolve_runtime_settings("sms", provider_key, extra) if definition else dict(extra)
+    # Legacy keys such as ``herosms`` may have saved settings even when the
+    # current definition key is ``herosms_api``. Runtime resolution reads the
+    # persisted row independently, so do not drop it just because no modern
+    # definition row exists.
+    settings = (
+        settings_repo.resolve_runtime_settings("sms", provider_key, extra)
+        if provider_key
+        else dict(extra)
+    )
     return provider_key, settings
 
 
@@ -1418,22 +1571,123 @@ def _execute_phone_bind_task(payload: dict[str, Any], logger: TaskLogger) -> Non
     logger.finish(final_status)
 
 
+def _safe_codex_text(value: Any) -> str:
+    text = str(value or "")[:1000]
+    text = re.sub(r"(?i)bearer\s+[A-Za-z0-9._~+/-]+", "Bearer ***", text)
+    text = re.sub(
+        r"(?i)(api[_-]?key|token|secret|password)(\s*[:=]\s*)[^\s,;]+",
+        r"\1\2***",
+        text,
+    )
+    return text
+
+
+def _codex_account_ids(payload: dict[str, Any]) -> list[int]:
+    ids: list[int] = []
+    seen: set[int] = set()
+    for raw in list(payload.get("ids") or []) + [payload.get("account_id")]:
+        account_id = int(raw or 0)
+        if account_id > 0 and account_id not in seen:
+            seen.add(account_id)
+            ids.append(account_id)
+    return ids
+
+
+def _public_codex_result(value: dict[str, Any] | None, account_id: int) -> dict[str, Any]:
+    payload = dict(value or {})
+    result = {
+        "ok": bool(payload.get("ok", True)),
+        "account_id": int(account_id),
+    }
+    for key in ("email", "status", "message"):
+        if payload.get(key) not in (None, ""):
+            result[key] = _safe_codex_text(payload[key])
+    return result
+
+
+def _update_codex_oauth_graph(
+    account_id: int,
+    *,
+    status: str,
+    task_id: str,
+    message: str = "",
+) -> None:
+    with Session(engine) as session:
+        model = session.get(AccountModel, int(account_id))
+        if not model:
+            return
+        graph = load_account_graphs(session, [int(account_id)]).get(int(account_id), {})
+        overview = dict(graph.get("overview") or {})
+        codex = dict(overview.get("codex_oauth") or {})
+        existing_task_id = str(codex.get("task_id") or "")
+        if (
+            existing_task_id
+            and task_id
+            and existing_task_id != task_id
+            and status != "queued"
+        ):
+            return
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        codex.update(
+            {
+                "status": str(status),
+                "task_id": str(task_id or ""),
+                "updated_at": now,
+            }
+        )
+        if status == "queued":
+            codex["queued_at"] = now
+            codex.pop("finished_at", None)
+            codex.pop("error", None)
+        elif status == "retrying":
+            codex["attempt_count"] = int(codex.get("attempt_count") or 0) + 1
+            codex["started_at"] = now
+            codex.pop("finished_at", None)
+            codex.pop("error", None)
+        elif status == "success":
+            codex["finished_at"] = now
+            codex.pop("error", None)
+        elif status in {"failed", "cancelled", "interrupted"}:
+            codex["finished_at"] = now
+            if message:
+                codex["error"] = _safe_codex_text(message)
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={"codex_oauth": codex},
+        )
+        session.commit()
+    try:
+        from services.workbench_backup import workbench_backup
+
+        workbench_backup.request_snapshot("codex_status_changed")
+    except Exception:
+        pass
+
+
 def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> None:
-    if logger.is_cancel_requested():
-        logger.finish(TASK_STATUS_CANCELLED, error="任务已取消")
-        return
-    ids = [int(item) for item in payload.get("ids") or [] if int(item or 0) > 0]
-    if not ids:
-        account_id = int(payload.get("account_id") or 0)
-        if account_id > 0:
-            ids = [account_id]
+    ids = _codex_account_ids(payload)
     if not ids:
         logger.finish(TASK_STATUS_FAILED, error="缺少 account_id")
         return
     total = len(ids)
     concurrency = min(max(int(payload.get("concurrency") or 1), 1), total)
-    browser_mode = str(payload.get("browser_mode") or "camoufox_headed")
+    browser_mode = str(payload.get("browser_mode") or "legacy_cloak")
     bit_profile_id = str(payload.get("bit_profile_id") or "")
+    sms_provider = str(payload.get("sms_provider") or "").strip()
+    sms_service = str(payload.get("sms_service") or "").strip()
+    sms_country = str(payload.get("sms_country") or "").strip()
+    task_id = str(getattr(logger, "task_id", "") or payload.get("task_id") or "")
+    if logger.is_cancel_requested():
+        for account_id in ids:
+            _update_codex_oauth_graph(
+                account_id,
+                status="cancelled",
+                task_id=task_id,
+                message="任务在执行前被取消",
+            )
+        logger.finish(TASK_STATUS_CANCELLED, error="任务已取消")
+        return
     logger.set_progress(0, total)
     logger.log(f"开始 Codex OAuth：账号 {total} 个，并发 {concurrency}，浏览器模式 {browser_mode}")
 
@@ -1444,18 +1698,48 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
         logger.set_subtask(f"worker_{index + 1}", f"账号 {account_id}")
         try:
             if logger.is_cancel_requested():
+                _update_codex_oauth_graph(
+                    account_id,
+                    status="cancelled",
+                    task_id=task_id,
+                    message="任务已取消",
+                )
                 return {"ok": False, "account_id": account_id, "error": "任务已取消"}
+            _update_codex_oauth_graph(
+                account_id,
+                status="retrying",
+                task_id=task_id,
+            )
             logger.log(f"[{index + 1}/{total}] 开始 Codex OAuth: {account_id}")
             result = CtfPlusAccountsService().run_codex_oauth_browser(
                 account_id=account_id,
                 browser_mode=browser_mode,
                 bit_profile_id=bit_profile_id,
+                sms_provider=sms_provider,
+                sms_service=sms_service,
+                sms_country=sms_country,
                 log_fn=logger.log,
+                should_cancel=logger.is_cancel_requested,
             )
-            logger.log(f"[{index + 1}/{total}] Codex OAuth 成功: {result.get('email') or account_id}")
-            return {"ok": True, **(result or {}), "account_id": account_id}
+            public_result = _public_codex_result(result, account_id)
+            _update_codex_oauth_graph(
+                account_id,
+                status="success",
+                task_id=task_id,
+            )
+            logger.log(
+                f"[{index + 1}/{total}] Codex OAuth 成功: "
+                f"{public_result.get('email') or account_id}"
+            )
+            return public_result
         except Exception as exc:
-            error = str(exc)
+            error = _safe_codex_text(exc)
+            _update_codex_oauth_graph(
+                account_id,
+                status="failed",
+                task_id=task_id,
+                message=error,
+            )
             logger.log(f"[{index + 1}/{total}] Codex OAuth 失败 {account_id}: {error}", level="error")
             return {"ok": False, "account_id": account_id, "error": error}
         finally:
@@ -1476,7 +1760,11 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
                 try:
                     item = future.result()
                 except Exception as exc:
-                    item = {"ok": False, "account_id": ids[index], "error": str(exc)}
+                    item = {
+                        "ok": False,
+                        "account_id": ids[index],
+                        "error": _safe_codex_text(exc),
+                    }
                 results[index] = item
                 if item.get("ok"):
                     logger.record_success()
@@ -1490,6 +1778,14 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
                 future_map[future] = next_index
                 next_index += 1
 
+    for index, item in enumerate(results):
+        if item is None:
+            _update_codex_oauth_graph(
+                ids[index],
+                status="cancelled",
+                task_id=task_id,
+                message="任务取消前尚未开始",
+            )
     final_results = [item for item in results if item is not None]
     success_count = sum(1 for item in final_results if item.get("ok"))
     failure_count = len(final_results) - success_count
@@ -1501,7 +1797,7 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
         "concurrency": concurrency,
     }
     logger.set_result_data(result_data)
-    if logger.is_cancel_requested() and len(final_results) < total:
+    if logger.is_cancel_requested():
         logger.finish(TASK_STATUS_CANCELLED, error="任务已取消")
         return
     final_status = TASK_STATUS_SUCCEEDED if failure_count == 0 else TASK_STATUS_FAILED

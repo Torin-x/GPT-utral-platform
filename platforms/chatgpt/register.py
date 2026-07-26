@@ -1034,16 +1034,37 @@ class RegistrationEngine:
 
 
 
-            response = self.session.post(
+            try:
 
-                OPENAI_API_ENDPOINTS["signup"],
+                response = self.session.post(
 
-                headers=headers,
+                    OPENAI_API_ENDPOINTS["signup"],
 
-                data=signup_body,
-                timeout=15,
+                    headers=headers,
 
-            )
+                    data=signup_body,
+                    timeout=15,
+
+                )
+
+            except TypeError as exc:
+
+                # Older session adapters expose requests-like post() without
+                # a timeout keyword. Retry only for that signature mismatch;
+                # other TypeErrors still surface as real request failures.
+                if "unexpected keyword argument 'timeout'" not in str(exc):
+
+                    raise
+
+                response = self.session.post(
+
+                    OPENAI_API_ENDPOINTS["signup"],
+
+                    headers=headers,
+
+                    data=signup_body,
+
+                )
 
 
 
@@ -3446,4 +3467,3 @@ class RegistrationEngine:
 
 
         return True  # 由 account_manager 统一处理存库
-

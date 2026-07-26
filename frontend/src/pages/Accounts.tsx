@@ -128,6 +128,23 @@ function getPrimaryToken(acc: any) {
   return credential?.value || ''
 }
 
+function getPlatformCredential(acc: any, ...keys: string[]) {
+  const wanted = new Set(keys)
+  const credential = getCredentials(acc).find((item: any) => item?.scope === 'platform' && wanted.has(String(item?.key || '')) && item?.value)
+  return String(credential?.value || '')
+}
+
+function getLegacyAccountLine(acc: any) {
+  let base = String(acc?.email || '')
+  let totp = getPlatformCredential(acc, 'totp_secret', 'totp')
+  const mailbox = getProviderAccounts(acc).find((item: any) => item?.provider_type === 'mailbox')
+  const providerCredentials = mailbox?.credentials && typeof mailbox.credentials === 'object' ? mailbox.credentials : {}
+  if (String(providerCredentials.original_line || '').trim()) base = String(providerCredentials.original_line).trim()
+  if (!totp) totp = String(providerCredentials.totp_secret || '').trim()
+  const token = String(getPrimaryToken(acc) || '').trim()
+  return [base, token, ...(totp ? [totp] : [])].join('----')
+}
+
 function escapeCsvField(value: unknown) {
   const text = value == null ? '' : String(value)
   if (!/[",\n\r]/.test(text)) return text
@@ -1231,6 +1248,24 @@ function ActionMenu({
     }
   }
 
+  const copyAccountMaterial = async (kind: 'email' | 'token' | 'line') => {
+    const value = kind === 'email'
+      ? String(acc.email || '')
+      : kind === 'token'
+        ? String(getPrimaryToken(acc) || '')
+        : getLegacyAccountLine(acc)
+    if (!value) {
+      setToast({ type: 'error', text: kind === 'token' ? '当前账号没有可复制的 Token' : '当前账号没有可复制的数据' })
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(value)
+      setToast({ type: 'success', text: kind === 'email' ? '邮箱已复制' : kind === 'token' ? 'Token 已复制' : '整行已复制' })
+    } catch {
+      setToast({ type: 'error', text: '复制失败，请检查剪贴板权限' })
+    }
+  }
+
   return (
     <div className="relative flex min-w-[136px] items-center justify-end gap-1.5 whitespace-nowrap">
       {toast && (
@@ -1275,7 +1310,7 @@ function ActionMenu({
         />
       )}
       <button onClick={onDetail} className="table-action-btn">详情</button>
-      {actions.length > 0 && (
+      {(actions.length > 0 || acc.platform === 'chatgpt') && (
         <div className="relative">
           <button ref={triggerRef} onClick={() => setOpen(o => !o)}
             className="table-action-btn">更多 ▾</button>
@@ -1285,6 +1320,14 @@ function ActionMenu({
               className="fixed z-[9999] w-[220px] overflow-y-auto rounded-2xl border border-[var(--border)] bg-[var(--bg-card)]/96 py-1.5 shadow-[var(--shadow-soft)] "
               style={{ top: menuPosition.top, left: menuPosition.left, maxHeight: menuPosition.maxHeight }}
             >
+              {acc.platform === 'chatgpt' && (
+                <>
+                  <button onClick={() => { setOpen(false); void copyAccountMaterial('email') }} className="w-full px-3 py-2 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">复制邮箱</button>
+                  <button onClick={() => { setOpen(false); void copyAccountMaterial('token') }} className="w-full px-3 py-2 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">复制 Token</button>
+                  <button onClick={() => { setOpen(false); void copyAccountMaterial('line') }} className="w-full px-3 py-2 text-left text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]">复制整行</button>
+                  <div className="my-1 border-t border-[var(--border)]/70" />
+                </>
+              )}
               {actions.map(a => (
                 <button key={a.id}
                   onClick={() => {
@@ -1320,7 +1363,7 @@ function ActionMenu({
           )}
         </div>
       )}
-      {actions.length === 0 && (
+      {actions.length === 0 && acc.platform !== 'chatgpt' && (
         <button
           onClick={() => { if (confirm(`确认删除 ${acc.email}？`)) apiFetch(`/accounts/${acc.id}`, { method: 'DELETE' }).then(onDelete) }}
           className="table-action-btn table-action-btn-danger"
@@ -1596,6 +1639,9 @@ function ExportMenu({
   }
 
   const options = [
+    { key: 'emails', label: '导出邮箱 TXT' },
+    { key: 'tokens', label: '导出 Token TXT' },
+    { key: 'lines', label: '导出整行 TXT' },
     { key: 'json', label: '导出 JSON' },
     { key: 'csv', label: '导出 CSV' },
     { key: 'any2api', label: '导出 Any2Api' },

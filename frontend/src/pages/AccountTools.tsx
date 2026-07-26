@@ -1,0 +1,846 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  AlertCircle,
+  Archive,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Clock3,
+  Download,
+  FileJson2,
+  FileKey2,
+  FileUp,
+  Filter,
+  Inbox,
+  ListFilter,
+  Loader2,
+  MailPlus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Settings2,
+  ShieldCheck,
+  Upload,
+  Users,
+  X,
+  XCircle,
+} from 'lucide-react'
+
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card } from '@/components/ui/card'
+import { useI18n } from '@/lib/i18n-context'
+import { apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
+
+export type AccountToolMode = 'filter' | 'import' | 'codex'
+
+type BadgeVariant = 'default' | 'success' | 'warning' | 'danger' | 'secondary'
+type AccountFilters = {
+  search: string
+  plan: string
+  validity: string
+  displayStatus: string
+  workflowStatus: string
+  codexStatus: string
+}
+type ActivityItem = {
+  id: number
+  level: BadgeVariant
+  message: string
+  time: string
+}
+type MailStatus = 'all' | 'available' | 'used' | 'failed' | 'disabled'
+type CodexExportStatus = 'all' | 'exported' | 'unexported'
+
+const PAGE_SIZE = 100
+
+const EMPTY_FILTERS: AccountFilters = {
+  search: '',
+  plan: '',
+  validity: '',
+  displayStatus: '',
+  workflowStatus: '',
+  codexStatus: '',
+}
+
+const CODEX_STATUS_OPTIONS = [
+  { value: 'succeeded', zh: '补跑成功', en: 'Succeeded', variant: 'success' as const, summaryKey: 'codex_succeeded' },
+  { value: 'failed', zh: '补跑失败', en: 'Failed', variant: 'danger' as const, summaryKey: 'codex_failed' },
+  { value: 'running', zh: '补跑中', en: 'Running', variant: 'default' as const, summaryKey: 'codex_running' },
+  { value: 'queued', zh: '等待补跑', en: 'Queued', variant: 'warning' as const, summaryKey: 'codex_queued' },
+  { value: 'not_run', zh: '未补跑', en: 'Not run', variant: 'secondary' as const, summaryKey: 'codex_not_run' },
+  { value: 'cancelled', zh: '已取消', en: 'Cancelled', variant: 'secondary' as const, summaryKey: 'codex_cancelled' },
+  { value: 'interrupted', zh: '已中断', en: 'Interrupted', variant: 'warning' as const, summaryKey: 'codex_interrupted' },
+  { value: 'skipped', zh: '已跳过', en: 'Skipped', variant: 'secondary' as const, summaryKey: 'codex_skipped' },
+  { value: 'deactivated', zh: '账号已废', en: 'Deactivated', variant: 'danger' as const, summaryKey: 'codex_deactivated' },
+]
+
+const UPI_STATUS_OPTIONS = [
+  { value: 'not_run', zh: '未运行', en: 'Not run' },
+  { value: 'queued', zh: '排队中', en: 'Queued' },
+  { value: 'registering', zh: '注册中', en: 'Registering' },
+  { value: 'free_preflight', zh: 'Free 预检', en: 'Free preflight' },
+  { value: 'extracting_link', zh: '提链中', en: 'Extracting link' },
+  { value: 'waiting_payment', zh: '等待支付', en: 'Waiting payment' },
+  { value: 'paying', zh: '支付中', en: 'Paying' },
+  { value: 'plus_rechecking', zh: 'Plus 复检中', en: 'Plus rechecking' },
+  { value: 'link_expired', zh: '链接过期', en: 'Link expired' },
+  { value: 'link_failed', zh: '提链失败', en: 'Link failed' },
+  { value: 'payment_failed', zh: '支付失败', en: 'Payment failed' },
+  { value: 'plus_recheck_failed', zh: 'Plus 复检失败', en: 'Plus recheck failed' },
+  { value: 'not_eligible', zh: '不符合条件', en: 'Not eligible' },
+  { value: 'uncertain', zh: '状态待确认', en: 'Uncertain' },
+  { value: 'completed', zh: '已完成', en: 'Completed' },
+  { value: 'cancelled', zh: '已取消', en: 'Cancelled' },
+]
+
+const MODE_META = {
+  filter: {
+    icon: ListFilter,
+    titleZh: '账号筛选',
+    titleEn: 'Account filters',
+    descriptionZh: '独立查看套餐、有效性、UPI 进度和 Codex 补跑状态。',
+    descriptionEn: 'Review plan, validity, UPI progress, and Codex follow-up state in one directory.',
+  },
+  import: {
+    icon: MailPlus,
+    titleZh: '邮箱导入',
+    titleEn: 'Mailbox import',
+    descriptionZh: '按原项目格式导入 Outlook 或通用 API 邮箱，统一进入未使用邮箱池。',
+    descriptionEn: 'Import Outlook or generic API mailboxes into the unused mailbox pool.',
+  },
+  codex: {
+    icon: Archive,
+    titleZh: 'Codex 补跑完成库',
+    titleEn: 'Codex completed library',
+    descriptionZh: '集中管理补跑成功账号，区分凭证完整度并批量导出 CPA、Sub2API 或 JSON。',
+    descriptionEn: 'Manage successful follow-ups, credential completeness, and bulk exports.',
+  },
+} as const
+
+function text(language: string, zh: string, en: string) {
+  return language === 'zh-CN' ? zh : en
+}
+
+function normalizeCodexStatus(value: unknown) {
+  const raw = String(value || 'not_run').trim().toLowerCase()
+  if (raw === 'success') return 'succeeded'
+  if (raw === 'retrying') return 'running'
+  return raw || 'not_run'
+}
+
+function codexMeta(value: unknown) {
+  const normalized = normalizeCodexStatus(value)
+  return CODEX_STATUS_OPTIONS.find((item) => item.value === normalized) || {
+    value: normalized,
+    zh: normalized,
+    en: normalized,
+    variant: 'secondary' as const,
+    summaryKey: '',
+  }
+}
+
+function upiVariant(value: unknown): BadgeVariant {
+  const status = String(value || 'not_run')
+  if (status === 'completed') return 'success'
+  if (['link_expired', 'link_failed', 'payment_failed', 'plus_recheck_failed'].includes(status)) return 'danger'
+  if (['waiting_payment', 'paying'].includes(status)) return 'warning'
+  if (['free_preflight', 'extracting_link', 'plus_rechecking'].includes(status)) return 'default'
+  return 'secondary'
+}
+
+function formatTime(value: unknown) {
+  if (!value) return '-'
+  const date = new Date(String(value))
+  if (Number.isNaN(date.getTime())) return String(value)
+  return date.toLocaleString(undefined, {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  })
+}
+
+function shortId(value: unknown) {
+  const normalized = String(value || '')
+  if (!normalized) return '-'
+  return normalized.length > 18 ? `${normalized.slice(0, 7)}…${normalized.slice(-7)}` : normalized
+}
+
+function countValue(value: unknown) {
+  const parsed = Number(value || 0)
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+function errorMessage(error: unknown) {
+  if (!(error instanceof Error)) return String(error)
+  try {
+    const parsed = JSON.parse(error.message)
+    return String(parsed?.detail || parsed?.message || error.message)
+  } catch {
+    return error.message
+  }
+}
+
+function ActionLog({ items, language }: { items: ActivityItem[]; language: string }) {
+  return (
+    <Card className="p-0">
+      <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-4">
+        <div>
+          <div className="text-base font-semibold text-[var(--text-primary)]">{text(language, '运行状态与操作记录', 'Status and activity')}</div>
+          <div className="mt-1 text-sm text-[var(--text-muted)]">{text(language, '任务提交、导入和导出结果都在这里显示。', 'Task, import, and export results appear here.')}</div>
+        </div>
+        <Badge variant={items.length ? 'default' : 'secondary'}>{items.length ? text(language, `${items.length} 条记录`, `${items.length} events`) : text(language, '等待操作', 'Idle')}</Badge>
+      </div>
+      <div className="min-h-24 divide-y divide-[var(--border)]/60">
+        {items.length === 0 ? (
+          <div className="flex min-h-24 items-center justify-center gap-2 px-5 text-sm text-[var(--text-muted)]">
+            <Clock3 className="h-4 w-4" />
+            {text(language, '暂无操作记录', 'No activity yet')}
+          </div>
+        ) : items.slice(0, 6).map((item) => (
+          <div key={item.id} className="flex items-start gap-3 px-5 py-3 text-sm">
+            {item.level === 'success' ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" /> : item.level === 'danger' ? <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-500" /> : item.level === 'warning' ? <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" /> : <Clock3 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" />}
+            <div className="min-w-0 flex-1 text-[var(--text-secondary)]">{item.message}</div>
+            <div className="shrink-0 font-mono text-xs text-[var(--text-muted)]">{item.time}</div>
+          </div>
+        ))}
+      </div>
+    </Card>
+  )
+}
+
+function CodexSettingsDialog({
+  value,
+  language,
+  onClose,
+  onSave,
+}: {
+  value: Record<string, any>
+  language: string
+  onClose: () => void
+  onSave: (value: Record<string, any>) => void
+}) {
+  const [draft, setDraft] = useState(value)
+  return (
+    <div className="dialog-backdrop" role="dialog" aria-modal="true" aria-label={text(language, 'Codex 补跑参数', 'Codex follow-up settings')}>
+      <div className="dialog-panel dialog-panel-sm">
+        <div className="flex items-start justify-between border-b border-[var(--border)] px-5 py-4">
+          <div>
+            <h2 className="text-lg font-semibold text-[var(--text-primary)]">{text(language, 'Codex 补跑参数', 'Codex follow-up settings')}</h2>
+            <p className="mt-1 text-sm text-[var(--text-muted)]">{text(language, '保存后用于账号筛选页和完成库的手动补跑。', 'Saved locally for manual follow-up actions on account tool pages.')}</p>
+          </div>
+          <button type="button" onClick={onClose} className="rounded-lg p-2 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"><X className="h-4 w-4" /></button>
+        </div>
+        <div className="space-y-4 px-5 py-5">
+          <label className="block">
+            <span className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">{text(language, '浏览器模式', 'Browser mode')}</span>
+            <select value={String(draft.browser_mode || 'legacy_cloak')} onChange={(event) => setDraft((current) => ({ ...current, browser_mode: event.target.value }))} className="control-surface">
+              <option value="legacy_cloak">{text(language, '旧项目原流程（Cloak）', 'Legacy source flow (Cloak)')}</option>
+              <option value="camoufox_headed">Camoufox Headed</option>
+              <option value="camoufox_headless">Camoufox Headless</option>
+              <option value="bitbrowser">BitBrowser</option>
+            </select>
+          </label>
+          <label className="block">
+            <span className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">BitBrowser Profile ID</span>
+            <input value={String(draft.bit_profile_id || '')} onChange={(event) => setDraft((current) => ({ ...current, bit_profile_id: event.target.value }))} className="control-surface" placeholder={text(language, '可选，使用 BitBrowser 时填写', 'Optional; used with BitBrowser')} />
+          </label>
+          <label className="block">
+            <span className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">{text(language, '补跑并发', 'Follow-up concurrency')}</span>
+            <input type="number" min={1} max={50} value={Math.max(1, Number(draft.concurrency || 1))} onChange={(event) => setDraft((current) => ({ ...current, concurrency: Math.max(1, Number(event.target.value || 1)) }))} className="control-surface" />
+          </label>
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-3 text-sm leading-5 text-[var(--text-muted)]">
+            {text(language, '接码参数留空时使用全局设置；只有需要为本次补跑覆盖全局值时才填写。', 'Blank SMS fields use global settings. Fill them only to override global values for this follow-up.')}
+          </div>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <label className="block">
+              <span className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">SMS Provider</span>
+              <select value={String(draft.sms_provider || '')} onChange={(event) => setDraft((current) => ({ ...current, sms_provider: event.target.value }))} className="control-surface">
+                <option value="">{text(language, '使用全局设置', 'Use global')}</option>
+                <option value="herosms">HeroSMS</option>
+                <option value="smspool">SMSPool</option>
+                <option value="smsbower">SMSBower</option>
+              </select>
+            </label>
+            <label className="block">
+              <span className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">SMS Service</span>
+              <input value={String(draft.sms_service || '')} onChange={(event) => setDraft((current) => ({ ...current, sms_service: event.target.value }))} className="control-surface" placeholder={text(language, '留空跟随全局', 'Use global')} />
+            </label>
+            <label className="block">
+              <span className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">SMS Country</span>
+              <input value={String(draft.sms_country || '')} onChange={(event) => setDraft((current) => ({ ...current, sms_country: event.target.value }))} className="control-surface" placeholder={text(language, '留空跟随全局', 'Use global')} />
+            </label>
+          </div>
+        </div>
+        <div className="flex justify-end gap-2 border-t border-[var(--border)] px-5 py-4">
+          <Button type="button" variant="outline" onClick={onClose}>{text(language, '取消', 'Cancel')}</Button>
+          <Button type="button" onClick={() => onSave(draft)}>{text(language, '保存并关闭', 'Save and close')}</Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export default function AccountTools({ mode }: { mode: AccountToolMode }) {
+  const { language } = useI18n()
+  const meta = MODE_META[mode]
+  const HeaderIcon = meta.icon
+  const [filters, setFilters] = useState<AccountFilters>(() => mode === 'codex' ? { ...EMPTY_FILTERS, codexStatus: 'succeeded' } : { ...EMPTY_FILTERS })
+  const [page, setPage] = useState(1)
+  const [items, setItems] = useState<any[]>([])
+  const [total, setTotal] = useState(0)
+  const [summary, setSummary] = useState<Record<string, number>>({})
+  const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState('')
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [readiness, setReadiness] = useState<'all' | 'exportable' | 'incomplete'>('all')
+  const [codexExportStatus, setCodexExportStatus] = useState<CodexExportStatus>('all')
+  const [activity, setActivity] = useState<ActivityItem[]>([])
+  const [busyAction, setBusyAction] = useState('')
+  const [exportFormat, setExportFormat] = useState<'cpa' | 'sub2api' | 'json'>('cpa')
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [codexSettings, setCodexSettings] = useState<Record<string, any>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('account-tools-codex-settings') || '')
+    } catch {
+      return { browser_mode: 'legacy_cloak', bit_profile_id: '', concurrency: 1 }
+    }
+  })
+
+  const [mailSource, setMailSource] = useState<'outlook' | 'generic_api'>(() => (localStorage.getItem('account-tools-mail-source') === 'generic_api' ? 'generic_api' : 'outlook'))
+  const [mailStatus, setMailStatus] = useState<MailStatus>('available')
+  const [importText, setImportText] = useState('')
+  const [importResult, setImportResult] = useState<Record<string, any> | null>(null)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const loadRequestRef = useRef(0)
+  const codexStatusById = useRef(new Map<string, string>())
+  const exportableById = useRef(new Map<string, boolean>())
+  const requestPage = mode === 'codex' ? 1 : page
+
+  useEffect(() => {
+    setFilters(mode === 'codex' ? { ...EMPTY_FILTERS, codexStatus: 'succeeded' } : { ...EMPTY_FILTERS })
+    setReadiness('all')
+    setCodexExportStatus('all')
+    setMailStatus('available')
+    setPage(1)
+    setSelected(new Set())
+    setLoadError('')
+  }, [mode])
+
+  const addActivity = useCallback((message: string, level: BadgeVariant = 'default') => {
+    setActivity((current) => [{
+      id: Date.now() + Math.random(),
+      level,
+      message,
+      time: new Date().toLocaleTimeString(undefined, { hour12: false }),
+    }, ...current].slice(0, 20))
+  }, [])
+
+  const loadAccounts = useCallback(async (options?: { quiet?: boolean }) => {
+    const requestId = ++loadRequestRef.current
+    if (!options?.quiet) setLoading(true)
+    setLoadError('')
+    try {
+      if (mode === 'import') {
+        const params = new URLSearchParams({
+          source: 'all',
+          status_filter: mailStatus === 'all' ? '' : mailStatus,
+          limit: '5000',
+        })
+        const response = await apiFetch(`/account-tools/email-pool?${params}`)
+        const nextItems = Array.isArray(response?.items) ? response.items : []
+        if (requestId !== loadRequestRef.current) return
+        setItems(nextItems)
+        setTotal(countValue(response?.total ?? nextItems.length))
+        setSummary(response?.summary && typeof response.summary === 'object' ? response.summary : {})
+        return
+      }
+      const params = new URLSearchParams({
+        page: String(requestPage),
+        page_size: String(mode === 'codex' ? 200 : PAGE_SIZE),
+        platform: 'chatgpt',
+      })
+      if (filters.search.trim()) params.set('search', filters.search.trim())
+      if (filters.plan) params.set('plan', filters.plan)
+      if (filters.validity) params.set('validity_status', filters.validity)
+      if (filters.displayStatus) params.set('display_status', filters.displayStatus)
+      if (filters.workflowStatus) params.set('workflow_status', filters.workflowStatus)
+      if (filters.codexStatus) params.set('codex_status', filters.codexStatus)
+      if (mode === 'codex' && codexExportStatus !== 'all') params.set('codex_export_status', codexExportStatus)
+      const response = await apiFetch(`/workbenches/accounts?${params}`)
+      let nextItems = Array.isArray(response?.items) ? response.items : Array.isArray(response) ? response : []
+      const responseTotal = countValue(response?.total ?? nextItems.length)
+      if (mode === 'codex' && nextItems.length < responseTotal) {
+        const collected = [...nextItems]
+        let sourcePage = 2
+        while (collected.length < responseTotal) {
+          params.set('page', String(sourcePage))
+          const nextPage = await apiFetch(`/workbenches/accounts?${params}`)
+          const pageItems = Array.isArray(nextPage?.items) ? nextPage.items : []
+          if (pageItems.length === 0) break
+          collected.push(...pageItems)
+          sourcePage += 1
+        }
+        nextItems = collected
+      }
+      if (requestId !== loadRequestRef.current) return
+      nextItems.forEach((item: any) => {
+        const id = String(item?.id || '')
+        if (!id) return
+        codexStatusById.current.set(id, normalizeCodexStatus(item?.latest_codex?.status))
+        exportableById.current.set(id, Boolean(item?.latest_codex?.exportable))
+      })
+      setItems(nextItems)
+      setTotal(responseTotal)
+      setSummary(response?.summary && typeof response.summary === 'object' ? response.summary : {})
+    } catch (error) {
+      if (requestId !== loadRequestRef.current) return
+      const message = errorMessage(error)
+      setLoadError(message)
+      setItems([])
+    } finally {
+      if (requestId === loadRequestRef.current) setLoading(false)
+    }
+  }, [codexExportStatus, filters, mailStatus, mode, requestPage])
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => loadAccounts(), 220)
+    return () => {
+      window.clearTimeout(timer)
+      loadRequestRef.current += 1
+    }
+  }, [loadAccounts])
+
+  const updateFilter = <K extends keyof AccountFilters>(key: K, value: AccountFilters[K]) => {
+    setPage(1)
+    setFilters((current) => ({ ...current, [key]: value }))
+  }
+
+  const displayItems = useMemo(() => items.filter((item) => {
+    if (mode === 'import') {
+      const query = filters.search.trim().toLowerCase()
+      return !query || String(item?.email || '').toLowerCase().includes(query)
+    }
+    if (readiness === 'all') return true
+    const ready = Boolean(item?.latest_codex?.exportable)
+    return readiness === 'exportable' ? ready : normalizeCodexStatus(item?.latest_codex?.status) === 'succeeded' && !ready
+  }), [filters.search, items, mode, readiness])
+
+  const directoryItems = useMemo(() => mode === 'codex'
+    ? displayItems.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
+    : displayItems, [displayItems, mode, page])
+
+  const visibleIds = useMemo(() => directoryItems.map((item) => String(item.id)), [directoryItems])
+  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id))
+  const visibleSelectedCount = visibleIds.filter((id) => selected.has(id)).length
+  const selectedFailedIds = Array.from(selected).filter((id) => ['failed', 'cancelled', 'interrupted'].includes(codexStatusById.current.get(id) || '')).map(Number).filter(Number.isFinite)
+  const selectedExportableCount = Array.from(selected).filter((id) => codexStatusById.current.get(id) === 'succeeded' && exportableById.current.get(id)).length
+  const directoryTotal = mode === 'codex' || mode === 'import' ? displayItems.length : total
+  const totalPages = Math.max(1, Math.ceil(directoryTotal / PAGE_SIZE))
+
+  const toggleOne = (id: string) => {
+    setSelected((current) => {
+      const next = new Set(current)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleVisible = () => {
+    setSelected((current) => {
+      const next = new Set(current)
+      if (allVisibleSelected) visibleIds.forEach((id) => next.delete(id))
+      else visibleIds.forEach((id) => next.add(id))
+      return next
+    })
+  }
+
+  const refreshPlans = async () => {
+    const ids = (selected.size ? Array.from(selected) : visibleIds).map(Number).filter(Number.isFinite)
+    if (ids.length === 0) {
+      addActivity(text(language, '当前没有可刷新的账号。', 'No accounts are available to refresh.'), 'warning')
+      return
+    }
+    setBusyAction('refresh-plan')
+    try {
+      const response = await apiFetch('/accounts/refresh-plan?platform=chatgpt', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      })
+      addActivity(text(language, `套餐刷新完成：${countValue(response?.updated ?? response?.success)}/${ids.length}`, `Plan refresh finished: ${countValue(response?.updated ?? response?.success)}/${ids.length}`), 'success')
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const submitCodex = async (ids: number[], retryOnly = false) => {
+    if (ids.length === 0) {
+      addActivity(retryOnly
+        ? text(language, '已选账号中没有失败、取消或中断的记录。', 'No selected failures, cancellations, or interruptions were found.')
+        : text(language, '请先选择需要补跑的账号。', 'Select accounts to run first.'), 'warning')
+      return
+    }
+    setBusyAction(retryOnly ? 'retry-codex' : 'run-codex')
+    try {
+      const response = await apiFetch('/tasks/codex-oauth', {
+        method: 'POST',
+        body: JSON.stringify({
+          platform: 'chatgpt',
+          ids,
+          browser_mode: String(codexSettings.browser_mode || 'legacy_cloak'),
+          bit_profile_id: String(codexSettings.bit_profile_id || ''),
+          concurrency: Math.max(1, Number(codexSettings.concurrency || 1)),
+          sms_provider: String(codexSettings.sms_provider || ''),
+          sms_service: String(codexSettings.sms_service || ''),
+          sms_country: String(codexSettings.sms_country || ''),
+        }),
+      })
+      const skipped = Array.isArray(response?.skipped_ids) ? response.skipped_ids.length : 0
+      addActivity(text(language, `${retryOnly ? '失败账号重跑' : 'Codex 补跑'}已提交 · Task ${shortId(response?.task_id || response?.id)}${skipped ? ` · 跳过 ${skipped}` : ''}`, `${retryOnly ? 'Failure retry' : 'Codex follow-up'} submitted · Task ${shortId(response?.task_id || response?.id)}${skipped ? ` · ${skipped} skipped` : ''}`), 'success')
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const exportCodex = async (scope: 'selected' | 'filtered' | 'unexported') => {
+    if (scope === 'selected' && selectedExportableCount === 0) {
+      addActivity(text(language, '已选账号中没有补跑成功且凭证完整的账号。', 'No selected account is successful with complete credentials.'), 'warning')
+      return
+    }
+    if (scope === 'filtered' && readiness === 'incomplete') {
+      addActivity(text(language, '凭证不完整的账号用于排查，导出时请切换到“可导出”。', 'Incomplete accounts are for review; switch to Exportable before exporting.'), 'warning')
+      return
+    }
+    setBusyAction(scope === 'selected' ? 'export-selected' : scope === 'unexported' ? 'export-unexported' : 'export-filtered')
+    try {
+      const { blob, filename } = await apiDownload('/workbenches/accounts/codex-export', {
+        method: 'POST',
+        body: JSON.stringify({
+          format: exportFormat,
+          ids: scope === 'selected' ? Array.from(selected).map(Number).filter(Number.isFinite) : [],
+          select_all_filtered: scope !== 'selected',
+          search: filters.search.trim(),
+          plan: filters.plan,
+          validity_status: filters.validity,
+          display_status: filters.displayStatus,
+          codex_status: 'succeeded',
+          codex_export_status: scope === 'unexported' ? 'unexported' : codexExportStatus,
+        }),
+      })
+      triggerBrowserDownload(blob, filename)
+      addActivity(text(language, `${exportFormat.toUpperCase()} 导出完成：${filename}`, `${exportFormat.toUpperCase()} export finished: ${filename}`), 'success')
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const previewLines = useMemo(() => importText.split(/\r?\n/).map((line, index) => {
+    const value = line.trim()
+    if (!value) return null
+    const parts = value.split(/----|====/).map((part) => part.trim())
+    const minimum = mailSource === 'outlook' ? 4 : 2
+    return { line: index + 1, email: parts[0] || '-', fields: parts.length, valid: parts.length >= minimum && parts[0]?.includes('@') }
+  }).filter(Boolean) as Array<{ line: number; email: string; fields: number; valid: boolean }>, [importText, mailSource])
+
+  const handleFile = async (file: File | undefined) => {
+    if (!file) return
+    try {
+      const content = await file.text()
+      setImportText(content)
+      addActivity(text(language, `已读取文件 ${file.name}，共 ${content.split(/\r?\n/).filter((line) => line.trim()).length} 行。`, `Loaded ${file.name} with ${content.split(/\r?\n/).filter((line) => line.trim()).length} lines.`), 'success')
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = ''
+    }
+  }
+
+  const importMailboxes = async () => {
+    if (!importText.trim()) {
+      addActivity(text(language, '请粘贴邮箱素材或先选择文件。', 'Paste mailbox material or choose a file first.'), 'warning')
+      return
+    }
+    setBusyAction('import')
+    setImportResult(null)
+    try {
+      const response = await apiFetch('/account-tools/email-import', {
+        method: 'POST',
+        body: JSON.stringify({ source: mailSource, text: importText, as_registered: false }),
+      })
+      setImportResult(response || {})
+      const parsed = countValue(response?.parsed)
+      const inserted = countValue(response?.inserted ?? response?.created)
+      const updated = countValue(response?.updated)
+      const skipped = countValue(response?.skipped)
+      const errors = Array.isArray(response?.errors) ? response.errors.length : countValue(response?.errors)
+      addActivity(text(language, `邮箱导入完成：解析 ${parsed}，新增 ${inserted}，更新 ${updated}，跳过 ${skipped}，异常 ${errors}。`, `Mailbox import finished: ${parsed} parsed, ${inserted} inserted, ${updated} updated, ${skipped} skipped, ${errors} errors.`), errors ? 'warning' : 'success')
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const updateMailboxStatus = async (item: any, status: Exclude<MailStatus, 'all'>) => {
+    const email = String(item?.email || '')
+    if (!email || status === item?.status) return
+    setBusyAction(`mail-status-${email}`)
+    try {
+      await apiFetch('/account-tools/email-pool/status', {
+        method: 'POST',
+        body: JSON.stringify({ email, source: item?.source || 'outlook', status }),
+      })
+      addActivity(text(language, `${email} 已更新为${status === 'available' ? '未使用' : status === 'used' ? '已使用' : status === 'failed' ? '失败' : '已停用'}`, `${email} updated to ${status}`), 'success')
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const saveCodexSettings = (value: Record<string, any>) => {
+    const normalized = {
+      browser_mode: String(value.browser_mode || 'legacy_cloak'),
+      bit_profile_id: String(value.bit_profile_id || ''),
+      concurrency: Math.max(1, Number(value.concurrency || 1)),
+      sms_provider: String(value.sms_provider || ''),
+      sms_service: String(value.sms_service || ''),
+      sms_country: String(value.sms_country || ''),
+    }
+    setCodexSettings(normalized)
+    localStorage.setItem('account-tools-codex-settings', JSON.stringify(normalized))
+    setSettingsOpen(false)
+    addActivity(text(language, 'Codex 补跑参数已保存。', 'Codex follow-up settings saved.'), 'success')
+  }
+
+  const renderFilterControls = (compact = false) => (
+    <div className={cn('grid gap-3', compact ? 'md:grid-cols-2 xl:grid-cols-4' : 'md:grid-cols-2 xl:grid-cols-6')}>
+      <label className={cn('relative', compact ? 'xl:col-span-2' : 'xl:col-span-2')}>
+        <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
+        <input value={filters.search} onChange={(event) => updateFilter('search', event.target.value)} className="control-surface h-11 pl-10 text-[15px]" placeholder={text(language, '搜索邮箱或账号 ID', 'Search email or account ID')} />
+      </label>
+      <select value={filters.plan} onChange={(event) => updateFilter('plan', event.target.value)} className="control-surface h-11 text-[15px]">
+        <option value="">{text(language, '全部套餐', 'All plans')}</option>
+        <option value="plus">Plus</option><option value="free">Free</option><option value="unknown">Unknown</option>
+      </select>
+      <select value={filters.validity} onChange={(event) => updateFilter('validity', event.target.value)} className="control-surface h-11 text-[15px]">
+        <option value="">{text(language, '全部有效性', 'All validity')}</option>
+        <option value="valid">{text(language, '有效', 'Valid')}</option><option value="invalid">{text(language, '失效', 'Invalid')}</option><option value="unknown">Unknown</option>
+      </select>
+      {!compact ? <select value={filters.displayStatus} onChange={(event) => updateFilter('displayStatus', event.target.value)} className="control-surface h-11 text-[15px]">
+        <option value="">{text(language, '全部账号状态', 'All account states')}</option>
+        <option value="plus">Plus</option><option value="subscribed">Subscribed</option><option value="trial">Trial</option><option value="free">Free</option><option value="registered">Registered</option><option value="active">Active</option><option value="invalid">Invalid</option><option value="expired">Expired</option><option value="unknown">Unknown</option>
+      </select> : null}
+      {!compact ? <select value={filters.workflowStatus} onChange={(event) => updateFilter('workflowStatus', event.target.value)} className="control-surface h-11 text-[15px]">
+        <option value="">{text(language, '全部 UPI 进度', 'All UPI progress')}</option>
+        {UPI_STATUS_OPTIONS.map((item) => <option key={item.value} value={item.value}>{text(language, item.zh, item.en)}</option>)}
+      </select> : null}
+    </div>
+  )
+
+  const renderLegacyDirectory = () => mode === 'import' ? (
+    <Card className="overflow-hidden p-0">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-5 py-4">
+        <div>
+          <div className="flex items-center gap-2 text-lg font-semibold text-[var(--text-primary)]"><Inbox className="h-5 w-5 text-[var(--accent)]" />{text(language, '未使用邮箱', 'Unused mailboxes')}</div>
+          <div className="mt-1 text-sm text-[var(--text-muted)]">{text(language, `当前剩余 ${summary.available ?? total} 个，只展示可被注册任务领取的邮箱。`, `${summary.available ?? total} remaining; only mailboxes available for registration are shown.`)}</div>
+        </div>
+        <Button type="button" variant="outline" size="sm" onClick={() => loadAccounts()} disabled={loading}><RefreshCw className={cn('mr-1.5 h-4 w-4', loading && 'animate-spin')} />{text(language, '刷新库存', 'Refresh inventory')}</Button>
+      </div>
+      <div className="max-h-[420px] overflow-auto">
+        {loadError ? <div className="flex min-h-32 items-center justify-center gap-2 p-6 text-sm text-red-500"><AlertCircle className="h-4 w-4" />{loadError}</div> : loading && items.length === 0 ? <div className="flex min-h-32 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Loader2 className="h-4 w-4 animate-spin" />{text(language, '正在读取邮箱库存…', 'Loading mailbox inventory…')}</div> : directoryItems.length === 0 ? <div className="flex min-h-32 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Inbox className="h-4 w-4" />{text(language, '没有未使用邮箱。', 'No unused mailboxes.')}</div> : (
+          <table className="w-full min-w-[720px] text-sm">
+            <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]"><tr className="border-b border-[var(--border)] text-left"><th className="px-5 py-3">{text(language, '邮箱', 'Mailbox')}</th><th className="px-5 py-3">{text(language, '来源', 'Source')}</th><th className="px-5 py-3">{text(language, '状态', 'Status')}</th><th className="px-5 py-3">{text(language, '导入时间', 'Imported')}</th></tr></thead>
+            <tbody>{directoryItems.map((item) => <tr key={`${item.source}-${item.id}-${item.email}`} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-hover)]"><td className="px-5 py-3.5 font-medium text-[var(--text-primary)]">{item.email}</td><td className="px-5 py-3.5"><Badge variant="secondary">{item.source === 'generic_api' ? text(language, '通用 API', 'Generic API') : 'Outlook'}</Badge></td><td className="px-5 py-3.5"><Badge variant="success">{text(language, '未使用', 'Available')}</Badge></td><td className="px-5 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(item.imported_at)}</td></tr>)}</tbody>
+          </table>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] px-5 py-3"><div className="text-sm text-[var(--text-muted)]">{text(language, `第 ${page}/${totalPages} 页 · 未使用 ${directoryTotal} 个`, `Page ${page}/${totalPages} · ${directoryTotal} unused`)}</div><div className="flex items-center gap-2"><Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.max(1, current - 1))} disabled={page <= 1 || loading}><ChevronLeft className="mr-1 h-4 w-4" />{text(language, '上一页', 'Previous')}</Button><Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.min(totalPages, current + 1))} disabled={page >= totalPages || loading}>{text(language, '下一页', 'Next')}<ChevronRight className="ml-1 h-4 w-4" /></Button></div></div>
+    </Card>
+  ) : (
+    <Card className="overflow-hidden p-0">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-5 py-4">
+        <div>
+          <div className="flex items-center gap-2 text-lg font-semibold text-[var(--text-primary)]"><Users className="h-5 w-5 text-[var(--accent)]" />{text(language, '账号目录', 'Account directory')}</div>
+          <div className="mt-1 text-sm text-[var(--text-muted)]">{text(language, `当前目录 ${directoryTotal} 个 · 已选 ${selected.size} · 当前页已选 ${visibleSelectedCount}/${directoryItems.length}`, `${directoryTotal} in this directory · ${selected.size} selected · ${visibleSelectedCount}/${directoryItems.length} selected on this page`)}</div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={toggleVisible} disabled={directoryItems.length === 0}>{allVisibleSelected ? text(language, '取消当前页', 'Clear page') : text(language, '选择当前页', 'Select page')}</Button>
+          {selected.size > 0 ? <Button type="button" variant="ghost" size="sm" onClick={() => setSelected(new Set())}><X className="mr-1.5 h-4 w-4" />{text(language, '清空全部已选', 'Clear selection')}</Button> : null}
+          <Button type="button" variant="outline" size="sm" onClick={() => loadAccounts()} disabled={loading}><RefreshCw className={cn('mr-1.5 h-4 w-4', loading && 'animate-spin')} />{text(language, '刷新', 'Refresh')}</Button>
+        </div>
+      </div>
+      <div className="max-h-[620px] overflow-auto">
+        {loadError ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-red-500"><AlertCircle className="h-4 w-4" />{loadError}</div> : loading && items.length === 0 ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Loader2 className="h-4 w-4 animate-spin" />{text(language, '正在读取账号库…', 'Loading account library…')}</div> : directoryItems.length === 0 ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Inbox className="h-4 w-4" />{text(language, '没有符合当前筛选的账号。', 'No accounts match the current filters.')}</div> : (
+          <table className="w-full min-w-[1320px] text-sm">
+            <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
+              <tr className="border-b border-[var(--border)] text-left">
+                <th className="w-12 px-4 py-3"><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisible} className="checkbox-accent h-4 w-4" aria-label={text(language, '选择当前页', 'Select current page')} /></th>
+                <th className="px-4 py-3">{text(language, '账号', 'Account')}</th>
+                <th className="px-4 py-3">{text(language, '套餐 / 有效性', 'Plan / validity')}</th>
+                <th className="px-4 py-3">{text(language, '账号状态', 'Account state')}</th>
+                <th className="min-w-64 px-4 py-3">Codex</th>
+                {mode !== 'codex' ? <th className="min-w-60 px-4 py-3">UPI</th> : null}
+                <th className="min-w-48 px-4 py-3">{text(language, '凭证 / 导出', 'Credentials / export')}</th>
+                <th className="px-4 py-3">{text(language, '更新时间', 'Updated')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {directoryItems.map((item) => {
+                const id = String(item.id)
+                const codex = item.latest_codex && typeof item.latest_codex === 'object' ? item.latest_codex : {}
+                const codexState = codexMeta(codex.status)
+                const workflow = item.latest_workflow && typeof item.latest_workflow === 'object' ? item.latest_workflow : {}
+                const workflowLabel = String(workflow.label || UPI_STATUS_OPTIONS.find((status) => status.value === workflow.status)?.[language === 'zh-CN' ? 'zh' : 'en'] || workflow.status || text(language, '未运行', 'Not run'))
+                const planIsPlus = String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus'
+                const codexTime = codex.finished_at || codex.updated_at || codex.started_at || codex.queued_at
+                return (
+                  <tr key={id} className="border-b border-[var(--border)]/60 align-top hover:bg-[var(--bg-hover)]">
+                    <td className="px-4 py-3.5"><input type="checkbox" checked={selected.has(id)} onChange={() => toggleOne(id)} className="checkbox-accent h-4 w-4" aria-label={text(language, `选择 ${item.email || id}`, `Select ${item.email || id}`)} /></td>
+                    <td className="px-4 py-3.5">
+                      <div className="max-w-72 truncate text-[15px] font-medium text-[var(--text-primary)]" title={String(item.email || '')}>{item.email || id}</div>
+                      <div className="mt-1 font-mono text-xs text-[var(--text-muted)]">ID {id}</div>
+                    </td>
+                    <td className="px-4 py-3.5">
+                      <div className="flex flex-wrap gap-1.5"><Badge variant={planIsPlus ? 'success' : 'secondary'}>{planIsPlus ? 'Plus' : String(item.plan_state || 'unknown')}</Badge><Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge></div>
+                      <div className="mt-1.5 text-xs text-[var(--text-muted)]">{item.plan_name || '-'}</div>
+                    </td>
+                    <td className="px-4 py-3.5"><Badge variant="secondary">{item.display_status || '-'}</Badge></td>
+                    <td className="px-4 py-3.5">
+                      <div className="flex flex-wrap items-center gap-1.5"><Badge variant={codexState.variant}>{text(language, codexState.zh, codexState.en)}</Badge>{codex.exportable ? <Badge variant="success">{text(language, '凭证完整', 'Complete')}</Badge> : codexState.value === 'succeeded' ? <Badge variant="warning">{text(language, '凭证不完整', 'Incomplete')}</Badge> : null}</div>
+                      <div className={cn('mt-1.5 max-w-80 whitespace-normal text-xs leading-5', codexState.value === 'failed' ? 'text-red-500' : 'text-[var(--text-secondary)]')}>{codex.error || codex.message || '-'}</div>
+                      <div className="mt-1 flex flex-wrap gap-x-2 font-mono text-[11px] text-[var(--text-muted)]"><span>{formatTime(codexTime)}</span>{codex.attempt_count ? <span>{text(language, `尝试 ${codex.attempt_count}`, `Attempt ${codex.attempt_count}`)}</span> : null}{codex.task_id ? <span title={String(codex.task_id)}>Task {shortId(codex.task_id)}</span> : null}</div>
+                    </td>
+                    {mode !== 'codex' ? <td className="px-4 py-3.5"><Badge variant={upiVariant(workflow.status)}>{workflowLabel}</Badge><div className="mt-1.5 max-w-72 whitespace-normal text-xs leading-5 text-[var(--text-secondary)]">{workflow.message || '-'}</div><div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(workflow.updated_at)}</div></td> : null}
+                    <td className="px-4 py-3.5">
+                      <div className="flex flex-wrap gap-1.5"><Badge variant={item.has_token ? 'success' : 'danger'}>{item.has_token ? 'Token OK' : 'No token'}</Badge>{codex.export_status === 'exported' ? <Badge variant="success">{text(language, '已导出', 'Exported')}</Badge> : codex.export_status === 'unexported' ? <Badge variant="warning">{text(language, '未导出', 'Unexported')}</Badge> : codex.export_status === 'incomplete' ? <Badge variant="warning">{text(language, '凭证不完整', 'Incomplete')}</Badge> : <Badge variant="secondary">{text(language, '未就绪', 'Not ready')}</Badge>}</div>
+                      {countValue(codex.exported_count) > 0 ? <div className="mt-1.5 text-xs text-[var(--text-muted)]">{text(language, `累计导出 ${countValue(codex.exported_count)} 次`, `Exported ${countValue(codex.exported_count)} times`)}</div> : null}
+                      {codex.exported_at ? <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(codex.exported_at)}</div> : null}
+                    </td>
+                    <td className="px-4 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(item.updated_at || item.checked_at)}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] px-5 py-3">
+          <div className="text-sm text-[var(--text-muted)]">{text(language, `第 ${page}/${totalPages} 页 · 目录共 ${directoryTotal} 个`, `Page ${page}/${totalPages} · ${directoryTotal} in directory`)}</div>
+        <div className="flex items-center gap-2"><Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.max(1, current - 1))} disabled={page <= 1 || loading}><ChevronLeft className="mr-1 h-4 w-4" />{text(language, '上一页', 'Previous')}</Button><Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.min(totalPages, current + 1))} disabled={page >= totalPages || loading}>{text(language, '下一页', 'Next')}<ChevronRight className="ml-1 h-4 w-4" /></Button></div>
+      </div>
+    </Card>
+  )
+
+  const renderMailboxDirectory = () => (
+    <Card className="overflow-hidden p-0">
+      <div className="space-y-3 border-b border-[var(--border)] px-5 py-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-lg font-semibold text-[var(--text-primary)]"><Inbox className="h-5 w-5 text-[var(--accent)]" />{text(language, '邮箱库存', 'Mailbox inventory')}</div>
+            <div className="mt-1 text-sm text-[var(--text-muted)]">{text(language, `当前显示 ${directoryTotal} 个，未使用 ${summary.available ?? 0} 个。`, `${directoryTotal} shown; ${summary.available ?? 0} available.`)}</div>
+          </div>
+          <Button type="button" variant="outline" size="sm" onClick={() => loadAccounts()} disabled={loading}><RefreshCw className={cn('mr-1.5 h-4 w-4', loading && 'animate-spin')} />{text(language, '刷新库存', 'Refresh inventory')}</Button>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {([
+            ['all', text(language, '全部', 'All'), summary.total ?? 0],
+            ['available', text(language, '未使用', 'Available'), summary.available ?? 0],
+            ['used', text(language, '已使用', 'Used'), summary.used ?? 0],
+            ['failed', text(language, '失败', 'Failed'), summary.failed ?? 0],
+            ['disabled', text(language, '已停用', 'Disabled'), summary.disabled ?? 0],
+          ] as const).map(([value, label, count]) => <button key={value} type="button" onClick={() => { setPage(1); setMailStatus(value) }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', mailStatus === value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{label} {count}</button>)}
+        </div>
+        <label className="relative block"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" /><input value={filters.search} onChange={(event) => updateFilter('search', event.target.value)} className="control-surface h-10 pl-10 text-sm" placeholder={text(language, '搜索邮箱', 'Search mailboxes')} /></label>
+      </div>
+      <div className="max-h-[460px] overflow-auto">
+        {loadError ? <div className="flex min-h-32 items-center justify-center gap-2 p-6 text-sm text-red-500"><AlertCircle className="h-4 w-4" />{loadError}</div> : loading && items.length === 0 ? <div className="flex min-h-32 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Loader2 className="h-4 w-4 animate-spin" />{text(language, '正在读取邮箱库存…', 'Loading mailbox inventory…')}</div> : directoryItems.length === 0 ? <div className="flex min-h-32 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Inbox className="h-4 w-4" />{text(language, '当前状态下没有邮箱。', 'No mailboxes match this status.')}</div> : <table className="w-full min-w-[760px] text-sm"><thead className="sticky top-0 z-10 bg-[var(--bg-pane)]"><tr className="border-b border-[var(--border)] text-left"><th className="px-5 py-3">{text(language, '邮箱', 'Mailbox')}</th><th className="px-5 py-3">{text(language, '来源', 'Source')}</th><th className="px-5 py-3">{text(language, '状态 / 操作', 'Status / action')}</th><th className="px-5 py-3">{text(language, '导入时间', 'Imported')}</th></tr></thead><tbody>{directoryItems.map((item) => <tr key={`${item.source}-${item.id}-${item.email}`} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-hover)]"><td className="px-5 py-3.5 font-medium text-[var(--text-primary)]">{item.email}</td><td className="px-5 py-3.5"><Badge variant="secondary">{item.source === 'generic_api' ? text(language, '通用 API', 'Generic API') : 'Outlook'}</Badge></td><td className="px-5 py-3.5"><select value={String(item.status || 'available')} disabled={busyAction === `mail-status-${item.email}`} onChange={(event) => updateMailboxStatus(item, event.target.value as Exclude<MailStatus, 'all'>)} className="control-surface h-9 min-w-28 text-sm"><option value="available">{text(language, '未使用', 'Available')}</option><option value="used">{text(language, '已使用', 'Used')}</option><option value="failed">{text(language, '失败', 'Failed')}</option><option value="disabled">{text(language, '已停用', 'Disabled')}</option></select></td><td className="px-5 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(item.imported_at)}</td></tr>)}</tbody></table>}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] px-5 py-3"><div className="text-sm text-[var(--text-muted)]">{text(language, `第 ${page}/${totalPages} 页 · 共 ${directoryTotal} 个`, `Page ${page}/${totalPages} · ${directoryTotal} total`)}</div><div className="flex items-center gap-2"><Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.max(1, current - 1))} disabled={page <= 1 || loading}><ChevronLeft className="mr-1 h-4 w-4" />{text(language, '上一页', 'Previous')}</Button><Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.min(totalPages, current + 1))} disabled={page >= totalPages || loading}>{text(language, '下一页', 'Next')}<ChevronRight className="ml-1 h-4 w-4" /></Button></div></div>
+    </Card>
+  )
+
+  const renderDirectory = () => mode === 'import' ? renderMailboxDirectory() : renderLegacyDirectory()
+
+  return (
+    <div className="space-y-5 text-[15px]">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="mt-0.5 flex h-11 w-11 items-center justify-center rounded-xl border border-[var(--accent-edge)] bg-[var(--accent-soft)] text-[var(--accent)]"><HeaderIcon className="h-5 w-5" /></div>
+          <div><h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">{text(language, meta.titleZh, meta.titleEn)}</h1><p className="mt-1 max-w-3xl text-[15px] leading-6 text-[var(--text-secondary)]">{text(language, meta.descriptionZh, meta.descriptionEn)}</p></div>
+        </div>
+        <Badge variant="secondary" className="px-3 py-1 text-xs">SQLite + JSON Backup</Badge>
+      </div>
+
+      {mode === 'import' ? (
+        <Card className="space-y-5 p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div><div className="flex items-center gap-2 text-lg font-semibold text-[var(--text-primary)]"><Upload className="h-5 w-5 text-[var(--accent)]" />{text(language, '导入配置', 'Import configuration')}</div><p className="mt-1 text-sm text-[var(--text-muted)]">{text(language, '先选择邮箱来源，再粘贴多行素材或选择 TXT 文件。', 'Choose a source, then paste multiple lines or select a TXT file.')}</p></div>
+            <div className="flex flex-wrap gap-2"><input ref={fileInputRef} type="file" accept=".txt,.csv,.log" className="hidden" onChange={(event) => handleFile(event.target.files?.[0])} /><Button type="button" variant="outline" onClick={() => fileInputRef.current?.click()}><FileUp className="mr-2 h-4 w-4" />{text(language, '选择文件', 'Choose file')}</Button><Button type="button" onClick={importMailboxes} disabled={busyAction === 'import'}>{busyAction === 'import' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <MailPlus className="mr-2 h-4 w-4" />}{text(language, `导入 ${previewLines.length} 条`, `Import ${previewLines.length}`)}</Button></div>
+          </div>
+          <div className="grid gap-3 lg:grid-cols-3">
+            <button type="button" onClick={() => { setMailSource('outlook'); localStorage.setItem('account-tools-mail-source', 'outlook') }} className={cn('rounded-xl border p-4 text-left transition-colors', mailSource === 'outlook' ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)] hover:bg-[var(--bg-hover)]')}><div className="flex items-center justify-between gap-2"><span className="font-semibold text-[var(--text-primary)]">Outlook</span><div className="flex items-center gap-2"><Badge variant="secondary">4~6 {text(language, '段', 'fields')}</Badge>{mailSource === 'outlook' ? <CheckCircle2 className="h-4 w-4 text-[var(--accent)]" /> : null}</div></div><div className="mt-2 font-mono text-xs leading-5 text-[var(--text-muted)]">email----password----clientId----refreshToken<br />[----accessToken----totpSecret]</div><div className="mt-2 text-xs text-[var(--text-muted)]">{text(language, '分隔符：---- 或 ====', 'Separator: ---- or ====')}</div></button>
+            <button type="button" onClick={() => { setMailSource('generic_api'); localStorage.setItem('account-tools-mail-source', 'generic_api') }} className={cn('rounded-xl border p-4 text-left transition-colors', mailSource === 'generic_api' ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)] hover:bg-[var(--bg-hover)]')}><div className="flex items-center justify-between gap-2"><span className="font-semibold text-[var(--text-primary)]">{text(language, '通用 API 邮箱', 'Generic API mailbox')}</span><div className="flex items-center gap-2"><Badge variant="secondary">2~4 {text(language, '段', 'fields')}</Badge>{mailSource === 'generic_api' ? <CheckCircle2 className="h-4 w-4 text-[var(--accent)]" /> : null}</div></div><div className="mt-2 font-mono text-xs leading-5 text-[var(--text-muted)]">email----code_url<br />[----access_token----totp_secret]</div><div className="mt-2 text-xs text-[var(--text-muted)]">{text(language, '分隔符：---- 或 ====', 'Separator: ---- or ====')}</div></button>
+            <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4"><div className="flex items-center justify-between"><span className="font-semibold text-[var(--text-primary)]">{text(language, '导入到未使用邮箱池', 'Import as unused mailboxes')}</span><CheckCircle2 className="h-4 w-4 text-emerald-500" /></div><p className="mt-2 text-sm leading-5 text-[var(--text-muted)]">{text(language, '导入后由注册工作台按顺序领取；已使用邮箱不会在这里显示。', 'The registration workbench claims these in order; used mailboxes stay hidden here.')}</p></div>
+          </div>
+          <div className="grid gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(360px,0.8fr)]">
+            <label className="block"><span className="mb-2 block text-sm font-medium text-[var(--text-secondary)]">{text(language, '邮箱素材（一行一个，兼容 ---- 和 ==== ）', 'Mailbox material (one per line; supports ---- and ====)')}</span><textarea value={importText} onChange={(event) => setImportText(event.target.value)} className="control-surface control-surface-mono min-h-64 resize-y text-sm leading-6" spellCheck={false} placeholder={mailSource === 'outlook' ? 'EMAIL----PASSWORD----CLIENT_ID----REFRESH_TOKEN' : 'EMAIL----CODE_URL'} /></label>
+            <div><div className="mb-2 flex items-center justify-between"><span className="text-sm font-medium text-[var(--text-secondary)]">{text(language, '本地预检', 'Local preflight')}</span><Badge variant={previewLines.some((line) => !line.valid) ? 'warning' : previewLines.length ? 'success' : 'secondary'}>{text(language, `${previewLines.filter((line) => line.valid).length}/${previewLines.length} 格式正常`, `${previewLines.filter((line) => line.valid).length}/${previewLines.length} valid`)}</Badge></div><div className="max-h-64 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--bg-input)]">{previewLines.length === 0 ? <div className="flex min-h-40 items-center justify-center px-4 text-sm text-[var(--text-muted)]">{text(language, '粘贴后在这里检查行数和格式。', 'Paste content to preview rows and formatting.')}</div> : previewLines.slice(0, 100).map((line) => <div key={line.line} className="flex items-center gap-3 border-b border-[var(--border)]/60 px-3 py-2.5 text-sm last:border-0"><span className="w-8 shrink-0 font-mono text-xs text-[var(--text-muted)]">#{line.line}</span>{line.valid ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" /> : <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" />}<span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]">{line.email}</span><Badge variant={line.valid ? 'secondary' : 'warning'}>{line.fields} fields</Badge></div>)}</div></div>
+          </div>
+        </Card>
+      ) : (
+        <Card className="space-y-4 p-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div><div className="flex items-center gap-2 text-lg font-semibold text-[var(--text-primary)]"><Filter className="h-5 w-5 text-[var(--accent)]" />{mode === 'codex' ? text(language, '完成库配置与导出', 'Completed library and export') : text(language, '筛选与批量操作', 'Filters and bulk actions')}</div><p className="mt-1 text-sm text-[var(--text-muted)]">{mode === 'codex' ? text(language, '默认只查看补跑成功账号，导出前再根据凭证完整度筛选。', 'Successful follow-ups are shown by default; refine by credential completeness before export.') : text(language, '筛选不会丢失已选账号，批量操作始终以已选列表为准。', 'Changing filters keeps selected accounts; bulk actions use the full selection.')}</p></div>
+            <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" onClick={() => setSettingsOpen(true)}><Settings2 className="mr-2 h-4 w-4" />{text(language, '补跑参数', 'Follow-up settings')}</Button><Button type="button" variant="outline" onClick={refreshPlans} disabled={busyAction === 'refresh-plan'}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '刷新套餐', 'Refresh plans')}</Button></div>
+          </div>
+          {renderFilterControls(mode === 'codex')}
+          {mode === 'filter' ? <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">Codex</span><button type="button" onClick={() => updateFilter('codexStatus', '')} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', !filters.codexStatus ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {summary.total ?? total}</button>{CODEX_STATUS_OPTIONS.map((item) => <button key={item.value} type="button" onClick={() => updateFilter('codexStatus', item.value)} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', filters.codexStatus === item.value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, item.zh, item.en)} {summary[item.summaryKey] ?? 0}</button>)}</div> : <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '凭证完整度', 'Credential readiness')}</span><button type="button" onClick={() => { setPage(1); setReadiness('exportable') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'exportable' ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '可导出', 'Exportable')} {summary.codex_exportable ?? 0}</button><button type="button" onClick={() => { setPage(1); setReadiness('incomplete') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'incomplete' ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '凭证不完整', 'Incomplete')} {summary.codex_incomplete ?? 0}</button><button type="button" onClick={() => { setPage(1); setReadiness('all') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部成功', 'All successful')} {summary.codex_succeeded ?? total}</button></div>}
+          {mode === 'codex' ? <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '导出状态', 'Export status')}</span><button type="button" onClick={() => { setPage(1); setCodexExportStatus('all') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {summary.codex_exportable ?? 0}</button><button type="button" onClick={() => { setPage(1); setCodexExportStatus('unexported') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'unexported' ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '未导出', 'Unexported')} {summary.codex_unexported ?? 0}</button><button type="button" onClick={() => { setPage(1); setCodexExportStatus('exported') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'exported' ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '已导出', 'Exported')} {summary.codex_exported ?? 0}</button></div> : null}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-pane)] p-3">
+            <div className="flex flex-wrap gap-2"><Badge variant="secondary" className="px-3 py-1 text-xs">{text(language, `匹配 ${total}`, `${total} matched`)}</Badge><Badge variant="success" className="px-3 py-1 text-xs">Plus {summary.plus ?? 0}</Badge><Badge variant="secondary" className="px-3 py-1 text-xs">Free {summary.free ?? 0}</Badge><Badge variant={countValue(summary.invalid) ? 'danger' : 'secondary'} className="px-3 py-1 text-xs">{text(language, `失效 ${summary.invalid ?? 0}`, `Invalid ${summary.invalid ?? 0}`)}</Badge><Badge variant="default" className="px-3 py-1 text-xs">{text(language, `已选 ${selected.size}`, `${selected.size} selected`)}</Badge></div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => submitCodex(Array.from(selected).map(Number).filter(Number.isFinite))} disabled={busyAction === 'run-codex' || selected.size === 0}>{busyAction === 'run-codex' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <FileKey2 className="mr-1.5 h-4 w-4" />}{text(language, '选中账号补跑', 'Run selected')}</Button>
+              <Button type="button" variant="outline" size="sm" onClick={() => submitCodex(selectedFailedIds, true)} disabled={busyAction === 'retry-codex' || selectedFailedIds.length === 0}>{busyAction === 'retry-codex' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <RotateCcw className="mr-1.5 h-4 w-4" />}{text(language, `重跑选中失败 ${selectedFailedIds.length}`, `Retry failures ${selectedFailedIds.length}`)}</Button>
+              {mode === 'codex' ? <><div className="flex overflow-hidden rounded-lg border border-[var(--border)]">{(['cpa', 'sub2api', 'json'] as const).map((format) => <button key={format} type="button" onClick={() => setExportFormat(format)} className={cn('px-3 py-2 text-xs font-semibold transition-colors', exportFormat === format ? 'bg-[var(--accent)] text-white' : 'bg-[var(--bg-input)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{format === 'sub2api' ? 'Sub2API' : format.toUpperCase()}</button>)}</div><Button type="button" variant="outline" size="sm" onClick={() => exportCodex('selected')} disabled={busyAction.startsWith('export') || selectedExportableCount === 0}>{busyAction === 'export-selected' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Download className="mr-1.5 h-4 w-4" />}{text(language, `导出已选 ${selectedExportableCount}`, `Export selected ${selectedExportableCount}`)}</Button><Button type="button" variant="outline" size="sm" onClick={() => exportCodex('unexported')} disabled={busyAction.startsWith('export') || countValue(summary.codex_unexported) === 0}>{busyAction === 'export-unexported' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Download className="mr-1.5 h-4 w-4" />}{text(language, `一键导出未导出 ${countValue(summary.codex_unexported)}`, `Export unexported ${countValue(summary.codex_unexported)}`)}</Button><Button type="button" size="sm" onClick={() => exportCodex('filtered')} disabled={busyAction.startsWith('export') || readiness === 'incomplete'}>{busyAction === 'export-filtered' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : exportFormat === 'json' ? <FileJson2 className="mr-1.5 h-4 w-4" /> : <Download className="mr-1.5 h-4 w-4" />}{text(language, '导出全部筛选可用', 'Export all filtered ready')}</Button></> : null}
+            </div>
+          </div>
+        </Card>
+      )}
+
+      {mode === 'import' && importResult ? <Card className="p-5"><div className="flex items-center gap-2 text-lg font-semibold text-[var(--text-primary)]"><ShieldCheck className="h-5 w-5 text-emerald-500" />{text(language, '本次导入结果', 'Latest import result')}</div><div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">{[
+        [text(language, '已解析', 'Parsed'), countValue(importResult.parsed), 'default'],
+        [text(language, '新增', 'Inserted'), countValue(importResult.inserted ?? importResult.created), 'success'],
+        [text(language, '更新', 'Updated'), countValue(importResult.updated), 'success'],
+        [text(language, '跳过', 'Skipped'), countValue(importResult.skipped), 'secondary'],
+        [text(language, '异常', 'Errors'), Array.isArray(importResult.errors) ? importResult.errors.length : countValue(importResult.errors), 'warning'],
+      ].map(([label, value, variant]) => <div key={String(label)} className="rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-4"><div className="text-sm text-[var(--text-muted)]">{label}</div><div className="mt-2 text-2xl font-semibold text-[var(--text-primary)]">{value}</div><Badge variant={variant as BadgeVariant} className="mt-2">{label}</Badge></div>)}</div>{Array.isArray(importResult.errors) && importResult.errors.length ? <div className="mt-4 max-h-40 overflow-auto rounded-lg border border-amber-500/20 bg-amber-500/10 p-3 text-sm text-amber-500">{importResult.errors.slice(0, 20).map((item: any, index: number) => <div key={index} className="border-b border-amber-500/10 py-1.5 last:border-0">{typeof item === 'string' ? item : `${item?.line ? `#${item.line} ` : ''}${item?.message || item?.error || JSON.stringify(item)}`}</div>)}</div> : null}</Card> : null}
+
+      <ActionLog items={activity} language={language} />
+
+      <div className={mode === 'import' ? 'hidden' : ''}>
+
+      {mode === 'import' ? <Card className="space-y-3 p-5"><div className="flex flex-wrap items-center justify-between gap-3"><div><div className="text-lg font-semibold text-[var(--text-primary)]">{text(language, '邮箱库存', 'Mailbox inventory')}</div><div className="mt-1 text-sm text-[var(--text-muted)]">{text(language, '只查看仍可领取的邮箱，默认按最新导入在前。', 'Only claimable mailboxes are shown, newest imports first.')}</div></div><div className="flex flex-wrap gap-2"><Badge variant="success">{text(language, `未使用 ${summary.available ?? total}`, `${summary.available ?? total} available`)}</Badge><Badge variant="secondary">Outlook {summary.available ?? total}</Badge></div></div><label className="relative block"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" /><input value={filters.search} onChange={(event) => updateFilter('search', event.target.value)} className="control-surface h-11 pl-10 text-[15px]" placeholder={text(language, '搜索未使用邮箱', 'Search unused mailboxes')} /></label></Card> : null}
+      </div>
+      {renderDirectory()}
+
+      {settingsOpen ? <CodexSettingsDialog value={codexSettings} language={language} onClose={() => setSettingsOpen(false)} onSave={saveCodexSettings} /> : null}
+    </div>
+  )
+}

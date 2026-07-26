@@ -45,6 +45,12 @@ jobs:
             --add-data "core:core" \
             --add-data "api:api" \
             --add-data "services:services" \
+            --add-data "providers:providers" \
+            --add-data "application:application" \
+            --add-data "infrastructure:infrastructure" \
+            --add-data "domain:domain" \
+            --add-data "workbenches:workbenches" \
+            --add-data "vendor/turb_gpt_free_register:vendor/turb_gpt_free_register" \
             --add-data "static:static" \
             --collect-all browserforge \
             --collect-all camoufox \
@@ -56,6 +62,10 @@ jobs:
             --collect-all hypercorn \
             --collect-all aiofiles \
             --collect-all werkzeug \
+            --collect-all dotenv \
+            --collect-all Crypto \
+            --collect-all selenium \
+            --collect-all cloakbrowser \
             main.py
           mkdir -p electron/backend
           cp -r dist/backend electron/backend/
@@ -124,6 +134,12 @@ jobs:
             --add-data "core;core" `
             --add-data "api;api" `
             --add-data "services;services" `
+            --add-data "providers;providers" `
+            --add-data "application;application" `
+            --add-data "infrastructure;infrastructure" `
+            --add-data "domain;domain" `
+            --add-data "workbenches;workbenches" `
+            --add-data "vendor/turb_gpt_free_register;vendor/turb_gpt_free_register" `
             --add-data "static;static" `
             --collect-all browserforge `
             --collect-all camoufox `
@@ -135,6 +151,10 @@ jobs:
             --collect-all hypercorn `
             --collect-all aiofiles `
             --collect-all werkzeug `
+            --collect-all dotenv `
+            --collect-all Crypto `
+            --collect-all selenium `
+            --collect-all cloakbrowser `
             main.py
           New-Item -ItemType Directory -Force -Path electron/backend
           Copy-Item -Recurse dist/backend electron/backend/

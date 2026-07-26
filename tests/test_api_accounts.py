@@ -201,6 +201,47 @@ def test_export_cpa_falls_back_to_stored_user_id_for_account_id():
     assert payload["refresh_token"] == "rt_fallback"
 
 
+def test_export_sub2api_batches_accounts_into_one_import_document():
+    repository = AccountsRepository()
+    for index in range(2):
+        email = f"sub2api-{index}@test.com"
+        account_id = f"acct-sub2api-{index}"
+        repository.create(
+            AccountCreateCommand(
+                platform="chatgpt",
+                email=email,
+                password="TestPass123!",
+                user_id=account_id,
+                credentials={
+                    "access_token": _make_jwt(
+                        {
+                            "exp": 1777166030,
+                            "https://api.openai.com/auth": {
+                                "chatgpt_account_id": account_id,
+                            },
+                        }
+                    ),
+                    "id_token": _make_jwt({"email": email}),
+                    "refresh_token": f"rt-{index}",
+                    "account_id": account_id,
+                },
+            )
+        )
+
+    artifact = AccountExportsService(repository).export_chatgpt_sub2api(
+        AccountExportSelection(platform="chatgpt", select_all=True)
+    )
+    payload = json.loads(artifact.content)
+
+    assert artifact.media_type == "application/json"
+    assert artifact.filename.startswith("sub2api_")
+    assert len(payload["accounts"]) == 2
+    assert {item["credentials"]["email"] for item in payload["accounts"]} == {
+        "sub2api-0@test.com",
+        "sub2api-1@test.com",
+    }
+
+
 def test_export_email_api_txt_uses_selected_chatgpt_accounts():
     repository = AccountsRepository()
     created = repository.create(
@@ -229,6 +270,54 @@ def test_export_email_api_txt_uses_selected_chatgpt_accounts():
         "mailapi@test.com "
         "https://hsxhome.com/api/find/openai?email=mailapi@test.com&t=fzKIywnF4KEGGB_i"
     )
+
+
+def test_export_email_token_and_legacy_line_formats(client):
+    response = client.post(
+        "/api/accounts",
+        json={
+            "platform": "chatgpt",
+            "email": "material@test.com",
+            "password": "pw",
+            "credentials": {
+                "access_token": "access-material",
+                "totp_secret": "TOTP-MATERIAL",
+            },
+            "provider_accounts": [
+                {
+                    "provider_type": "mailbox",
+                    "provider_name": "outlook",
+                    "login_identifier": "material@test.com",
+                    "credentials": {
+                        "original_line": "material@test.com----mail-pass----client----refresh"
+                    },
+                }
+            ],
+        },
+    )
+    account_id = response.json()["id"]
+
+    emails = client.post("/api/accounts/export/emails", json={"ids": [account_id]})
+    tokens = client.post("/api/accounts/export/tokens", json={"ids": [account_id]})
+    lines = client.post("/api/accounts/export/lines", json={"ids": [account_id]})
+
+    assert emails.status_code == 200
+    assert emails.text == "material@test.com\n"
+    assert tokens.status_code == 200
+    assert tokens.text == "access-material\n"
+    assert lines.status_code == 200
+    assert lines.text == (
+        "material@test.com----mail-pass----client----refresh"
+        "----access-material----TOTP-MATERIAL\n"
+    )
+
+
+def test_missing_api_route_returns_json_instead_of_spa_html(client):
+    response = client.get("/api/does-not-exist")
+
+    assert response.status_code == 404
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["code"] == "api_route_not_found"
 
 
 def test_export_cockpit_uses_flat_codex_token_schema(client):

@@ -27,11 +27,13 @@ function startBackend() {
   }
 
   const backendPath = getBackendPath()
+  const appDataDir = path.join(app.getPath('userData'), 'data')
   console.log('[backend] 启动:', backendPath)
+  console.log('[backend] 数据目录:', appDataDir)
 
   backendProcess = spawn(backendPath, [], {
     cwd: path.join(process.resourcesPath, 'backend', 'backend'),
-    env: { ...process.env, PORT: String(PORT) },
+    env: { ...process.env, PORT: String(PORT), APP_DATA_DIR: appDataDir },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
 

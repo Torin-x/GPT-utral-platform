@@ -1,0 +1,1034 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import zipfile
+from datetime import datetime, timezone
+
+import pytest
+from sqlalchemy import event
+from sqlmodel import SQLModel, create_engine
+
+from application.workbenches import WorkbenchesService, _serialize_latest_upi_workflow
+from core.base_platform import Account, AccountStatus
+from core.db import AccountModel, WorkbenchRunItemModel, WorkbenchRunModel, engine, save_account
+from infrastructure.workbenches_repository import WorkbenchesRepository
+from sqlmodel import Session, select
+
+
+def _b64(data: dict) -> str:
+    raw = json.dumps(data, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _token(email: str = "worker@example.com") -> str:
+    return ".".join(
+        [
+            _b64({"alg": "none", "typ": "JWT"}),
+            _b64(
+                {
+                    "sub": "user_1",
+                    "exp": 4102444800,
+                    "https://api.openai.com/profile": {"email": email, "name": "Worker"},
+                    "https://api.openai.com/auth": {"chatgpt_account_id": "acct_1"},
+                }
+            ),
+            "signature",
+        ]
+    )
+
+
+def _save_chatgpt_account(
+    email: str,
+    *,
+    status: AccountStatus = AccountStatus.REGISTERED,
+) -> dict:
+    save_account(
+        Account(
+            platform="chatgpt",
+            email=email,
+            password="pw",
+            token=_token(email),
+            status=status,
+        )
+    )
+    with Session(engine) as session:
+        model = session.exec(
+            select(AccountModel).where(AccountModel.email == email)
+        ).one()
+        return {"id": int(model.id or 0), "email": model.email}
+
+
+def _record_upi_attempt(account: dict, *, suffix: str) -> None:
+    with Session(engine) as session:
+        run = WorkbenchRunModel(
+            id=f"run_upi_inventory_{suffix}",
+            task_id=f"task_upi_inventory_{suffix}",
+            module_key="upi",
+            entry_mode="existing_accounts",
+            status="failed",
+            stage="completed",
+            total=1,
+        )
+        item = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=1,
+            account_id=int(account["id"]),
+            email=str(account["email"]),
+            status="failed",
+            stage="completed",
+            error_code="test_failure",
+        )
+        session.add(run)
+        session.add(item)
+        session.commit()
+
+
+def test_repository_creates_run_parent_before_items_with_foreign_keys(monkeypatch, tmp_path):
+    from infrastructure import workbenches_repository as repository_module
+
+    foreign_key_engine = create_engine(
+        f"sqlite:///{tmp_path / 'foreign-keys.db'}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(foreign_key_engine, "connect")
+    def enable_foreign_keys(dbapi_connection, _connection_record):
+        dbapi_connection.execute("PRAGMA foreign_keys=ON")
+
+    SQLModel.metadata.create_all(foreign_key_engine)
+    monkeypatch.setattr(repository_module, "engine", foreign_key_engine)
+    try:
+        with Session(foreign_key_engine) as session:
+            account = AccountModel(platform="chatgpt", email="fk@example.com", password="pw")
+            session.add(account)
+            session.commit()
+            session.refresh(account)
+
+        run = WorkbenchRunModel(
+            id="run_fk_order",
+            task_id="task_fk_order",
+            module_key="upi",
+            entry_mode="existing_accounts",
+        )
+        item = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=1,
+            account_id=int(account.id or 0),
+            email=account.email,
+        )
+        stored = WorkbenchesRepository().create_run(run, [item])
+
+        assert stored["id"] == run.id
+        assert WorkbenchesRepository().list_items(run.id)[0]["account_id"] == account.id
+    finally:
+        foreign_key_engine.dispose()
+
+
+def test_terminal_workbench_records_have_stable_finished_times():
+    repository = WorkbenchesRepository()
+    run = WorkbenchRunModel(
+        id="run_terminal_time",
+        task_id="task_terminal_time",
+        module_key="pix",
+        entry_mode="manual_token",
+        status="running",
+        started_at=datetime(2026, 7, 26, 1, 0, tzinfo=timezone.utc),
+        total=1,
+    )
+    item = WorkbenchRunItemModel(
+        run_id=run.id,
+        sequence=1,
+        status="running",
+        stage="extracting",
+        started_at=datetime(2026, 7, 26, 1, 1, tzinfo=timezone.utc),
+    )
+    repository.create_run(run, [item])
+    item_id = int(repository.list_items(run.id)[0]["id"])
+
+    updated_item = repository.update_item(item_id, status="failed", stage="completed")
+    updated_run = repository.update_run(run.id, status="interrupted", stage="completed")
+
+    assert updated_item["finished_at"] is not None
+    assert updated_run["finished_at"] is not None
+
+    legacy_finished_at = datetime(2026, 7, 26, 2, 0, tzinfo=timezone.utc)
+    with Session(engine) as session:
+        stored_run = session.get(WorkbenchRunModel, run.id)
+        stored_item = session.get(WorkbenchRunItemModel, item_id)
+        stored_run.finished_at = None
+        stored_run.updated_at = legacy_finished_at
+        stored_item.finished_at = None
+        stored_item.updated_at = legacy_finished_at
+        session.add(stored_run)
+        session.add(stored_item)
+        session.commit()
+
+    expected_legacy_finished_at = legacy_finished_at.replace(tzinfo=None)
+    assert repository.get_run(run.id)["finished_at"] == expected_legacy_finished_at
+    assert repository.list_items(run.id)[0]["finished_at"] == expected_legacy_finished_at
+
+
+def test_upi_inventory_preparation_prioritizes_selected_then_never_run_then_registration():
+    service = WorkbenchesService()
+    selected = _save_chatgpt_account("selected@example.com")
+    _record_upi_attempt(selected, suffix="selected")
+    attempted = _save_chatgpt_account("attempted@example.com")
+    _record_upi_attempt(attempted, suffix="attempted")
+    unused = _save_chatgpt_account("unused@example.com")
+    _save_chatgpt_account("invalid@example.com", status=AccountStatus.INVALID)
+
+    prepared = service._prepare_inputs(
+        "upi",
+        "existing_accounts",
+        {
+            "account_ids": [selected["id"], selected["id"]],
+            "count": 1,
+            "options": {
+                "account_batch_target": 4,
+                "account_inventory_target": 2,
+                "smart_account_refill": True,
+            },
+        },
+    )
+
+    assert [item["account_id"] for item in prepared] == [
+        selected["id"],
+        unused["id"],
+        None,
+        None,
+    ]
+    assert [item["credential"]["inventory_source"] for item in prepared] == [
+        "selected",
+        "not_run",
+        "registration",
+        "registration",
+    ]
+    assert [item["credential"]["needs_registration"] for item in prepared] == [
+        False,
+        False,
+        True,
+        True,
+    ]
+
+
+def test_upi_inventory_allows_empty_selection_and_stops_at_existing_stock_when_refill_off():
+    service = WorkbenchesService()
+    first = _save_chatgpt_account("first@example.com")
+    second = _save_chatgpt_account("second@example.com")
+
+    prepared = service._prepare_inputs(
+        "upi",
+        "existing_accounts",
+        {
+            "account_ids": [],
+            "options": {
+                "account_batch_target": 5,
+                "account_inventory_target": 2,
+                "smart_account_refill": False,
+            },
+        },
+    )
+
+    assert [item["account_id"] for item in prepared] == [second["id"], first["id"]]
+    assert all(
+        item["credential"]["inventory_source"] == "not_run" for item in prepared
+    )
+    assert all(not item["credential"]["needs_registration"] for item in prepared)
+
+
+def test_upi_inventory_limits_newest_window_before_filtering_plus_accounts():
+    from core.account_graph import patch_account_graph
+
+    service = WorkbenchesService()
+    oldest = _save_chatgpt_account("window-oldest@example.com")
+    middle_plus = _save_chatgpt_account("window-plus@example.com")
+    newest = _save_chatgpt_account("window-newest@example.com")
+    with Session(engine) as session:
+        plus_model = session.get(AccountModel, middle_plus["id"])
+        patch_account_graph(
+            session,
+            plus_model,
+            summary_updates={
+                "valid": True,
+                "plan_state": "subscribed",
+                "plan_name": "Plus",
+            },
+        )
+        session.commit()
+
+    prepared = service._prepare_inputs(
+        "upi",
+        "existing_accounts",
+        {
+            "account_ids": [],
+            "options": {
+                "account_batch_target": 2,
+                "account_scan_limit": 2,
+                "smart_account_refill": True,
+            },
+        },
+    )
+
+    assert [item["account_id"] for item in prepared] == [newest["id"], None]
+    assert oldest["id"] not in {item["account_id"] for item in prepared}
+    assert prepared[1]["credential"]["inventory_source"] == "registration"
+
+
+def test_upi_401_history_is_reported_as_banned_and_cannot_be_selected():
+    account = _save_chatgpt_account("banned-401@example.com")
+    with Session(engine) as session:
+        run = WorkbenchRunModel(
+            id="run_banned_401",
+            task_id="task_banned_401",
+            module_key="upi",
+            entry_mode="existing_accounts",
+            status="failed",
+            stage="completed",
+            total=1,
+        )
+        item = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=1,
+            account_id=account["id"],
+            email=account["email"],
+            status="failed",
+            stage="completed",
+            error_code="preflight_uncertain",
+            error_message="账号 Access Token 已失效",
+        )
+        item.set_result(
+            {
+                "bridge_error": {
+                    "error_code": "unauthorized",
+                    "status_code": 401,
+                    "message": "账号 Access Token 已失效",
+                }
+            }
+        )
+        session.add(run)
+        session.add(item)
+        session.commit()
+        session.refresh(item)
+        workflow = _serialize_latest_upi_workflow(item)
+
+    repository = WorkbenchesRepository()
+    summary = repository.get_upi_inventory_summary()
+
+    assert workflow["status"] == "banned"
+    assert workflow["banned"] is True
+    assert summary["banned_total"] == 1
+    assert summary["banned_items"][0]["account_id"] == account["id"]
+    with pytest.raises(ValueError, match="401"):
+        WorkbenchesService(repository)._prepare_inputs(
+            "upi",
+            "existing_accounts",
+            {
+                "account_ids": [account["id"]],
+                "options": {"account_batch_target": 1},
+            },
+        )
+
+
+def test_upi_inventory_summary_counts_only_confirmed_free_as_free_stock():
+    from core.account_graph import patch_account_graph
+
+    oldest = _save_chatgpt_account("old-free@example.com")
+    newest = _save_chatgpt_account("new-unknown@example.com")
+    used = _save_chatgpt_account("used-free@example.com")
+    with Session(engine) as session:
+        for account in (oldest, used):
+            model = session.get(AccountModel, account["id"])
+            patch_account_graph(
+                session,
+                model,
+                summary_updates={"valid": True, "plan_state": "free", "plan_name": "Free"},
+            )
+        session.commit()
+    _record_upi_attempt(used, suffix="summary-used")
+
+    summary = WorkbenchesRepository().get_upi_inventory_summary()
+
+    assert summary["unused_total"] == 2
+    assert summary["unused_free"] == 1
+    assert summary["unused_unknown"] == 1
+    assert summary["scan_limit"] == 200
+    assert summary["scanned_total"] == 2
+    assert summary["eligible_in_window"] == 2
+    assert summary["newest_account_id"] == newest["id"]
+    assert summary["selection_order"] == "created_at_desc"
+
+
+def test_upi_inventory_rejects_selection_larger_than_fixed_batch_target():
+    service = WorkbenchesService()
+    first = _save_chatgpt_account("first@example.com")
+    second = _save_chatgpt_account("second@example.com")
+
+    with pytest.raises(ValueError, match="已选账号数量超过本次处理总数"):
+        service._prepare_inputs(
+            "upi",
+            "existing_accounts",
+            {
+                "account_ids": [first["id"], second["id"]],
+                "count": 1,
+                "options": {"account_batch_target": 1},
+            },
+        )
+
+
+def test_manifest_profile_and_credential_parse_api(client):
+    response = client.get("/api/workbenches")
+    assert response.status_code == 200
+    assert [item["key"] for item in response.json()["items"]] == ["register", "pix", "upi"]
+
+    saved = client.put(
+        "/api/workbenches/upi/profile",
+        json={
+            "config": {
+                "upi_checkout_proxy_pool": "in-one\nin-two",
+                "upi_provider_proxy_pool": "in-one\nin-two",
+                "upi_promotion_proxy_pool": "middle-one",
+            },
+            "expected_revision": 0,
+        },
+    )
+    assert saved.status_code == 200
+    profile = saved.json()["profile"]
+    assert profile["revision"] == 1
+    stored_channel = profile["config"]["upi_inout_proxy_pool"].splitlines()
+    assert [line.rsplit("://", 1)[-1] for line in stored_channel] == ["in-one", "in-two"]
+    assert "upi_checkout_proxy_pool" not in profile["config"]
+
+    conflict = client.put(
+        "/api/workbenches/upi/profile",
+        json={"config": {}, "expected_revision": 0},
+    )
+    assert conflict.status_code == 409
+
+    parsed = client.post(
+        "/api/workbenches/credentials/parse",
+        json={"value": json.dumps({"accessToken": _token()})},
+    )
+    assert parsed.status_code == 200
+    body = parsed.json()
+    assert body["total"] == 1
+    assert body["items"][0]["email"] == "worker@example.com"
+    assert "signature" not in body["items"][0]["token_preview"]
+
+
+def test_create_manual_run_is_idempotent_and_cancel_pending():
+    service = WorkbenchesService()
+    request = {
+        "entry_mode": "manual_token",
+        "credential_text": _token(),
+        "client_request_id": "manual-once",
+        "concurrency": 3,
+    }
+    created = service.create_run("upi", request)
+    assert created["ok"] is True
+    assert created["idempotent"] is False
+    assert created["run"]["total"] == 1
+    assert created["run"]["concurrency"] == 1
+
+    again = service.create_run("upi", request)
+    assert again["idempotent"] is True
+    assert again["run"]["id"] == created["run"]["id"]
+
+    detail = service.get_run(created["run"]["id"])
+    assert detail is not None
+    assert detail["items"][0]["credential"]["fingerprint"]
+    assert "access_token" not in detail["items"][0]["credential"]
+
+    cancelled = service.cancel_run(created["run"]["id"])
+    assert cancelled is not None
+    assert cancelled["task"]["status"] == "cancelled"
+    assert cancelled["run"]["status"] == "cancelled"
+
+
+def test_retry_failed_creates_a_new_run():
+    service = WorkbenchesService()
+    created = service.create_run(
+        "pix",
+        {
+            "entry_mode": "manual_token",
+            "credential_text": _token("retry@example.com"),
+        },
+    )
+    run_id = created["run"]["id"]
+    secret_items = service.repository.list_items(run_id, include_secret=True)
+    item_id = int(secret_items[0]["id"])
+    service.repository.update_item(
+        item_id,
+        status="failed",
+        stage="extracting",
+        error_code="test_error",
+        error_message="failed",
+    )
+    with Session(engine) as session:
+        source_run = session.get(WorkbenchRunModel, run_id)
+        source_run.set_config_snapshot(
+            {
+                "upi_inout_proxy_pool": "proxy.example.test:10000",
+                "foarge_credential": "PBK-RETRY-SECRET",
+            }
+        )
+        session.add(source_run)
+        session.commit()
+    service.repository.summarize_run(run_id)
+    results = service.list_results(run_id)
+    assert results is not None
+    assert results["total"] == 1
+    assert results["items"][0]["status"] == "failed"
+    assert results["items"][0]["entry_mode"] == "manual_token"
+
+    retried = service.retry_failed(run_id)
+    assert retried is not None
+    assert retried["source_run_id"] == run_id
+    assert retried["run"]["id"] != run_id
+    assert retried["run"]["total"] == 1
+
+    retry_secret = WorkbenchesRepository().list_items(
+        retried["run"]["id"], include_secret=True
+    )
+    assert retry_secret[0]["credential"]["access_token"] == _token("retry@example.com")
+    retry_run = WorkbenchesRepository().get_run(
+        retried["run"]["id"], include_secret=True
+    )
+    assert retry_run["config_snapshot"]["upi_inout_proxy_pool"] == "proxy.example.test:10000"
+    assert retry_run["config_snapshot"]["foarge_credential"] == "PBK-RETRY-SECRET"
+    public_retry_run = WorkbenchesRepository().get_run(retried["run"]["id"])
+    assert "upi_inout_proxy_pool" not in public_retry_run["config_snapshot"]
+    assert "foarge_credential" not in public_retry_run["config_snapshot"]
+
+
+def test_manual_run_honors_selected_fingerprints():
+    service = WorkbenchesService()
+    first = _token("first@example.com")
+    second = _token("second@example.com")
+    parsed = service.parse_credentials(first + "\n" + second)["items"]
+    created = service.create_run(
+        "pix",
+        {
+            "entry_mode": "manual_token",
+            "credential_text": first + "\n" + second,
+            "inputs": [{"fingerprint": parsed[1]["fingerprint"]}],
+        },
+    )
+    secret_items = service.repository.list_items(created["run"]["id"], include_secret=True)
+    assert len(secret_items) == 1
+    assert secret_items[0]["email"] == "second@example.com"
+
+
+def test_upi_test_services_map_requests_to_the_isolated_bridge(monkeypatch):
+    service = WorkbenchesService()
+    calls = []
+
+    def fake_bridge(operation, *, run_item_id, input_data, config, timeout, **_kwargs):
+        calls.append(
+            {
+                "operation": operation,
+                "run_item_id": run_item_id,
+                "input": input_data,
+                "config": config,
+                "timeout": timeout,
+            }
+        )
+        if operation == "upi.proxy_test":
+            return {"ok": True, "total": 1, "success_count": 1, "results": []}
+        return {"ok": True, "provider": "foarge", "capacity": {"available": 3}}
+
+    monkeypatch.setattr("application.workbenches.legacy_engine_bridge.run", fake_bridge)
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "http://127.0.0.1:7899",
+    )
+
+    proxy = service.test_proxy_pool(
+        {
+            "proxy_pool": "socks5h://user:pass@india.example:1080",
+            "local_proxy": "http://127.0.0.1:7890",
+            "sample_size": 99,
+        }
+    )
+    registration_proxy = service.test_proxy_pool(
+        {
+            "proxy_pool": "http://user:pass@register.example:8080",
+            "kind": "registration",
+            "sample_size": 2,
+        }
+    )
+    promotion_proxy = service.test_proxy_pool(
+        {
+            "proxy_pool": "socks5h://user:pass@promotion.example:1080",
+            "kind": "promotion",
+            "sample_size": 2,
+        }
+    )
+    foarge = service.test_foarge({"credential": "publisher-token"})
+
+    assert proxy["success_count"] == 1
+    assert registration_proxy["success_count"] == 1
+    assert promotion_proxy["success_count"] == 1
+    assert foarge["provider"] == "foarge"
+    assert calls[0]["operation"] == "upi.proxy_test"
+    assert calls[0]["run_item_id"] == 0
+    assert calls[0]["input"]["sample_size"] == 10
+    assert calls[0]["config"]["local_proxy"] == "http://127.0.0.1:7890"
+    assert calls[1]["operation"] == "upi.proxy_test"
+    assert calls[1]["input"]["kind"] == "registration"
+    assert calls[1]["input"]["local_proxy"] == "http://127.0.0.1:7899"
+    assert calls[2]["operation"] == "upi.proxy_test"
+    assert calls[2]["input"]["kind"] == "promotion"
+    assert calls[2]["input"]["local_proxy"] == "http://127.0.0.1:7899"
+    assert calls[3]["operation"] == "upi.foarge_test"
+    assert calls[3]["input"]["credential"] == "publisher-token"
+
+
+def test_upi_test_services_reject_empty_required_values():
+    service = WorkbenchesService()
+    try:
+        service.test_proxy_pool({"proxy_pool": ""})
+    except ValueError as exc:
+        assert "代理池" in str(exc)
+    else:
+        raise AssertionError("empty UPI proxy pool was accepted")
+    try:
+        service.test_foarge({"credential": ""})
+    except ValueError as exc:
+        assert "凭证" in str(exc)
+    else:
+        raise AssertionError("empty Foarge credential was accepted")
+
+
+def test_profile_migrates_legacy_sms_followup_to_canonical_codex_followup():
+    service = WorkbenchesService()
+    saved = service.save_profile(
+        "upi",
+        {
+            "upi_inout_proxy_pool": "in.example:1080",
+            "upi_promotion_proxy_pool": "mid.example:1080",
+            "sms_followup": {
+                "enabled": True,
+                "phone_lines": "legacy-value",
+                "browser_mode": "bitbrowser_hidden",
+            },
+        },
+        expected_revision=0,
+    )
+    config = saved["profile"]["config"]
+    assert "sms_followup" not in config
+    assert config["codex_followup"] == {
+        "enabled": True,
+        "browser_mode": "bitbrowser_hidden",
+    }
+
+
+def test_account_list_exposes_and_filters_latest_upi_workflow():
+    service = WorkbenchesService()
+    with Session(engine) as session:
+        completed = AccountModel(
+            platform="chatgpt",
+            email="completed@example.com",
+            password="pw",
+        )
+        untouched = AccountModel(
+            platform="chatgpt",
+            email="untouched@example.com",
+            password="pw",
+        )
+        uncertain = AccountModel(
+            platform="chatgpt",
+            email="uncertain@example.com",
+            password="pw",
+        )
+        session.add(completed)
+        session.add(untouched)
+        session.add(uncertain)
+        session.commit()
+        session.refresh(completed)
+        run = WorkbenchRunModel(
+            id="run_upi_latest",
+            task_id="task_upi_latest",
+            module_key="upi",
+            entry_mode="existing_accounts",
+            status="succeeded",
+            stage="completed",
+        )
+        item = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=1,
+            account_id=int(completed.id or 0),
+            email=completed.email,
+            status="succeeded",
+            stage="completed",
+        )
+        item.set_result(
+            {
+                "postflight_plan": "plus",
+                "upi_state": {
+                    "terminal": "plus_confirmed",
+                    "current_stage": "terminal_plus_confirmed",
+                    "history": [
+                        {"stage": "terminal_plus_confirmed", "message": "AT Plus 强复验通过"}
+                    ],
+                },
+            }
+        )
+        session.add(run)
+        session.add(item)
+        uncertain_item = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=2,
+            account_id=int(uncertain.id or 0),
+            email=uncertain.email,
+            status="failed",
+            stage="completed",
+            error_code="api_payment_callback_missing",
+            error_message="Foarge 支付缺少终态回调",
+        )
+        uncertain_item.set_result(
+            {
+                "upi_state": {
+                    "terminal": "unknown",
+                    "current_stage": "bridge_uncertain",
+                }
+            }
+        )
+        session.add(uncertain_item)
+        session.commit()
+
+    listed = service.list_accounts(page=1, page_size=50)
+    by_email = {entry["email"]: entry for entry in listed["items"]}
+    assert by_email["completed@example.com"]["latest_workflow"]["status"] == "completed"
+    assert by_email["completed@example.com"]["latest_workflow"]["message"] == "AT Plus 强复验通过"
+    assert by_email["untouched@example.com"]["latest_workflow"]["status"] == "not_run"
+    assert by_email["uncertain@example.com"]["latest_workflow"] == {
+        "status": "uncertain",
+        "label": "状态待确认",
+        "message": "Foarge 支付缺少终态回调",
+        "updated_at": by_email["uncertain@example.com"]["latest_workflow"]["updated_at"],
+        "run_id": "run_upi_latest",
+        "banned": False,
+        "ban_reason": "",
+    }
+
+    filtered = service.list_accounts(workflow_status="completed", page=1, page_size=50)
+    assert filtered["total"] == 1
+    assert [entry["email"] for entry in filtered["items"]] == ["completed@example.com"]
+
+
+def test_account_api_accepts_workflow_status_query(client):
+    response = client.get("/api/workbenches/accounts?workflow_status=not_run")
+    assert response.status_code == 200
+    assert response.json()["total"] == 0
+
+
+def test_account_api_rejects_unknown_workflow_status(client):
+    response = client.get("/api/workbenches/accounts?workflow_status=failed")
+    assert response.status_code == 400
+    assert "failed" in response.json()["detail"]
+
+
+def test_account_list_exposes_and_filters_codex_followup():
+    from core.account_graph import patch_account_graph
+
+    with Session(engine) as session:
+        succeeded = AccountModel(platform="chatgpt", email="codex-ok@example.com", password="pw")
+        failed = AccountModel(platform="chatgpt", email="codex-failed@example.com", password="pw")
+        untouched = AccountModel(platform="chatgpt", email="codex-new@example.com", password="pw")
+        session.add(succeeded)
+        session.add(failed)
+        session.add(untouched)
+        session.commit()
+        session.refresh(succeeded)
+        session.refresh(failed)
+        patch_account_graph(
+            session,
+            succeeded,
+            summary_updates={
+                "codex_oauth": {
+                    "status": "success",
+                    "task_id": "task-ok",
+                    "attempt_count": 2,
+                    "finished_at": "2026-07-25T08:00:00Z",
+                }
+            },
+        )
+        patch_account_graph(
+            session,
+            failed,
+            summary_updates={
+                "codex_oauth": {
+                    "status": "failed",
+                    "task_id": "task-failed",
+                    "error": "sms timeout",
+                    "finished_at": "2026-07-25T08:01:00Z",
+                }
+            },
+        )
+        session.commit()
+
+    listed = WorkbenchesService().list_accounts(codex_status="succeeded", page=1, page_size=50)
+
+    assert listed["total"] == 1
+    assert listed["summary"]["codex_succeeded"] == 1
+    assert [item["email"] for item in listed["items"]] == ["codex-ok@example.com"]
+    assert listed["items"][0]["latest_codex"]["status"] == "succeeded"
+    assert listed["items"][0]["latest_codex"]["attempt_count"] == 2
+
+
+def test_account_list_summary_tracks_current_plan_search_and_codex_filters():
+    from core.account_graph import patch_account_graph
+
+    with Session(engine) as session:
+        plus_success = AccountModel(
+            platform="chatgpt",
+            email="summary-target@example.com",
+            password="pw",
+            user_id="acct-summary-target",
+        )
+        free_failed = AccountModel(
+            platform="chatgpt",
+            email="summary-free@example.com",
+            password="pw",
+            user_id="acct-summary-free",
+        )
+        plus_failed = AccountModel(
+            platform="chatgpt",
+            email="summary-plus-failed@example.com",
+            password="pw",
+            user_id="acct-summary-plus-failed",
+        )
+        session.add(plus_success)
+        session.add(free_failed)
+        session.add(plus_failed)
+        session.commit()
+        for model, plan_state, plan_name, codex_status in (
+            (plus_success, "subscribed", "Plus", "succeeded"),
+            (free_failed, "free", "Free", "failed"),
+            (plus_failed, "subscribed", "Plus", "failed"),
+        ):
+            session.refresh(model)
+            credentials = {}
+            if codex_status == "succeeded":
+                credentials = {
+                    "access_token": _token(model.email),
+                    "id_token": _token(model.email),
+                    "account_id": model.user_id,
+                }
+            patch_account_graph(
+                session,
+                model,
+                credential_updates=credentials,
+                summary_updates={
+                    "valid": True,
+                    "plan_state": plan_state,
+                    "plan_name": plan_name,
+                    "codex_oauth": {"status": codex_status},
+                },
+            )
+        session.commit()
+
+    listed = WorkbenchesService().list_accounts(
+        search="summary-target",
+        plan="plus",
+        codex_status="succeeded",
+        page=1,
+        page_size=50,
+    )
+
+    assert listed["total"] == 1
+    assert [item["email"] for item in listed["items"]] == ["summary-target@example.com"]
+    assert listed["summary"]["total"] == 3
+    assert listed["summary"]["matched"] == 1
+    assert listed["summary"]["plus"] == 1
+    assert listed["summary"]["free"] == 0
+    assert listed["summary"]["valid"] == 1
+    assert listed["summary"]["codex_succeeded"] == 1
+    assert listed["summary"]["codex_failed"] == 0
+    assert listed["summary"]["codex_exportable"] == 1
+    assert listed["summary"]["codex_incomplete"] == 0
+
+
+def test_account_api_rejects_unknown_codex_status(client):
+    response = client.get("/api/workbenches/accounts?codex_status=made_up")
+
+    assert response.status_code == 400
+    assert "made_up" in response.json()["detail"]
+
+
+def test_codex_export_only_contains_succeeded_accounts(client):
+    from core.account_graph import patch_account_graph
+
+    with Session(engine) as session:
+        succeeded = AccountModel(
+            platform="chatgpt",
+            email="export-ok@example.com",
+            password="pw",
+            user_id="acct-ok",
+        )
+        failed = AccountModel(
+            platform="chatgpt",
+            email="export-failed@example.com",
+            password="pw",
+            user_id="acct-failed",
+        )
+        session.add(succeeded)
+        session.add(failed)
+        session.commit()
+        session.refresh(succeeded)
+        session.refresh(failed)
+        for model, status in ((succeeded, "success"), (failed, "failed")):
+            patch_account_graph(
+                session,
+                model,
+                primary_token=f"access-{model.id}",
+                credential_updates={
+                    "access_token": f"access-{model.id}",
+                    "refresh_token": f"refresh-{model.id}",
+                    "id_token": f"id-{model.id}",
+                    "account_id": model.user_id,
+                },
+                summary_updates={"codex_oauth": {"status": status}},
+            )
+        session.commit()
+        succeeded_id = int(succeeded.id or 0)
+        failed_id = int(failed.id or 0)
+
+    response = client.post(
+        "/api/workbenches/accounts/codex-export",
+        json={
+            "format": "cpa",
+            "ids": [succeeded_id, failed_id],
+        },
+    )
+
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert archive.namelist() == ["codex-export-ok@example.com.json"]
+        payload = json.loads(archive.read(archive.namelist()[0]))
+    assert payload["email"] == "export-ok@example.com"
+    assert b"export-failed@example.com" not in response.content
+
+
+def test_latest_workflow_maps_submitted_remote_expiry_to_link_expired():
+    item = WorkbenchRunItemModel(
+        run_id="run_expired",
+        sequence=1,
+        account_id=1,
+        email="expired@example.com",
+        status="failed",
+        stage="completed",
+        error_code="api_payment_expired",
+    )
+    item.set_result(
+        {
+            "remote_status": "expired",
+            "upi_state": {
+                "terminal": "failed",
+                "current_stage": "terminal_failed",
+            },
+        }
+    )
+    workflow = _serialize_latest_upi_workflow(item)
+    assert workflow["status"] == "link_expired"
+    assert workflow["message"] == "已提交支付但链接过期"
+
+
+def test_register_recent_successes_only_returns_successful_items_newest_first(client):
+    with Session(engine) as session:
+        older_run = WorkbenchRunModel(
+            id="register-older",
+            task_id="task-register-older",
+            module_key="register",
+            entry_mode="auto_register",
+            status="succeeded",
+            stage="completed",
+        )
+        newer_run = WorkbenchRunModel(
+            id="register-newer",
+            task_id="task-register-newer",
+            module_key="register",
+            entry_mode="auto_register",
+            status="partially_succeeded",
+            stage="completed",
+        )
+        session.add(older_run)
+        session.add(newer_run)
+        session.commit()
+        older = WorkbenchRunItemModel(
+            run_id=older_run.id,
+            sequence=1,
+            email="older-success@example.com",
+            status="succeeded",
+            stage="completed",
+        )
+        newer = WorkbenchRunItemModel(
+            run_id=newer_run.id,
+            sequence=1,
+            email="newer-success@example.com",
+            status="succeeded",
+            stage="completed",
+        )
+        newer.set_result(
+            {
+                "registration": {
+                    "proxy_used": "http://user:secret@example.test:10000",
+                    "extra": {"storage_state": {"cookies": [{"value": "secret"}]}},
+                }
+            }
+        )
+        failed = WorkbenchRunItemModel(
+            run_id=newer_run.id,
+            sequence=2,
+            email="failed-hidden@example.com",
+            status="failed",
+            stage="completed",
+        )
+        from datetime import datetime, timedelta, timezone
+        older.finished_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+        newer.finished_at = datetime.now(timezone.utc)
+        failed.finished_at = datetime.now(timezone.utc) + timedelta(minutes=1)
+        session.add(older)
+        session.add(newer)
+        session.add(failed)
+        session.commit()
+
+    response = client.get("/api/workbenches/register/recent-successes?limit=20")
+
+    assert response.status_code == 200
+    emails = [item["email"] for item in response.json()["items"]]
+    assert emails[:2] == ["newer-success@example.com", "older-success@example.com"]
+    assert "failed-hidden@example.com" not in emails
+    assert "result" not in response.json()["items"][0]
+    assert "credential" not in response.json()["items"][0]
+
+
+def test_workbench_run_config_hides_suffixed_credentials(client):
+    with Session(engine) as session:
+        run = WorkbenchRunModel(
+            id="upi-secret-config",
+            task_id="task-upi-secret-config",
+            module_key="upi",
+            entry_mode="existing_accounts",
+            status="succeeded",
+            stage="completed",
+        )
+        run.set_config_snapshot(
+            {
+                "foarge_credential": "PBK-SECRET",
+                "provider_api_key": "API-SECRET",
+                "api_payment": {"enabled": True, "auth_mode": "pbk"},
+            }
+        )
+        session.add(run)
+        session.commit()
+
+    response = client.get("/api/workbenches/runs/upi-secret-config")
+
+    assert response.status_code == 200
+    config = response.json()["run"]["config_snapshot"]
+    assert "foarge_credential" not in config
+    assert "provider_api_key" not in config
+    assert config["api_payment"] == {"enabled": True, "auth_mode": "pbk"}

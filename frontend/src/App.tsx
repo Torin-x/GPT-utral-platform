@@ -1,5 +1,6 @@
 import {
   BrowserRouter,
+  Navigate,
   NavLink,
   Route,
   Routes,
@@ -11,10 +12,16 @@ import { getPlatforms } from "@/lib/app-data";
 import { getAuthToken, setAuthToken, API, cn } from "@/lib/utils";
 import { I18nProvider, useI18n } from "@/lib/i18n-context";
 import type { TranslationKey } from "@/lib/i18n";
+import {
+  FALLBACK_WORKBENCHES,
+  getWorkbenchManifests,
+  type WorkbenchManifest,
+} from "@/lib/workbenches";
 import Dashboard from "@/pages/Dashboard";
 import Accounts from "@/pages/Accounts";
+import AccountTools from "@/pages/AccountTools";
 import SmsPoolBlacklist from "@/pages/SmsPoolBlacklist";
-import Register from "@/pages/Register";
+import Workbench from "@/pages/Workbench";
 import Proxies from "@/pages/Proxies";
 import SettingsPage from "@/pages/SettingsPage";
 import TaskHistory from "@/pages/TaskHistory";
@@ -35,6 +42,14 @@ import {
   PanelLeftClose,
   PanelLeft,
   Sparkles,
+  Link2,
+  UserRoundPlus,
+  WalletCards,
+  Archive,
+  ListFilter,
+  MailPlus,
+  Wrench,
+  type LucideIcon,
 } from "lucide-react";
 
 /* ------------------------------------------------------------------ */
@@ -44,12 +59,18 @@ import {
 type NavItem = {
   path: string;
   labelKey: TranslationKey;
-  icon: any;
+  icon: LucideIcon;
   exact?: boolean;
 };
 
+const DASHBOARD_NAV_ITEM: NavItem = {
+  path: "/",
+  labelKey: "nav.dashboard",
+  icon: LayoutDashboard,
+  exact: true,
+};
+
 const NAV_ITEMS: NavItem[] = [
-  { path: "/", labelKey: "nav.dashboard", icon: LayoutDashboard, exact: true },
   { path: "/ctf-gpt-plus", labelKey: "nav.ctfGptPlus", icon: Sparkles },
   { path: "/gopay-gpt-plus", labelKey: "nav.gopayGptPlus", icon: Sparkles },
   { path: "/plus-manager", labelKey: "nav.plusManager", icon: Sparkles },
@@ -67,21 +88,31 @@ function Sidebar({
   collapsed: boolean;
   setCollapsed: (v: boolean) => void;
 }) {
-  const { t, toggleLanguage } = useI18n();
+  const { t, language, toggleLanguage } = useI18n();
   const location = useLocation();
   const navigate = useNavigate();
   const [platforms, setPlatforms] = useState<{ key: string; label: string }[]>(
     [],
   );
+  const [workbenches, setWorkbenches] = useState<WorkbenchManifest[]>(
+    FALLBACK_WORKBENCHES,
+  );
   const [accountsOpen, setAccountsOpen] = useState(
     location.pathname.startsWith("/accounts"),
   );
+  const [accountToolsOpen, setAccountToolsOpen] = useState(
+    location.pathname.startsWith("/account-tools"),
+  );
+
+  useEffect(() => {
+    getWorkbenchManifests().then(setWorkbenches);
+  }, []);
 
   useEffect(() => {
     getPlatforms()
       .then((data) =>
         setPlatforms(
-          (data || []).map((p: any) => ({
+          (data || []).map((p) => ({
             key: p.name,
             label: p.display_name,
           })),
@@ -90,11 +121,8 @@ function Sidebar({
       .catch(() => setPlatforms([]));
   }, []);
 
-  useEffect(() => {
-    if (location.pathname.startsWith("/accounts")) setAccountsOpen(true);
-  }, [location.pathname]);
-
   const isAccounts = location.pathname.startsWith("/accounts");
+  const isAccountTools = location.pathname.startsWith("/account-tools");
   const isSettings = location.pathname === "/settings";
 
   const navLinkClass = (active: boolean) =>
@@ -147,6 +175,64 @@ function Sidebar({
 
       {/* Nav */}
       <nav className="flex-1 overflow-y-auto px-2 py-3 space-y-0.5">
+        {(() => {
+          const { path, labelKey, icon: Icon, exact } = DASHBOARD_NAV_ITEM;
+          const active = location.pathname === path;
+          const label = t(labelKey);
+          return (
+            <NavLink
+              to={path}
+              end={exact}
+              className={navLinkClass(active)}
+              title={collapsed ? label : undefined}
+            >
+              <Icon className={iconClass(active)} />
+              {!collapsed && <span>{label}</span>}
+            </NavLink>
+          );
+        })()}
+
+        {!collapsed && (
+          <div className="px-3 pb-1 pt-3 text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--text-muted)]">
+            {language === "zh-CN" ? "工作台" : "Workbenches"}
+          </div>
+        )}
+        {collapsed && <div className="!my-2 mx-1 border-t border-[var(--border)]" />}
+        {workbenches.map((workbench) => {
+          const active = location.pathname === workbench.route;
+          const Icon =
+            workbench.key === "register"
+              ? UserRoundPlus
+              : workbench.key === "upi"
+                ? WalletCards
+                : Link2;
+          const fallbackTitle =
+            workbench.key === "register"
+              ? language === "zh-CN" ? "注册" : "Register"
+              : workbench.key === "upi"
+                ? language === "zh-CN" ? "UPI 提链" : "UPI links"
+                : language === "zh-CN" ? "PIX 提链" : "PIX links";
+          const label = workbench.title || fallbackTitle;
+          return (
+            <NavLink
+              key={workbench.key}
+              to={workbench.route}
+              className={navLinkClass(active)}
+              title={collapsed ? label : undefined}
+            >
+              <Icon className={iconClass(active)} />
+              {!collapsed && <span className="truncate">{label}</span>}
+              {!collapsed && active && (
+                <span className="ml-auto h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+              )}
+            </NavLink>
+          );
+        })}
+
+        {!collapsed && (
+          <div className="!my-2 mx-1 border-t border-[var(--border)]" />
+        )}
+
         {NAV_ITEMS.map(({ path, labelKey, icon: Icon, exact }) => {
           const active = exact
             ? location.pathname === path
@@ -223,6 +309,75 @@ function Sidebar({
               >
                 {t("nav.accountsSmsPool")}
               </NavLink>
+            </div>
+          )}
+        </div>
+
+        {/* Account tools as an independent collapsible section */}
+        <div>
+          <button
+            onClick={() => {
+              if (collapsed) {
+                navigate("/account-tools/filter");
+              } else {
+                setAccountToolsOpen(!accountToolsOpen);
+              }
+            }}
+            className={cn(navLinkClass(isAccountTools), "w-full")}
+            title={collapsed ? (language === "zh-CN" ? "账号工具" : "Account tools") : undefined}
+          >
+            <Wrench className={iconClass(isAccountTools)} />
+            {!collapsed && (
+              <>
+                <span className="flex-1 text-left">
+                  {language === "zh-CN" ? "账号工具" : "Account tools"}
+                </span>
+                <ChevronRight
+                  className={cn(
+                    "h-3 w-3 text-[var(--text-muted)] transition-transform duration-150",
+                    accountToolsOpen && "rotate-90",
+                  )}
+                />
+              </>
+            )}
+          </button>
+          {!collapsed && accountToolsOpen && (
+            <div className="ml-[21px] mt-0.5 space-y-px border-l border-[var(--border)] pl-3">
+              {[
+                {
+                  path: "/account-tools/filter",
+                  label: language === "zh-CN" ? "账号筛选" : "Account filters",
+                  icon: ListFilter,
+                },
+                {
+                  path: "/account-tools/import",
+                  label: language === "zh-CN" ? "邮箱导入" : "Mailbox import",
+                  icon: MailPlus,
+                },
+                {
+                  path: "/account-tools/codex",
+                  label: language === "zh-CN" ? "Codex 完成库" : "Codex completed",
+                  icon: Archive,
+                },
+              ].map((item) => {
+                const ItemIcon = item.icon;
+                const active = location.pathname === item.path;
+                return (
+                  <NavLink
+                    key={item.path}
+                    to={item.path}
+                    className={cn(
+                      "flex items-center gap-2 rounded-md px-2.5 py-2 text-[13px] transition-colors",
+                      active
+                        ? "bg-[var(--accent-soft)] font-medium text-[var(--accent)]"
+                        : "text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]",
+                    )}
+                  >
+                    <ItemIcon className="h-3.5 w-3.5 shrink-0" />
+                    <span>{item.label}</span>
+                  </NavLink>
+                );
+              })}
             </div>
           )}
         </div>
@@ -356,31 +511,81 @@ function Shell({
   setTheme: (t: string) => void;
   toggleTheme: () => void;
 }) {
+  const location = useLocation();
   const [collapsed, setCollapsed] = useState(
     () => localStorage.getItem("sidebar-collapsed") === "true",
+  );
+  const [compactViewport, setCompactViewport] = useState(
+    () => window.matchMedia("(max-width: 767px)").matches,
   );
 
   useEffect(() => {
     localStorage.setItem("sidebar-collapsed", String(collapsed));
   }, [collapsed]);
 
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 767px)");
+    const update = () => setCompactViewport(media.matches);
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+
+  const isWorkbench = location.pathname.startsWith("/workbench/");
+  const isWideDirectory = location.pathname.startsWith("/account-tools/");
+
   return (
     <div className="flex h-screen overflow-hidden bg-[var(--bg-base)]">
       <Sidebar
         theme={theme}
         toggleTheme={toggleTheme}
-        collapsed={collapsed}
+        collapsed={collapsed || compactViewport}
         setCollapsed={setCollapsed}
       />
-      <main className="flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-6xl px-6 py-6 lg:px-8">
+      <main className="min-w-0 flex-1 overflow-y-auto">
+        <div
+          className={cn(
+            "mx-auto px-4 py-4 sm:px-6 lg:px-8",
+            isWorkbench ? "max-w-[1460px]" : isWideDirectory ? "max-w-[1720px]" : "max-w-6xl py-6",
+          )}
+        >
           <UpdateBanner />
           <Routes>
             <Route path="/" element={<Dashboard />} />
             <Route path="/accounts" element={<Accounts />} />
             <Route path="/accounts/sms-pool" element={<SmsPoolBlacklist />} />
             <Route path="/accounts/:platform" element={<Accounts />} />
-            <Route path="/register" element={<Register />} />
+            <Route
+              path="/account-tools"
+              element={<Navigate to="/account-tools/filter" replace />}
+            />
+            <Route
+              path="/account-tools/filter"
+              element={<AccountTools mode="filter" />}
+            />
+            <Route
+              path="/account-tools/import"
+              element={<AccountTools mode="import" />}
+            />
+            <Route
+              path="/account-tools/codex"
+              element={<AccountTools mode="codex" />}
+            />
+            <Route
+              path="/register"
+              element={<Navigate to="/workbench/register" replace />}
+            />
+            <Route
+              path="/workbench/register"
+              element={<Workbench key="register" moduleKey="register" />}
+            />
+            <Route
+              path="/workbench/pix"
+              element={<Workbench key="pix" moduleKey="pix" />}
+            />
+            <Route
+              path="/workbench/upi"
+              element={<Workbench key="upi" moduleKey="upi" />}
+            />
             <Route path="/ctf-gpt-plus" element={<CtfGptPlus />} />
             <Route path="/gopay-gpt-plus" element={<GoPayGptPlus />} />
             <Route path="/plus-manager" element={<PlusManager />} />

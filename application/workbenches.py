@@ -1,0 +1,1465 @@
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from sqlmodel import Session, select
+
+from application.account_exports import AccountExportsService, ExportArtifact
+from core.account_graph import normalize_codex_status
+from core.db import AccountCredentialModel, AccountModel, AccountOverviewModel, TaskModel, WorkbenchRunItemModel, WorkbenchRunModel, engine
+from core.platform_accounts import build_platform_account
+from domain.accounts import AccountExportSelection
+from infrastructure.workbenches_repository import (
+    WorkbenchesRepository,
+    is_upi_unauthorized_failure,
+)
+from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
+from workbenches.credential_parser import ParsedCredential, parse_credentials
+from workbenches.proxy_config import canonical_upi_config
+from workbenches.registry import get_workbench, list_workbenches
+
+
+ENTRY_AUTO_REGISTER = "auto_register"
+ENTRY_EXISTING_ACCOUNTS = "existing_accounts"
+ENTRY_MANUAL_TOKEN = "manual_token"
+TERMINAL_RUN_STATUSES = {
+    "succeeded",
+    "partially_succeeded",
+    "failed",
+    "cancelled",
+    "interrupted",
+}
+UPI_WORKFLOW_STATUSES = {
+    "not_run",
+    "queued",
+    "registering",
+    "free_preflight",
+    "extracting_link",
+    "waiting_payment",
+    "paying",
+    "link_expired",
+    "link_failed",
+    "payment_failed",
+    "plus_rechecking",
+    "plus_recheck_failed",
+    "banned",
+    "not_eligible",
+    "uncertain",
+    "completed",
+    "cancelled",
+}
+UPI_WORKFLOW_LABELS = {
+    "not_run": "未运行",
+    "queued": "排队中",
+    "registering": "注册中",
+    "free_preflight": "Free 预检",
+    "extracting_link": "提链中",
+    "waiting_payment": "等待支付",
+    "paying": "支付处理中",
+    "link_expired": "链接已过期",
+    "link_failed": "提链失败",
+    "payment_failed": "支付失败",
+    "plus_rechecking": "Plus 复检中",
+    "plus_recheck_failed": "Plus 复检失败",
+    "banned": "账号已封禁",
+    "not_eligible": "不符合条件",
+    "uncertain": "状态待确认",
+    "completed": "已完成",
+    "cancelled": "已取消",
+}
+UPI_WORKFLOW_ALIASES = {
+    "never_run": "not_run",
+    "free_precheck": "free_preflight",
+    "extracting": "extracting_link",
+    "awaiting_payment": "waiting_payment",
+    "extraction_failed": "link_failed",
+    "plus_verify_failed": "plus_recheck_failed",
+}
+CODEX_STATUSES = {
+    "not_run",
+    "queued",
+    "running",
+    "succeeded",
+    "failed",
+    "cancelled",
+    "interrupted",
+    "skipped",
+    "deactivated",
+}
+CODEX_LABELS = {
+    "not_run": "未补跑",
+    "queued": "等待补跑",
+    "running": "补跑中",
+    "succeeded": "补跑成功",
+    "failed": "补跑失败",
+    "cancelled": "已取消",
+    "interrupted": "已中断",
+    "skipped": "已跳过",
+    "deactivated": "账号已废",
+}
+CODEX_STATUS_ALIASES = {
+    "missing": "not_run",
+    "never_run": "not_run",
+    "pending": "queued",
+    "retrying": "running",
+    "stopping": "running",
+    "cancel_requested": "running",
+    "success": "succeeded",
+    "stopped": "cancelled",
+    "canceled": "cancelled",
+}
+_UPI_INVENTORY_CREATE_LOCK = threading.Lock()
+
+
+def reconcile_workbench_runs_after_restart() -> None:
+    """Project terminal Task recovery into workbench run/item state."""
+    active = {"pending", "claimed", "running", "cancel_requested"}
+    with Session(engine) as session:
+        runs = session.exec(
+            select(WorkbenchRunModel).where(WorkbenchRunModel.status.in_(active))
+        ).all()
+        now = _utcnow()
+        for run in runs:
+            task = session.get(TaskModel, run.task_id)
+            if not task or task.status not in {"interrupted", "cancelled"}:
+                continue
+            target = "cancelled" if task.status == "cancelled" else "interrupted"
+            items = session.exec(
+                select(WorkbenchRunItemModel).where(WorkbenchRunItemModel.run_id == run.id)
+            ).all()
+            for item in items:
+                if item.status in {"queued", "running"}:
+                    item.status = target
+                    item.stage = "completed"
+                    item.error_code = "service_restart"
+                    item.error_message = task.error or "服务重启结束了该运行"
+                    item.finished_at = item.finished_at or now
+                    item.updated_at = now
+                    session.add(item)
+            run.status = target
+            run.stage = "completed"
+            run.finished_at = run.finished_at or now
+            run.updated_at = now
+            session.add(run)
+        session.commit()
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _run_id(module_key: str) -> str:
+    return f"run_{module_key}_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+
+
+def _normalized_module(module_key: str) -> str:
+    key = str(module_key or "").strip().lower()
+    try:
+        get_workbench(key)
+    except KeyError as exc:
+        raise ValueError(f"未知工作台: {key or '-'}") from exc
+    return key
+
+
+def _as_bool(value: Any, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "on", "enabled"}:
+        return True
+    if normalized in {"0", "false", "no", "off", "disabled", ""}:
+        return False
+    return default
+
+
+def _public_credential(item: ParsedCredential) -> dict[str, Any]:
+    return item.public()
+
+
+def _canonical_followup_config(config: dict[str, Any]) -> dict[str, Any]:
+    data = dict(config or {})
+    followup = data.get("codex_followup")
+    if not isinstance(followup, dict):
+        for legacy_key in ("codex_oauth_followup", "sms_followup"):
+            legacy = data.get(legacy_key)
+            if isinstance(legacy, dict):
+                followup = dict(legacy)
+                break
+    if not isinstance(followup, dict):
+        legacy_enabled = data.get("enable_codex_auto", data.get("ENABLE_CODEX_AUTO"))
+        if legacy_enabled is not None:
+            followup = {"enabled": legacy_enabled}
+    if isinstance(followup, dict):
+        normalized = dict(followup)
+        normalized.pop("phone_lines", None)
+        data["codex_followup"] = normalized
+    for legacy_key in (
+        "codex_oauth_followup",
+        "sms_followup",
+        "enable_codex_auto",
+        "ENABLE_CODEX_AUTO",
+    ):
+        data.pop(legacy_key, None)
+    return data
+
+
+def _profile_with_canonical_followup(profile: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not profile:
+        return profile
+    result = dict(profile)
+    result["config"] = _canonical_followup_config(dict(profile.get("config") or {}))
+    return result
+
+
+def _workflow_message(
+    status: str,
+    *,
+    item: WorkbenchRunItemModel | None = None,
+    state: dict[str, Any] | None = None,
+    remote_status: str = "",
+) -> str:
+    if item and str(item.error_message or "").strip():
+        return str(item.error_message).strip()[:500]
+    error = dict((state or {}).get("error") or {})
+    if str(error.get("message") or "").strip():
+        return str(error["message"]).strip()[:500]
+    history = (state or {}).get("history")
+    if isinstance(history, list) and history:
+        latest = history[-1] if isinstance(history[-1], dict) else {}
+        if str(latest.get("message") or "").strip():
+            return str(latest["message"]).strip()[:500]
+    if remote_status:
+        if status == "link_expired" and remote_status == "expired":
+            return "已提交支付但链接过期"
+        return f"Foarge: {remote_status}"
+    defaults = {
+        "not_run": "该账号还没有 UPI 工作台记录",
+        "queued": "等待 UPI 工作台分配执行槽",
+        "registering": "正在完成账号注册",
+        "free_preflight": "正在检查账号是否为 Free 套餐",
+        "extracting_link": "正在生成 UPI 支付链接",
+        "waiting_payment": "UPI 链接已生成，等待支付",
+        "paying": "正在等待支付终态或 Plus 复检",
+        "link_expired": "本次 UPI 链接已经过期",
+        "link_failed": "本次 UPI 提链未完成",
+        "payment_failed": "本次 Foarge 支付未完成",
+        "plus_rechecking": "正在确认账号是否已经升级为 Plus",
+        "plus_recheck_failed": "支付后没有确认到 Plus",
+        "banned": "账号返回 HTTP 401，已标记封禁并禁止再次提链",
+        "not_eligible": "账号不是可继续提链的 Free 套餐",
+        "uncertain": "远端任务状态或 Plus 结果仍待确认",
+        "completed": "AT Plus 复检已完成",
+        "cancelled": "本次 UPI 工作流已取消",
+    }
+    return defaults.get(status, "")
+
+
+def _serialize_latest_upi_workflow(item: WorkbenchRunItemModel | None) -> dict[str, Any]:
+    if item is None:
+        status = "not_run"
+        return {
+            "status": status,
+            "label": UPI_WORKFLOW_LABELS[status],
+            "message": _workflow_message(status),
+            "updated_at": None,
+            "run_id": "",
+        }
+
+    result = item.get_result()
+    state = dict(result.get("upi_state") or {}) if isinstance(result.get("upi_state"), dict) else {}
+    stage = str(state.get("current_stage") or item.stage or "").strip().lower()
+    terminal = str(state.get("terminal") or "").strip().lower()
+    error_code = str(item.error_code or (state.get("error") or {}).get("code") or "").strip().lower()
+    remote_status = str(result.get("remote_status") or state.get("remote_status") or "").strip().lower()
+    item_status = str(item.status or "").strip().lower()
+    banned = is_upi_unauthorized_failure(
+        error_code=error_code,
+        error_message=item.error_message,
+        result=result,
+    )
+    postflight_plan = str(
+        result.get("postflight_plan")
+        or state.get("postflight_plan")
+        or (state.get("postcheck") or {}).get("plan")
+        or ""
+    ).strip().lower()
+    state_error = dict(state.get("error") or {})
+    error_stage = str(state_error.get("stage") or "").strip().lower()
+    link_expires_at = str(
+        result.get("link_expires_at")
+        or state.get("link_expires_at")
+        or (state.get("link_window") or {}).get("link_expires_at")
+        or ""
+    ).strip()
+
+    def link_is_expired() -> bool:
+        if not link_expires_at:
+            return False
+        try:
+            numeric = float(link_expires_at)
+        except (TypeError, ValueError):
+            numeric = 0.0
+        if numeric > 0:
+            timestamp = numeric / 1000 if numeric >= 1e12 else numeric
+            return timestamp <= _utcnow().timestamp()
+        try:
+            parsed = datetime.fromisoformat(link_expires_at.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc) <= _utcnow()
+
+    plus_failed = error_code in {"plus_not_confirmed", "plus_verification_unknown"} or (
+        error_stage == "postcheck_plus" and terminal != "plus_confirmed"
+    )
+    payment_failed = (
+        error_code.startswith("api_task_")
+        and any(value in error_code for value in ("failed", "rejected", "cancelled", "canceled"))
+    ) or error_code in {
+        "api_payment_failed",
+        "api_payment_rejected",
+        "api_payment_cancelled",
+        "api_payment_canceled",
+    }
+    uncertain = (
+        terminal == "unknown"
+        or stage in {"payment_uncertain", "bridge_uncertain", "terminal_unknown"}
+        or error_code in {
+            "api_network_error",
+            "api_payment_timeout",
+            "api_queue_timeout",
+            "api_payment_callback_missing",
+            "api_payment_callback_mismatch",
+            "api_payment_terminal_unknown",
+            "at_plan_unknown",
+            "preflight_uncertain",
+        }
+    )
+
+    if banned:
+        status = "banned"
+    elif terminal == "plus_confirmed" or (
+        item_status == "succeeded" and postflight_plan == "plus"
+    ):
+        status = "completed"
+    elif plus_failed:
+        status = "plus_recheck_failed"
+    elif payment_failed:
+        status = "payment_failed"
+    elif error_code in {"api_payment_expired", "api_task_expired"} or "link_expired" in error_code or (
+        terminal == "timed_out" and "link" in error_code
+    ) or (remote_status == "expired" and terminal != "plus_confirmed") or link_is_expired():
+        status = "link_expired"
+    elif uncertain:
+        status = "uncertain"
+    elif item_status == "cancelled" or terminal == "cancelled":
+        status = "cancelled"
+    elif error_code == "at_not_free":
+        status = "not_eligible"
+    elif terminal == "link_ready" or stage in {
+        "link_ready",
+        "terminal_link_ready",
+        "countdown",
+        "waiting_payment",
+    }:
+        status = "waiting_payment"
+    elif item_status in {"queued", "pending", "claimed"} or stage in {"created", "queued"}:
+        status = "queued"
+    elif stage in {"registering", "credential_ready"}:
+        status = "registering"
+    elif stage.startswith("preflight") or stage in {"free_precheck", "precheck_free"}:
+        status = "free_preflight"
+    elif stage in {"extracting", "checkout", "promotion", "provider", "generate_link"}:
+        status = "extracting_link"
+    elif stage in {"postflight_checking", "plus_confirmed"}:
+        status = "plus_rechecking"
+    elif stage in {
+        "api_payment",
+        "paid_remote",
+        "payment_uncertain",
+        "bridge_terminal",
+        "bridge_uncertain",
+    } or remote_status in {"queued", "awaiting_checkout", "pending", "assigned", "processing"}:
+        status = "paying"
+    elif item_status == "succeeded":
+        status = "completed"
+    elif item_status in {"failed", "interrupted"}:
+        status = "link_failed"
+    else:
+        status = "queued"
+    return {
+        "status": status,
+        "label": UPI_WORKFLOW_LABELS[status],
+        "message": _workflow_message(
+            status,
+            item=item,
+            state=state,
+            remote_status=remote_status,
+        ),
+        "updated_at": item.updated_at,
+        "run_id": item.run_id,
+        "banned": banned,
+        "ban_reason": "HTTP 401 / unauthorized" if banned else "",
+    }
+
+
+def _serialize_latest_codex(
+    overview: AccountOverviewModel | None,
+    *,
+    exportable: bool = False,
+) -> dict[str, Any]:
+    if overview is None:
+        return {
+            "status": "not_run",
+            "label": CODEX_LABELS["not_run"],
+            "message": "该账号还没有 Codex 补跑记录",
+            "error": "",
+            "task_id": "",
+            "attempt_count": 0,
+            "queued_at": None,
+            "started_at": None,
+            "finished_at": None,
+            "updated_at": None,
+            "exportable": False,
+        }
+    summary = overview.get_summary()
+    codex = dict(summary.get("codex_oauth") or {})
+    status = normalize_codex_status(overview.codex_status or codex.get("status"))
+    error = str(codex.get("error") or "").strip()[:1000]
+    message = error or {
+        "not_run": "该账号还没有 Codex 补跑记录",
+        "queued": "等待任务运行槽",
+        "running": "正在执行邮箱 OTP 与短信验证",
+        "succeeded": "OAuth 凭证已保存，可批量导出",
+        "failed": "最近一次 Codex 补跑未完成",
+        "cancelled": "最近一次补跑已取消",
+        "interrupted": "服务重启中断了最近一次补跑",
+        "skipped": "最近一次补跑已跳过",
+        "deactivated": "账号已标记为不可继续补跑",
+    }.get(status, "")
+    if status == "succeeded" and not exportable:
+        message = "补跑状态成功，但本地凭证字段不完整，暂不计入批量导出"
+    exported_count = int(codex.get("exported_count") or 0)
+    ready_to_export = bool(status == "succeeded" and exportable)
+    return {
+        "status": status,
+        "label": CODEX_LABELS.get(status, status),
+        "message": message,
+        "error": error,
+        "task_id": str(overview.codex_task_id or codex.get("task_id") or ""),
+        "attempt_count": int(codex.get("attempt_count") or 0),
+        "queued_at": codex.get("queued_at"),
+        "started_at": codex.get("started_at"),
+        "finished_at": codex.get("finished_at"),
+        "updated_at": codex.get("updated_at") or overview.codex_updated_at,
+        "exported_at": codex.get("exported_at"),
+        "exported_count": exported_count,
+        "export_status": (
+            "exported"
+            if ready_to_export and exported_count > 0
+            else "unexported"
+            if ready_to_export
+            else "incomplete"
+            if status == "succeeded"
+            else "not_ready"
+        ),
+        "exportable": ready_to_export,
+    }
+
+
+def _latest_upi_workflows(account_ids: list[int]) -> dict[int, dict[str, Any]]:
+    normalized_ids = sorted({int(item) for item in account_ids if int(item or 0) > 0})
+    if not normalized_ids:
+        return {}
+    with Session(engine) as session:
+        items = session.exec(
+            select(WorkbenchRunItemModel)
+            .join(WorkbenchRunModel, WorkbenchRunItemModel.run_id == WorkbenchRunModel.id)
+            .where(WorkbenchRunModel.module_key == "upi")
+            .where(WorkbenchRunItemModel.account_id.in_(normalized_ids))
+            .order_by(
+                WorkbenchRunItemModel.updated_at.desc(),
+                WorkbenchRunItemModel.id.desc(),
+            )
+        ).all()
+    latest: dict[int, dict[str, Any]] = {}
+    for item in items:
+        account_id = int(item.account_id or 0)
+        if account_id > 0 and account_id not in latest:
+            latest[account_id] = _serialize_latest_upi_workflow(item)
+    return latest
+
+
+class WorkbenchesService:
+    def __init__(self, repository: WorkbenchesRepository | None = None):
+        self.repository = repository or WorkbenchesRepository()
+
+    def list_workbenches(self) -> dict:
+        return {"items": list_workbenches()}
+
+    def get_upi_inventory(self, *, scan_limit: int = 200) -> dict[str, Any]:
+        from application.account_tools import AccountToolsService
+
+        accounts = self.repository.get_upi_inventory_summary(scan_limit=scan_limit)
+        try:
+            mailbox_pool = AccountToolsService().list_email_pool(
+                source="all",
+                status="available",
+                limit=1,
+            )
+            mailboxes = {
+                **dict(mailbox_pool.get("summary") or {}),
+                "sources": dict(mailbox_pool.get("source_summaries") or {}),
+            }
+        except (ValueError, LegacyBridgeError) as exc:
+            mailboxes = {
+                "available": 0,
+                "total": 0,
+                "sources": {},
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        return {
+            "accounts": accounts,
+            "mailboxes": mailboxes,
+            "selection_policy": "newest_never_run_after_skip_then_dynamic_refill",
+            "dynamic_refill": True,
+        }
+
+    def get_profile(self, module_key: str) -> dict:
+        key = _normalized_module(module_key)
+        return {"profile": _profile_with_canonical_followup(self.repository.get_profile(key))}
+
+    def list_profiles(self, module_key: str) -> dict:
+        key = _normalized_module(module_key)
+        return {
+            "items": [
+                _profile_with_canonical_followup(profile)
+                for profile in self.repository.list_profiles(key)
+            ]
+        }
+
+    def list_recent_successes(self, module_key: str, *, limit: int = 20) -> dict[str, Any]:
+        key = _normalized_module(module_key)
+        items = self.repository.list_recent_successful_items(key, limit=limit)
+        # This endpoint feeds a compact customer-facing registration history.
+        # Do not expose the full workbench result here: registration results can
+        # contain browser storage, proxy credentials and other runtime details
+        # that the table neither displays nor needs.
+        public_items = [
+            {
+                "id": item.get("id"),
+                "run_id": item.get("run_id"),
+                "account_id": item.get("account_id"),
+                "email": item.get("email"),
+                "status": item.get("status"),
+                "stage": item.get("stage"),
+                "started_at": item.get("started_at"),
+                "finished_at": item.get("finished_at"),
+                "updated_at": item.get("updated_at"),
+            }
+            for item in items
+        ]
+        return {"items": public_items, "total": len(public_items)}
+
+    def save_profile(
+        self,
+        module_key: str,
+        config: dict,
+        *,
+        expected_revision: int | None = None,
+    ) -> dict:
+        key = _normalized_module(module_key)
+        normalized_config = _canonical_followup_config(dict(config or {}))
+        if key == "upi":
+            normalized_config = canonical_upi_config(normalized_config)
+        try:
+            profile = self.repository.save_profile(
+                key,
+                normalized_config,
+                expected_revision=expected_revision,
+            )
+        except RuntimeError as exc:
+            if str(exc) == "profile_revision_conflict":
+                raise ValueError("profile_revision_conflict") from exc
+            raise
+        from services.workbench_backup import workbench_backup
+
+        workbench_backup.request_snapshot("profile_saved")
+        return {"ok": True, "profile": profile}
+
+    def parse_credentials(self, value: str) -> dict:
+        parsed = parse_credentials(str(value or ""), now=int(time.time()))
+        return {
+            "total": len(parsed),
+            "valid_count": sum(not item.expired for item in parsed),
+            "expired_count": sum(item.expired for item in parsed),
+            "items": [_public_credential(item) for item in parsed],
+        }
+
+    def test_proxy_pool(self, payload: dict[str, Any]) -> dict:
+        data = dict(payload or {})
+        proxy_pool = str(data.get("proxy_pool") or "").strip()
+        if not proxy_pool:
+            raise ValueError("代理池不能为空")
+        kind = str(data.get("kind") or "upi").strip().lower()
+        if kind not in {"registration", "upi", "inout", "promotion"}:
+            raise ValueError("代理测试类型必须是 registration / inout / promotion / upi")
+        local_proxy = str(data.get("local_proxy") or "").strip()
+        if not local_proxy:
+            from application.workbench_pipeline import _resolve_local_proxy
+
+            local_proxy = _resolve_local_proxy({})
+        try:
+            sample_size = max(1, min(int(data.get("sample_size") or 10), 10))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("代理测试数量必须是数字") from exc
+        try:
+            result = legacy_engine_bridge.run(
+                "upi.proxy_test",
+                run_item_id=0,
+                input_data={
+                    "proxy_pool": proxy_pool,
+                    "local_proxy": local_proxy,
+                    "kind": kind,
+                    "sample_size": sample_size,
+                },
+                config={"local_proxy": local_proxy},
+                timeout=max(30.0, min(90.0, 20.0 + ((sample_size + 4) // 5) * 15.0)),
+            )
+        except LegacyBridgeError as exc:
+            raise ValueError(f"UPI 代理测试未能完成：{exc}") from exc
+        return dict(result or {})
+
+    def test_foarge(self, payload: dict[str, Any]) -> dict:
+        data = dict(payload or {})
+        credential = str(data.get("credential") or "").strip()
+        if not credential:
+            raise ValueError("Foarge API 凭证不能为空")
+        try:
+            result = legacy_engine_bridge.run(
+                "upi.foarge_test",
+                run_item_id=0,
+                input_data={
+                    "credential": credential,
+                    "base_url": str(
+                        data.get("base_url") or "https://foarge.com/api/publisher/v1"
+                    ).strip(),
+                },
+                config={},
+                timeout=20.0,
+            )
+        except LegacyBridgeError as exc:
+            raise ValueError(f"Foarge 连通性测试未能完成：{exc}") from exc
+        return dict(result or {})
+
+    def list_accounts(
+        self,
+        *,
+        search: str = "",
+        page: int = 1,
+        page_size: int = 50,
+        platform: str = "chatgpt",
+        plan: str = "",
+        validity_status: str = "",
+        display_status: str = "",
+        workflow_status: str = "",
+        upi_status: str = "",
+        codex_status: str = "",
+        codex_export_status: str = "",
+    ) -> dict:
+        normalized_upi_status = str(workflow_status or upi_status or "").strip().lower()
+        normalized_upi_status = UPI_WORKFLOW_ALIASES.get(normalized_upi_status, normalized_upi_status)
+        if normalized_upi_status and normalized_upi_status not in UPI_WORKFLOW_STATUSES:
+            raise ValueError(f"未知 UPI 工作流状态: {normalized_upi_status}")
+        raw_codex_status = str(codex_status or "").strip().lower()
+        if raw_codex_status and raw_codex_status not in CODEX_STATUSES and raw_codex_status not in CODEX_STATUS_ALIASES:
+            raise ValueError(f"未知 Codex 补跑状态: {codex_status}")
+        normalized_codex_status = normalize_codex_status(raw_codex_status) if raw_codex_status else ""
+        normalized_export_status = str(codex_export_status or "").strip().lower()
+        if normalized_export_status not in {"", "all", "exported", "unexported"}:
+            raise ValueError(f"未知 Codex 导出状态: {codex_export_status}")
+        if normalized_export_status == "all":
+            normalized_export_status = ""
+        repository_page = 1 if normalized_upi_status else page
+        repository_page_size = 200 if normalized_upi_status else page_size
+        total, models = self.repository.list_accounts(
+            search=search,
+            page=repository_page,
+            page_size=repository_page_size,
+            platform=platform,
+            plan=plan,
+            validity_status=validity_status,
+            display_status=display_status,
+            codex_status=normalized_codex_status,
+        )
+
+        def load_all_base_matches() -> list[AccountModel]:
+            all_models: list[AccountModel] = []
+            source_page = 1
+            matched_total = 0
+            while True:
+                matched_total, page_models = self.repository.list_accounts(
+                    search=search,
+                    page=source_page,
+                    page_size=200,
+                    platform=platform,
+                    plan=plan,
+                    validity_status=validity_status,
+                    display_status=display_status,
+                    codex_status=normalized_codex_status,
+                )
+                if not page_models:
+                    break
+                all_models.extend(page_models)
+                if len(all_models) >= matched_total:
+                    break
+                source_page += 1
+            return all_models
+
+        if normalized_upi_status and total > len(models):
+            all_models = list(models)
+            source_page = 2
+            while len(all_models) < total:
+                _ignored, page_models = self.repository.list_accounts(
+                    search=search,
+                    page=source_page,
+                    page_size=200,
+                    platform=platform,
+                    plan=plan,
+                    validity_status=validity_status,
+                    display_status=display_status,
+                    codex_status=normalized_codex_status,
+                )
+                if not page_models:
+                    break
+                all_models.extend(page_models)
+                source_page += 1
+            models = all_models
+        workflow_by_id = _latest_upi_workflows([int(model.id or 0) for model in models])
+        matched_models: list[AccountModel]
+        if normalized_upi_status:
+            matched_models = [
+                model
+                for model in models
+                if workflow_by_id.get(
+                    int(model.id or 0),
+                    _serialize_latest_upi_workflow(None),
+                )["status"]
+                == normalized_upi_status
+            ]
+            total = len(matched_models)
+            start = (max(1, int(page or 1)) - 1) * max(1, min(int(page_size or 50), 200))
+            models = matched_models[start : start + max(1, min(int(page_size or 50), 200))]
+        else:
+            if max(1, int(page or 1)) == 1 and total <= len(models):
+                matched_models = list(models)
+            else:
+                matched_models = load_all_base_matches()
+        summary_models = list(matched_models)
+        if normalized_export_status:
+            export_candidates = matched_models if normalized_upi_status else load_all_base_matches()
+            candidate_ids = [int(model.id or 0) for model in export_candidates]
+            with Session(engine) as session:
+                candidate_overviews = {
+                    int(item.account_id): item
+                    for item in session.exec(
+                        select(AccountOverviewModel).where(
+                            AccountOverviewModel.account_id.in_(candidate_ids)
+                        )
+                    ).all()
+                }
+                candidate_keys: dict[int, set[str]] = {}
+                for credential in session.exec(
+                    select(AccountCredentialModel)
+                    .where(AccountCredentialModel.account_id.in_(candidate_ids))
+                    .where(AccountCredentialModel.scope == "platform")
+                ).all():
+                    if str(credential.value or "").strip():
+                        candidate_keys.setdefault(int(credential.account_id), set()).add(
+                            str(credential.key or "")
+                        )
+            required_export_keys = {"access_token", "id_token", "account_id"}
+
+            def matches_export_status(model: AccountModel) -> bool:
+                account_id = int(model.id or 0)
+                overview = candidate_overviews.get(account_id)
+                if overview is None or normalize_codex_status(overview.codex_status) != "succeeded":
+                    return False
+                if not required_export_keys.issubset(candidate_keys.get(account_id, set())):
+                    return False
+                codex = dict(overview.get_summary().get("codex_oauth") or {})
+                exported = int(codex.get("exported_count") or 0) > 0
+                return exported if normalized_export_status == "exported" else not exported
+
+            matched_models = [model for model in export_candidates if matches_export_status(model)]
+            total = len(matched_models)
+            start = (max(1, int(page or 1)) - 1) * max(1, min(int(page_size or 50), 200))
+            models = matched_models[start : start + max(1, min(int(page_size or 50), 200))]
+            workflow_by_id = _latest_upi_workflows([int(model.id or 0) for model in models])
+        items: list[dict[str, Any]] = []
+        summary = {"total": 0, "matched": total, "plus": 0, "free": 0, "unknown": 0, "valid": 0, "invalid": 0, "codex_exportable": 0, "codex_incomplete": 0, "codex_exported": 0, "codex_unexported": 0}
+        summary.update({f"codex_{status}": 0 for status in CODEX_STATUSES})
+        with Session(engine) as session:
+            account_query = select(AccountModel)
+            if platform:
+                account_query = account_query.where(AccountModel.platform == platform)
+            account_models = session.exec(account_query).all()
+            overview_by_id = {
+                int(item.account_id): item
+                for item in session.exec(select(AccountOverviewModel)).all()
+            }
+            credential_keys_by_id: dict[int, set[str]] = {}
+            has_token_by_id: set[int] = set()
+            for credential in session.exec(
+                select(AccountCredentialModel).where(AccountCredentialModel.scope == "platform")
+            ).all():
+                if str(credential.value or "").strip():
+                    credential_keys_by_id.setdefault(int(credential.account_id), set()).add(
+                        str(credential.key or "")
+                    )
+                    if credential.is_primary or credential.credential_type == "token":
+                        has_token_by_id.add(int(credential.account_id))
+            required_export_keys = {"access_token", "id_token", "account_id"}
+            summary["total"] = len(
+                {
+                    (str(model.platform or ""), str(model.email or "").strip().casefold())
+                    for model in account_models
+                }
+            )
+            summary["matched"] = len(matched_models)
+            for account_model in summary_models:
+                account_overview = overview_by_id.get(int(account_model.id or 0))
+                state = str(getattr(account_overview, "plan_state", "") or "unknown").lower()
+                name = str(getattr(account_overview, "plan_name", "") or "").lower()
+                if state == "subscribed" or name == "plus":
+                    summary["plus"] += 1
+                elif state == "free":
+                    summary["free"] += 1
+                else:
+                    summary["unknown"] += 1
+                validity = str(getattr(account_overview, "validity_status", "") or "unknown").lower()
+                if validity == "valid":
+                    summary["valid"] += 1
+                elif validity == "invalid":
+                    summary["invalid"] += 1
+                codex_state = normalize_codex_status(
+                    getattr(account_overview, "codex_status", "")
+                    if account_overview
+                    else ""
+                )
+                summary[f"codex_{codex_state}"] += 1
+                if codex_state == "succeeded":
+                    if required_export_keys.issubset(
+                        credential_keys_by_id.get(int(account_model.id or 0), set())
+                    ):
+                        summary["codex_exportable"] += 1
+                        codex_summary = dict(account_overview.get_summary().get("codex_oauth") or {})
+                        if int(codex_summary.get("exported_count") or 0) > 0:
+                            summary["codex_exported"] += 1
+                        else:
+                            summary["codex_unexported"] += 1
+                    else:
+                        summary["codex_incomplete"] += 1
+            for detached in models:
+                model = detached
+                overview = overview_by_id.get(int(model.id or 0))
+                items.append(
+                    {
+                        "id": int(model.id or 0),
+                        "platform": model.platform,
+                        "email": model.email,
+                        "display_status": str(getattr(overview, "display_status", "") or "registered"),
+                        "validity_status": str(getattr(overview, "validity_status", "") or "unknown"),
+                        "plan_state": str(getattr(overview, "plan_state", "") or "unknown"),
+                        "plan_name": str(getattr(overview, "plan_name", "") or ""),
+                        "checked_at": getattr(overview, "checked_at", None),
+                        "has_token": int(model.id or 0) in has_token_by_id,
+                        "latest_workflow": workflow_by_id.get(
+                            int(model.id or 0),
+                            _serialize_latest_upi_workflow(None),
+                        ),
+                        "latest_codex": _serialize_latest_codex(
+                            overview,
+                            exportable=required_export_keys.issubset(
+                                credential_keys_by_id.get(int(model.id or 0), set())
+                            ),
+                        ),
+                        "created_at": model.created_at,
+                        "updated_at": model.updated_at,
+                    }
+                )
+        return {"total": total, "page": max(1, int(page or 1)), "summary": summary, "items": items}
+
+    def export_codex_accounts(self, payload: dict[str, Any]) -> ExportArtifact:
+        data = dict(payload or {})
+        export_format = str(data.get("format") or "cpa").strip().lower()
+        if export_format not in {"cpa", "sub2api", "json"}:
+            raise ValueError(f"不支持的 Codex 导出格式: {export_format}")
+
+        ids: list[int] = []
+        normalized_export_status = str(data.get("codex_export_status") or "").strip().lower()
+        if normalized_export_status not in {"", "all", "exported", "unexported"}:
+            raise ValueError(f"未知 Codex 导出状态: {normalized_export_status}")
+        if normalized_export_status == "all":
+            normalized_export_status = ""
+        if bool(data.get("select_all_filtered")):
+            page = 1
+            while True:
+                total, models = self.repository.list_accounts(
+                    search=str(data.get("search") or ""),
+                    page=page,
+                    page_size=200,
+                    platform="chatgpt",
+                    plan=str(data.get("plan") or ""),
+                    validity_status=str(data.get("validity_status") or ""),
+                    display_status=str(data.get("display_status") or ""),
+                    codex_status="succeeded",
+                )
+                ids.extend(int(model.id or 0) for model in models if int(model.id or 0) > 0)
+                if len(ids) >= total or not models:
+                    break
+                page += 1
+        else:
+            seen: set[int] = set()
+            for raw in data.get("ids") or []:
+                account_id = int(raw or 0)
+                if account_id > 0 and account_id not in seen:
+                    seen.add(account_id)
+                    ids.append(account_id)
+
+        if not ids:
+            raise ValueError("没有选择可导出的补跑成功账号")
+        with Session(engine) as session:
+            successful_overviews = session.exec(
+                select(AccountOverviewModel)
+                .where(AccountOverviewModel.account_id.in_(ids))
+                .where(AccountOverviewModel.codex_status == "succeeded")
+            ).all()
+            successful_ids = {int(item.account_id) for item in successful_overviews}
+            exported_by_id = {
+                int(item.account_id): int(
+                    (item.get_summary().get("codex_oauth") or {}).get("exported_count") or 0
+                ) > 0
+                for item in successful_overviews
+            }
+            credential_rows = session.exec(
+                select(AccountCredentialModel)
+                .where(AccountCredentialModel.account_id.in_(ids))
+                .where(AccountCredentialModel.scope == "platform")
+            ).all()
+            keys_by_account: dict[int, set[str]] = {}
+            for row in credential_rows:
+                if str(row.value or "").strip():
+                    keys_by_account.setdefault(int(row.account_id), set()).add(str(row.key or ""))
+        required_keys = {"access_token", "id_token", "account_id"}
+        export_ids = [
+            account_id
+            for account_id in ids
+            if account_id in successful_ids
+            and required_keys.issubset(keys_by_account.get(account_id, set()))
+            and (
+                not normalized_export_status
+                or exported_by_id.get(account_id, False)
+                == (normalized_export_status == "exported")
+            )
+        ]
+        if not export_ids:
+            raise ValueError("所选账号中没有补跑成功且凭证完整的账号")
+
+        selection = AccountExportSelection(platform="chatgpt", ids=export_ids)
+        exports = AccountExportsService()
+        if export_format == "cpa":
+            artifact = exports.export_codex_cpa(selection)
+        elif export_format == "sub2api":
+            artifact = exports.export_codex_sub2api(selection)
+        else:
+            artifact = exports.export_codex_backup_json(selection)
+        exported_ids = artifact.exported_ids or export_ids
+        now = _utcnow()
+        now_iso = now.isoformat().replace("+00:00", "Z")
+        with Session(engine) as session:
+            overviews = session.exec(
+                select(AccountOverviewModel).where(AccountOverviewModel.account_id.in_(exported_ids))
+            ).all()
+            for overview in overviews:
+                summary = overview.get_summary()
+                codex = dict(summary.get("codex_oauth") or {})
+                codex["exported_at"] = now_iso
+                codex["exported_count"] = int(codex.get("exported_count") or 0) + 1
+                codex["export_format"] = export_format
+                summary["codex_oauth"] = codex
+                overview.set_summary(summary)
+                overview.updated_at = now
+                session.add(overview)
+            session.commit()
+        try:
+            from services.workbench_backup import workbench_backup
+
+            workbench_backup.request_snapshot("codex_accounts_exported")
+        except Exception:
+            pass
+        return artifact
+
+    def create_run(self, module_key: str, payload: dict) -> dict:
+        key = _normalized_module(module_key)
+        manifest = get_workbench(key)
+        entry_mode = str(payload.get("entry_mode") or ENTRY_AUTO_REGISTER).strip().lower()
+        if entry_mode not in manifest.entry_modes:
+            raise ValueError(f"{key} 不支持入口模式: {entry_mode}")
+
+        client_request_id = str(payload.get("client_request_id") or "").strip() or None
+        if client_request_id:
+            existing = self.repository.get_run_by_client_request(client_request_id)
+            if existing:
+                if existing["module_key"] != key:
+                    raise ValueError("client_request_id 已被其他工作台使用")
+                return {
+                    "ok": True,
+                    "idempotent": True,
+                    "run": existing,
+                    "task": self._get_task(existing["task_id"]),
+                }
+
+        profile = self._resolve_profile(key, payload.get("profile_id"))
+        config_snapshot = dict((profile or {}).get("config") or {})
+        config_snapshot.update(dict(payload.get("options") or {}))
+        config_snapshot = _canonical_followup_config(config_snapshot)
+        if key == "upi":
+            config_snapshot = canonical_upi_config(config_snapshot)
+
+        def prepare_and_create() -> dict:
+            if client_request_id:
+                existing_run = self.repository.get_run_by_client_request(client_request_id)
+                if existing_run:
+                    if existing_run["module_key"] != key:
+                        raise ValueError("client_request_id 已被其他工作台使用")
+                    return {
+                        "ok": True,
+                        "idempotent": True,
+                        "run": existing_run,
+                        "task": self._get_task(existing_run["task_id"]),
+                    }
+            prepared = self._prepare_inputs(key, entry_mode, payload)
+            return self._create_prepared_run(
+                module_key=key,
+                entry_mode=entry_mode,
+                profile=profile,
+                config_snapshot=config_snapshot,
+                prepared=prepared,
+                concurrency=payload.get("concurrency"),
+                client_request_id=client_request_id,
+            )
+
+        if key == "upi" and entry_mode == ENTRY_EXISTING_ACCOUNTS:
+            with _UPI_INVENTORY_CREATE_LOCK:
+                return prepare_and_create()
+        return prepare_and_create()
+
+    def list_runs(
+        self,
+        module_key: str,
+        *,
+        status: str = "",
+        page: int = 1,
+        page_size: int = 30,
+    ) -> dict:
+        key = _normalized_module(module_key)
+        total, items = self.repository.list_runs(
+            key,
+            status=str(status or "").strip(),
+            page=page,
+            page_size=page_size,
+        )
+        return {"total": total, "page": max(1, int(page or 1)), "items": items}
+
+    def get_active_run(self, module_key: str) -> dict:
+        key = _normalized_module(module_key)
+        return {"run": self.repository.get_active_run(key)}
+
+    def get_run(self, run_id: str) -> dict | None:
+        run = self.repository.get_run(str(run_id or ""))
+        if not run:
+            return None
+        return {
+            "run": run,
+            "items": self.repository.list_items(run["id"]),
+            "task": self._get_task(run["task_id"]),
+        }
+
+    def list_results(self, run_id: str, *, page: int = 1, page_size: int = 50) -> dict | None:
+        run = self.repository.get_run(str(run_id or ""))
+        if not run:
+            return None
+        total, items = self.repository.list_results(run["id"], page=page, page_size=page_size)
+        return {"total": total, "page": max(1, int(page or 1)), "items": items}
+
+    def cancel_run(self, run_id: str) -> dict | None:
+        run = self.repository.get_run(str(run_id or ""))
+        if not run:
+            return None
+        if str(run.get("status") or "") in TERMINAL_RUN_STATUSES:
+            return {
+                "ok": True,
+                "run": run,
+                "task": self._get_task(run["task_id"]),
+            }
+        from application.tasks import request_cancel
+        from services.task_runtime import task_runtime
+
+        task = request_cancel(run["task_id"])
+        if task:
+            task_runtime.wake_up()
+            status = str(task.get("status") or "cancel_requested")
+            if status in {"succeeded", "failed", "interrupted", "cancelled"}:
+                if status == "cancelled":
+                    self.repository.update_run(
+                        run["id"],
+                        status="cancelled",
+                        stage="cancelled",
+                        finished_at=_utcnow(),
+                    )
+            else:
+                self.repository.update_run(
+                    run["id"],
+                    status="cancel_requested",
+                    stage=run.get("stage", ""),
+                )
+        return {
+            "ok": bool(task),
+            "run": self.repository.get_run(run["id"]),
+            "task": task,
+        }
+
+    def retry_failed(self, run_id: str, *, concurrency: int | None = None) -> dict | None:
+        # Retry needs the original runtime configuration (proxy pools, provider
+        # credential, CDKs). Public API responses are intentionally redacted,
+        # so use the repository's explicit internal view here.
+        source = self.repository.get_run(str(run_id or ""), include_secret=True)
+        if not source:
+            return None
+        failed = self.repository.list_failed_items(source["id"], include_secret=True)
+        if not failed:
+            raise ValueError("该运行没有可重试的失败项")
+        prepared = [
+            {
+                "account_id": item.get("account_id"),
+                "email": item.get("email") or "",
+                "credential": dict(item.get("credential") or {}),
+            }
+            for item in failed
+        ]
+        profile = (
+            self.repository.get_profile_by_id(int(source["profile_id"]))
+            if source.get("profile_id")
+            else None
+        )
+        response = self._create_prepared_run(
+            module_key=source["module_key"],
+            entry_mode=source["entry_mode"],
+            profile=profile,
+            config_snapshot=dict(source.get("config_snapshot") or {}),
+            prepared=prepared,
+            concurrency=concurrency or source.get("concurrency") or 1,
+            client_request_id=None,
+        )
+        response["source_run_id"] = source["id"]
+        return response
+
+    def _resolve_profile(self, module_key: str, profile_id: Any) -> dict | None:
+        if profile_id not in (None, "", 0, "0"):
+            profile = self.repository.get_profile_by_id(int(profile_id))
+            if not profile:
+                raise ValueError("工作台配置不存在")
+            if profile["module_key"] != module_key:
+                raise ValueError("工作台配置与当前模块不匹配")
+            return profile
+        return self.repository.get_profile(module_key)
+
+    def _prepare_inputs(self, module_key: str, entry_mode: str, payload: dict) -> list[dict]:
+        if entry_mode == ENTRY_MANUAL_TOKEN:
+            parsed = parse_credentials(
+                str(payload.get("credential_text") or payload.get("value") or ""),
+                now=int(time.time()),
+            )
+            selected_fingerprints = {
+                str(item.get("fingerprint") or "").strip()
+                for item in payload.get("inputs") or []
+                if isinstance(item, dict) and str(item.get("fingerprint") or "").strip()
+            }
+            if selected_fingerprints:
+                parsed = [item for item in parsed if item.fingerprint in selected_fingerprints]
+            if not parsed:
+                raise ValueError("未解析到有效的 Access Token 或 Session JSON")
+            return [
+                {
+                    "account_id": None,
+                    "email": item.email,
+                    "credential": {
+                        "access_token": item.token,
+                        "fingerprint": item.fingerprint,
+                        "email": item.email,
+                        "name": item.name,
+                        "subject": item.subject,
+                        "remote_account_id": item.account_id,
+                        "expires_at": item.expires_at,
+                    },
+                }
+                for item in parsed
+            ]
+
+        if entry_mode == ENTRY_EXISTING_ACCOUNTS:
+            account_ids = []
+            seen: set[int] = set()
+            for raw in payload.get("account_ids") or []:
+                account_id = int(raw or 0)
+                if account_id > 0 and account_id not in seen:
+                    seen.add(account_id)
+                    account_ids.append(account_id)
+            if module_key == "upi":
+                return self._prepare_upi_inventory_inputs(account_ids, payload)
+            if not account_ids:
+                raise ValueError("请选择至少一个已有账号")
+            prepared: list[dict] = []
+            with Session(engine) as session:
+                for account_id in account_ids:
+                    model = session.get(AccountModel, account_id)
+                    if not model:
+                        raise ValueError(f"账号不存在: {account_id}")
+                    account = build_platform_account(session, model)
+                    token = str(account.token or "").strip()
+                    if not token:
+                        raise ValueError(f"账号缺少 Access Token: {model.email}")
+                    prepared.append(
+                        {
+                            "account_id": account_id,
+                            "email": model.email,
+                            "credential": {
+                                "access_token": token,
+                                "email": model.email,
+                            },
+                        }
+                    )
+            return prepared
+
+        raw_inputs = [dict(item) for item in payload.get("inputs") or [] if isinstance(item, dict)]
+        count = max(int(payload.get("count") or len(raw_inputs) or 1), 1)
+        if raw_inputs and len(raw_inputs) > count:
+            count = len(raw_inputs)
+        prepared = []
+        for index in range(count):
+            source = raw_inputs[index] if index < len(raw_inputs) else {}
+            credential = {
+                key: value
+                for key, value in source.items()
+                if value not in (None, "")
+            }
+            if module_key == "upi":
+                credential.setdefault("inventory_source", "registration")
+                credential.setdefault("needs_registration", True)
+            prepared.append(
+                {
+                    "account_id": None,
+                    "email": str(source.get("email") or "").strip(),
+                    "credential": credential,
+                }
+            )
+        return prepared
+
+    def _prepare_upi_inventory_inputs(
+        self,
+        selected_account_ids: list[int],
+        payload: dict,
+    ) -> list[dict]:
+        options = payload.get("options") if isinstance(payload.get("options"), dict) else {}
+        target_value = payload.get("account_batch_target")
+        if target_value in (None, ""):
+            target_value = options.get("account_batch_target")
+        if target_value in (None, ""):
+            target_value = payload.get("count") or len(selected_account_ids) or 1
+        target = max(1, min(int(target_value), 1000))
+        if len(selected_account_ids) > target:
+            raise ValueError("已选账号数量超过本次处理总数")
+        smart_refill_value = payload.get("smart_account_refill")
+        if smart_refill_value is None:
+            smart_refill_value = options.get("smart_account_refill")
+        smart_refill = _as_bool(smart_refill_value, default=True)
+        scan_limit_value = payload.get("account_scan_limit")
+        if scan_limit_value in (None, ""):
+            scan_limit_value = options.get("account_scan_limit")
+        scan_limit = max(1, min(int(scan_limit_value or 200), 1_000_000))
+
+        prepared: list[dict] = []
+        with Session(engine) as session:
+            for account_id in selected_account_ids:
+                if self.repository.is_upi_account_banned(account_id):
+                    raise ValueError(f"账号已因 HTTP 401 标记封禁，不能继续提链: {account_id}")
+                model = session.get(AccountModel, account_id)
+                if not model:
+                    raise ValueError(f"账号不存在: {account_id}")
+                if model.platform != "chatgpt":
+                    raise ValueError(f"UPI 仅支持 ChatGPT 账号: {model.email}")
+                account = build_platform_account(session, model)
+                token = str(account.token or "").strip()
+                if not token:
+                    raise ValueError(f"账号缺少 Access Token: {model.email}")
+                prepared.append(
+                    {
+                        "account_id": account_id,
+                        "email": model.email,
+                        "credential": {
+                            "access_token": token,
+                            "email": model.email,
+                            "inventory_source": "selected",
+                            "needs_registration": False,
+                        },
+                    }
+                )
+
+        inventory_needed = max(0, target - len(prepared))
+        if inventory_needed:
+            inventory = self.repository.list_never_run_upi_accounts(
+                exclude_account_ids=selected_account_ids,
+                scan_limit=scan_limit,
+                limit=inventory_needed,
+            )
+            for item in inventory:
+                prepared.append(
+                    {
+                        "account_id": int(item["account_id"]),
+                        "email": str(item.get("email") or ""),
+                        "credential": {
+                            "access_token": str(item.get("access_token") or ""),
+                            "email": str(item.get("email") or ""),
+                            "inventory_source": "not_run",
+                            "needs_registration": False,
+                        },
+                    }
+                )
+
+        deficit = max(0, target - len(prepared))
+        if smart_refill:
+            for _index in range(deficit):
+                prepared.append(
+                    {
+                        "account_id": None,
+                        "email": "",
+                        "credential": {
+                            "inventory_source": "registration",
+                            "needs_registration": True,
+                        },
+                    }
+                )
+        if not prepared:
+            raise ValueError("没有可用的未运行账号，且智能补号已关闭")
+        return prepared
+
+    def _create_prepared_run(
+        self,
+        *,
+        module_key: str,
+        entry_mode: str,
+        profile: dict | None,
+        config_snapshot: dict,
+        prepared: list[dict],
+        concurrency: Any,
+        client_request_id: str | None,
+    ) -> dict:
+        total = len(prepared)
+        if total <= 0:
+            raise ValueError("运行输入为空")
+        normalized_concurrency = max(1, min(int(concurrency or 1), total, 10))
+        run_id = _run_id(module_key)
+        run_model = WorkbenchRunModel(
+            id=run_id,
+            task_id=run_id,
+            client_request_id=client_request_id,
+            module_key=module_key,
+            entry_mode=entry_mode,
+            profile_id=(profile or {}).get("id"),
+            status="pending",
+            stage="queued",
+            concurrency=normalized_concurrency,
+            total=total,
+        )
+        run_model.set_config_snapshot(config_snapshot)
+        item_models: list[WorkbenchRunItemModel] = []
+        for index, item in enumerate(prepared, start=1):
+            model = WorkbenchRunItemModel(
+                run_id=run_id,
+                sequence=index,
+                account_id=item.get("account_id"),
+                email=str(item.get("email") or ""),
+                status="queued",
+                stage="queued",
+            )
+            model.set_credential(dict(item.get("credential") or {}))
+            item_models.append(model)
+        self.repository.create_run(run_model, item_models)
+        try:
+            from services.workbench_backup import workbench_backup
+
+            workbench_backup.request_snapshot("workbench_run_created")
+        except Exception:
+            pass
+        stored_items = self.repository.list_items(run_id, include_secret=True)
+        task_payload = {
+            "run_id": run_id,
+            "module_key": module_key,
+            "entry_mode": entry_mode,
+            "profile_id": (profile or {}).get("id"),
+            "config_snapshot": dict(config_snapshot),
+            "concurrency": normalized_concurrency,
+            "items": [
+                {
+                    "run_item_id": item["id"],
+                    "sequence": item["sequence"],
+                    "account_id": item.get("account_id"),
+                    "email": item.get("email") or "",
+                    **dict(item.get("credential") or {}),
+                }
+                for item in stored_items
+            ],
+        }
+        try:
+            from application.tasks import create_workbench_pipeline_task
+            from services.task_runtime import task_runtime
+
+            task = create_workbench_pipeline_task(task_payload)
+            updated = self.repository.update_run(run_id, task_id=task["task_id"])
+            task_runtime.wake_up()
+        except Exception as exc:
+            self.repository.update_run(
+                run_id,
+                status="failed",
+                stage="create_task_failed",
+                error_count=total,
+                finished_at=_utcnow(),
+            )
+            for item in stored_items:
+                self.repository.update_item(
+                    int(item["id"]),
+                    status="failed",
+                    stage="create_task_failed",
+                    error_code="create_task_failed",
+                    error_message=str(exc),
+                    finished_at=_utcnow(),
+                )
+            raise
+        return {"ok": True, "idempotent": False, "run": updated, "task": task}
+
+    @staticmethod
+    def _get_task(task_id: str) -> dict | None:
+        if not task_id:
+            return None
+        from application.tasks import get_task
+
+        return get_task(task_id)

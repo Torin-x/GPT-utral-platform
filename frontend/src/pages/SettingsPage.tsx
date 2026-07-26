@@ -203,6 +203,48 @@ function GeneralTab({
       <div className="border-t border-[var(--border)]" />
 
       <SettingGroup
+        title={language === 'zh-CN' ? '全局本地代理' : 'Global local proxy'}
+        desc={language === 'zh-CN'
+          ? '注册、PIX、UPI 等工作台默认继承该地址；各工作台任务快照仍可保存自己的覆盖配置。'
+          : 'Registration, PIX, and UPI workbenches inherit this address by default; run snapshots may still contain overrides.'}
+      >
+        <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] divide-y divide-[var(--border)]/50">
+          <SettingRow label={language === 'zh-CN' ? '代理 URL' : 'Proxy URL'}>
+            <input
+              type="text"
+              value={form.global_local_proxy_url || ''}
+              onChange={(e) => setForm((f) => ({ ...f, global_local_proxy_url: e.target.value }))}
+              placeholder="http://127.0.0.1"
+              className="control-surface"
+            />
+          </SettingRow>
+          <SettingRow label={language === 'zh-CN' ? '代理端口' : 'Proxy port'}>
+            <input
+              type="number"
+              min="1"
+              max="65535"
+              value={form.global_local_proxy_port || ''}
+              onChange={(e) => setForm((f) => ({ ...f, global_local_proxy_port: e.target.value }))}
+              placeholder="7897"
+              className="control-surface"
+            />
+          </SettingRow>
+          <div className="flex items-center justify-between gap-4 px-4 py-3">
+            <span className="text-sm text-[var(--text-muted)]">
+              {language === 'zh-CN' ? '组合预览' : 'Combined preview'}
+            </span>
+            <code className="rounded-md border border-[var(--border)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-accent)]">
+              {form.global_local_proxy_url
+                ? `${String(form.global_local_proxy_url).replace(/:\d+\/?$/, '')}${form.global_local_proxy_port ? `:${form.global_local_proxy_port}` : ''}`
+                : language === 'zh-CN' ? '未配置' : 'Not configured'}
+            </code>
+          </div>
+        </div>
+      </SettingGroup>
+
+      <div className="border-t border-[var(--border)]" />
+
+      <SettingGroup
         title={t('settings.browserReuse.title')}
         desc={t('settings.browserReuse.desc')}
       >

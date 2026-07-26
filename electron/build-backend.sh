@@ -24,6 +24,8 @@ echo "[2/3] 打包后端..."
   --add-data="application:application" \
   --add-data="infrastructure:infrastructure" \
   --add-data="domain:domain" \
+  --add-data="workbenches:workbenches" \
+  --add-data="vendor/turb_gpt_free_register:vendor/turb_gpt_free_register" \
   --add-data="static:static" \
   --add-binary="${DRIVER_DIR}/node:playwright/driver" \
   --add-data="${DRIVER_DIR}/package:playwright/driver/package" \
@@ -50,6 +52,10 @@ echo "[2/3] 打包后端..."
   --collect-all=camoufox \
   --collect-all=language_tags \
   --collect-all=hypercorn \
+  --collect-all=dotenv \
+  --collect-all=Crypto \
+  --collect-all=selenium \
+  --collect-all=cloakbrowser \
   main.py
 
 echo "[3/3] 复制产物到 electron/backend/"

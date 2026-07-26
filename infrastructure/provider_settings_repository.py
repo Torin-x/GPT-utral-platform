@@ -8,6 +8,13 @@ from core.db import ProviderSettingModel, engine
 from infrastructure.provider_definitions_repository import ProviderDefinitionsRepository
 
 
+_LEGACY_PROVIDER_DEFINITION_KEYS = {
+    ("sms", "herosms"): "herosms_api",
+    ("sms", "sms_activate"): "sms_activate_api",
+    ("sms", "smsbower"): "smsbower_api",
+}
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -121,6 +128,15 @@ class ProviderSettingsRepository:
         metadata: dict,
     ) -> ProviderSettingModel:
         definition = self.definitions.get_by_key(provider_type, provider_key)
+        if not definition:
+            definition_key = _LEGACY_PROVIDER_DEFINITION_KEYS.get(
+                (str(provider_type or "").strip(), str(provider_key or "").strip())
+            )
+            if definition_key:
+                # Tests, CLI imports, and early startup paths may reach settings
+                # before application startup seeds the built-in definitions.
+                self.definitions.ensure_seeded()
+                definition = self.definitions.get_by_key(provider_type, definition_key)
         if not definition:
             raise ValueError(f"未知 provider: {provider_type}/{provider_key}")
 

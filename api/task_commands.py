@@ -40,9 +40,12 @@ class CodexOAuthTaskRequest(BaseModel):
     platform: str = "chatgpt"
     account_id: int = 0
     ids: list[int] = Field(default_factory=list)
-    browser_mode: str = "camoufox_headed"
+    browser_mode: str = "legacy_cloak"
     bit_profile_id: str = ""
     concurrency: int = 1
+    sms_provider: str = ""
+    sms_service: str = ""
+    sms_country: str = ""
 
 
 class GoPayPayChatGptTaskRequest(BaseModel):

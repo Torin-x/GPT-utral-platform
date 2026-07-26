@@ -78,7 +78,8 @@ def solver_restart():
     return service.restart_solver()
 
 
-@router.get("/version")
+@router.get("/version", include_in_schema=False)
+@router.get("/system/version")
 def get_version():
     """返回当前版本与 GitHub 最新 release。前端用此判断是否提示更新。"""
     current = __version__
@@ -89,4 +90,3 @@ def get_version():
         "latest": latest,
         "has_update": has_update,
     }
-

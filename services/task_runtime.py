@@ -31,6 +31,8 @@ class TaskRuntime:
                 return
             self._running = True
             mark_incomplete_tasks_interrupted()
+            from application.workbenches import reconcile_workbench_runs_after_restart
+            reconcile_workbench_runs_after_restart()
             self._dispatcher = threading.Thread(target=self._loop, daemon=True, name="task-runtime")
             self._dispatcher.start()
             print("[TaskRuntime] 已启动")

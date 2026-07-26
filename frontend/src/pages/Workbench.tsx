@@ -1,0 +1,2786 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import * as Dialog from '@radix-ui/react-dialog'
+import {
+  Activity,
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  CircleStop,
+  Clipboard,
+  Clock3,
+  Copy,
+  Cpu,
+  CreditCard,
+  Download,
+  ExternalLink,
+  FileKey2,
+  Filter,
+  Loader2,
+  Mail,
+  Minus,
+  Network,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Route,
+  Search,
+  Save,
+  Settings2,
+  ShieldCheck,
+  TerminalSquare,
+  Timer,
+  UserRound,
+  UserRoundPlus,
+  Users,
+  X,
+  XCircle,
+} from 'lucide-react'
+
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card } from '@/components/ui/card'
+import { useI18n } from '@/lib/i18n-context'
+import { API_BASE, apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
+import {
+  FALLBACK_WORKBENCHES,
+  normalizeList,
+  normalizeParsedCredentials,
+  normalizeProfile,
+  normalizeRun,
+  parseCredentialsLocally,
+  type ParsedCredential,
+  type WorkbenchEntryMode,
+  type WorkbenchKey,
+} from '@/lib/workbenches'
+
+type WorkbenchProps = {
+  moduleKey: WorkbenchKey
+}
+
+type SaveState = 'loading' | 'saved' | 'dirty' | 'saving' | 'failed'
+type LogConnection = 'idle' | 'connecting' | 'connected' | 'polling' | 'closed'
+
+type StructuredLog = {
+  id: number | string
+  time: string
+  level: string
+  stage: string
+  item: string
+  message: string
+  elapsed: string
+}
+
+const TERMINAL_RUN_STATUSES = new Set([
+  'succeeded',
+  'failed',
+  'cancelled',
+  'interrupted',
+  'partially_succeeded',
+])
+
+const MODE_META: Array<{
+  key: WorkbenchEntryMode
+  icon: typeof UserRoundPlus
+  zh: string
+  en: string
+  descriptionZh: string
+  descriptionEn: string
+}> = [
+  {
+    key: 'auto_register',
+    icon: UserRoundPlus,
+    zh: '自动注册',
+    en: 'Auto register',
+    descriptionZh: '注册成功后自动进入当前工作台流程',
+    descriptionEn: 'Register accounts and continue the current workflow',
+  },
+  {
+    key: 'existing_accounts',
+    icon: Users,
+    zh: '已有账号',
+    en: 'Existing accounts',
+    descriptionZh: '从账号库选择一个或多个账号继续处理',
+    descriptionEn: 'Select one or more stored accounts',
+  },
+  {
+    key: 'manual_token',
+    icon: FileKey2,
+    zh: '手动多 AT',
+    en: 'Manual tokens',
+    descriptionZh: '粘贴多条 AT 或 Session JSON，解析后批量执行',
+    descriptionEn: 'Paste multiple tokens or session JSON objects',
+  },
+]
+
+const MODULE_META: Record<WorkbenchKey, {
+  titleZh: string
+  titleEn: string
+  descriptionZh: string
+  descriptionEn: string
+  actionZh: string
+  actionEn: string
+}> = {
+  register: {
+    titleZh: '注册工作台',
+    titleEn: 'Registration workbench',
+    descriptionZh: '复用旧项目省流无头流程，按邮箱池顺序领取并注册',
+    descriptionEn: 'Reuse the source low-traffic headless flow and claim mailboxes in order',
+    actionZh: '开始注册',
+    actionEn: 'Start registration',
+  },
+  pix: {
+    titleZh: 'PIX 提链工作台',
+    titleEn: 'PIX link workbench',
+    descriptionZh: '通过自动注册、已有账号或手动凭证批量提取 PIX 链接',
+    descriptionEn: 'Extract PIX links from new, stored, or manual credentials',
+    actionZh: '开始提取 PIX',
+    actionEn: 'Extract PIX links',
+  },
+  upi: {
+    titleZh: 'UPI 提链工作台',
+    titleEn: 'UPI link workbench',
+    descriptionZh: '印度入口/出口共用代理，中间 Promotion 使用独立代理',
+    descriptionEn: 'Shared India ingress/egress pool with a separate promotion pool',
+    actionZh: '开始提取 UPI',
+    actionEn: 'Extract UPI links',
+  },
+}
+
+const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
+  register: {
+    count: 1,
+    concurrency: 1,
+    low_traffic: true,
+    static_cache: true,
+    headless: true,
+    registration_proxy_pool: '',
+    max_retries: 2,
+  },
+  pix: {
+    count: 1,
+    concurrency: 1,
+    low_traffic: true,
+    static_cache: true,
+    headless: true,
+    registration_proxy_pool: '',
+    pix_proxy_pool: '',
+    pix_max_attempts: 5,
+  },
+  upi: {
+    count: 1,
+    concurrency: 1,
+    low_traffic: true,
+    static_cache: true,
+    headless: true,
+    registration_proxy_pool: '',
+    upi_inout_proxy_pool: '',
+    upi_promotion_proxy_pool: '',
+    upi_billing_mode: 'trial',
+    smart_account_refill: true,
+    account_batch_target: 10,
+    account_scan_limit: 200,
+    account_inventory_target: 1,
+    account_dispatch_order: ['newest_within_limit', 'dynamic_register'],
+    api_payment: {
+      enabled: false,
+      credential: '',
+      base_url: 'https://foarge.com/api/publisher/v1',
+      markup_cny: 0,
+      queue_timeout: 1800,
+      payment_timeout: 1800,
+      poll_interval: 10,
+      plus_verify_timeout: 90,
+      plus_verify_interval: 5,
+    },
+    codex_followup: {
+      enabled: false,
+      browser_mode: 'legacy_cloak',
+      bit_profile_id: '',
+      concurrency: 1,
+    },
+  },
+}
+
+function text(language: string, zh: string, en: string) {
+  return language === 'zh-CN' ? zh : en
+}
+
+function shortId(value: unknown) {
+  const id = String(value || '')
+  if (!id) return '-'
+  return id.length > 14 ? `${id.slice(0, 5)}…${id.slice(-7)}` : id
+}
+
+function parseApiDate(value: unknown) {
+  if (!value) return null
+  const raw = String(value).trim()
+  if (!raw) return null
+  const normalized = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(raw)
+    ? `${raw.replace(' ', 'T')}Z`
+    : raw
+  const date = new Date(normalized)
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function formatTime(value: unknown) {
+  const date = parseApiDate(value)
+  if (!date) return value ? String(value) : '-'
+  return date.toLocaleString(undefined, {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  })
+}
+
+function effectiveFinishedAt(status: unknown, finishedAt: unknown, updatedAt: unknown) {
+  if (finishedAt) return finishedAt
+  const normalized = String(status || '').trim().toLowerCase()
+  return TERMINAL_RUN_STATUSES.has(normalized) ? updatedAt : undefined
+}
+
+function runItemResult(item: any) {
+  if (item?.result && typeof item.result === 'object') return item.result
+  if (item?.result_summary_json && typeof item.result_summary_json === 'object') return item.result_summary_json
+  return {}
+}
+
+function runItemUpiState(item: any) {
+  const result = runItemResult(item)
+  return result.upi_state && typeof result.upi_state === 'object' ? result.upi_state : {}
+}
+
+function isPlusConfirmedRunItem(item: any) {
+  const result = runItemResult(item)
+  const state = runItemUpiState(item)
+  const terminal = String(state.terminal || '').toLowerCase()
+  const postflightPlan = String(result.postflight_plan || state.postflight_plan || state.postcheck?.plan || '').toLowerCase()
+  return terminal === 'plus_confirmed' || postflightPlan === 'plus'
+}
+
+function isBannedRunItem(item: any) {
+  const result = runItemResult(item)
+  const state = runItemUpiState(item)
+  const bridgeError = result.bridge_error && typeof result.bridge_error === 'object'
+    ? result.bridge_error
+    : state.bridge_evidence?.bridge_error && typeof state.bridge_evidence.bridge_error === 'object'
+      ? state.bridge_evidence.bridge_error
+      : {}
+  const code = String(item?.error_code || bridgeError.error_code || state.error?.code || '').toLowerCase()
+  const statusCode = Number(result.account_banned?.status_code || bridgeError.status_code || 0)
+  const message = String(item?.error_message || bridgeError.message || '').toLowerCase()
+  return Boolean(result.account_banned?.banned) || statusCode === 401 || code === 'account_banned_401' || code === 'unauthorized' || message.includes('http 401')
+}
+
+function formatDuration(startedAt: unknown, finishedAt?: unknown) {
+  const startDate = parseApiDate(startedAt)
+  const endDate = finishedAt ? parseApiDate(finishedAt) : null
+  if (!startDate || (finishedAt && !endDate)) return '-'
+  const start = startDate.getTime()
+  const end = endDate?.getTime() ?? Date.now()
+  const seconds = Math.max(0, Math.round((end - start) / 1000))
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const rest = seconds % 60
+  return `${minutes}m ${rest}s`
+}
+
+function formatCountdown(seconds: number) {
+  const safe = Math.max(0, Math.floor(seconds))
+  const minutes = Math.floor(safe / 60)
+  return `${String(minutes).padStart(2, '0')}:${String(safe % 60).padStart(2, '0')}`
+}
+
+function paymentStatusLabel(status: unknown, language: string) {
+  const normalized = String(status || '').trim().toLowerCase()
+  const labels: Record<string, [string, string]> = {
+    queued: ['排队中', 'Queued'],
+    awaiting_checkout: ['等待提链', 'Awaiting checkout'],
+    pending: ['待领取', 'Waiting pickup'],
+    assigned: ['支付中', 'Paying'],
+    processing: ['支付中', 'Processing'],
+    refresh_required: ['等待刷新链接', 'Refresh required'],
+    refreshing: ['正在刷新链接', 'Refreshing link'],
+    completed: ['支付完成', 'Paid'],
+    succeeded: ['支付完成', 'Paid'],
+    paid: ['支付完成', 'Paid'],
+    expired: ['链接已过期', 'Link expired'],
+    failed: ['支付失败', 'Payment failed'],
+    cancelled: ['已取消', 'Cancelled'],
+  }
+  const pair = labels[normalized]
+  return pair ? text(language, pair[0], pair[1]) : normalized || '-'
+}
+
+function upiItemProgressMeta(
+  item: any,
+  stages: string[],
+  language: string,
+  paymentEnabled: boolean,
+  now: number,
+) {
+  const result = runItemResult(item)
+  const state = result.upi_state && typeof result.upi_state === 'object' ? result.upi_state : {}
+  const status = String(item?.status || '')
+  const stage = resolveItemStage(item, 'upi', stages)
+  const rawExpiry = result.link_expires_at
+    || state.link_window?.deadline_at
+    || state.link_expires_at
+    || item?.link_expires_at
+  const expiryMs = rawExpiry
+    ? (() => {
+        const numeric = Number(rawExpiry)
+        if (Number.isFinite(numeric) && numeric > 0) return numeric > 10_000_000_000 ? numeric : numeric * 1000
+        return parseApiDate(rawExpiry)?.getTime() || 0
+      })()
+    : 0
+  const explicitRemaining = Number(result.link_remaining_seconds ?? item?.link_remaining_seconds)
+  const remainingSeconds = expiryMs
+    ? Math.max(0, Math.floor((expiryMs - now) / 1000))
+    : Number.isFinite(explicitRemaining)
+      ? Math.max(0, explicitRemaining)
+      : 0
+  const paymentTaskId = String(result.payment_task_id || item?.payment_task_id || '-')
+  const remoteStatus = String(result.remote_status || item?.remote_status || '-')
+  const terminal = String(state.terminal || '')
+  const linkOnlyComplete = status === 'succeeded' && terminal === 'link_ready'
+  const stageResults: Record<string, any> = {
+    upi_free_preflight: result.preflight_plan || item?.preflight_plan,
+    upi_generate_link: result.url || result.link || result.long_link
+      ? text(language, '链接已生成', 'Link generated')
+      : result.generate_link,
+    upi_countdown: rawExpiry
+      ? `${text(language, '剩余', 'Remaining')} ${formatCountdown(remainingSeconds)}`
+      : result.countdown_status,
+    upi_api_payment: !paymentEnabled
+      ? { state: 'skipped', message: text(language, '本次未启用 API 支付', 'API payment disabled for this run') }
+      : remoteStatus !== '-'
+        ? `${paymentStatusLabel(remoteStatus, language)}${paymentTaskId !== '-' ? ` · ${shortId(paymentTaskId)}` : ''}`
+        : result.payment_status,
+    upi_plus_recheck: !paymentEnabled
+      ? { state: 'skipped', message: text(language, '等待手动支付后再校验', 'Pending manual payment') }
+      : result.postflight_plan || item?.postflight_plan,
+    upi_complete: linkOnlyComplete
+      ? text(language, '链接已就绪', 'Link ready')
+      : status === 'succeeded'
+        ? text(language, '账号流程完成', 'Account completed')
+        : result.final_status,
+  }
+  return {
+    result,
+    stage,
+    stageResults,
+    rawExpiry,
+    explicitRemaining,
+    remainingSeconds,
+    paymentTaskId,
+    remoteStatus,
+  }
+}
+
+function statusVariant(status: string): 'default' | 'success' | 'warning' | 'danger' | 'secondary' {
+  if (status === 'succeeded') return 'success'
+  if (status === 'failed' || status === 'banned') return 'danger'
+  if (status === 'partially_succeeded' || status === 'cancel_requested') return 'warning'
+  if (['running', 'claimed', 'pending'].includes(status)) return 'default'
+  return 'secondary'
+}
+
+function statusLabel(status: string, language: string) {
+  const labels: Record<string, [string, string]> = {
+    pending: ['等待运行', 'Pending'],
+    claimed: ['正在启动', 'Starting'],
+    running: ['运行中', 'Running'],
+    succeeded: ['已完成', 'Succeeded'],
+    partially_succeeded: ['部分完成', 'Partially succeeded'],
+    failed: ['失败', 'Failed'],
+    cancel_requested: ['正在停止', 'Stopping'],
+    cancelled: ['已停止', 'Cancelled'],
+    interrupted: ['已中断', 'Interrupted'],
+    queued: ['排队中', 'Queued'],
+    banned: ['账号已封禁', 'Banned'],
+  }
+  const pair = labels[status] || [status || '待运行', status || 'Ready']
+  return text(language, pair[0], pair[1])
+}
+
+function getStages(moduleKey: WorkbenchKey, mode: WorkbenchEntryMode) {
+  if (moduleKey === 'upi') {
+    return [
+      'upi_free_preflight',
+      'upi_generate_link',
+      'upi_countdown',
+      'upi_api_payment',
+      'upi_plus_recheck',
+      'upi_complete',
+    ]
+  }
+  if (mode === 'manual_token') {
+    return moduleKey === 'register'
+      ? ['parse_credentials', 'validate_credentials', 'save_account']
+      : ['parse_credentials', 'preflight', 'extracting', 'saving']
+  }
+  if (mode === 'existing_accounts') {
+    return moduleKey === 'register'
+      ? ['select_accounts', 'validate_credentials', 'save_account']
+      : ['select_accounts', 'preflight', 'extracting', 'saving']
+  }
+  return moduleKey === 'register'
+    ? ['preparing', 'registering', 'credential_ready', 'save_account']
+    : ['preparing', 'registering', 'credential_ready', 'extracting', 'saving']
+}
+
+const STAGE_LABELS: Record<string, [string, string]> = {
+  preparing: ['准备素材', 'Prepare'],
+  registering: ['注册账号', 'Register'],
+  credential_ready: ['获取凭证', 'Credential'],
+  parse_credentials: ['解析凭证', 'Parse'],
+  validate_credentials: ['校验凭证', 'Validate'],
+  select_accounts: ['选择账号', 'Select'],
+  preflight: ['运行预检', 'Preflight'],
+  extracting: ['提取链接', 'Extract'],
+  saving: ['保存结果', 'Save'],
+  save_account: ['账号入库', 'Save account'],
+  upi_free_preflight: ['Free 预检', 'Free preflight'],
+  upi_generate_link: ['生成链接', 'Generate link'],
+  upi_countdown: ['链接实际有效期', 'Actual link validity'],
+  upi_api_payment: ['API 支付/回调', 'API payment/callback'],
+  upi_plus_recheck: ['Plus 复检', 'Plus recheck'],
+  upi_complete: ['完成', 'Complete'],
+}
+
+function normalizeStage(value: unknown) {
+  const raw = String(value || '').toLowerCase()
+  const aliases: Record<string, string> = {
+    registration: 'registering',
+    register: 'registering',
+    credential: 'credential_ready',
+    credentials: 'credential_ready',
+    parse: 'parse_credentials',
+    validate: 'validate_credentials',
+    checkout: 'extracting',
+    promotion: 'extracting',
+    provider: 'extracting',
+    extract: 'extracting',
+    result: 'saving',
+    persisted: 'saving',
+  }
+  return aliases[raw] || raw
+}
+
+function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
+  const stage = normalizeStage(value)
+  if (moduleKey !== 'upi') return stage
+  const aliases: Record<string, string> = {
+    preparing: 'upi_free_preflight',
+    registering: 'upi_free_preflight',
+    credential_ready: 'upi_free_preflight',
+    parse_credentials: 'upi_free_preflight',
+    validate_credentials: 'upi_free_preflight',
+    select_accounts: 'upi_free_preflight',
+    preflight: 'upi_free_preflight',
+    free_preflight: 'upi_free_preflight',
+    free_check: 'upi_free_preflight',
+    preflight_checking: 'upi_free_preflight',
+    preflight_free: 'upi_free_preflight',
+    extracting: 'upi_generate_link',
+    checkout: 'upi_generate_link',
+    promotion: 'upi_generate_link',
+    provider: 'upi_generate_link',
+    generate_link: 'upi_generate_link',
+    link_ready: 'upi_countdown',
+    countdown: 'upi_countdown',
+    waiting_scan: 'upi_countdown',
+    waiting_payment: 'upi_countdown',
+    payment_window: 'upi_countdown',
+    api_payment: 'upi_api_payment',
+    paying: 'upi_api_payment',
+    payment: 'upi_api_payment',
+    callback: 'upi_api_payment',
+    awaiting_callback: 'upi_api_payment',
+    bridge_terminal: 'upi_api_payment',
+    bridge_uncertain: 'upi_api_payment',
+    paid_remote: 'upi_api_payment',
+    payment_uncertain: 'upi_api_payment',
+    plus_recheck: 'upi_plus_recheck',
+    plus_verify: 'upi_plus_recheck',
+    recheck: 'upi_plus_recheck',
+    verify: 'upi_plus_recheck',
+    postflight_checking: 'upi_plus_recheck',
+    plus_confirmed: 'upi_plus_recheck',
+    plus_not_confirmed: 'upi_plus_recheck',
+    saving: 'upi_complete',
+    persisted: 'upi_complete',
+    completed: 'upi_complete',
+    done: 'upi_complete',
+    terminal_plus_confirmed: 'upi_complete',
+    terminal_link_ready: 'upi_complete',
+  }
+  return aliases[stage] || stage
+}
+
+function resolveItemStage(item: any, moduleKey: WorkbenchKey, stages: string[]) {
+  const result = runItemResult(item)
+  const status = String(item?.status || '')
+  const persistedFailureStage = status === 'failed' ? result.failed_stage || result.last_stage : ''
+  const stage = normalizeWorkbenchStage(persistedFailureStage || item?.stage || stages[0], moduleKey)
+  if (stages.includes(stage)) return stage
+  if (moduleKey === 'upi') {
+    if (status === 'succeeded') return 'upi_complete'
+    if (result.postflight_plan) return 'upi_plus_recheck'
+    if (result.payment_task_id || result.remote_status) return 'upi_api_payment'
+    if (result.link_expires_at || result.upi_state?.link_window) return 'upi_countdown'
+    if (result.url || result.link || result.long_link) return 'upi_generate_link'
+    return 'upi_free_preflight'
+  }
+  if (status === 'succeeded' || status === 'partially_succeeded') return stages[stages.length - 1]
+  return stages[0]
+}
+
+function itemProgressPercent(item: any, moduleKey: WorkbenchKey, stages: string[]) {
+  const status = String(item?.status || '')
+  if (status === 'succeeded') return 100
+  const stage = resolveItemStage(item, moduleKey, stages)
+  const index = Math.max(0, stages.indexOf(stage))
+  const base = stages.length > 0 ? Math.round((index / stages.length) * 100) : 0
+  return Math.max(['running', 'claimed'].includes(status) ? 3 : 0, Math.min(99, base))
+}
+
+function proxyLineStats(value: string) {
+  const lines = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  const unique = new Set(lines)
+  const invalid = lines.filter((line) => !/^(https?|socks5h?):\/\//i.test(line) && !/^[^\s:@]+:[^\s@]+@[^\s:]+:\d+$/.test(line))
+  return { total: lines.length, unique: unique.size, duplicates: lines.length - unique.size, invalid: invalid.length }
+}
+
+function Checkbox({ checked, onChange, label, description, disabled = false }: { checked: boolean; onChange: (checked: boolean) => void; label: string; description?: string; disabled?: boolean }) {
+  return (
+    <label className="flex min-h-16 cursor-pointer items-start gap-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-sm text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]">
+      <input
+        type="checkbox"
+        className="checkbox-accent mt-0.5 h-4 w-4 shrink-0"
+        checked={checked}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      <span><span className="block font-medium text-[var(--text-primary)]">{label}</span>{description ? <span className="mt-0.5 block text-xs leading-5 text-[var(--text-muted)]">{description}</span> : null}</span>
+    </label>
+  )
+}
+
+function SaveIndicator({ state, updatedAt, language, onRetry }: {
+  state: SaveState
+  updatedAt?: string
+  language: string
+  onRetry: () => void
+}) {
+  const meta = {
+    loading: { label: text(language, '载入配置', 'Loading profile'), icon: Loader2, tone: 'text-[var(--text-muted)]' },
+    dirty: { label: text(language, '有未保存修改', 'Unsaved changes'), icon: Clock3, tone: 'text-amber-500' },
+    saving: { label: text(language, '保存中', 'Saving'), icon: Loader2, tone: 'text-[var(--accent)]' },
+    saved: { label: updatedAt ? `${text(language, '已保存', 'Saved')} · ${formatTime(updatedAt)}` : text(language, '已保存', 'Saved'), icon: Check, tone: 'text-emerald-500' },
+    failed: { label: text(language, '保存失败，点击重试', 'Save failed, retry'), icon: AlertCircle, tone: 'text-red-500' },
+  }[state]
+  const Icon = meta.icon
+  return (
+    <button
+      type="button"
+      onClick={() => state === 'failed' && onRetry()}
+      className={cn('inline-flex items-center gap-1.5 text-xs', meta.tone, state === 'failed' && 'cursor-pointer hover:underline')}
+    >
+      <Icon className={cn('h-3.5 w-3.5', ['loading', 'saving'].includes(state) && 'animate-spin')} />
+      {meta.label}
+    </button>
+  )
+}
+
+function ModeSwitch({ mode, modes, onChange, disabled, language, moduleKey, upiLibraryMode }: {
+  mode: WorkbenchEntryMode
+  modes: WorkbenchEntryMode[]
+  onChange: (mode: WorkbenchEntryMode) => void
+  disabled: boolean
+  language: string
+  moduleKey?: WorkbenchKey
+  upiLibraryMode?: WorkbenchEntryMode
+}) {
+  if (moduleKey === 'upi') {
+    const accountLibraryActive = mode !== 'manual_token'
+    return (
+      <div className="grid gap-1 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-1 sm:grid-cols-2">
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => onChange(upiLibraryMode || 'auto_register')}
+          className={cn('flex items-center gap-3 rounded-lg px-4 py-3 text-left transition-colors', accountLibraryActive ? 'bg-[var(--accent)] text-white shadow-sm' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]')}
+        >
+          <Users className="h-4 w-4 shrink-0" />
+          <span><span className="block text-sm font-semibold">{text(language, '账号库', 'Account library')}</span><span className={cn('mt-0.5 hidden text-xs xl:block', accountLibraryActive ? 'text-white/75' : 'text-[var(--text-muted)]')}>{text(language, '自动注册或选择已有账号', 'Register automatically or select stored accounts')}</span></span>
+        </button>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => onChange('manual_token')}
+          className={cn('flex items-center gap-3 rounded-lg px-4 py-3 text-left transition-colors', mode === 'manual_token' ? 'bg-[var(--accent)] text-white shadow-sm' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]')}
+        >
+          <FileKey2 className="h-4 w-4 shrink-0" />
+          <span><span className="block text-sm font-semibold">{text(language, '手动多 AT', 'Manual tokens')}</span><span className={cn('mt-0.5 hidden text-xs xl:block', mode === 'manual_token' ? 'text-white/75' : 'text-[var(--text-muted)]')}>{text(language, '粘贴并解析多条凭证', 'Paste and parse credentials')}</span></span>
+        </button>
+      </div>
+    )
+  }
+  return (
+    <div className="grid gap-1 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-1 sm:grid-cols-3">
+      {MODE_META.filter((item) => modes.includes(item.key)).map((item) => {
+        const Icon = item.icon
+        const active = mode === item.key
+        return (
+          <button
+            key={item.key}
+            type="button"
+            disabled={disabled}
+            onClick={() => onChange(item.key)}
+            className={cn(
+              'flex min-w-0 items-center gap-3 rounded-lg px-4 py-3 text-left transition-colors',
+              active
+                ? 'bg-[var(--accent)] text-white shadow-sm'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+            )}
+          >
+            <Icon className="h-4 w-4 shrink-0" />
+            <span className="min-w-0">
+              <span className="block truncate text-sm font-semibold">{text(language, item.zh, item.en)}</span>
+              <span className={cn('mt-0.5 hidden truncate text-xs xl:block', active ? 'text-white/75' : 'text-[var(--text-muted)]')}>
+                {text(language, item.descriptionZh, item.descriptionEn)}
+              </span>
+            </span>
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function FieldLabel({ children, hint }: { children: React.ReactNode; hint?: React.ReactNode }) {
+  return (
+    <div className="mb-1.5 flex items-center justify-between gap-3">
+      <label className="text-sm font-medium text-[var(--text-secondary)]">{children}</label>
+      {hint ? <span className="text-xs text-[var(--text-muted)]">{hint}</span> : null}
+    </div>
+  )
+}
+
+function ProxyTextarea({ label, value, onChange, placeholder, disabled, helper, language }: {
+  label: string
+  value: string
+  onChange: (value: string) => void
+  placeholder: string
+  disabled: boolean
+  helper?: string
+  language: string
+}) {
+  const stats = proxyLineStats(value)
+  return (
+    <div>
+      <FieldLabel
+        hint={text(
+          language,
+          `${stats.unique} 有效 · ${stats.duplicates} 重复 · ${stats.invalid} 格式待检查`,
+          `${stats.unique} unique · ${stats.duplicates} duplicates · ${stats.invalid} invalid`,
+        )}
+      >
+        {label}
+      </FieldLabel>
+      <textarea
+        value={value}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={placeholder}
+        rows={5}
+        className="control-surface control-surface-mono resize-y"
+      />
+      {helper ? <p className="mt-1 text-[11px] leading-4 text-[var(--text-muted)]">{helper}</p> : null}
+    </div>
+  )
+}
+
+function CompactProxyPoolRow({
+  label,
+  description,
+  routeLabel,
+  value,
+  savedAt,
+  disabled,
+  placeholder,
+  language,
+  onSave,
+  testKind = 'upi',
+  compact = false,
+}: {
+  label: string
+  description: string
+  routeLabel: string
+  value: string
+  savedAt?: string
+  disabled: boolean
+  placeholder: string
+  language: string
+  onSave: (value: string) => Promise<boolean>
+  testKind?: string
+  compact?: boolean
+}) {
+  const [open, setOpen] = useState(false)
+  const [draft, setDraft] = useState(value)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const [testing, setTesting] = useState(false)
+  const [testState, setTestState] = useState<'idle' | 'success' | 'failed'>('idle')
+  const [testResult, setTestResult] = useState<any>(null)
+  const stats = proxyLineStats(value)
+  const draftStats = proxyLineStats(draft)
+  const configured = stats.unique > 0
+  const needsAttention = stats.invalid > 0
+
+  const handleOpenChange = (next: boolean) => {
+    if (saving) return
+    setOpen(next)
+    if (next) {
+      setDraft(value)
+      setError('')
+    }
+  }
+
+  const save = async () => {
+    setSaving(true)
+    setError('')
+    try {
+      const saved = await onSave(draft)
+      if (saved) setOpen(false)
+      else setError(text(language, '保存未完成，请重试。', 'Save did not complete. Try again.'))
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const testPool = async () => {
+    if (!value.trim()) return
+    setTesting(true)
+    setTestState('idle')
+    setTestResult(null)
+    try {
+      const response = await apiFetch('/workbenches/upi/proxy-test', {
+        method: 'POST',
+        body: JSON.stringify({ proxy_pool: value, kind: testKind, sample_size: 10 }),
+      })
+      setTestState(response?.ok === false ? 'failed' : 'success')
+      setTestResult(response)
+      setOpen(true)
+    } catch (caught) {
+      setTestState('failed')
+      setTestResult({
+        total: 0,
+        success_count: 0,
+        failure_count: 0,
+        error: caught instanceof Error ? caught.message : String(caught),
+        results: [],
+      })
+      setOpen(true)
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const testTotal = Number(testResult?.total || 0)
+  const testSuccess = Number(testResult?.success_count || 0)
+  const testFailure = Number(testResult?.failure_count ?? Math.max(0, testTotal - testSuccess))
+  const testSummary = testResult
+    ? text(language, `抽测 ${testTotal}，通过 ${testSuccess}，失败 ${testFailure}`, `Tested ${testTotal}, passed ${testSuccess}, failed ${testFailure}`)
+    : ''
+
+  return (
+    <Dialog.Root open={open} onOpenChange={handleOpenChange}>
+      <div className={cn('flex min-w-0 items-stretch', compact && 'overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-input)]')}>
+        <Dialog.Trigger asChild>
+          <button
+            type="button"
+            disabled={disabled}
+            className="group flex min-w-0 flex-1 items-center gap-3 px-3 py-3 text-left transition-colors hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-60"
+          >
+          <span className={cn(
+            'flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border',
+            configured && !needsAttention
+              ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-500'
+              : needsAttention
+                ? 'border-amber-500/25 bg-amber-500/10 text-amber-500'
+                : 'border-[var(--border)] bg-[var(--bg-input)] text-[var(--text-muted)]',
+          )}>
+            <Network className="h-4 w-4" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-xs font-semibold text-[var(--text-primary)]">{label}</span>
+              {!compact ? <Badge variant={configured ? needsAttention ? 'warning' : 'success' : 'secondary'}>
+                {configured
+                  ? needsAttention ? text(language, '需检查', 'Check') : text(language, '可用', 'Ready')
+                  : text(language, '未配置', 'Not set')}
+              </Badge> : null}
+            </span>
+            <span className="mt-0.5 block truncate text-[11px] text-[var(--text-muted)]">{compact ? configured ? text(language, `${stats.unique} 个节点`, `${stats.unique} nodes`) : text(language, '未配置', 'Not configured') : description}</span>
+            <span className={cn('mt-0.5 truncate text-[10px] text-[var(--text-muted)] sm:hidden', compact ? 'hidden' : 'block')}>
+              {text(language, `${stats.unique} 个节点`, `${stats.unique} nodes`)} · {savedAt ? `${text(language, '保存', 'Saved')} ${formatTime(savedAt)}` : text(language, '尚未保存', 'Not saved')}
+            </span>
+          </span>
+          <span className={cn('shrink-0 text-right', compact ? 'hidden' : 'hidden sm:block')}>
+            <span className="block text-xs font-semibold text-[var(--text-primary)]">
+              {text(language, `${stats.unique} 个节点`, `${stats.unique} nodes`)}
+            </span>
+            <span className="mt-0.5 block text-[11px] text-[var(--text-muted)]">
+              {savedAt ? `${text(language, '保存', 'Saved')} ${formatTime(savedAt)}` : text(language, '尚未保存', 'Not saved')}
+            </span>
+          </span>
+            {!compact ? <Settings2 className="h-4 w-4 shrink-0 text-[var(--text-muted)] transition-colors group-hover:text-[var(--accent)]" /> : null}
+          </button>
+        </Dialog.Trigger>
+        <button
+          type="button"
+          disabled={disabled || !configured || testing}
+          onClick={testPool}
+          className={cn('m-2 ml-0 inline-flex shrink-0 items-center justify-center gap-1 rounded-md border px-2 text-[10px] transition-colors disabled:opacity-45', compact ? 'min-w-9' : 'min-w-14 sm:min-w-32', testState === 'success' ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500' : testState === 'failed' ? 'border-red-500/30 bg-red-500/10 text-red-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}
+          title={text(language, '测试此代理池', 'Test this proxy pool')}
+        >
+          {testing ? <Loader2 className="h-3 w-3 animate-spin" /> : <Activity className="h-3 w-3" />}
+          {!compact ? <span className="sm:hidden">{testState === 'success' ? text(language, '通过', 'Passed') : testState === 'failed' ? text(language, '失败', 'Failed') : text(language, '测试', 'Test')}</span> : null}
+          {!compact ? <span className="hidden sm:inline">{testSummary || text(language, '抽测代理', 'Test proxies')}</span> : null}
+        </button>
+      </div>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px]" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 flex max-h-[calc(100dvh-32px)] w-[min(680px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-card)] shadow-2xl outline-none max-sm:bottom-0 max-sm:left-0 max-sm:top-auto max-sm:max-h-[88dvh] max-sm:w-full max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:rounded-t-xl">
+          <div className="flex items-start gap-3 border-b border-[var(--border)] px-4 py-3.5">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]">
+              <Network className="h-4 w-4" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <Dialog.Title className="text-sm font-semibold text-[var(--text-primary)]">{label}</Dialog.Title>
+              <Dialog.Description className="mt-0.5 text-[11px] text-[var(--text-muted)]">{description}</Dialog.Description>
+            </span>
+            <Dialog.Close asChild>
+              <button type="button" className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]" title={text(language, '关闭', 'Close')}>
+                <X className="h-4 w-4" />
+              </button>
+            </Dialog.Close>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+            <div className="mb-3 flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+              <Route className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+              <span className="font-medium text-[var(--text-primary)]">{routeLabel}</span>
+              <span className="ml-auto text-[var(--text-muted)]">{text(language, '每行一个代理节点', 'One proxy per line')}</span>
+            </div>
+            <ProxyTextarea
+              label={text(language, '代理池内容', 'Proxy pool')}
+              value={draft}
+              onChange={setDraft}
+              disabled={saving}
+              placeholder={placeholder}
+              helper={text(language, '支持 http://、socks5://、socks5h:// 或 user:pass@host:port。', 'Supports http://, socks5://, socks5h://, or user:pass@host:port.')}
+              language={language}
+            />
+            <div className="mt-3 grid grid-cols-4 gap-2 text-center">
+              {[
+                [text(language, '总行数', 'Lines'), draftStats.total],
+                [text(language, '有效节点', 'Unique'), draftStats.unique],
+                [text(language, '重复', 'Duplicate'), draftStats.duplicates],
+                [text(language, '待检查', 'Invalid'), draftStats.invalid],
+              ].map(([name, amount]) => (
+                <div key={String(name)} className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2 py-2">
+                  <div className="text-[10px] text-[var(--text-muted)]">{name}</div>
+                  <div className="mt-0.5 text-sm font-semibold text-[var(--text-primary)]">{amount}</div>
+                </div>
+              ))}
+            </div>
+            {testResult ? (
+              <div className="mt-4 overflow-hidden rounded-lg border border-[var(--border)]">
+                <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--bg-input)] px-3 py-2">
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">{text(language, '最近抽测结果', 'Latest proxy test')}</span>
+                  <Badge variant={testFailure > 0 ? 'danger' : 'success'}>{testSummary}</Badge>
+                </div>
+                {testResult.error ? <div className="px-3 py-2 text-xs text-red-500">{String(testResult.error)}</div> : null}
+                {Array.isArray(testResult.results) && testResult.results.length > 0 ? (
+                  <div className="max-h-52 overflow-auto">
+                    <table className="min-w-[620px] w-full text-[10px]">
+                      <thead className="sticky top-0 bg-[var(--bg-pane)] text-[var(--text-muted)]"><tr><th className="px-3 py-2 text-left">#</th><th className="px-3 py-2 text-left">{text(language, '脱敏节点', 'Masked node')}</th><th className="px-3 py-2 text-left">IP / {text(language, '国家', 'Country')}</th><th className="px-3 py-2 text-left">{text(language, '延迟', 'Latency')}</th><th className="px-3 py-2 text-left">{text(language, '结果', 'Result')}</th></tr></thead>
+                      <tbody>{testResult.results.map((result: any, index: number) => <tr key={`${result.index || index}-${result.host || ''}`} className="border-t border-[var(--border)]/60"><td className="px-3 py-2 text-[var(--text-muted)]">{result.index || index + 1}</td><td className="px-3 py-2 font-mono text-[var(--text-secondary)]">{result.host || result.route || '-'}</td><td className="px-3 py-2 font-mono text-[var(--text-secondary)]">{result.ip || '-'}{result.country ? ` / ${result.country}` : ''}</td><td className="px-3 py-2 text-[var(--text-secondary)]">{Number.isFinite(Number(result.latency_ms)) ? `${Number(result.latency_ms)} ms` : '-'}</td><td className="px-3 py-2"><Badge variant={result.ok ? 'success' : 'danger'}>{result.ok ? text(language, '通过', 'Passed') : String(result.error || text(language, '失败', 'Failed'))}</Badge></td></tr>)}</tbody>
+                    </table>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+            {error ? <div className="mt-3 rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-500">{error}</div> : null}
+          </div>
+          <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] bg-[var(--bg-pane)]/55 px-4 py-3">
+            <span className="text-[10px] text-[var(--text-muted)]">
+              {savedAt ? `${text(language, '上次保存', 'Last saved')} ${formatTime(savedAt)}` : text(language, '首次保存后将跨模式复用', 'The saved pool is shared across modes')}
+            </span>
+            <div className="flex items-center gap-2">
+              <Dialog.Close asChild><Button type="button" variant="outline" size="sm" disabled={saving}>{text(language, '取消', 'Cancel')}</Button></Dialog.Close>
+              <Button type="button" size="sm" onClick={save} disabled={saving}>
+                {saving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1.5 h-3.5 w-3.5" />}
+                {text(language, '保存代理池', 'Save pool')}
+              </Button>
+            </div>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  )
+}
+
+function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave, compact = false }: {
+  kind: 'foarge' | 'codex'
+  value: Record<string, any>
+  savedAt?: string
+  disabled: boolean
+  language: string
+  onSave: (value: Record<string, any>) => Promise<boolean>
+  compact?: boolean
+}) {
+  const [open, setOpen] = useState(false)
+  const [draft, setDraft] = useState<Record<string, any>>(value)
+  const [saving, setSaving] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [testMessage, setTestMessage] = useState('')
+  const isFoarge = kind === 'foarge'
+  const title = isFoarge ? 'Foarge API' : text(language, 'Plus 后补跑 Codex', 'Post-Plus Codex follow-up')
+  const description = isFoarge
+    ? text(language, '提链后等待远端支付与回调终态', 'Wait for remote payment and callback state')
+    : text(language, 'Plus 确认后进入独立 Codex OAuth 队列', 'Queue Codex OAuth independently after Plus is confirmed')
+  const Icon = isFoarge ? CreditCard : FileKey2
+
+  const update = (key: string, next: any) => setDraft((current) => ({ ...current, [key]: next }))
+  const handleOpen = (next: boolean) => {
+    if (saving) return
+    setOpen(next)
+    if (next) {
+      setDraft(value)
+      setTestMessage('')
+    }
+  }
+  const save = async () => {
+    setSaving(true)
+    const ok = await onSave(draft)
+    setSaving(false)
+    if (ok) setOpen(false)
+  }
+  const testFoarge = async () => {
+    setTesting(true)
+    setTestMessage('')
+    try {
+      const response = await apiFetch('/workbenches/upi/foarge-test', {
+        method: 'POST',
+        body: JSON.stringify({ credential: String(draft.credential || ''), base_url: String(draft.base_url || 'https://foarge.com/api/publisher/v1') }),
+      })
+      setTestMessage(response?.ok === false ? text(language, '连接失败', 'Connection failed') : text(language, '连接通过', 'Connection passed'))
+    } catch (caught) {
+      setTestMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  return (
+    <Dialog.Root open={open} onOpenChange={handleOpen}>
+      <Dialog.Trigger asChild>
+        <button type="button" disabled={disabled} className={cn('group flex w-full items-center gap-3 px-3 py-3 text-left hover:bg-[var(--bg-hover)] disabled:opacity-60', compact && 'rounded-lg border border-[var(--border)] bg-[var(--bg-input)]')}>
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--bg-input)] text-[var(--accent)]"><Icon className="h-4 w-4" /></span>
+          <span className="min-w-0 flex-1"><span className="flex items-center gap-2"><span className="truncate text-sm font-semibold text-[var(--text-primary)]">{title}</span>{!compact ? <Badge variant={value.enabled ? 'success' : 'secondary'}>{value.enabled ? text(language, '已启用', 'Enabled') : text(language, '未启用', 'Disabled')}</Badge> : null}</span><span className="mt-0.5 block truncate text-[11px] text-[var(--text-muted)]">{compact ? value.enabled ? text(language, '已启用', 'Enabled') : text(language, '未启用', 'Disabled') : description}</span></span>
+          <span className={cn('text-right', compact ? 'hidden' : 'hidden sm:block')}><span className="block text-[11px] text-[var(--text-secondary)]">{isFoarge ? String(value.base_url || '默认 API') : String(value.browser_mode || 'legacy_cloak')}</span><span className="mt-0.5 block text-[10px] text-[var(--text-muted)]">{savedAt ? formatTime(savedAt) : text(language, '尚未保存', 'Not saved')}</span></span>
+          {!compact ? <Settings2 className="h-4 w-4 text-[var(--text-muted)] group-hover:text-[var(--accent)]" /> : null}
+        </button>
+      </Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px]" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 flex max-h-[calc(100dvh-32px)] w-[min(680px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-card)] shadow-2xl outline-none max-sm:bottom-0 max-sm:left-0 max-sm:top-auto max-sm:max-h-[88dvh] max-sm:w-full max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:rounded-t-xl">
+          <div className="flex items-start gap-3 border-b border-[var(--border)] px-4 py-3.5"><span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]"><Icon className="h-4 w-4" /></span><span className="min-w-0 flex-1"><Dialog.Title className="text-sm font-semibold text-[var(--text-primary)]">{title}</Dialog.Title><Dialog.Description className="mt-0.5 text-[11px] text-[var(--text-muted)]">{description}</Dialog.Description></span><Dialog.Close asChild><button type="button" className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X className="h-4 w-4" /></button></Dialog.Close></div>
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
+            <Checkbox checked={Boolean(draft.enabled)} onChange={(checked) => update('enabled', checked)} label={isFoarge ? text(language, '启用 Foarge API 支付和回调等待', 'Enable Foarge payment and callback wait') : text(language, '启用 Plus 后自动补跑 Codex OAuth', 'Enable automatic post-Plus Codex OAuth')} />
+            {isFoarge ? (
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div><FieldLabel>{text(language, 'API 凭证', 'API credential')}</FieldLabel><input type="password" value={draft.credential || ''} onChange={(event) => update('credential', event.target.value)} className="control-surface" autoComplete="off" /></div>
+                <div><FieldLabel>{text(language, 'API 地址', 'API base URL')}</FieldLabel><input value={draft.base_url || 'https://foarge.com/api/publisher/v1'} onChange={(event) => update('base_url', event.target.value)} className="control-surface" /></div>
+                <div><FieldLabel>{text(language, '加价（CNY）', 'Markup (CNY)')}</FieldLabel><input type="number" min="0" step="0.01" value={draft.markup_cny ?? 0} onChange={(event) => update('markup_cny', Number(event.target.value))} className="control-surface" /></div>
+                <div><FieldLabel>{text(language, '轮询间隔（秒）', 'Poll interval (s)')}</FieldLabel><input type="number" min="3" value={draft.poll_interval || 10} onChange={(event) => update('poll_interval', Number(event.target.value))} className="control-surface" /></div>
+                <div><FieldLabel>{text(language, '排队超时（秒）', 'Queue timeout (s)')}</FieldLabel><input type="number" min="30" value={draft.queue_timeout || 1800} onChange={(event) => update('queue_timeout', Number(event.target.value))} className="control-surface" /></div>
+                <div><FieldLabel>{text(language, '支付超时（秒）', 'Payment timeout (s)')}</FieldLabel><input type="number" min="30" value={draft.payment_timeout || 1800} onChange={(event) => update('payment_timeout', Number(event.target.value))} className="control-surface" /></div>
+                <div><FieldLabel>{text(language, 'Plus 复检超时（秒）', 'Plus verify timeout (s)')}</FieldLabel><input type="number" min="5" value={draft.plus_verify_timeout || 90} onChange={(event) => update('plus_verify_timeout', Number(event.target.value))} className="control-surface" /></div>
+                <div><FieldLabel>{text(language, 'Plus 复检间隔（秒）', 'Plus verify interval (s)')}</FieldLabel><input type="number" min="1" value={draft.plus_verify_interval || 5} onChange={(event) => update('plus_verify_interval', Number(event.target.value))} className="control-surface" /></div>
+              </div>
+            ) : <><div className="grid gap-3 sm:grid-cols-2"><div><FieldLabel>{text(language, '执行流程', 'Execution flow')}</FieldLabel><select value={draft.browser_mode || 'legacy_cloak'} onChange={(event) => update('browser_mode', event.target.value)} className="control-surface"><option value="legacy_cloak">{text(language, '旧项目原流程（Cloak）', 'Legacy source flow (Cloak)')}</option><option value="camoufox_headed">Camoufox 前台</option><option value="camoufox_headless">Camoufox 后台</option><option value="bitbrowser_headed">BitBrowser 前台</option><option value="bitbrowser_hidden">BitBrowser 隐藏</option><option value="bitbrowser_headless">BitBrowser 后台</option></select></div><div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={draft.concurrency || 1} onChange={(event) => update('concurrency', Number(event.target.value))} className="control-surface" /></div></div><div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, '默认直接复用旧项目 .env 中的 Cloak、邮箱 OTP、接码平台和国家配置。', 'By default this reuses the source project .env for Cloak, email OTP, SMS provider, and country settings.')}</div></>}
+            {testMessage ? <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">{testMessage}</div> : null}
+          </div>
+          <div className="flex items-center justify-end gap-2 border-t border-[var(--border)] bg-[var(--bg-pane)]/55 px-4 py-3">{isFoarge ? <Button type="button" variant="outline" size="sm" onClick={testFoarge} disabled={testing || !String(draft.credential || '').trim()}>{testing ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Activity className="mr-1.5 h-3.5 w-3.5" />}{text(language, '测试连接', 'Test connection')}</Button> : null}<Dialog.Close asChild><Button type="button" variant="outline" size="sm">{text(language, '取消', 'Cancel')}</Button></Dialog.Close><Button type="button" size="sm" onClick={save} disabled={saving}>{saving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1.5 h-3.5 w-3.5" />}{text(language, '保存设置', 'Save settings')}</Button></div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  )
+}
+
+const UPI_WORKFLOW_STATUS_OPTIONS = [
+  { value: 'not_run', zh: '未运行', en: 'Not run', variant: 'secondary' },
+  { value: 'queued', zh: '排队中', en: 'Queued', variant: 'secondary' },
+  { value: 'registering', zh: '注册中', en: 'Registering', variant: 'default' },
+  { value: 'free_preflight', zh: 'Free 预检', en: 'Free preflight', variant: 'default' },
+  { value: 'extracting_link', zh: '提链中', en: 'Extracting link', variant: 'default' },
+  { value: 'waiting_payment', zh: '等待支付', en: 'Waiting payment', variant: 'warning' },
+  { value: 'paying', zh: '支付中', en: 'Paying', variant: 'warning' },
+  { value: 'plus_rechecking', zh: 'Plus 复检中', en: 'Plus rechecking', variant: 'default' },
+  { value: 'not_eligible', zh: '不符合条件', en: 'Not eligible', variant: 'warning' },
+  { value: 'uncertain', zh: '支付结果待核对', en: 'Payment result uncertain', variant: 'warning' },
+  { value: 'link_expired', zh: '链接过期', en: 'Link expired', variant: 'danger' },
+  { value: 'link_failed', zh: '提链失败', en: 'Link failed', variant: 'danger' },
+  { value: 'payment_failed', zh: '支付失败', en: 'Payment failed', variant: 'danger' },
+  { value: 'plus_recheck_failed', zh: 'Plus 复检失败', en: 'Plus recheck failed', variant: 'danger' },
+  { value: 'banned', zh: '账号已封禁', en: 'Banned', variant: 'danger' },
+  { value: 'cancelled', zh: '已取消', en: 'Cancelled', variant: 'secondary' },
+  { value: 'completed', zh: '已完成', en: 'Completed', variant: 'success' },
+] as const
+
+const CODEX_FOLLOWUP_STATUS_OPTIONS = [
+  { value: 'succeeded', zh: '补跑成功', en: 'Succeeded', variant: 'success', summaryKey: 'codex_succeeded' },
+  { value: 'failed', zh: '补跑失败', en: 'Failed', variant: 'danger', summaryKey: 'codex_failed' },
+  { value: 'running', zh: '补跑中', en: 'Running', variant: 'default', summaryKey: 'codex_running' },
+  { value: 'queued', zh: '等待补跑', en: 'Queued', variant: 'warning', summaryKey: 'codex_queued' },
+  { value: 'not_run', zh: '未补跑', en: 'Not run', variant: 'secondary', summaryKey: 'codex_not_run' },
+  { value: 'cancelled', zh: '已取消', en: 'Cancelled', variant: 'secondary', summaryKey: 'codex_cancelled' },
+  { value: 'interrupted', zh: '已中断', en: 'Interrupted', variant: 'warning', summaryKey: 'codex_interrupted' },
+  { value: 'skipped', zh: '已跳过', en: 'Skipped', variant: 'secondary', summaryKey: 'codex_skipped' },
+  { value: 'deactivated', zh: '账号已废', en: 'Deactivated', variant: 'danger', summaryKey: 'codex_deactivated' },
+] as const
+
+type UpiWorkflowBadgeVariant = (typeof UPI_WORKFLOW_STATUS_OPTIONS)[number]['variant']
+type CodexFollowupBadgeVariant = (typeof CODEX_FOLLOWUP_STATUS_OPTIONS)[number]['variant']
+
+function getUpiWorkflowStatus(status: unknown) {
+  const normalized = String(status || 'not_run').trim().toLowerCase()
+  return UPI_WORKFLOW_STATUS_OPTIONS.find((option) => option.value === normalized) || {
+    value: normalized,
+    zh: normalized || '未运行',
+    en: normalized || 'Not run',
+    variant: 'secondary' as UpiWorkflowBadgeVariant,
+  }
+}
+
+function getCodexFollowupStatus(status: unknown) {
+  const raw = String(status || 'not_run').trim().toLowerCase()
+  const normalized = raw === 'success' ? 'succeeded' : raw === 'retrying' ? 'running' : raw
+  return CODEX_FOLLOWUP_STATUS_OPTIONS.find((option) => option.value === normalized) || {
+    value: normalized || 'not_run',
+    zh: normalized || '未补跑',
+    en: normalized || 'Not run',
+    variant: 'secondary' as CodexFollowupBadgeVariant,
+    summaryKey: '',
+  }
+}
+
+function getUpiWorkflowFallbackMessage(status: string, language: string) {
+  if (status === 'waiting_payment') {
+    return text(language, '提链成功，等待扫码支付或 API 支付入队。', 'Link ready; waiting for QR payment or API payment queueing.')
+  }
+  return ''
+}
+
+function AccountSelector({ selected, onSelectedChange, disabled, language, enhanced = false, showUpiWorkflow = false, allowCodexFollowup = false, selectable = true, codexFollowup = {} }: {
+  selected: Set<string>
+  onSelectedChange: (next: Set<string>) => void
+  disabled: boolean
+  language: string
+  enhanced?: boolean
+  showUpiWorkflow?: boolean
+  allowCodexFollowup?: boolean
+  selectable?: boolean
+  codexFollowup?: Record<string, any>
+}) {
+  const [items, setItems] = useState<any[]>([])
+  const [total, setTotal] = useState(0)
+  const [summary, setSummary] = useState<Record<string, number>>({})
+  const [search, setSearch] = useState('')
+  const [planFilter, setPlanFilter] = useState('')
+  const [validityFilter, setValidityFilter] = useState('')
+  const [statusFilter, setStatusFilter] = useState('')
+  const [workflowStatusFilter, setWorkflowStatusFilter] = useState('')
+  const [codexStatusFilter, setCodexStatusFilter] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [refreshing, setRefreshing] = useState(false)
+  const [codexRunning, setCodexRunning] = useState(false)
+  const [exportFormat, setExportFormat] = useState<'cpa' | 'sub2api'>('cpa')
+  const [exporting, setExporting] = useState<'' | 'selected' | 'filtered'>('')
+  const [error, setError] = useState('')
+  const [actionMessage, setActionMessage] = useState('')
+  const codexStatusCacheRef = useRef(new Map<string, string>())
+  const codexExportableCacheRef = useRef(new Map<string, boolean>())
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const params = new URLSearchParams({ page: '1', page_size: '200' })
+      if (search.trim()) params.set('search', search.trim())
+      if (planFilter) params.set('plan', planFilter)
+      if (validityFilter) params.set('validity_status', validityFilter)
+      if (statusFilter) params.set('display_status', statusFilter)
+      if (showUpiWorkflow && workflowStatusFilter) params.set('workflow_status', workflowStatusFilter)
+      if (allowCodexFollowup && codexStatusFilter) params.set('codex_status', codexStatusFilter)
+      const response = await apiFetch(`/workbenches/accounts?${params}`)
+      const nextItems = normalizeList(response)
+      nextItems.forEach((item: any) => {
+        const id = String(item?.id || '')
+        if (id) {
+          codexStatusCacheRef.current.set(id, getCodexFollowupStatus(item?.latest_codex?.status).value)
+          codexExportableCacheRef.current.set(id, Boolean(item?.latest_codex?.exportable))
+        }
+      })
+      setItems(nextItems)
+      setTotal(Number(response?.total || nextItems.length))
+      setSummary(response?.summary && typeof response.summary === 'object' ? response.summary : {})
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught))
+      setItems([])
+      setSummary({})
+    } finally {
+      setLoading(false)
+    }
+  }, [allowCodexFollowup, codexStatusFilter, planFilter, search, showUpiWorkflow, statusFilter, validityFilter, workflowStatusFilter])
+
+  useEffect(() => {
+    const timer = window.setTimeout(load, 250)
+    return () => window.clearTimeout(timer)
+  }, [load])
+
+  const visibleIds = items.map((item) => String(item.id))
+  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id))
+  const visibleSelectedCount = visibleIds.filter((id) => selected.has(id)).length
+  const hiddenSelectedCount = Math.max(0, selected.size - visibleSelectedCount)
+  const selectedFailedIds = Array.from(selected)
+    .filter((id) => ['failed', 'cancelled', 'interrupted'].includes(codexStatusCacheRef.current.get(id) || ''))
+    .map(Number)
+    .filter(Number.isFinite)
+  const selectedSucceededCount = Array.from(selected)
+    .filter((id) => codexStatusCacheRef.current.get(id) === 'succeeded' && codexExportableCacheRef.current.get(id))
+    .length
+
+  const toggle = (id: string) => {
+    const next = new Set(selected)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    onSelectedChange(next)
+  }
+
+  const toggleAll = () => {
+    const next = new Set(selected)
+    if (allVisibleSelected) visibleIds.forEach((id) => next.delete(id))
+    else visibleIds.forEach((id) => next.add(id))
+    onSelectedChange(next)
+  }
+
+  const clearAllSelected = () => onSelectedChange(new Set())
+
+  const refreshPlans = async () => {
+    const ids = (selected.size ? Array.from(selected) : visibleIds).map(Number).filter(Number.isFinite)
+    if (ids.length === 0) return
+    setRefreshing(true)
+    setActionMessage('')
+    try {
+      const response = await apiFetch('/accounts/refresh-plan?platform=chatgpt', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      })
+      setActionMessage(text(language, `套餐已刷新 ${Number(response?.updated ?? response?.success ?? 0)}/${ids.length}`, `Refreshed ${Number(response?.updated ?? response?.success ?? 0)}/${ids.length}`))
+      await load()
+    } catch (caught) {
+      setActionMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  const submitCodex = async (ids: number[], retryFailedOnly = false) => {
+    if (ids.length === 0) {
+      setActionMessage(retryFailedOnly
+        ? text(language, '选中账号中没有失败、取消或中断的补跑记录。', 'No selected account has a failed, cancelled, or interrupted follow-up.')
+        : text(language, '请先选择需要补跑 Codex 授权的账号。', 'Select accounts for Codex OAuth.'))
+      return
+    }
+    setCodexRunning(true)
+    setActionMessage('')
+    try {
+      const response = await apiFetch('/tasks/codex-oauth', {
+        method: 'POST',
+        body: JSON.stringify({
+          platform: 'chatgpt',
+          ids,
+          browser_mode: String(codexFollowup.browser_mode || 'legacy_cloak'),
+          bit_profile_id: String(codexFollowup.bit_profile_id || ''),
+          concurrency: Math.max(1, Number(codexFollowup.concurrency || 1)),
+        }),
+      })
+      const skippedIds = Array.isArray(response?.skipped_ids) ? response.skipped_ids.map(String) : []
+      ids.filter((id) => !skippedIds.includes(String(id))).forEach((id) => {
+        codexStatusCacheRef.current.set(String(id), 'queued')
+        codexExportableCacheRef.current.set(String(id), false)
+      })
+      const reusedSuffix = response?.reused
+        ? text(language, ' · 已复用正在执行的任务', ' · reused active task')
+        : skippedIds.length
+          ? text(language, ` · 跳过 ${skippedIds.length} 个已在队列中的账号`, ` · skipped ${skippedIds.length} already queued`)
+          : ''
+      setActionMessage(`${retryFailedOnly ? text(language, '失败账号重新补跑已提交', 'Failed-account retry submitted') : text(language, 'Codex 补跑任务已提交', 'Codex follow-up submitted')} · ${shortId(response?.task_id || response?.id)}${reusedSuffix}`)
+      await load()
+    } catch (caught) {
+      setActionMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setCodexRunning(false)
+    }
+  }
+
+  const runSelectedCodex = () => submitCodex(Array.from(selected).map(Number).filter(Number.isFinite))
+  const rerunSelectedFailedCodex = () => submitCodex(selectedFailedIds, true)
+
+  const exportCodexSucceeded = async (scope: 'selected' | 'filtered') => {
+    if (scope === 'selected' && selectedSucceededCount === 0) {
+      setActionMessage(text(language, '选中账号中没有补跑成功且凭证完整的账号。', 'No selected account has a successful follow-up with complete credentials.'))
+      return
+    }
+    setExporting(scope)
+    setActionMessage('')
+    try {
+      const { blob, filename } = await apiDownload('/workbenches/accounts/codex-export', {
+        method: 'POST',
+        body: JSON.stringify({
+          format: exportFormat,
+          ids: scope === 'selected' ? Array.from(selected).map(Number).filter(Number.isFinite) : [],
+          select_all_filtered: scope === 'filtered',
+          search: search.trim(),
+          plan: planFilter,
+          validity_status: validityFilter,
+          display_status: statusFilter,
+          codex_status: 'succeeded',
+        }),
+      })
+      triggerBrowserDownload(blob, filename)
+      setActionMessage(scope === 'selected'
+        ? text(language, `已导出选中的 ${selectedSucceededCount} 个成功账号。`, `Exported ${selectedSucceededCount} selected successful accounts.`)
+        : text(language, '已导出当前筛选范围内的全部成功账号。', 'Exported all successful accounts in the current filters.'))
+    } catch (caught) {
+      setActionMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setExporting('')
+    }
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1">
+          <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+          <input
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder={text(language, '搜索邮箱或账号', 'Search email or account')}
+            className="control-surface pl-9"
+          />
+        </div>
+        <Button variant="outline" size="sm" onClick={load} disabled={loading} title={text(language, '刷新账号目录', 'Refresh account directory')} aria-label={text(language, '刷新账号目录', 'Refresh account directory')}>
+          <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
+        </Button>
+      </div>
+      {enhanced ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <select value={planFilter} onChange={(event) => setPlanFilter(event.target.value)} className="control-surface control-surface-compact min-w-24 flex-1">
+            <option value="">{text(language, '全部套餐', 'All plans')}</option><option value="plus">Plus</option><option value="free">Free</option><option value="unknown">Unknown</option>
+          </select>
+          <select value={validityFilter} onChange={(event) => setValidityFilter(event.target.value)} className="control-surface control-surface-compact min-w-24 flex-1">
+            <option value="">{text(language, '全部有效性', 'All validity')}</option><option value="valid">{text(language, '有效', 'Valid')}</option><option value="invalid">{text(language, '失效', 'Invalid')}</option><option value="unknown">Unknown</option>
+          </select>
+          <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-24 flex-1">
+            <option value="">{text(language, '全部账号状态', 'All account status')}</option><option value="plus">Plus</option><option value="subscribed">Subscribed</option><option value="trial">Trial</option><option value="free">Free</option><option value="registered">Registered</option><option value="active">Active</option><option value="invalid">Invalid</option><option value="expired">Expired</option><option value="unknown">Unknown</option>
+          </select>
+          {showUpiWorkflow ? <select value={workflowStatusFilter} onChange={(event) => setWorkflowStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-32 flex-1">
+            <option value="">{text(language, '全部 UPI 进度', 'All UPI progress')}</option>
+            {UPI_WORKFLOW_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{text(language, option.zh, option.en)}</option>)}
+          </select> : null}
+          {allowCodexFollowup ? <select value={codexStatusFilter} onChange={(event) => setCodexStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-32 flex-1">
+            <option value="">{text(language, '全部补跑状态', 'All follow-up status')}</option>
+            {CODEX_FOLLOWUP_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{text(language, option.zh, option.en)}</option>)}
+          </select> : null}
+        </div>
+      ) : null}
+      {enhanced ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2">
+          <div className="flex min-w-0 flex-1 flex-wrap gap-1.5">
+            <Badge variant="secondary">{text(language, `匹配 ${total} / 总计 ${summary.total ?? total}`, `${total} matched / ${summary.total ?? total} total`)}</Badge>
+            <Badge variant="success">Plus {summary.plus ?? 0}</Badge>
+            <Badge variant="secondary">Free {summary.free ?? 0}</Badge>
+            <Badge variant="success">{text(language, `有效 ${summary.valid ?? 0}`, `Valid ${summary.valid ?? 0}`)}</Badge>
+            <Badge variant={Number(summary.invalid || 0) ? 'danger' : 'secondary'}>{text(language, `失效 ${summary.invalid ?? 0}`, `Invalid ${summary.invalid ?? 0}`)}</Badge>
+          </div>
+          <Button type="button" variant="outline" size="sm" onClick={refreshPlans} disabled={refreshing || loading}>
+            <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', refreshing && 'animate-spin')} />{text(language, '刷新套餐', 'Refresh plan')}
+          </Button>
+          {allowCodexFollowup ? <Button type="button" variant="outline" size="sm" onClick={runSelectedCodex} disabled={codexRunning || selected.size === 0}>
+            {codexRunning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <FileKey2 className="mr-1.5 h-3.5 w-3.5" />}{text(language, '选中账号补跑 Codex', 'Run Codex for selected')}
+          </Button> : null}
+        </div>
+      ) : null}
+      {enhanced && allowCodexFollowup ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            <span className="mr-1 text-[11px] font-medium text-[var(--text-muted)]">{text(language, '补跑状态', 'Follow-up')}</span>
+            <button type="button" onClick={() => setCodexStatusFilter('')} aria-pressed={!codexStatusFilter} className={cn('rounded-md border px-2 py-1 text-[11px] font-medium transition-colors', !codexStatusFilter ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-primary)]')}>
+              {text(language, '全部', 'All')}
+            </button>
+            {CODEX_FOLLOWUP_STATUS_OPTIONS.map((option) => (
+              <button key={option.value} type="button" onClick={() => setCodexStatusFilter(option.value)} aria-pressed={codexStatusFilter === option.value} className={cn('rounded-md border px-2 py-1 text-[11px] font-medium transition-colors', codexStatusFilter === option.value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-primary)]')}>
+                {text(language, option.zh, option.en)} {summary[option.summaryKey] ?? 0}
+              </button>
+            ))}
+            <Badge variant="success">{text(language, `可导出 ${summary.codex_exportable ?? 0}`, `Exportable ${summary.codex_exportable ?? 0}`)}</Badge>
+            {Number(summary.codex_incomplete || 0) > 0 ? <Badge variant="warning">{text(language, `凭证不完整 ${summary.codex_incomplete}`, `Incomplete ${summary.codex_incomplete}`)}</Badge> : null}
+          </div>
+          <Button type="button" variant="outline" size="sm" onClick={rerunSelectedFailedCodex} disabled={codexRunning || selectedFailedIds.length === 0}>
+            <RotateCcw className="mr-1.5 h-3.5 w-3.5" />{text(language, `重跑选中失败 ${selectedFailedIds.length}`, `Retry selected failures ${selectedFailedIds.length}`)}
+          </Button>
+          <select value={exportFormat} onChange={(event) => setExportFormat(event.target.value as 'cpa' | 'sub2api')} className="control-surface control-surface-compact w-auto min-w-24" aria-label={text(language, '成功账号导出格式', 'Successful account export format')}>
+            <option value="cpa">CPA</option><option value="sub2api">Sub2Api</option>
+          </select>
+          <Button type="button" variant="outline" size="sm" onClick={() => exportCodexSucceeded('selected')} disabled={Boolean(exporting) || selectedSucceededCount === 0}>
+            {exporting === 'selected' ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1.5 h-3.5 w-3.5" />}{text(language, `导出选中可用 ${selectedSucceededCount}`, `Export selected ready ${selectedSucceededCount}`)}
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={() => exportCodexSucceeded('filtered')} disabled={Boolean(exporting)}>
+            {exporting === 'filtered' ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1.5 h-3.5 w-3.5" />}{text(language, '导出全部筛选可用', 'Export all filtered ready')}
+          </Button>
+        </div>
+      ) : null}
+      {actionMessage ? <div className="text-[11px] text-[var(--text-secondary)]">{actionMessage}</div> : null}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+        {selectable ? <button type="button" onClick={toggleAll} disabled={disabled || items.length === 0} className="hover:text-[var(--accent)]">
+          {allVisibleSelected ? text(language, '取消当前页', 'Clear visible') : text(language, '选择当前页', 'Select visible')}
+        </button> : <span>{text(language, '账号目录只读', 'Read-only account directory')}</span>}
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {enhanced && selectable ? (
+            <span className="text-right">{text(language, `已选总数 ${selected.size} · 当前可见已选 ${visibleSelectedCount}/${items.length} · 隐藏已选 ${hiddenSelectedCount}`, `${selected.size} selected · ${visibleSelectedCount}/${items.length} visible selected · ${hiddenSelectedCount} selected hidden`)}</span>
+          ) : <span>{selectable ? text(language, `已选 ${selected.size} / 共 ${total}`, `${selected.size} selected / ${total} total`) : text(language, `共 ${total}`, `${total} total`)}</span>}
+          {selectable && selected.size > 0 ? <button type="button" onClick={clearAllSelected} disabled={disabled} className="inline-flex items-center gap-1 text-red-500 hover:text-red-400"><X className="h-3 w-3" />{text(language, '清空全部已选', 'Clear all selected')}</button> : null}
+        </div>
+      </div>
+      {enhanced && hiddenSelectedCount > 0 ? <div className="rounded-md border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-[10px] text-amber-500">{text(language, `当前筛选隐藏了 ${hiddenSelectedCount} 个已选账号，启动时仍会一起运行。`, `${hiddenSelectedCount} selected accounts are hidden by filters and will still run when started.`)}</div> : null}
+      <div className="max-h-[520px] overflow-y-auto rounded-lg border border-[var(--border)]">
+        {error ? (
+          <div className={cn('p-4 text-red-500', enhanced ? 'text-sm' : 'text-xs')}>{error}</div>
+        ) : items.length === 0 ? (
+          <div className={cn('flex min-h-32 items-center justify-center text-[var(--text-muted)]', enhanced ? 'text-sm' : 'text-xs')}>
+            {loading ? text(language, '载入账号…', 'Loading accounts…') : text(language, '没有匹配账号', 'No matching accounts')}
+          </div>
+        ) : (
+          <table className={cn('w-full', enhanced ? allowCodexFollowup ? 'min-w-[1240px] text-sm' : 'min-w-[980px] text-sm' : 'text-xs')}>
+            <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
+              <tr className="border-b border-[var(--border)]">
+                <th className="w-9 px-3 py-2 text-left">
+                  {selectable ? <input type="checkbox" checked={allVisibleSelected} disabled={disabled || items.length === 0} onChange={toggleAll} className="checkbox-accent" aria-label={allVisibleSelected ? text(language, '取消选择当前页账号', 'Clear visible accounts') : text(language, '选择当前页账号', 'Select visible accounts')} /> : null}
+                </th>
+                <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '账号', 'Account')}</th>
+                {enhanced ? <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '套餐', 'Plan')}</th> : null}
+                {enhanced ? <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '有效性', 'Validity')}</th> : null}
+                <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '状态', 'Status')}</th>
+                {allowCodexFollowup ? <th className="min-w-56 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, 'Codex 补跑', 'Codex follow-up')}</th> : null}
+                {showUpiWorkflow ? <th className="min-w-52 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '最近 UPI 自动化', 'Latest UPI workflow')}</th> : null}
+                <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{enhanced ? text(language, '汇总', 'Summary') : 'Token'}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item) => {
+                const id = String(item.id)
+                const latestWorkflow = item.latest_workflow && typeof item.latest_workflow === 'object' ? item.latest_workflow : {}
+                const workflowStatus = getUpiWorkflowStatus(latestWorkflow.status)
+                const workflowLabel = latestWorkflow.label || text(language, workflowStatus.zh, workflowStatus.en)
+                const workflowMessage = latestWorkflow.message || getUpiWorkflowFallbackMessage(workflowStatus.value, language)
+                const latestCodex = item.latest_codex && typeof item.latest_codex === 'object' ? item.latest_codex : {}
+                const codexStatus = getCodexFollowupStatus(latestCodex.status)
+                const codexMessage = String(latestCodex.error || latestCodex.message || '')
+                const codexUpdatedAt = latestCodex.finished_at || latestCodex.updated_at || latestCodex.started_at || latestCodex.queued_at
+                return (
+                  <tr key={id} className="border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]">
+                    <td className="px-3 py-2.5">
+                      <input
+                        type="checkbox"
+                        checked={selected.has(id)}
+                        disabled={disabled || !selectable}
+                        onChange={() => toggle(id)}
+                        className="checkbox-accent"
+                        aria-label={text(language, `选择账号 ${item.email || id}`, `Select account ${item.email || id}`)}
+                      />
+                    </td>
+                    <td className="px-3 py-2.5">
+                      <div className="max-w-[280px] truncate font-medium text-[var(--text-primary)]">{item.email || id}</div>
+                      <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{shortId(id)}</div>
+                    </td>
+                    {enhanced ? <td className="px-3 py-2.5"><Badge variant={String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'success' : 'secondary'}>{String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'Plus' : String(item.plan_state || 'Unknown')}</Badge></td> : null}
+                    {enhanced ? <td className="px-3 py-2.5"><Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge></td> : null}
+                    <td className="px-3 py-2.5"><Badge variant="secondary">{item.display_status || item.plan_state || '-'}</Badge></td>
+                    {allowCodexFollowup ? (
+                      <td className="px-3 py-2.5 align-top">
+                        <Badge variant={codexStatus.variant}>{text(language, codexStatus.zh, codexStatus.en)}</Badge>
+                        {codexMessage ? <div className={cn('mt-1 max-w-72 whitespace-normal text-[11px] leading-4', codexStatus.value === 'failed' ? 'text-red-500' : 'text-[var(--text-secondary)]')} title={codexMessage}>{codexMessage}</div> : null}
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                          <span>{codexUpdatedAt ? formatTime(codexUpdatedAt) : text(language, '暂无补跑记录', 'No follow-up yet')}</span>
+                          {latestCodex.attempt_count ? <span>{text(language, `第 ${latestCodex.attempt_count} 次`, `Attempt ${latestCodex.attempt_count}`)}</span> : null}
+                          {latestCodex.task_id ? <span title={String(latestCodex.task_id)}>Task {shortId(latestCodex.task_id)}</span> : null}
+                        </div>
+                      </td>
+                    ) : null}
+                    {showUpiWorkflow ? (
+                      <td className="px-3 py-2.5 align-top">
+                        <Badge variant={workflowStatus.variant}>{workflowLabel}</Badge>
+                        {workflowMessage ? <div className="mt-1 max-w-64 whitespace-normal text-[11px] leading-4 text-[var(--text-secondary)]" title={String(workflowMessage)}>{String(workflowMessage)}</div> : null}
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                          <span>{latestWorkflow.updated_at ? formatTime(latestWorkflow.updated_at) : text(language, '暂无运行记录', 'No run yet')}</span>
+                          {latestWorkflow.run_id ? <span title={String(latestWorkflow.run_id)}>Run {shortId(latestWorkflow.run_id)}</span> : null}
+                        </div>
+                      </td>
+                    ) : null}
+                    <td className="px-3 py-2.5">
+                      {enhanced ? <div><div className="text-[11px] text-[var(--text-secondary)]">{item.plan_name || '-'} · {item.has_token ? 'Token OK' : 'No token'}</div><div className="mt-0.5 text-[10px] text-[var(--text-muted)]">{item.checked_at ? formatTime(item.checked_at) : text(language, '未检查套餐', 'Not checked')}</div></div> : item.has_token ? <CheckCircle2 className="h-4 w-4 text-emerald-500" /> : <XCircle className="h-4 w-4 text-red-500" />}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function ManualCredentialPanel({ value, onChange, parsed, selected, onParsed, onSelectedChange, disabled, language }: {
+  value: string
+  onChange: (value: string) => void
+  parsed: ParsedCredential[]
+  selected: Set<string>
+  onParsed: (items: ParsedCredential[]) => void
+  onSelectedChange: (next: Set<string>) => void
+  disabled: boolean
+  language: string
+}) {
+  const [parsing, setParsing] = useState(false)
+  const [parseError, setParseError] = useState('')
+
+  const parse = async () => {
+    setParsing(true)
+    setParseError('')
+    const localItems = parseCredentialsLocally(value)
+    onParsed(localItems)
+    onSelectedChange(new Set(localItems.filter((item) => item.valid && !item.expired).map((item) => item.key)))
+    try {
+      const response = await apiFetch('/workbenches/credentials/parse', {
+        method: 'POST',
+        body: JSON.stringify({ value }),
+      })
+      const normalized = normalizeParsedCredentials(response, value)
+      onParsed(normalized)
+      onSelectedChange(new Set(normalized.filter((item) => item.valid && !item.expired).map((item) => item.key)))
+    } catch (caught) {
+      if (localItems.length === 0 || localItems.every((item) => !item.valid)) {
+        setParseError(caught instanceof Error ? caught.message : String(caught))
+      }
+    } finally {
+      setParsing(false)
+    }
+  }
+
+  const validCount = parsed.filter((item) => item.valid && !item.expired).length
+  const expiredCount = parsed.filter((item) => item.expired).length
+  const invalidCount = parsed.filter((item) => !item.valid).length
+
+  const toggle = (key: string) => {
+    const next = new Set(selected)
+    if (next.has(key)) next.delete(key)
+    else next.add(key)
+    onSelectedChange(next)
+  }
+
+  const paste = async () => {
+    try {
+      const clipboard = await navigator.clipboard.readText()
+      if (clipboard) onChange(clipboard)
+    } catch {
+      // Browser clipboard permission is optional; the textarea remains available.
+    }
+  }
+
+  return (
+    <div className="space-y-3">
+      <div>
+        <FieldLabel hint={text(language, '每行一条，也接受 JSON 数组', 'One per line; JSON arrays are supported')}>
+          Access Token / Session JSON
+        </FieldLabel>
+        <textarea
+          value={value}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.value)}
+          placeholder={text(language, '粘贴多条 Access Token、Session JSON 或 JSON 数组…', 'Paste access tokens, session JSON, or a JSON array…')}
+          className="control-surface control-surface-mono min-h-40 resize-y"
+        />
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" onClick={paste} disabled={disabled}>
+          <Clipboard className="mr-1.5 h-3.5 w-3.5" />{text(language, '粘贴', 'Paste')}
+        </Button>
+        <Button size="sm" onClick={parse} disabled={disabled || parsing || !value.trim()}>
+          {parsing ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}
+          {text(language, '解析凭证', 'Parse credentials')}
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={disabled || (!value && parsed.length === 0)}
+          onClick={() => { onChange(''); onParsed([]); onSelectedChange(new Set()) }}
+        >
+          <X className="mr-1 h-3.5 w-3.5" />{text(language, '清空', 'Clear')}
+        </Button>
+        {parsed.length > 0 ? (
+          <div className="ml-auto flex flex-wrap gap-1.5">
+            <Badge variant="success">{text(language, `有效 ${validCount}`, `${validCount} valid`)}</Badge>
+            <Badge variant="warning">{text(language, `过期 ${expiredCount}`, `${expiredCount} expired`)}</Badge>
+            <Badge variant={invalidCount ? 'danger' : 'secondary'}>{text(language, `错误 ${invalidCount}`, `${invalidCount} invalid`)}</Badge>
+          </div>
+        ) : null}
+      </div>
+      {parseError ? <div className="rounded-lg border border-red-500/25 bg-red-500/10 p-3 text-xs text-red-500">{parseError}</div> : null}
+      {parsed.length > 0 ? (
+        <div className="max-h-[300px] overflow-y-auto rounded-lg border border-[var(--border)]">
+          <table className="w-full text-xs">
+            <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
+              <tr className="border-b border-[var(--border)]">
+                <th className="w-9 px-3 py-2"></th>
+                <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '凭证', 'Credential')}</th>
+                <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '账号', 'Account')}</th>
+                <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '有效期', 'Expiry')}</th>
+                <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '状态', 'Status')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {parsed.map((item) => {
+                const selectable = item.valid && !item.expired
+                return (
+                  <tr key={item.key} className="border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]">
+                    <td className="px-3 py-2.5">
+                      <input
+                        type="checkbox"
+                        checked={selected.has(item.key)}
+                        disabled={disabled || !selectable}
+                        onChange={() => toggle(item.key)}
+                        className="checkbox-accent"
+                      />
+                    </td>
+                    <td className="px-3 py-2.5 font-mono text-[10px] text-[var(--text-secondary)]">{item.tokenPreview}</td>
+                    <td className="px-3 py-2.5">
+                      <div className="max-w-48 truncate text-[var(--text-primary)]">{item.email || item.name || '-'}</div>
+                      <div className="mt-0.5 max-w-48 truncate font-mono text-[10px] text-[var(--text-muted)]">{item.subject || item.fingerprint}</div>
+                    </td>
+                    <td className="whitespace-nowrap px-3 py-2.5 text-[var(--text-muted)]">{item.expiresAt ? formatTime(item.expiresAt) : '-'}</td>
+                    <td className="px-3 py-2.5">
+                      <Badge variant={!item.valid ? 'danger' : item.expired ? 'warning' : 'success'}>
+                        {!item.valid ? item.error || text(language, '错误', 'Invalid') : item.expired ? text(language, '已过期', 'Expired') : text(language, '可用', 'Ready')}
+                      </Badge>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+function StageProgress({ stages, currentStage, status, language, stageResults = {} }: {
+  stages: string[]
+  currentStage: string
+  status: string
+  language: string
+  stageResults?: Record<string, any>
+}) {
+  const normalized = normalizeStage(currentStage)
+  const currentIndex = Math.max(0, stages.indexOf(normalized))
+  const terminalSuccess = ['succeeded', 'partially_succeeded'].includes(status)
+  const failed = status === 'failed'
+  return (
+    <div className={cn('grid gap-2 sm:grid-cols-2 lg:grid-cols-3', stages.length > 5 ? 'xl:grid-cols-6' : 'xl:grid-cols-5')}>
+      {stages.map((stage, index) => {
+        const rawResult = stageResults[stage]
+        const explicitState = typeof rawResult === 'object' ? String(rawResult?.state || '') : ''
+        const skipped = explicitState === 'skipped'
+        const complete = !skipped && (explicitState === 'completed' || terminalSuccess || index < currentIndex)
+        const active = !skipped && Boolean(status) && !TERMINAL_RUN_STATUSES.has(status) && index === currentIndex
+        const errored = !skipped && failed && index === currentIndex
+        const resultText = typeof rawResult === 'string'
+          ? rawResult
+          : rawResult?.message || rawResult?.result || rawResult?.status || rawResult?.label || ''
+        const fallbackResult = skipped
+          ? text(language, '已跳过', 'Skipped')
+          : errored
+            ? text(language, '失败', 'Failed')
+          : complete
+          ? text(language, '已完成', 'Completed')
+          : active
+            ? text(language, '处理中', 'In progress')
+            : text(language, '等待', 'Waiting')
+        return (
+          <div
+            key={stage}
+            className={cn(
+              'relative min-h-[68px] overflow-hidden rounded-lg border px-2.5 py-2.5',
+              complete && 'border-emerald-500/30 bg-emerald-500/8',
+              active && 'border-[var(--accent)] bg-[var(--accent-soft)]',
+              errored && 'border-red-500/30 bg-red-500/10',
+              skipped && 'border-dashed border-[var(--border)] bg-[var(--bg-input)]',
+              !complete && !active && !errored && !skipped && 'border-[var(--border)] bg-[var(--bg-input)]',
+            )}
+          >
+            <div className="flex items-center gap-2">
+              <div className={cn(
+                'flex h-5 w-5 items-center justify-center rounded-full border text-[11px] font-semibold',
+                complete && 'border-emerald-500 bg-emerald-500 text-white',
+                active && 'border-[var(--accent)] text-[var(--accent)]',
+                errored && 'border-red-500 bg-red-500 text-white',
+                skipped && 'border-[var(--border)] text-[var(--text-muted)]',
+                !complete && !active && !errored && !skipped && 'border-[var(--border)] text-[var(--text-muted)]',
+              )}>
+                {skipped ? <Minus className="h-3 w-3" /> : complete ? <Check className="h-3 w-3" /> : errored ? <X className="h-3 w-3" /> : index + 1}
+              </div>
+              <span className={cn('min-w-0 text-xs font-medium leading-4', active ? 'text-[var(--text-primary)]' : 'text-[var(--text-secondary)]')}>
+                {text(language, STAGE_LABELS[stage]?.[0] || stage, STAGE_LABELS[stage]?.[1] || stage)}
+              </span>
+            </div>
+            <div className={cn(
+              'mt-1 truncate pl-7 text-[11px]',
+              errored ? 'text-red-500' : complete ? 'text-emerald-500' : active ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]',
+            )} title={String(resultText || fallbackResult)}>
+              {resultText || fallbackResult}
+            </div>
+            {active ? <div className="absolute inset-x-0 bottom-0 h-0.5 animate-pulse bg-[var(--accent)]" /> : null}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function StructuredLogPanel({ taskId, runId, terminal = false, language }: { taskId?: string; runId?: string; terminal?: boolean; language: string }) {
+  const [logs, setLogs] = useState<StructuredLog[]>([])
+  const [connection, setConnection] = useState<LogConnection>(taskId ? 'connecting' : 'idle')
+  const [levelFilter, setLevelFilter] = useState('')
+  const [stageFilter, setStageFilter] = useState('')
+  const [paused, setPaused] = useState(false)
+  const [copyDone, setCopyDone] = useState(false)
+  const cursorRef = useRef(0)
+  const seenRef = useRef(new Set<string>())
+  const bottomRef = useRef<HTMLDivElement>(null)
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+
+  const append = useCallback((payload: any) => {
+    const detail = payload?.detail && typeof payload.detail === 'object' ? payload.detail : {}
+    const rawId = payload?.id ?? `${Date.now()}-${Math.random()}`
+    const id = String(rawId)
+    if (seenRef.current.has(id)) return
+    seenRef.current.add(id)
+    const numeric = Number(payload?.id || 0)
+    if (numeric) cursorRef.current = Math.max(cursorRef.current, numeric)
+    const rawLine = String(payload?.line || payload?.message || detail?.message || '')
+    if (!rawLine) return
+    const levelMatch = rawLine.match(/^\s*\[?(debug|info|warn|warning|error|success)\]?/i)
+    setLogs((current) => [
+      ...current.slice(-1499),
+      {
+        id: rawId,
+        time: String(payload?.created_at || payload?.time || detail?.time || new Date().toISOString()),
+        level: String(detail?.level || payload?.level || levelMatch?.[1] || 'info').toLowerCase(),
+        stage: normalizeStage(detail?.stage || payload?.stage || detail?.phase || ''),
+        item: String(detail?.subtask_label || detail?.email || detail?.account || detail?.subtask_id || ''),
+        message: rawLine,
+        elapsed: String(detail?.elapsed || payload?.elapsed || ''),
+      },
+    ])
+  }, [])
+
+  useEffect(() => {
+    cursorRef.current = 0
+    seenRef.current = new Set()
+    if (!taskId) return
+    let closed = false
+    let source: EventSource | null = null
+
+    const poll = async () => {
+      try {
+        const response = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/events?since=${cursorRef.current}`)
+        normalizeList(response).forEach(append)
+        if (terminal) setConnection('closed')
+        else if (!source || source.readyState !== EventSource.OPEN) setConnection('polling')
+      } catch {
+        if (!closed) setConnection(terminal ? 'closed' : 'polling')
+      }
+    }
+
+    void poll()
+    if (terminal) {
+      return () => {
+        closed = true
+      }
+    }
+    source = new EventSource(`${API_BASE}/tasks/${encodeURIComponent(taskId)}/logs/stream`)
+    source.onopen = () => !closed && setConnection('connected')
+    source.onmessage = (event) => {
+      try {
+        append(JSON.parse(event.data))
+      } catch {
+        append({ line: event.data })
+      }
+    }
+    source.onerror = () => !closed && setConnection('polling')
+    const timer = window.setInterval(poll, 1800)
+    return () => {
+      closed = true
+      source?.close()
+      window.clearInterval(timer)
+    }
+  }, [append, taskId, runId, terminal])
+
+  const filtered = useMemo(() => logs.filter((log) => {
+    if (levelFilter && log.level !== levelFilter) return false
+    if (stageFilter && log.stage !== stageFilter) return false
+    return true
+  }), [levelFilter, logs, stageFilter])
+
+  useEffect(() => {
+    if (!paused && filtered.length > 0 && scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight
+    }
+  }, [filtered.length, paused])
+
+  const stages = Array.from(new Set(logs.map((log) => log.stage).filter(Boolean)))
+  const connectionMeta: Record<LogConnection, { label: string; tone: string }> = {
+    idle: { label: text(language, '等待任务', 'Waiting'), tone: 'bg-zinc-500' },
+    connecting: { label: text(language, '连接实时日志', 'Connecting'), tone: 'bg-amber-500' },
+    connected: { label: text(language, '实时连接', 'Live'), tone: 'bg-emerald-500' },
+    polling: { label: text(language, '轮询同步', 'Polling'), tone: 'bg-amber-500' },
+    closed: { label: text(language, '连接关闭', 'Closed'), tone: 'bg-zinc-500' },
+  }
+
+  const copyLogs = async () => {
+    await navigator.clipboard.writeText(filtered.map((log) => `[${formatTime(log.time)}] [${log.level}] [${log.stage}] ${log.message}`).join('\n'))
+    setCopyDone(true)
+    window.setTimeout(() => setCopyDone(false), 1500)
+  }
+
+  return (
+    <div className="flex min-h-[300px] max-h-[380px] flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[#0b1220] text-slate-200">
+      <div className="flex flex-wrap items-center gap-2 border-b border-white/10 bg-white/[0.04] px-3 py-2.5">
+        <TerminalSquare className="h-4 w-4 text-sky-400" />
+        <span className="text-sm font-semibold">{text(language, '实时运行日志', 'Live runtime log')}</span>
+        <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-400">
+          <span className={cn('h-2 w-2 rounded-full', connectionMeta[connection].tone, connection === 'connecting' && 'animate-pulse')} />
+          {connectionMeta[connection].label}
+        </span>
+        <span className="text-[11px] text-slate-500">{filtered.length}/{logs.length}</span>
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          <div className="relative">
+            <Filter className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
+            <select value={levelFilter} onChange={(event) => setLevelFilter(event.target.value)} className="h-7 appearance-none rounded-md border border-white/10 bg-white/5 pl-7 pr-6 text-xs text-slate-300">
+              <option value="">{text(language, '全部级别', 'All levels')}</option>
+              <option value="info">Info</option><option value="warning">Warning</option><option value="error">Error</option><option value="success">Success</option>
+            </select>
+            <ChevronDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
+          </div>
+          <select value={stageFilter} onChange={(event) => setStageFilter(event.target.value)} className="h-7 rounded-md border border-white/10 bg-white/5 px-2 text-xs text-slate-300">
+            <option value="">{text(language, '全部阶段', 'All stages')}</option>
+            {stages.map((stage) => <option key={stage} value={stage}>{STAGE_LABELS[stage]?.[0] || stage}</option>)}
+          </select>
+          <button type="button" onClick={() => setPaused((value) => !value)} className="rounded-md border border-white/10 p-1.5 text-slate-400 hover:bg-white/10 hover:text-white" title={paused ? text(language, '恢复滚动', 'Resume scroll') : text(language, '暂停滚动', 'Pause scroll')}>
+            {paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+          </button>
+          <button type="button" onClick={copyLogs} className="rounded-md border border-white/10 p-1.5 text-slate-400 hover:bg-white/10 hover:text-white" title={text(language, '复制日志', 'Copy logs')}>
+            {copyDone ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+          </button>
+          <button type="button" onClick={() => setLogs([])} className="rounded-md border border-white/10 p-1.5 text-slate-400 hover:bg-white/10 hover:text-white" title={text(language, '清空当前显示', 'Clear view')}><X className="h-3 w-3" /></button>
+        </div>
+      </div>
+      <div className="grid grid-cols-[76px_58px_92px_minmax(100px,0.4fr)_minmax(260px,1.6fr)_54px] gap-2 border-b border-white/10 bg-white/[0.025] px-3 py-2 text-xs uppercase text-slate-500">
+        <span>{text(language, '时间', 'Time')}</span><span>{text(language, '级别', 'Level')}</span><span>{text(language, '阶段', 'Stage')}</span><span>{text(language, '对象', 'Item')}</span><span>{text(language, '消息', 'Message')}</span><span>{text(language, '耗时', 'Time')}</span>
+      </div>
+      <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-auto font-mono text-xs">
+        {filtered.length === 0 ? (
+          <div className="flex min-h-[220px] items-center justify-center text-slate-600">{text(language, '暂无流程记录', 'No runtime events')}</div>
+        ) : filtered.map((log) => (
+          <div key={log.id} className="grid grid-cols-[76px_58px_92px_minmax(100px,0.4fr)_minmax(260px,1.6fr)_54px] gap-2 border-b border-white/[0.055] px-3 py-2 leading-5 hover:bg-white/[0.035]">
+            <span className="text-slate-500">{parseApiDate(log.time)?.toLocaleTimeString(undefined, { hour12: false }) || '-'}</span>
+            <span className={cn(log.level === 'error' && 'text-red-400', ['warn', 'warning'].includes(log.level) && 'text-amber-400', log.level === 'success' && 'text-emerald-400', !['error', 'warn', 'warning', 'success'].includes(log.level) && 'text-sky-400')}>{log.level}</span>
+            <span className="truncate text-violet-300" title={log.stage}>{STAGE_LABELS[log.stage]?.[0] || log.stage || '-'}</span>
+            <span className="truncate text-slate-400" title={log.item}>{log.item || '-'}</span>
+            <span className="break-words text-slate-300">{log.message}</span>
+            <span className="text-slate-500">{log.elapsed || '-'}</span>
+          </div>
+        ))}
+        <div ref={bottomRef} />
+      </div>
+    </div>
+  )
+}
+
+function ResultsTable({ items, loading, language, moduleKey, entryMode }: { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode }) {
+  const [filter, setFilter] = useState('all')
+  const [copied, setCopied] = useState('')
+  const itemStages = getStages(moduleKey, entryMode)
+  const filtered = items.filter((item) => {
+    if (filter === 'all') return true
+    const status = String(item.status || item.result_status || '')
+    if (filter === 'running') return ['running', 'queued', 'pending', 'registering', 'extracting'].includes(status)
+    return status === filter
+  })
+  const copy = async (value: string, key: string) => {
+    if (!value) return
+    await navigator.clipboard.writeText(value)
+    setCopied(key)
+    window.setTimeout(() => setCopied(''), 1200)
+  }
+  const resultUrl = (item: any) => String(item.url || item.link || item.long_link || item.checkout_url || item.result_url || item.result?.url || '')
+  const copyAccountMaterial = async (item: any, kind: 'email' | 'token' | 'line') => {
+    try {
+      let value = String(item?.email || '')
+      if (kind !== 'email') {
+        const accountId = Number(item?.account_id || runItemResult(item).account_id || 0)
+        if (!accountId) return
+        const account = await apiFetch(`/accounts/${accountId}`)
+        value = kind === 'token' ? getAccountPrimaryToken(account) : getAccountLegacyLine(account)
+      }
+      if (!value) return
+      await writeClipboard(value)
+      setCopied(`${String(item.id)}-${kind}`)
+      window.setTimeout(() => setCopied(''), 1200)
+    } catch {
+      setCopied('')
+    }
+  }
+
+  return (
+    <Card className="overflow-hidden p-0">
+      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-3">
+        <div>
+          <h3 className="text-sm font-semibold text-[var(--text-primary)]">{text(language, '运行项与提链结果', 'Run items and results')}</h3>
+          <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, `当前 ${items.length} 条`, `${items.length} items`)}</p>
+        </div>
+        <div className="ml-auto flex flex-wrap gap-1 rounded-lg bg-[var(--bg-input)] p-1">
+          {[
+            ['all', text(language, '全部', 'All')],
+            ['running', text(language, '运行中', 'Running')],
+            ['succeeded', text(language, '成功', 'Succeeded')],
+            ['failed', text(language, '失败', 'Failed')],
+          ].map(([key, label]) => (
+            <button key={key} type="button" onClick={() => setFilter(key)} className={cn('rounded-md px-2.5 py-1 text-[11px]', filter === key ? 'bg-[var(--accent)] text-white' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]')}>{label}</button>
+          ))}
+        </div>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[1050px] text-xs">
+          <thead>
+            <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]">
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">#</th>
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{text(language, '账号', 'Account')}</th>
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{text(language, '入口', 'Mode')}</th>
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{text(language, '阶段', 'Stage')}</th>
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{text(language, '状态', 'Status')}</th>
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{text(language, '代理组', 'Proxy')}</th>
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{text(language, '结果', 'Result')}</th>
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{text(language, '耗时', 'Elapsed')}</th>
+              <th className="px-4 py-2.5 text-right font-medium text-[var(--text-muted)]">{text(language, '操作', 'Actions')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {filtered.length === 0 ? (
+              <tr><td colSpan={9} className="px-4 py-14 text-center text-sm text-[var(--text-muted)]">{loading ? text(language, '载入结果…', 'Loading results…') : text(language, '暂无运行结果', 'No results')}</td></tr>
+            ) : filtered.map((item, index) => {
+              const id = String(item.id || item.run_item_id || index + 1)
+              const status = isBannedRunItem(item) ? 'banned' : String(item.status || item.result_status || 'pending')
+              const url = resultUrl(item)
+              return (
+                <tr key={id} className="border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]">
+                  <td className="px-4 py-3 font-mono text-[var(--text-muted)]">{item.sequence || index + 1}</td>
+                  <td className="px-4 py-3"><div className="max-w-56 truncate font-medium text-[var(--text-primary)]">{item.email || item.account_email || item.subject || '-'}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{shortId(item.account_id || item.credential_input_id || id)}</div></td>
+                  <td className="px-4 py-3"><Badge variant="secondary">{item.entry_mode || item.mode || '-'}</Badge></td>
+                  <td className="px-4 py-3 text-[var(--text-secondary)]">
+                    <div className="flex min-w-32 items-center justify-between gap-2">
+                      <span className="truncate">{STAGE_LABELS[resolveItemStage(item, moduleKey, itemStages)]?.[language === 'zh-CN' ? 0 : 1] || item.stage || '-'}</span>
+                      <span className="font-mono text-[10px] text-[var(--text-muted)]">{itemProgressPercent(item, moduleKey, itemStages)}%</span>
+                    </div>
+                    <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[var(--bg-input)]">
+                      <div className={cn('h-full rounded-full', status === 'failed' || status === 'banned' ? 'bg-red-500' : status === 'succeeded' ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${itemProgressPercent(item, moduleKey, itemStages)}%` }} />
+                    </div>
+                  </td>
+                  <td className="px-4 py-3"><Badge variant={statusVariant(status)}>{statusLabel(status, language)}</Badge>{item.error_message || item.error ? <div className="mt-1 max-w-60 truncate text-[10px] text-red-500" title={String(item.error_message || item.error)}>{String(item.error_message || item.error)}</div> : null}</td>
+                  <td className="px-4 py-3 text-[var(--text-muted)]">{item.proxy_label || item.proxy_group || '-'}</td>
+                  <td className="px-4 py-3"><div className="max-w-72 truncate font-mono text-[10px] text-[var(--text-accent)]" title={url}>{url || item.result_summary || '-'}</div></td>
+                  <td className="px-4 py-3 whitespace-nowrap text-[var(--text-muted)]">{item.elapsed || formatDuration(item.started_at, effectiveFinishedAt(status, item.finished_at, item.updated_at))}</td>
+                  <td className="px-4 py-3"><div className="flex justify-end gap-1.5"><button type="button" className="table-action-btn" onClick={() => copyAccountMaterial(item, 'email')} title={text(language, '复制邮箱', 'Copy email')}><Mail className="h-3 w-3" /></button><button type="button" className="table-action-btn" disabled={!item.account_id} onClick={() => copyAccountMaterial(item, 'token')} title={text(language, '复制 Token', 'Copy token')}><FileKey2 className="h-3 w-3" /></button><button type="button" className="table-action-btn" disabled={!item.account_id} onClick={() => copyAccountMaterial(item, 'line')} title={text(language, '复制整行', 'Copy full row')}><Clipboard className="h-3 w-3" /></button><button type="button" className="table-action-btn" disabled={!url} onClick={() => copy(url, id)} title={text(language, '复制结果链接', 'Copy result link')} aria-label={text(language, '复制结果链接', 'Copy result link')}>{copied === id ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}</button><button type="button" className="table-action-btn" disabled={!url} onClick={() => url && window.open(url, '_blank', 'noopener,noreferrer')} title={text(language, '打开结果链接', 'Open result link')} aria-label={text(language, '打开结果链接', 'Open result link')}><ExternalLink className="h-3 w-3" /></button></div></td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  )
+}
+
+function getAccountPrimaryToken(account: any) {
+  if (account?.primary_token) return String(account.primary_token)
+  const credentials = Array.isArray(account?.credentials) ? account.credentials : []
+  const primary = credentials.find((item: any) => item?.scope === 'platform' && item?.is_primary && item?.value)
+    || credentials.find((item: any) => item?.scope === 'platform' && item?.credential_type === 'token' && item?.value)
+  return String(primary?.value || '')
+}
+
+function getAccountLegacyLine(account: any) {
+  const credentials = Array.isArray(account?.credentials) ? account.credentials : []
+  const providers = Array.isArray(account?.provider_accounts) ? account.provider_accounts : []
+  const mailbox = providers.find((item: any) => item?.provider_type === 'mailbox')
+  const mailboxCredentials = mailbox?.credentials && typeof mailbox.credentials === 'object' ? mailbox.credentials : {}
+  const originalLine = String(mailboxCredentials.original_line || '').trim()
+  const token = getAccountPrimaryToken(account).trim()
+  const totp = String(
+    credentials.find((item: any) => item?.scope === 'platform' && ['totp', 'totp_secret'].includes(String(item?.key || '')))?.value
+    || mailboxCredentials.totp_secret
+    || '',
+  ).trim()
+  return [originalLine || String(account?.email || ''), token, ...(totp ? [totp] : [])].join('----')
+}
+
+async function writeClipboard(value: string) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(value)
+    return
+  }
+  const element = document.createElement('textarea')
+  element.value = value
+  document.body.appendChild(element)
+  element.select()
+  document.execCommand('copy')
+  document.body.removeChild(element)
+}
+
+function UpiRunReviewPanel({ items, historicalBanned = [], language }: { items: any[]; historicalBanned?: any[]; language: string }) {
+  const plusItems = useMemo(() => items.filter(isPlusConfirmedRunItem), [items])
+  const bannedItems = useMemo(() => items.filter(isBannedRunItem), [items])
+  const allBannedItems = useMemo(() => {
+    const merged = [...bannedItems, ...historicalBanned]
+    const seen = new Set<string>()
+    return merged.filter((item) => {
+      const key = String(item.account_id || runItemResult(item).account_id || item.email || item.id || '')
+      if (!key || seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+  }, [bannedItems, historicalBanned])
+  const [tasks, setTasks] = useState<Record<string, any>>({})
+  const [selectedTaskId, setSelectedTaskId] = useState('')
+  const [copyMessage, setCopyMessage] = useState('')
+  const taskIds = useMemo(() => Array.from(new Set(plusItems.map((item) => String(runItemResult(item).codex_followup?.task_id || '')).filter(Boolean))), [plusItems])
+  const taskKey = taskIds.join('|')
+
+  useEffect(() => {
+    const activeTaskIds = taskKey ? taskKey.split('|').filter(Boolean) : []
+    if (!activeTaskIds.length) {
+      setTasks({})
+      setSelectedTaskId('')
+      return
+    }
+    let closed = false
+    const load = async () => {
+      const loaded = await Promise.all(activeTaskIds.map(async (taskId) => {
+        try {
+          return [taskId, await apiFetch(`/tasks/${encodeURIComponent(taskId)}`)] as const
+        } catch {
+          return [taskId, null] as const
+        }
+      }))
+      if (closed) return
+      const next = Object.fromEntries(loaded)
+      setTasks(next)
+      setSelectedTaskId((current) => current && activeTaskIds.includes(current) ? current : activeTaskIds.find((taskId) => !next[taskId]?.terminal) || activeTaskIds[0])
+    }
+    void load()
+    const timer = window.setInterval(load, 1800)
+    return () => {
+      closed = true
+      window.clearInterval(timer)
+    }
+  }, [taskKey])
+
+  const copyMaterial = async (item: any, kind: 'email' | 'token' | 'line') => {
+    try {
+      let value = String(item?.email || '')
+      if (kind !== 'email') {
+        const accountId = Number(item?.account_id || runItemResult(item).account_id || 0)
+        if (!accountId) throw new Error(text(language, '该记录还没有关联账号', 'This row is not linked to an account yet'))
+        const account = await apiFetch(`/accounts/${accountId}`)
+        value = kind === 'token' ? getAccountPrimaryToken(account) : getAccountLegacyLine(account)
+      }
+      if (!value) throw new Error(text(language, '没有可复制的内容', 'Nothing to copy'))
+      await writeClipboard(value)
+      setCopyMessage(kind === 'email' ? text(language, '邮箱已复制', 'Email copied') : kind === 'token' ? text(language, 'Token 已复制', 'Token copied') : text(language, '整行已复制', 'Full row copied'))
+    } catch (caught) {
+      setCopyMessage(caught instanceof Error ? caught.message : String(caught))
+    }
+    window.setTimeout(() => setCopyMessage(''), 1800)
+  }
+
+  return (
+    <Card className="overflow-hidden p-0">
+      <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] px-4 py-3">
+        <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-500"><CheckCircle2 className="h-4 w-4" /></span>
+        <div className="min-w-0 flex-1">
+          <h2 className="text-base font-semibold text-[var(--text-primary)]">{text(language, '本次 Plus 与补跑状态', 'This run: Plus and follow-up status')}</h2>
+          <p className="mt-0.5 text-xs text-[var(--text-muted)]">{text(language, '查看本次已确认 Plus 的账号、Codex 补跑状态与独立补跑日志。', 'Review Plus-confirmed accounts, Codex follow-up state, and per-task logs.')}</p>
+        </div>
+        <Badge variant="success">Plus {plusItems.length}</Badge>
+        <Badge variant={allBannedItems.length ? 'danger' : 'secondary'}>{text(language, `历史封禁 ${allBannedItems.length}`, `Historically banned ${allBannedItems.length}`)}</Badge>
+      </div>
+      {copyMessage ? <div className="border-b border-[var(--border)] bg-[var(--accent-soft)] px-4 py-2 text-xs text-[var(--accent)]">{copyMessage}</div> : null}
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[920px] text-xs">
+          <thead><tr className="border-b border-[var(--border)] bg-[var(--bg-pane)] text-left"><th className="px-4 py-2.5">{text(language, '账号', 'Account')}</th><th className="px-4 py-2.5">Plus</th><th className="px-4 py-2.5">{text(language, 'Codex 补跑', 'Codex follow-up')}</th><th className="px-4 py-2.5">Task</th><th className="px-4 py-2.5 text-right">{text(language, '复制 / 日志', 'Copy / logs')}</th></tr></thead>
+          <tbody>
+            {plusItems.length === 0 ? <tr><td colSpan={5} className="px-4 py-10 text-center text-[var(--text-muted)]">{text(language, '本次还没有确认 Plus 的账号', 'No Plus-confirmed account in this run yet')}</td></tr> : plusItems.map((item) => {
+              const result = runItemResult(item)
+              const followup = result.codex_followup && typeof result.codex_followup === 'object' ? result.codex_followup : {}
+              const followupTaskId = String(followup.task_id || '')
+              const task = tasks[followupTaskId]
+              const followupStatus = String(task?.status || (followup.queued ? 'queued' : followup.reason === 'source_completed' ? 'succeeded' : 'not_run'))
+              return <tr key={String(item.id)} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-hover)]"><td className="px-4 py-3"><div className="font-medium text-[var(--text-primary)]">{item.email || '-'}</div><div className="font-mono text-[10px] text-[var(--text-muted)]">{item.account_id || result.account_id || '-'}</div></td><td className="px-4 py-3"><Badge variant="success">{text(language, '已确认 Plus', 'Plus confirmed')}</Badge></td><td className="px-4 py-3"><Badge variant={statusVariant(followupStatus)}>{statusLabel(followupStatus, language)}</Badge>{task?.error ? <div className="mt-1 max-w-72 truncate text-[10px] text-red-500" title={String(task.error)}>{String(task.error)}</div> : null}</td><td className="px-4 py-3 font-mono text-[10px] text-[var(--text-muted)]">{followupTaskId ? shortId(followupTaskId) : '-'}</td><td className="px-4 py-3"><div className="flex justify-end gap-1.5"><button type="button" className="table-action-btn" onClick={() => copyMaterial(item, 'email')} title={text(language, '复制邮箱', 'Copy email')}><Mail className="h-3 w-3" /></button><button type="button" className="table-action-btn" onClick={() => copyMaterial(item, 'token')} title={text(language, '复制 Token', 'Copy token')}><FileKey2 className="h-3 w-3" /></button><button type="button" className="table-action-btn" onClick={() => copyMaterial(item, 'line')} title={text(language, '复制整行', 'Copy full row')}><Clipboard className="h-3 w-3" /></button><button type="button" className="table-action-btn" disabled={!followupTaskId} onClick={() => followupTaskId && setSelectedTaskId(followupTaskId)} title={text(language, '查看补跑日志', 'View follow-up logs')}><TerminalSquare className="h-3 w-3" /></button></div></td></tr>
+            })}
+          </tbody>
+        </table>
+      </div>
+      {allBannedItems.length ? <div className="border-t border-red-500/20 bg-red-500/[0.04] px-4 py-3"><div className="mb-2 text-xs font-semibold text-red-500">{text(language, '历史及本次检测到的 401 封禁账号（不会再次进入提链候选）', 'Historical and current 401-banned accounts (excluded from future extraction)')}</div><div className="flex max-h-36 flex-wrap gap-2 overflow-y-auto">{allBannedItems.map((item) => <span key={String(item.account_id || item.id || item.email)} className="rounded-md border border-red-500/20 bg-red-500/10 px-2.5 py-1.5 text-xs text-red-400">{item.email || item.account_id || '-'}</span>)}</div></div> : null}
+      {selectedTaskId ? <div className="border-t border-[var(--border)] p-4"><StructuredLogPanel key={selectedTaskId} taskId={selectedTaskId} terminal={Boolean(tasks[selectedTaskId]?.terminal)} language={language} /></div> : null}
+    </Card>
+  )
+}
+
+function RecentRegistrationSuccesses({ language, refreshKey }: { language: string; refreshKey: string }) {
+  const [items, setItems] = useState<any[]>([])
+  const [loading, setLoading] = useState(false)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const response = await apiFetch('/workbenches/register/recent-successes?limit=20')
+      setItems(normalizeList(response))
+    } catch {
+      setItems([])
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { void load() }, [load, refreshKey])
+
+  return (
+    <Card className="overflow-hidden p-0">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-4 py-3">
+        <div>
+          <h3 className="text-sm font-semibold text-[var(--text-primary)]">{text(language, '最近注册成功', 'Recent registrations')}</h3>
+          <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '只显示注册工作台成功完成的账号，最新在前。', 'Only successful registration workbench results are shown, newest first.')}</p>
+        </div>
+        <Button type="button" variant="outline" size="sm" onClick={load} disabled={loading}><RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', loading && 'animate-spin')} />{text(language, '刷新', 'Refresh')}</Button>
+      </div>
+      <div className="max-h-[360px] overflow-auto">
+        {items.length === 0 ? <div className="flex min-h-28 items-center justify-center text-sm text-[var(--text-muted)]">{loading ? text(language, '正在读取…', 'Loading…') : text(language, '暂无成功记录', 'No successful registrations yet')}</div> : (
+          <table className="w-full min-w-[760px] text-xs">
+            <thead className="sticky top-0 bg-[var(--bg-pane)]"><tr className="border-b border-[var(--border)] text-left"><th className="px-4 py-2.5">{text(language, '邮箱', 'Email')}</th><th className="px-4 py-2.5">{text(language, '状态', 'Status')}</th><th className="px-4 py-2.5">{text(language, '完成时间', 'Completed')}</th><th className="px-4 py-2.5">{text(language, '耗时', 'Elapsed')}</th><th className="px-4 py-2.5">Run</th></tr></thead>
+            <tbody>{items.map((item) => <tr key={item.id} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-hover)]"><td className="px-4 py-3 font-medium text-[var(--text-primary)]">{item.email || '-'}</td><td className="px-4 py-3"><Badge variant="success">{text(language, '注册完成', 'Registered')}</Badge></td><td className="px-4 py-3 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(item.finished_at || item.updated_at)}</td><td className="px-4 py-3 text-[var(--text-muted)]">{formatDuration(item.started_at, effectiveFinishedAt(item.status || 'succeeded', item.finished_at, item.updated_at))}</td><td className="px-4 py-3 font-mono text-[11px] text-[var(--text-muted)]">{shortId(item.run_id)}</td></tr>)}</tbody>
+          </table>
+        )}
+      </div>
+    </Card>
+  )
+}
+
+export default function Workbench({ moduleKey }: WorkbenchProps) {
+  const { language } = useI18n()
+  const meta = MODULE_META[moduleKey]
+  const manifest = FALLBACK_WORKBENCHES.find((item) => item.key === moduleKey)!
+  const availableModes: WorkbenchEntryMode[] = moduleKey === 'register'
+    ? ['auto_register', 'manual_token']
+    : moduleKey === 'upi'
+      ? ['existing_accounts', 'manual_token']
+      : ['auto_register', 'existing_accounts', 'manual_token']
+  const [mode, setMode] = useState<WorkbenchEntryMode>(() => {
+    const stored = sessionStorage.getItem(`workbench:${moduleKey}:mode`)
+    return availableModes.includes(stored as WorkbenchEntryMode)
+      ? stored as WorkbenchEntryMode
+      : moduleKey === 'upi' ? 'existing_accounts' : 'auto_register'
+  })
+  const [profile, setProfile] = useState<any>(null)
+  const [config, setConfig] = useState<Record<string, any>>(DEFAULT_CONFIG[moduleKey])
+  const [saveState, setSaveState] = useState<SaveState>('loading')
+  const lastSavedRef = useRef('')
+  const [manualValue, setManualValue] = useState('')
+  const [parsedCredentials, setParsedCredentials] = useState<ParsedCredential[]>([])
+  const [selectedCredentials, setSelectedCredentials] = useState<Set<string>>(new Set())
+  const [selectedAccounts, setSelectedAccounts] = useState<Set<string>>(new Set())
+  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [run, setRun] = useState<any>(null)
+  const [task, setTask] = useState<any>(null)
+  const [runItems, setRunItems] = useState<any[]>([])
+  const [resultsLoading, setResultsLoading] = useState(false)
+  const [starting, setStarting] = useState(false)
+  const [runActionLoading, setRunActionLoading] = useState(false)
+  const [pageError, setPageError] = useState('')
+  const [proxySavedAt, setProxySavedAt] = useState<Record<string, string>>({})
+  const [now, setNow] = useState(() => Date.now())
+  const [emailInventory, setEmailInventory] = useState<Record<string, any>>({ available: 0, total: 0 })
+  const [upiInventory, setUpiInventory] = useState<Record<string, any>>({ accounts: {}, mailboxes: {} })
+
+  const runStatus = String(run?.status || task?.status || '')
+  const runActive = Boolean(run && !TERMINAL_RUN_STATUSES.has(runStatus))
+  const runTerminal = Boolean(task?.terminal || (runStatus && TERMINAL_RUN_STATUSES.has(runStatus)))
+  const runId = String(run?.id || run?.run_id || '')
+  const taskId = String(task?.id || task?.task_id || run?.task_id || '')
+  const isUpiWorkbench = ['upi'].includes(moduleKey)
+  const upiSmartRefill = Boolean(config.smart_account_refill ?? true)
+  const upiScanLimit = Math.max(1, Number(config.account_scan_limit || 200))
+  const upiScannedTotal = Number(upiInventory?.accounts?.scanned_total || 0)
+  const upiEligibleInWindow = Number(upiInventory?.accounts?.eligible_in_window || 0)
+
+  const loadEmailInventory = useCallback(async () => {
+    if (moduleKey === 'upi') {
+      try {
+        const response = await apiFetch(`/workbenches/upi/inventory?scan_limit=${encodeURIComponent(upiScanLimit)}`)
+        setUpiInventory(response && typeof response === 'object' ? response : { accounts: {}, mailboxes: {} })
+      } catch {
+        // Inventory is informational; run creation performs the authoritative check.
+      }
+      return
+    }
+    if (moduleKey !== 'register') return
+    try {
+      const response = await apiFetch('/account-tools/email-pool?source=all&status_filter=available&limit=1')
+      setEmailInventory(response?.summary && typeof response.summary === 'object' ? response.summary : { available: response?.total || 0 })
+    } catch {
+      // Inventory is informational; registration still reports a precise error if no mailbox is available.
+    }
+  }, [moduleKey, upiScanLimit])
+
+  const updateConfig = (key: string, value: any) => {
+    setConfig((current) => ({ ...current, [key]: value }))
+    setSaveState('dirty')
+  }
+
+  const updateUpiConcurrency = (value: number) => {
+    setConfig((current) => ({ ...current, concurrency: value, account_inventory_target: value }))
+    setSaveState('dirty')
+  }
+
+  const saveProfile = useCallback(async (force = false, configOverride?: Record<string, any>) => {
+    const profileConfig = configOverride || config
+    const serialized = JSON.stringify(profileConfig)
+    if (!force && serialized === lastSavedRef.current) {
+      setSaveState('saved')
+      return profile
+    }
+    setSaveState('saving')
+    try {
+      const response = await apiFetch(`/workbenches/${moduleKey}/profile`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          config: profileConfig,
+          expected_revision: Number(profile?.revision || 0),
+        }),
+      })
+      const next = normalizeProfile(response)
+      setProfile(next)
+      lastSavedRef.current = JSON.stringify(next?.config || profileConfig)
+      setSaveState('saved')
+      return next
+    } catch (caught) {
+      setSaveState('failed')
+      if (force) throw caught
+      return null
+    }
+  }, [config, moduleKey, profile])
+
+  const saveProxyPool = useCallback(async (key: string, value: string) => {
+    const nextConfig = { ...config, [key]: value }
+    setConfig(nextConfig)
+    setSaveState('dirty')
+    try {
+      const savedProfile = await saveProfile(true, nextConfig)
+      if (!savedProfile) return false
+      setProxySavedAt((current) => ({
+        ...current,
+        [key]: String(savedProfile.updated_at || new Date().toISOString()),
+      }))
+      return true
+    } catch (caught) {
+      setPageError(caught instanceof Error ? caught.message : String(caught))
+      return false
+    }
+  }, [config, saveProfile])
+
+  const saveSettingsSection = useCallback(async (key: string, value: Record<string, any>) => {
+    const nextConfig = { ...config, [key]: value }
+    setConfig(nextConfig)
+    setSaveState('dirty')
+    try {
+      const savedProfile = await saveProfile(true, nextConfig)
+      if (!savedProfile) return false
+      setProxySavedAt((current) => ({ ...current, [key]: String(savedProfile.updated_at || new Date().toISOString()) }))
+      return true
+    } catch (caught) {
+      setPageError(caught instanceof Error ? caught.message : String(caught))
+      return false
+    }
+  }, [config, saveProfile])
+
+  const loadRun = useCallback(async (id: string) => {
+    if (!id) return
+    const response = await apiFetch(`/workbenches/runs/${encodeURIComponent(id)}`)
+    const nextRun = normalizeRun(response)
+    if (nextRun) setRun(nextRun)
+    if (response?.task) setTask(response.task)
+    if (Array.isArray(response?.items)) setRunItems(response.items)
+  }, [])
+
+  const loadResults = useCallback(async (id: string) => {
+    if (!id) return
+    setResultsLoading(true)
+    try {
+      const response = await apiFetch(`/workbenches/runs/${encodeURIComponent(id)}/results?page=1&page_size=200`)
+      const items = normalizeList(response)
+      if (items.length > 0 || Number(response?.total || 0) === 0) setRunItems(items)
+    } finally {
+      setResultsLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    let alive = true
+    setSaveState('loading')
+    setPageError('')
+    Promise.all([
+      apiFetch(`/workbenches/${moduleKey}/profile`).catch(() => ({ profile: null })),
+      apiFetch(`/workbenches/${moduleKey}/runs/active`).catch(() => ({ run: null })),
+    ]).then(([profileResponse, activeResponse]) => {
+      if (!alive) return
+      const nextProfile = normalizeProfile(profileResponse)
+      const merged = { ...DEFAULT_CONFIG[moduleKey], ...(nextProfile?.config || {}) }
+      setProfile(nextProfile)
+      setConfig(merged)
+      if (nextProfile?.updated_at) {
+        setProxySavedAt({
+          registration_proxy_pool: String(nextProfile.updated_at),
+          upi_inout_proxy_pool: String(nextProfile.updated_at),
+          upi_promotion_proxy_pool: String(nextProfile.updated_at),
+        })
+      }
+      lastSavedRef.current = JSON.stringify(merged)
+      setSaveState('saved')
+      const active = normalizeRun(activeResponse)
+      if (active) {
+        setRun(active)
+        if (activeResponse?.task) setTask(activeResponse.task)
+        loadRun(String(active.id || active.run_id || '')).catch(() => {})
+      } else {
+        apiFetch(`/workbenches/${moduleKey}/runs?page=1&page_size=1`)
+          .then((response) => {
+            const latest = normalizeList(response)[0]
+            if (latest && alive) {
+              setRun(latest)
+              loadRun(String(latest.id || latest.run_id || '')).catch(() => {})
+            }
+          })
+          .catch(() => {})
+      }
+    })
+    return () => { alive = false }
+  }, [loadRun, moduleKey])
+
+  useEffect(() => {
+    if (!['register', 'upi'].includes(moduleKey)) return
+    void loadEmailInventory()
+    const timer = window.setInterval(loadEmailInventory, 10000)
+    return () => window.clearInterval(timer)
+  }, [loadEmailInventory, moduleKey])
+
+  useEffect(() => {
+    sessionStorage.setItem(`workbench:${moduleKey}:mode`, mode)
+  }, [mode, moduleKey])
+
+  useEffect(() => {
+    if (saveState !== 'dirty' || runActive) return
+    const timer = window.setTimeout(() => saveProfile(), 1000)
+    return () => window.clearTimeout(timer)
+  }, [config, runActive, saveProfile, saveState])
+
+  useEffect(() => {
+    if (!runId) return
+    loadResults(runId).catch(() => {})
+    if (TERMINAL_RUN_STATUSES.has(runStatus)) return
+    const timer = window.setInterval(() => {
+      loadRun(runId).catch(() => {})
+      loadResults(runId).catch(() => {})
+    }, 1800)
+    return () => window.clearInterval(timer)
+  }, [loadResults, loadRun, runId, runStatus])
+
+  useEffect(() => {
+    if (moduleKey !== 'upi' || !runActive) return
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [moduleKey, runActive])
+
+  const startRun = async () => {
+    setPageError('')
+    if (moduleKey === 'register' && mode === 'auto_register' && Number(config.count || 1) > Number(emailInventory.available || 0)) {
+      setPageError(text(language, `未使用邮箱只剩 ${Number(emailInventory.available || 0)} 个，少于本次注册数量。`, `Only ${Number(emailInventory.available || 0)} unused mailboxes remain, fewer than this run requires.`))
+      return
+    }
+    if (mode === 'existing_accounts' && moduleKey !== 'upi' && selectedAccounts.size === 0) {
+      setPageError(text(language, '请至少选择一个已有账号。', 'Select at least one account.'))
+      return
+    }
+    if (mode === 'manual_token' && selectedCredentials.size === 0) {
+      setPageError(text(language, '请先解析凭证并选择至少一条有效凭证。', 'Parse and select at least one valid credential.'))
+      return
+    }
+    setStarting(true)
+    try {
+      const savedProfile = await saveProfile(true)
+      const selectedParsed = parsedCredentials.filter((item) => selectedCredentials.has(item.key))
+      const response = await apiFetch(`/workbenches/${moduleKey}/runs`, {
+        method: 'POST',
+        body: JSON.stringify({
+          entry_mode: mode,
+          profile_id: savedProfile?.id || profile?.id,
+          client_request_id: crypto.randomUUID(),
+          concurrency: Number(config.concurrency || 1),
+          count: Number(moduleKey === 'upi' && mode === 'existing_accounts' ? config.account_batch_target || 10 : config.count || 1),
+          account_ids: mode === 'existing_accounts' ? moduleKey === 'upi' ? [] : Array.from(selectedAccounts) : undefined,
+          account_scan_limit: moduleKey === 'upi' ? upiScanLimit : undefined,
+          credential_text: mode === 'manual_token' ? selectedParsed.map((item) => item.raw).join('\n') : undefined,
+          inputs: mode === 'manual_token'
+            ? selectedParsed.map((item) => ({ credential_input_id: item.credentialInputId, fingerprint: item.fingerprint, value: item.raw }))
+            : undefined,
+          options: config,
+        }),
+      })
+      const nextRun = normalizeRun(response)
+      setRun(nextRun)
+      setTask(response?.task || null)
+      setRunItems([])
+      if (nextRun?.id || nextRun?.run_id) loadRun(String(nextRun.id || nextRun.run_id)).catch(() => {})
+      if (moduleKey === 'register' || moduleKey === 'upi') void loadEmailInventory()
+    } catch (caught) {
+      setPageError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  const cancelRun = async () => {
+    if (!runId) return
+    setRunActionLoading(true)
+    try {
+      const response = await apiFetch(`/workbenches/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' })
+      setRun(normalizeRun(response))
+      if (response?.task) setTask(response.task)
+    } finally {
+      setRunActionLoading(false)
+    }
+  }
+
+  const retryFailed = async () => {
+    if (!runId) return
+    setRunActionLoading(true)
+    try {
+      const response = await apiFetch(`/workbenches/runs/${encodeURIComponent(runId)}/retry-failed`, { method: 'POST' })
+      setRun(normalizeRun(response))
+      if (response?.task) setTask(response.task)
+    } finally {
+      setRunActionLoading(false)
+    }
+  }
+
+  const runEntryMode = String(run?.entry_mode || mode) as WorkbenchEntryMode
+  const stages = getStages(moduleKey, runEntryMode)
+  const activeItem = runItems.find((item) => !TERMINAL_RUN_STATUSES.has(String(item.status || '')))
+    || (run?.current_item && typeof run.current_item === 'object' ? run.current_item : null)
+    || runItems[0]
+    || null
+  const itemResult = activeItem?.result && typeof activeItem.result === 'object'
+    ? activeItem.result
+    : activeItem?.result_summary_json && typeof activeItem.result_summary_json === 'object'
+      ? activeItem.result_summary_json
+      : {}
+  const persistedFailureStage = runStatus === 'failed' ? itemResult.failed_stage || itemResult.last_stage : ''
+  let currentStage = normalizeWorkbenchStage(persistedFailureStage || run?.stage || run?.current_stage || task?.stage || activeItem?.stage || stages[0], moduleKey)
+  if (moduleKey === 'upi' && !stages.includes(currentStage)) {
+    if (runStatus === 'succeeded') currentStage = 'upi_complete'
+    else if (itemResult.postflight_plan) currentStage = 'upi_plus_recheck'
+    else if (itemResult.payment_task_id || itemResult.remote_status) currentStage = 'upi_api_payment'
+    else if (itemResult.link_expires_at) currentStage = 'upi_countdown'
+    else if (itemResult.url || itemResult.link || itemResult.long_link) currentStage = 'upi_generate_link'
+    else currentStage = 'upi_free_preflight'
+  }
+  if (moduleKey !== 'upi' && !stages.includes(currentStage)) {
+    if (runStatus === 'succeeded' || runStatus === 'partially_succeeded') currentStage = stages[stages.length - 1]
+    else if (runStatus === 'failed') currentStage = moduleKey === 'pix' ? 'extracting' : mode === 'manual_token' ? 'parse_credentials' : 'registering'
+    else currentStage = stages[0]
+  }
+  const total = Number(run?.total || task?.total || runItems.length || 0)
+  const success = Number(run?.success_count ?? run?.success ?? task?.success ?? runItems.filter((item) => item.status === 'succeeded').length)
+  const failed = Number(run?.error_count ?? run?.failed_count ?? task?.error_count ?? runItems.filter((item) => item.status === 'failed').length)
+  const completed = Math.min(total || success + failed, success + failed)
+  const progressPercent = total > 0 ? Math.round((completed / total) * 100) : runStatus === 'succeeded' ? 100 : 0
+  const runningItems = runItems.filter((item) => {
+    const status = String(item?.status || '')
+    return !TERMINAL_RUN_STATUSES.has(status) && Boolean(item?.started_at || ['running', 'claimed'].includes(status))
+  })
+  const activeProgressItems = (
+    runningItems.length > 0
+      ? runningItems
+      : runActive
+        ? runItems.filter((item) => !TERMINAL_RUN_STATUSES.has(String(item?.status || '')))
+        : []
+  ).slice(0, Math.max(1, Number(run?.concurrency || config.concurrency || 1)))
+  const runningCount = runningItems.length
+  const waitingCount = runActive ? Math.max(0, total - completed - runningCount) : 0
+  const runPaymentConfig = run?.config_snapshot?.api_payment
+  const paymentEnabledForRun = Boolean(
+    runPaymentConfig && typeof runPaymentConfig === 'object'
+      ? runPaymentConfig.enabled
+      : config.api_payment?.enabled,
+  )
+
+  return (
+    <div className="workbench-page space-y-5 text-[15px]">
+      <div className="sticky top-0 z-30 -mx-3 border-b border-[var(--border)] bg-[var(--bg-base)]/95 px-3 pb-3 pt-1 backdrop-blur-xl">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start">
+          <div className="min-w-0 w-full sm:flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="whitespace-nowrap text-2xl font-semibold text-[var(--text-primary)]">{text(language, meta.titleZh, meta.titleEn)}</h1>
+              <Badge variant="secondary">{manifest.key.toUpperCase()}</Badge>
+              {moduleKey === 'register' ? <Badge variant={Number(emailInventory.available || 0) > 0 ? 'success' : 'danger'}><Mail className="mr-1 h-3 w-3" />{text(language, `未使用邮箱 ${Number(emailInventory.available || 0)}`, `${Number(emailInventory.available || 0)} unused mailboxes`)}</Badge> : null}
+              {moduleKey === 'upi' ? <Badge variant={Number(upiInventory?.accounts?.unused_free || 0) > 0 ? 'success' : 'warning'}>{text(language, `范围内 Free ${Number(upiInventory?.accounts?.unused_free || 0)}`, `${Number(upiInventory?.accounts?.unused_free || 0)} Free in window`)}</Badge> : null}
+              {moduleKey === 'upi' ? <Badge variant={Number(upiInventory?.accounts?.banned_total || 0) > 0 ? 'danger' : 'secondary'}>{text(language, `已封禁 ${Number(upiInventory?.accounts?.banned_total || 0)}`, `${Number(upiInventory?.accounts?.banned_total || 0)} banned`)}</Badge> : null}
+              {moduleKey === 'upi' ? <Badge variant={Number(upiInventory?.mailboxes?.available || 0) > 0 ? 'success' : 'danger'}><Mail className="mr-1 h-3 w-3" />{text(language, `补号邮箱 ${Number(upiInventory?.mailboxes?.available || 0)}`, `${Number(upiInventory?.mailboxes?.available || 0)} refill mailboxes`)}</Badge> : null}
+              {run ? <Badge variant={statusVariant(runStatus)}>{statusLabel(runStatus, language)}</Badge> : null}
+            </div>
+            <p className="mt-1.5 text-sm leading-6 text-[var(--text-muted)]">{text(language, meta.descriptionZh, meta.descriptionEn)}</p>
+          </div>
+          <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">
+            <SaveIndicator state={saveState} updatedAt={profile?.updated_at} language={language} onRetry={() => saveProfile(true).catch(() => {})} />
+            {moduleKey !== 'upi' ? runActive ? (
+              <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading}>
+                {runActionLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}
+                {text(language, '停止任务', 'Stop run')}
+              </Button>
+            ) : (
+              <Button size="sm" onClick={startRun} disabled={starting || saveState === 'loading'}>
+                {starting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Play className="mr-1.5 h-3.5 w-3.5" />}
+                {text(language, meta.actionZh, meta.actionEn)}
+              </Button>
+            ) : null}
+            {run && failed > 0 && !runActive ? (
+              <Button variant="outline" size="sm" onClick={retryFailed} disabled={runActionLoading}>
+                <RotateCcw className="mr-1.5 h-3.5 w-3.5" />{text(language, '重试失败项', 'Retry failed')}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      <ModeSwitch
+        mode={mode}
+        modes={availableModes}
+        onChange={setMode}
+        disabled={runActive}
+        language={language}
+        moduleKey={moduleKey}
+        upiLibraryMode="existing_accounts"
+      />
+
+      {pageError ? (
+        <div className="flex items-start gap-2 rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2.5 text-xs text-red-500">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+          <span className="break-words">{pageError}</span>
+          <button type="button" onClick={() => setPageError('')} className="ml-auto"><X className="h-4 w-4" /></button>
+        </div>
+      ) : null}
+
+      <div className="grid grid-cols-1 gap-4">
+        {isUpiWorkbench ? (
+          <Card>
+            <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] pb-3">
+              <div className="min-w-0 flex-1">
+                <h2 className="text-base font-semibold text-[var(--text-primary)]">{mode === 'manual_token' ? text(language, '手动多 AT 输入', 'Manual token input') : text(language, '账号调度与运行配置', 'Account scheduling and run configuration')}</h2>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)]">{mode === 'manual_token' ? text(language, '解析并选择凭证后直接进入 UPI 流程。', 'Parse and select credentials before starting the UPI flow.') : text(language, '只检查最新账号范围，从新到旧挑选 Free；Plus/失效账号跳过，范围内不足时动态补号。', 'Inspect only the newest account window, select Free accounts newest-first, skip Plus/invalid accounts, and refill shortages dynamically.')}</p>
+              </div>
+              {runActive ? <Badge variant="warning">{text(language, '当前使用配置快照', 'Using run snapshot')}</Badge> : null}
+            </div>
+
+            {mode === 'manual_token' ? (
+              <div className="mt-4">
+                <ManualCredentialPanel value={manualValue} onChange={setManualValue} parsed={parsedCredentials} selected={selectedCredentials} onParsed={setParsedCredentials} onSelectedChange={setSelectedCredentials} disabled={runActive} language={language} />
+                <div className="mt-3 flex justify-end">{runActive ? <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading} className="w-full sm:w-auto">{runActionLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}{text(language, '停止当前任务', 'Stop current run')}</Button> : <Button size="sm" onClick={startRun} disabled={starting || saveState === 'loading'} className="w-full sm:w-auto">{starting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Play className="mr-1.5 h-3.5 w-3.5" />}{text(language, '开始 UPI', 'Start UPI')}</Button>}</div>
+              </div>
+            ) : (
+              <>
+                <div className="mt-4 grid items-end gap-3 lg:grid-cols-[minmax(260px,1.4fr)_110px_130px_150px_minmax(190px,1fr)_auto]">
+                  <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5"><Badge variant="success">{text(language, '最新优先', 'Newest first')}</Badge><Badge variant="secondary">{text(language, `最多检查 ${upiScanLimit}`, `Scan at most ${upiScanLimit}`)}</Badge><Badge variant={upiEligibleInWindow > 0 ? 'default' : 'warning'}>{text(language, `范围内候选 ${upiEligibleInWindow}`, `${upiEligibleInWindow} in window`)}</Badge><Badge variant={upiSmartRefill ? 'default' : 'secondary'}>{upiSmartRefill ? text(language, '不足时动态补号', 'Refill shortages') : text(language, '不补号', 'No refill')}</Badge></div>
+                    <div className="mt-1 text-[11px] text-[var(--text-muted)]">{text(language, `已查看最新 ${upiScannedTotal} 个，跳过 ${Number(upiInventory?.accounts?.skipped_in_window || 0)} 个 Plus/失效账号`, `Newest ${upiScannedTotal} inspected; ${Number(upiInventory?.accounts?.skipped_in_window || 0)} Plus/invalid accounts skipped`)}</div>
+                  </div>
+                  <div><FieldLabel>{text(language, '并发', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={config.concurrency || 1} disabled={runActive} onChange={(event) => updateUpiConcurrency(Number(event.target.value))} className="control-surface" /></div>
+                  <div><FieldLabel>{text(language, '本次 Free 目标', 'Free target')}</FieldLabel><input type="number" min="1" max="1000" value={config.account_batch_target || 10} disabled={runActive} onChange={(event) => updateConfig('account_batch_target', Number(event.target.value))} className="control-surface" /></div>
+                  <div><FieldLabel>{text(language, '最新账号检查上限', 'Newest scan limit')}</FieldLabel><input type="number" min="1" max="1000000" value={upiScanLimit} disabled={runActive} onChange={(event) => updateConfig('account_scan_limit', Math.max(1, Number(event.target.value)))} className="control-surface" /></div>
+                  <button type="button" role="switch" aria-checked={upiSmartRefill} disabled={runActive} onClick={() => updateConfig('smart_account_refill', !upiSmartRefill)} className="flex h-10 items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 text-left disabled:opacity-60"><span className="min-w-0 flex-1"><span className="block text-xs font-semibold text-[var(--text-primary)]">{text(language, '智能补号', 'Smart refill')}</span><span className="block truncate text-[11px] text-[var(--text-muted)]">{upiSmartRefill ? text(language, '库存不足时注册', 'Register when short') : text(language, '仅现有库存', 'Existing only')}</span></span><span className={cn('relative h-6 w-11 shrink-0 rounded-full', upiSmartRefill ? 'bg-[var(--accent)]' : 'bg-[var(--border)]')}><span className={cn('absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform', upiSmartRefill ? 'translate-x-5' : 'translate-x-0.5')} /></span></button>
+                  {runActive ? <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading} className="h-10 w-full md:w-auto">{runActionLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}{text(language, '停止', 'Stop')}</Button> : <Button size="sm" onClick={startRun} disabled={starting || saveState === 'loading'} className="h-10 w-full md:w-auto">{starting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Play className="mr-1.5 h-3.5 w-3.5" />}{text(language, '开始 UPI', 'Start UPI')}</Button>}
+                </div>
+                <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+                  <Route className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                  <span className="font-semibold text-[var(--text-primary)]">{text(language, '调度规则', 'Scheduling rule')}</span>
+                  <span>{text(language, `检查最新 ${upiScanLimit} 个账号 → 按新到旧预检 → Plus/失效跳过 → 收集 ${Number(config.account_batch_target || 10)} 个 Free → ${upiSmartRefill ? '缺口动态注册补齐' : '不足即停止'}；并发 ${Number(config.concurrency || 1)}`, `Inspect newest ${upiScanLimit} → preflight newest-first → skip Plus/invalid → collect ${Number(config.account_batch_target || 10)} Free → ${upiSmartRefill ? 'register to fill shortages' : 'stop when short'}; concurrency ${Number(config.concurrency || 1)}`)}</span>
+                </div>
+              </>
+            )}
+
+            <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+              <CompactProxyPoolRow compact label={text(language, '补号代理', 'Refill proxy')} description={text(language, '动态注册使用', 'Dynamic registration')} routeLabel={text(language, '动态注册 → Free 预检', 'Dynamic registration → Free preflight')} value={String(config.registration_proxy_pool || '')} savedAt={proxySavedAt.registration_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@host:port" language={language} testKind="registration" onSave={(value) => saveProxyPool('registration_proxy_pool', value)} />
+              <CompactProxyPoolRow compact label={text(language, '印度代理池', 'India proxy pool')} description={text(language, '入口与出口共用', 'Shared ingress and egress')} routeLabel={text(language, '印度入口 + 印度出口', 'India ingress + India egress')} value={String(config.upi_inout_proxy_pool || '')} savedAt={proxySavedAt.upi_inout_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="socks5h://user:pass@india-host:port" language={language} testKind="inout" onSave={(value) => saveProxyPool('upi_inout_proxy_pool', value)} />
+              <CompactProxyPoolRow compact label={text(language, '中间段代理池', 'Middle proxy pool')} description="Promotion / Middle" routeLabel="Promotion / Middle" value={String(config.upi_promotion_proxy_pool || '')} savedAt={proxySavedAt.upi_promotion_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="socks5h://user:pass@other-host:port" language={language} testKind="promotion" onSave={(value) => saveProxyPool('upi_promotion_proxy_pool', value)} />
+              <UpiServiceDialogRow compact kind="foarge" value={config.api_payment || {}} savedAt={proxySavedAt.api_payment || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('api_payment', value)} />
+              <UpiServiceDialogRow compact kind="codex" value={config.codex_followup || {}} savedAt={proxySavedAt.codex_followup || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('codex_followup', value)} />
+            </div>
+
+            <button type="button" onClick={() => setAdvancedOpen((value) => !value)} className="mt-3 flex w-full items-center gap-2 rounded-lg border border-[var(--border)] px-3 py-2 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"><Settings2 className="h-4 w-4" /><span>{text(language, '高级运行选项', 'Advanced run options')}</span><ChevronDown className={cn('ml-auto h-4 w-4 transition-transform', advancedOpen && 'rotate-180')} /></button>
+            {advancedOpen ? <div className="mt-3 grid gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-3 sm:grid-cols-2 xl:grid-cols-4"><div><FieldLabel>{text(language, '账单模式', 'Billing mode')}</FieldLabel><select value={config.upi_billing_mode || 'trial'} disabled={runActive} onChange={(event) => updateConfig('upi_billing_mode', event.target.value)} className="control-surface"><option value="trial">0 INR · Mode5</option></select></div><Checkbox checked={Boolean(config.low_traffic)} disabled={runActive} onChange={(value) => updateConfig('low_traffic', value)} label={text(language, '省流模式', 'Low traffic')} description={text(language, '拦截图片、字体和遥测请求，降低单号流量。', 'Block images, fonts, and telemetry to reduce traffic per account.')} /><Checkbox checked={Boolean(config.static_cache)} disabled={runActive} onChange={(value) => updateConfig('static_cache', value)} label={text(language, '共享 JS/CSS 缓存', 'Shared JS/CSS cache')} description={text(language, '仅跨任务复用公开静态资源，不共享 Cookie、登录态或账号环境。', 'Reuse public static assets only; cookies, sessions, and account contexts stay isolated.')} /><Checkbox checked={Boolean(config.headless)} disabled={runActive} onChange={(value) => updateConfig('headless', value)} label={text(language, '无头浏览器', 'Headless')} description={text(language, '浏览器在后台运行；每个注册任务仍创建新的独立上下文。', 'Run the browser in the background; every registration still gets a fresh isolated context.')} /></div> : null}
+          </Card>
+        ) : (
+        <div className="min-w-0 space-y-4">
+          <Card>
+            <div className="mb-4 flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                  {mode === 'auto_register'
+                    ? text(language, '自动注册与输入配置', 'Registration input')
+                    : mode === 'existing_accounts'
+                      ? text(language, '选择已有账号', 'Select stored accounts')
+                      : text(language, '手动凭证输入', 'Manual credential input')}
+                </h2>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                  {text(language, MODE_META.find((item) => item.key === mode)!.descriptionZh, MODE_META.find((item) => item.key === mode)!.descriptionEn)}
+                </p>
+              </div>
+              {runActive ? <Badge variant="warning">{text(language, '当前运行使用配置快照', 'Run uses a config snapshot')}</Badge> : null}
+            </div>
+
+            {mode !== 'auto_register' ? (
+              <div className="mb-4 max-w-48"><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={config.concurrency || 1} disabled={runActive} onChange={(event) => updateConfig('concurrency', Number(event.target.value))} className="control-surface" /></div>
+            ) : null}
+
+            {mode === 'auto_register' ? (
+              <div className="space-y-4">
+                {moduleKey === 'register' ? <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5"><div><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, '邮箱库存', 'Mailbox inventory')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '注册成功后自动标记已使用；失败按旧项目规则回收或停用。', 'Successful registrations are marked used; failures follow the source recycle/disable rules.')}</div></div><Badge variant={Number(emailInventory.available || 0) >= Number(config.count || 1) ? 'success' : 'warning'}>{text(language, `剩余 ${Number(emailInventory.available || 0)}`, `${Number(emailInventory.available || 0)} remaining`)}</Badge></div> : null}
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div><FieldLabel>{text(language, '注册数量', 'Registration count')}</FieldLabel><input type="number" min="1" max="1000" value={config.count || 1} disabled={runActive} onChange={(event) => updateConfig('count', Number(event.target.value))} className="control-surface" /></div>
+                  <div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={config.concurrency || 1} disabled={runActive} onChange={(event) => updateConfig('concurrency', Number(event.target.value))} className="control-surface" /></div>
+                </div>
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <Checkbox checked={Boolean(config.low_traffic)} disabled={runActive} onChange={(value) => updateConfig('low_traffic', value)} label={text(language, '省流模式', 'Low traffic')} description={text(language, '拦截非必要图片、字体和遥测。', 'Block nonessential images, fonts, and telemetry.')} />
+                  <Checkbox checked={Boolean(config.static_cache)} disabled={runActive} onChange={(value) => updateConfig('static_cache', value)} label={text(language, '共享 JS/CSS 缓存', 'Shared JS/CSS cache')} description={text(language, '跨任务复用公开 JS/CSS；不共享 Cookie、登录态或指纹上下文。', 'Reuse public JS/CSS across tasks; never share cookies, sessions, or fingerprint context.')} />
+                  <Checkbox checked={Boolean(config.headless)} disabled={runActive} onChange={(value) => updateConfig('headless', value)} label={text(language, '无头浏览器', 'Headless')} description={text(language, '后台运行；每个账号独立启动浏览器和上下文。', 'Run in background with a fresh browser and context per account.')} />
+                </div>
+                <div className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-input)]">
+                  <CompactProxyPoolRow
+                    label={text(language, '自动注册代理', 'Registration proxy')}
+                    description={text(language, '仅用于自动注册和账号准备', 'Used for automatic registration and account preparation')}
+                    routeLabel={text(language, '账号准备 → 后续流程', 'Account preparation → next workflow')}
+                    value={String(config.registration_proxy_pool || '')}
+                    savedAt={proxySavedAt.registration_proxy_pool || profile?.updated_at}
+                    disabled={runActive}
+                    placeholder="http://user:pass@host:port"
+                    language={language}
+                    testKind="registration"
+                    onSave={(value) => saveProxyPool('registration_proxy_pool', value)}
+                  />
+                </div>
+              </div>
+            ) : mode === 'existing_accounts' ? (
+              <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-3 text-sm text-[var(--text-secondary)]"><div className="flex flex-wrap items-center gap-2"><Badge variant="success">{text(language, `已选 ${selectedAccounts.size}`, `${selectedAccounts.size} selected`)}</Badge><span>{text(language, '请在页面底部账号目录中筛选和勾选。', 'Filter and select accounts in the directory at the bottom of the page.')}</span></div></div>
+            ) : (
+              <ManualCredentialPanel
+                value={manualValue}
+                onChange={setManualValue}
+                parsed={parsedCredentials}
+                selected={selectedCredentials}
+                onParsed={setParsedCredentials}
+                onSelectedChange={setSelectedCredentials}
+                disabled={runActive}
+                language={language}
+              />
+            )}
+          </Card>
+
+          {moduleKey !== 'register' ? (
+            <Card>
+              <div className="mb-4 flex items-center gap-2">
+                <Route className="h-4 w-4 text-[var(--accent)]" />
+                <div>
+                  <h2 className="text-base font-semibold text-[var(--text-primary)]">{text(language, '提链代理配置', 'Extraction proxy profile')}</h2>
+                  <p className="mt-0.5 text-xs text-[var(--text-muted)]">{text(language, '与入口模式解耦，切换模式和重启后继续复用。', 'Shared across entry modes and application restarts.')}</p>
+                </div>
+              </div>
+              <div className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-input)]">
+                <CompactProxyPoolRow
+                  label={text(language, 'PIX 巴西代理池', 'PIX Brazil proxy pool')}
+                  description={text(language, '按尝试次数轮换 BR 节点', 'Rotate BR nodes across attempts')}
+                  routeLabel={text(language, 'BR Checkout → Promotion → Approve', 'BR Checkout → Promotion → Approve')}
+                  value={String(config.pix_proxy_pool || '')}
+                  savedAt={proxySavedAt.pix_proxy_pool || profile?.updated_at}
+                  disabled={runActive}
+                  placeholder="http://user:pass@host:port"
+                  language={language}
+                  testKind="promotion"
+                  onSave={(value) => saveProxyPool('pix_proxy_pool', value)}
+                />
+              </div>
+            </Card>
+          ) : null}
+
+          <Card className="p-0">
+            <button type="button" onClick={() => setAdvancedOpen((value) => !value)} className="flex w-full items-center gap-2 px-4 py-3 text-left">
+              <Settings2 className="h-4 w-4 text-[var(--text-muted)]" />
+              <span className="text-sm font-medium text-[var(--text-primary)]">{text(language, '高级运行选项', 'Advanced run options')}</span>
+              <ChevronDown className={cn('ml-auto h-4 w-4 text-[var(--text-muted)] transition-transform', advancedOpen && 'rotate-180')} />
+            </button>
+            {advancedOpen ? (
+              <div className="grid gap-3 border-t border-[var(--border)] px-4 py-4 sm:grid-cols-2">
+                {moduleKey === 'register' ? <div><FieldLabel>{text(language, '最大重试次数', 'Max retries')}</FieldLabel><input type="number" min="0" max="10" value={config.max_retries || 0} disabled={runActive} onChange={(event) => updateConfig('max_retries', Number(event.target.value))} className="control-surface" /></div> : null}
+                {moduleKey === 'pix' ? <div><FieldLabel>{text(language, '单账号代理尝试次数', 'Proxy attempts per account')}</FieldLabel><input type="number" min="1" max="10" value={config.pix_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('pix_max_attempts', Number(event.target.value))} className="control-surface" /></div> : null}
+                <div className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
+                  {text(language, '任务开始后使用不可变配置快照；页面中的配置变化只影响下一次运行。', 'Every run uses an immutable profile snapshot; later profile changes apply to the next run.')}
+                </div>
+              </div>
+            ) : null}
+          </Card>
+        </div>
+        )}
+
+        <div className="min-w-0 space-y-4">
+          <div className="min-w-0">
+            <StructuredLogPanel key={taskId || `idle-${moduleKey}`} taskId={taskId || undefined} runId={runId || undefined} terminal={runTerminal} language={language} />
+          </div>
+          <Card>
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex min-w-0 flex-1 items-center gap-3">
+                <div className={cn('flex h-10 w-10 shrink-0 items-center justify-center rounded-lg', runActive ? 'bg-sky-500/12 text-sky-500' : runStatus === 'succeeded' ? 'bg-emerald-500/12 text-emerald-500' : runStatus === 'failed' ? 'bg-red-500/12 text-red-500' : 'bg-[var(--chip-bg)] text-[var(--text-muted)]')}>
+                  {runActive ? <Activity className="h-5 w-5 animate-pulse" /> : runStatus === 'succeeded' ? <CheckCircle2 className="h-5 w-5" /> : runStatus === 'failed' ? <AlertCircle className="h-5 w-5" /> : <Clock3 className="h-5 w-5" />}
+                </div>
+                <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h2 className="text-base font-semibold text-[var(--text-primary)]">{run ? statusLabel(runStatus, language) : text(language, '等待开始', 'Ready to start')}</h2>{runId ? <span className="font-mono text-[11px] text-[var(--text-muted)]">{shortId(runId)}</span> : null}</div><p className="mt-0.5 truncate text-xs text-[var(--text-muted)]">{run ? activeProgressItems.length > 1 ? text(language, `当前 ${activeProgressItems.length} 个账号并发运行`, `${activeProgressItems.length} accounts running concurrently`) : `${text(language, '当前阶段', 'Current stage')}: ${STAGE_LABELS[currentStage]?.[language === 'zh-CN' ? 0 : 1] || currentStage}` : moduleKey === 'upi' ? text(language, '配置完成后在顶部启动 UPI 流程', 'Configure the workbench and start the UPI flow above') : text(language, '配置完成后开始任务', 'Configure the workbench and start the run')}</p></div>
+              </div>
+              <div className="grid grid-cols-3 gap-2 text-center sm:grid-cols-6">
+                {[[text(language, '进度', 'Progress'), `${progressPercent}%`], [text(language, '运行中', 'Running'), runningCount], [text(language, '等待', 'Waiting'), waitingCount], [text(language, '成功', 'Success'), success], [text(language, '失败', 'Failed'), failed], [text(language, '耗时', 'Elapsed'), formatDuration(run?.started_at, effectiveFinishedAt(runStatus, run?.finished_at, run?.updated_at))]].map(([label, value]) => <div key={String(label)} className="min-w-16 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2 py-2"><div className="text-[11px] text-[var(--text-muted)]">{label}</div><div className="mt-0.5 truncate text-sm font-semibold text-[var(--text-primary)]">{value}</div></div>)}
+              </div>
+            </div>
+            <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-[var(--bg-input)]"><div className={cn('h-full rounded-full transition-all duration-500', runStatus === 'failed' ? 'bg-red-500' : runStatus === 'succeeded' ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${Math.max(runActive ? 3 : 0, progressPercent)}%` }} /></div>
+            {moduleKey === 'upi' ? activeProgressItems.length > 0 ? (
+              <div className="mt-4 grid gap-3 2xl:grid-cols-2">
+                {activeProgressItems.map((item, index) => {
+                  const meta = upiItemProgressMeta(item, stages, language, paymentEnabledForRun, now)
+                  const itemStatus = String(item?.status || 'pending')
+                  const account = String(item?.email || item?.account_email || item?.subject || text(language, `账号 #${item?.sequence || index + 1}`, `Account #${item?.sequence || index + 1}`))
+                  const worker = String(item?.worker_label || item?.worker_id || item?.subtask_label || text(language, `并发槽 ${index + 1} / ${Math.max(1, Number(run?.concurrency || config.concurrency || 1))}`, `Slot ${index + 1} / ${Math.max(1, Number(run?.concurrency || config.concurrency || 1))}`))
+                  const perAccountProgress = itemProgressPercent(item, moduleKey, stages)
+                  const details = [
+                    { label: 'Worker', value: worker, icon: Cpu, tone: 'text-violet-500' },
+                    { label: text(language, '账号耗时', 'Account elapsed'), value: formatDuration(item?.started_at, effectiveFinishedAt(itemStatus, item?.finished_at, item?.updated_at)), icon: Clock3, tone: 'text-sky-500' },
+                    { label: text(language, '链接剩余', 'Link remaining'), value: meta.rawExpiry || meta.explicitRemaining >= 0 ? formatCountdown(meta.remainingSeconds) : '-', icon: Timer, tone: meta.remainingSeconds > 0 && meta.remainingSeconds <= 60 ? 'text-red-500' : 'text-amber-500' },
+                    { label: text(language, '支付/回调', 'Payment/callback'), value: meta.remoteStatus !== '-' ? paymentStatusLabel(meta.remoteStatus, language) : meta.paymentTaskId !== '-' ? shortId(meta.paymentTaskId) : '-', icon: CreditCard, tone: 'text-emerald-500' },
+                  ]
+                  return (
+                    <div key={String(item?.id || item?.run_item_id || index)} className="min-w-0 rounded-xl border border-[var(--border)] bg-[var(--bg-input)]/45 p-3">
+                      <div className="mb-3 flex flex-wrap items-center gap-2">
+                        <UserRound className="h-4 w-4 shrink-0 text-sky-500" />
+                        <div className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text-primary)]" title={account}>{account}</div>
+                        <Badge variant={statusVariant(itemStatus)}>{statusLabel(itemStatus, language)}</Badge>
+                        <span className="font-mono text-[11px] text-[var(--text-muted)]">{perAccountProgress}%</span>
+                      </div>
+                      <StageProgress stages={stages} currentStage={meta.stage} status={itemStatus} language={language} stageResults={meta.stageResults} />
+                      <div className="mt-3 grid grid-cols-2 gap-2 lg:grid-cols-4 2xl:grid-cols-2 min-[1900px]:grid-cols-4">
+                        {details.map(({ label, value, icon: Icon, tone }) => (
+                          <div key={label} className="flex min-w-0 items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-base)]/55 px-2.5 py-2">
+                            <Icon className={cn('h-3.5 w-3.5 shrink-0', tone)} />
+                            <div className="min-w-0"><div className="text-[11px] text-[var(--text-muted)]">{label}</div><div className="mt-0.5 truncate text-xs font-semibold text-[var(--text-primary)]" title={String(value)}>{value}</div></div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            ) : (
+              <div className="mt-4 rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">{run ? text(language, '当前没有正在执行的账号；可在下方结果表查看每个账号的进度与结果。', 'No account is active; review per-account progress and results in the table below.') : text(language, '任务启动后，这里会按并发账号分别显示进度。', 'Per-account progress will appear here after the run starts.')}</div>
+            ) : (
+              <div className="mt-4"><StageProgress stages={stages} currentStage={currentStage} status={runStatus} language={language} /></div>
+            )}
+          </Card>
+        </div>
+      </div>
+
+      {moduleKey === 'register'
+        ? <RecentRegistrationSuccesses language={language} refreshKey={`${runStatus}-${success}-${run?.updated_at || ''}`} />
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} />}
+
+      {moduleKey === 'register' ? null : moduleKey === 'upi' ? (
+        <UpiRunReviewPanel items={runItems} historicalBanned={Array.isArray(upiInventory?.accounts?.banned_items) ? upiInventory.accounts.banned_items : []} language={language} />
+      ) : (
+        <Card className="overflow-hidden p-0">
+          <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] px-4 py-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]"><Users className="h-4 w-4" /></span>
+            <div className="min-w-0 flex-1">
+              <h2 className="text-base font-semibold text-[var(--text-primary)]">{text(language, '账号目录', 'Account directory')}</h2>
+              <p className="mt-0.5 text-xs text-[var(--text-muted)]">{moduleKey === 'pix' ? text(language, '在这里筛选并勾选账号；切换到“已有账号”模式后按选择顺序运行。', 'Filter and select accounts here; existing-account mode runs the selection.') : text(language, '查看注册账号的套餐、有效性和凭证状态。', 'Review registered-account plan, validity, and credential status.')}</p>
+            </div>
+            {moduleKey === 'pix' ? <Badge variant="secondary">{text(language, `已选 ${selectedAccounts.size}`, `${selectedAccounts.size} selected`)}</Badge> : <Badge variant="secondary">{text(language, '只读', 'Read only')}</Badge>}
+          </div>
+          <div className="p-4">
+            <AccountSelector
+              selected={selectedAccounts}
+              onSelectedChange={setSelectedAccounts}
+              disabled={runActive}
+              language={language}
+              enhanced
+              selectable={moduleKey === 'pix'}
+            />
+          </div>
+        </Card>
+      )}
+    </div>
+  )
+}

@@ -5,7 +5,7 @@ import csv
 import io
 import json
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -23,6 +23,7 @@ class ExportArtifact:
     filename: str
     media_type: str
     content: str | bytes | io.BytesIO
+    exported_ids: list[int] = field(default_factory=list)
 
 
 def _decode_jwt_payload(token: str) -> dict:
@@ -47,6 +48,24 @@ def _isoformat(value: datetime | None) -> str | None:
 def _timestamp_name(prefix: str, suffix: str) -> str:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     return f"{prefix}_{timestamp}.{suffix}"
+
+
+def _codex_timestamp_name(prefix: str, suffix: str) -> str:
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return f"{prefix}-{timestamp}.{suffix}"
+
+
+def _codex_credential_filename(item: AccountRecord, used: set[str] | None = None) -> str:
+    safe_email = "".join(
+        character if character.isalnum() or character in {"@", ".", "_", "+", "-"} else "_"
+        for character in str(item.email or "account")
+    ).strip(".") or f"account-{item.id}"
+    filename = f"codex-{safe_email}.json"
+    if used is not None and filename.casefold() in used:
+        filename = f"codex-{safe_email}-{item.id}.json"
+    if used is not None:
+        used.add(filename.casefold())
+    return filename
 
 
 def _credential_value(item: AccountRecord, *keys: str) -> str:
@@ -126,6 +145,26 @@ def _chatgpt_export_payload(item: AccountRecord) -> dict:
         "status": item.display_status,
         "expires_at_unix": int(expires_at.timestamp()) if expires_at else 0,
     }
+
+
+def _legacy_account_line(item: AccountRecord) -> str:
+    base = str(item.email or "")
+    totp_secret = _credential_value(item, "totp_secret", "totp")
+    for provider in item.provider_accounts or []:
+        if provider.get("provider_type") != "mailbox":
+            continue
+        credentials = provider.get("credentials") if isinstance(provider.get("credentials"), dict) else {}
+        original_line = str(credentials.get("original_line") or "").strip()
+        if original_line:
+            base = original_line
+        if not totp_secret:
+            totp_secret = str(credentials.get("totp_secret") or "").strip()
+        break
+    access_token = str(_chatgpt_export_payload(item).get("access_token") or "").strip()
+    fields = [base, access_token]
+    if totp_secret:
+        fields.append(totp_secret)
+    return "----".join(fields)
 
 
 def _to_cpa_account(item: AccountRecord) -> SimpleNamespace:
@@ -377,6 +416,43 @@ class AccountExportsService:
             content=content,
         )
 
+    def export_chatgpt_emails(self, selection: AccountExportSelection) -> ExportArtifact:
+        items = self._load_chatgpt_items(selection)
+        emails = [str(item.email or "").strip() for item in items]
+        emails = [email for email in emails if email]
+        return ExportArtifact(
+            filename=_timestamp_name("chatgpt_emails", "txt"),
+            media_type="text/plain; charset=utf-8",
+            content="\n".join(emails) + ("\n" if emails else ""),
+        )
+
+    def export_chatgpt_tokens(self, selection: AccountExportSelection) -> ExportArtifact:
+        items = self._load_chatgpt_items(selection)
+        tokens = [
+            str(_chatgpt_export_payload(item).get("access_token") or "").strip()
+            for item in items
+        ]
+        tokens = [token for token in tokens if token]
+        if not tokens:
+            raise ValueError("所选账号没有可导出的 Access Token")
+        return ExportArtifact(
+            filename=_timestamp_name("chatgpt_tokens", "txt"),
+            media_type="text/plain; charset=utf-8",
+            content="\n".join(tokens) + "\n",
+        )
+
+    def export_chatgpt_lines(self, selection: AccountExportSelection) -> ExportArtifact:
+        items = self._load_chatgpt_items(selection)
+        lines = [_legacy_account_line(item) for item in items]
+        lines = [line for line in lines if line.strip("-")]
+        if not lines:
+            raise ValueError("所选账号没有可导出的整行数据")
+        return ExportArtifact(
+            filename=_timestamp_name("chatgpt_account_lines", "txt"),
+            media_type="text/plain; charset=utf-8",
+            content="\n".join(lines) + "\n",
+        )
+
     def export_chatgpt_csv(self, selection: AccountExportSelection) -> ExportArtifact:
         items = self._load_chatgpt_items(selection)
         output = io.StringIO()
@@ -429,27 +505,18 @@ class AccountExportsService:
 
     def export_chatgpt_sub2api(self, selection: AccountExportSelection) -> ExportArtifact:
         items = self._load_chatgpt_items(selection)
-        if len(items) == 1:
-            item = items[0]
-            content = json.dumps(_make_sub2api_json(item), ensure_ascii=False, indent=2)
-            return ExportArtifact(
-                filename=f"{item.email}_sub2api.json",
-                media_type="application/json",
-                content=content,
-            )
+        from vendor.turb_gpt_free_register.core.codex_formats import build_sub2api_document
 
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-            for item in items:
-                archive.writestr(
-                    f"{item.email}_sub2api.json",
-                    json.dumps(_make_sub2api_json(item), ensure_ascii=False, indent=2),
-                )
-        buffer.seek(0)
+        document = build_sub2api_document(
+            [
+                (f"codex-{item.email}.json", _make_cockpit_token(item))
+                for item in items
+            ]
+        )
         return ExportArtifact(
-            filename=_timestamp_name("sub2api_tokens", "zip"),
-            media_type="application/zip",
-            content=buffer,
+            filename=_timestamp_name("sub2api", "json"),
+            media_type="application/json",
+            content=json.dumps(document, ensure_ascii=False, indent=2),
         )
 
     def export_chatgpt_cpa(self, selection: AccountExportSelection) -> ExportArtifact:
@@ -475,6 +542,90 @@ class AccountExportsService:
             filename=_timestamp_name("cpa_tokens", "zip"),
             media_type="application/zip",
             content=buffer,
+        )
+
+    def export_codex_cpa(self, selection: AccountExportSelection) -> ExportArtifact:
+        """Build the source-compatible Codex CPA ZIP, including single-item batches."""
+        items = self._load_chatgpt_items(selection)
+        if not items:
+            raise ValueError("没有可导出的 Codex 凭证")
+        buffer = io.BytesIO()
+        used: set[str] = set()
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for item in items:
+                archive.writestr(
+                    _codex_credential_filename(item, used),
+                    json.dumps(_generate_cpa_token_json(item), ensure_ascii=False, indent=2),
+                )
+        buffer.seek(0)
+        return ExportArtifact(
+            filename=_codex_timestamp_name("codex-cpa", "zip"),
+            media_type="application/zip",
+            content=buffer,
+            exported_ids=[int(item.id) for item in items],
+        )
+
+    def export_codex_sub2api(self, selection: AccountExportSelection) -> ExportArtifact:
+        """Build the source-compatible single Sub2API import document."""
+        items = self._load_chatgpt_items(selection)
+        if not items:
+            raise ValueError("没有可导出的 Codex 凭证")
+        from vendor.turb_gpt_free_register.core.codex_formats import build_sub2api_document
+
+        used: set[str] = set()
+        document = build_sub2api_document(
+            [
+                (_codex_credential_filename(item, used), _make_cockpit_token(item))
+                for item in items
+            ]
+        )
+        return ExportArtifact(
+            filename=_codex_timestamp_name("sub2api", "json"),
+            media_type="application/json",
+            content=json.dumps(document, ensure_ascii=False, indent=2) + "\n",
+            exported_ids=[int(item.id) for item in items],
+        )
+
+    def export_codex_backup_json(self, selection: AccountExportSelection) -> ExportArtifact:
+        """Build the legacy bulk backup document containing native CPA credentials."""
+        items = self._load_chatgpt_items(selection)
+        if not items:
+            raise ValueError("没有可导出的 Codex 凭证")
+        credentials: list[dict] = []
+        errors: list[dict] = []
+        exported_ids: list[int] = []
+        used: set[str] = set()
+        for item in items:
+            filename = _codex_credential_filename(item, used)
+            try:
+                credentials.append(
+                    {
+                        "filename": filename,
+                        "data": _generate_cpa_token_json(item),
+                    }
+                )
+                exported_ids.append(int(item.id))
+            except Exception as exc:
+                errors.append(
+                    {
+                        "filename": filename,
+                        "error": f"{type(exc).__name__}: credential generation failed",
+                    }
+                )
+        if not credentials:
+            raise ValueError("所选 Codex 凭证均未生成成功")
+        exported_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        document = {
+            "exported_at": exported_at,
+            "count": len(credentials),
+            "credentials": credentials,
+            "errors": errors,
+        }
+        return ExportArtifact(
+            filename=_codex_timestamp_name("codex-bulk", "json"),
+            media_type="application/json",
+            content=json.dumps(document, ensure_ascii=False, indent=2) + "\n",
+            exported_ids=exported_ids,
         )
 
     def export_chatgpt_email_api_txt(self, selection: AccountExportSelection) -> ExportArtifact:

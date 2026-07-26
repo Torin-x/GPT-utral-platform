@@ -1,0 +1,935 @@
+from __future__ import annotations
+
+import hashlib
+from datetime import datetime, timezone
+
+from sqlalchemy import or_
+from sqlmodel import Session, func, select
+
+from core.db import (
+    AccountCredentialModel,
+    AccountModel,
+    AccountOverviewModel,
+    ExtractedLinkModel,
+    WorkbenchProfileModel,
+    WorkbenchRunItemModel,
+    WorkbenchRunModel,
+    engine,
+)
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
+_TERMINAL_ITEM_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
+_TERMINAL_RUN_STATUSES = _TERMINAL_ITEM_STATUSES | {"partially_succeeded"}
+
+
+def _effective_finished_at(
+    status: str,
+    finished_at: datetime | None,
+    updated_at: datetime | None,
+) -> datetime | None:
+    if finished_at is not None:
+        return finished_at
+    if str(status or "").strip().lower() in _TERMINAL_RUN_STATUSES:
+        return updated_at
+    return None
+
+
+def _is_claimable_upi_overview(overview: AccountOverviewModel | None) -> bool:
+    if overview is None:
+        return True
+    validity = str(overview.validity_status or "").strip().lower()
+    lifecycle = str(overview.lifecycle_status or "").strip().lower()
+    plan_state = str(overview.plan_state or "").strip().lower()
+    plan_name = str(overview.plan_name or "").strip().lower()
+    if validity == "invalid":
+        return False
+    if lifecycle in {"invalid", "expired", "subscribed", "trial"}:
+        return False
+    if plan_state in {"expired", "subscribed", "trial", "plus", "team"}:
+        return False
+    return plan_name not in {"plus", "team"}
+
+
+def is_upi_unauthorized_failure(
+    *,
+    error_code: str = "",
+    error_message: str = "",
+    result: dict | None = None,
+) -> bool:
+    payload = dict(result or {})
+    state = payload.get("upi_state") if isinstance(payload.get("upi_state"), dict) else {}
+    evidence = state.get("bridge_evidence") if isinstance(state.get("bridge_evidence"), dict) else {}
+    containers = [
+        payload.get("bridge_error"),
+        evidence.get("bridge_error"),
+        state.get("error"),
+    ]
+    codes = {str(error_code or "").strip().lower()}
+    status_codes: set[int] = set()
+    messages = [str(error_message or "")]
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        codes.add(str(container.get("error_code") or container.get("code") or "").strip().lower())
+        raw_status = container.get("status_code")
+        try:
+            if raw_status not in (None, ""):
+                status_codes.add(int(raw_status))
+        except (TypeError, ValueError):
+            pass
+        messages.append(str(container.get("message") or container.get("error") or ""))
+    normalized_text = " ".join(messages).lower()
+    return (
+        401 in status_codes
+        or "unauthorized" in codes
+        or "http_401" in codes
+        or "http 401" in normalized_text
+        or "status_code=401" in normalized_text
+    )
+
+
+def _profile_dict(item: WorkbenchProfileModel) -> dict:
+    return {
+        "id": item.id,
+        "module_key": item.module_key,
+        "name": item.name,
+        "is_default": item.is_default,
+        "revision": item.revision,
+        "config": item.get_config(),
+        "created_at": item.created_at,
+        "updated_at": item.updated_at,
+    }
+
+
+def _public_run_config(value):
+    if isinstance(value, dict):
+        public = {}
+        for key, item in value.items():
+            normalized = str(key).lower()
+            if normalized in {"credential", "cdk", "token", "password", "secret", "api_key"}:
+                continue
+            if normalized.endswith(("_credential", "_token", "_password", "_secret", "_api_key")):
+                continue
+            if normalized.endswith("_proxy_pool") or normalized in {"proxy_pool", "local_proxy"}:
+                continue
+            if normalized in {"extraction_cdks", "payment_cdks", "used_payment_cdks"}:
+                public[f"{key}_count"] = len(item) if isinstance(item, list) else 0
+                continue
+            public[key] = _public_run_config(item)
+        return public
+    if isinstance(value, list):
+        return [_public_run_config(item) for item in value]
+    return value
+
+
+def _run_dict(item: WorkbenchRunModel, *, include_secret: bool = False) -> dict:
+    return {
+        "id": item.id,
+        "task_id": item.task_id,
+        "client_request_id": item.client_request_id,
+        "module_key": item.module_key,
+        "entry_mode": item.entry_mode,
+        "profile_id": item.profile_id,
+        "status": item.status,
+        "stage": item.stage,
+        "concurrency": item.concurrency,
+        "total": item.total,
+        "success_count": item.success_count,
+        "error_count": item.error_count,
+        "config_snapshot": (
+            item.get_config_snapshot()
+            if include_secret
+            else _public_run_config(item.get_config_snapshot())
+        ),
+        "created_at": item.created_at,
+        "started_at": item.started_at,
+        "finished_at": _effective_finished_at(item.status, item.finished_at, item.updated_at),
+        "updated_at": item.updated_at,
+    }
+
+
+_SECRET_KEYS = {
+    "token",
+    "access_token",
+    "accessToken",
+    "refresh_token",
+    "refreshToken",
+    "session",
+    "session_token",
+    "sessionToken",
+    "password",
+    "credential",
+}
+
+
+def _public_json(value):
+    if isinstance(value, dict):
+        return {
+            key: _public_json(item)
+            for key, item in value.items()
+            if key not in _SECRET_KEYS
+        }
+    if isinstance(value, list):
+        return [_public_json(item) for item in value]
+    return value
+
+
+def _item_dict(item: WorkbenchRunItemModel, *, include_secret: bool = False) -> dict:
+    credential = item.get_credential()
+    public_credential = {
+        key: value
+        for key, value in credential.items()
+        if include_secret or key not in {"token", "access_token", "session"}
+    }
+    return {
+        "id": item.id,
+        "run_id": item.run_id,
+        "sequence": item.sequence,
+        "attempt_no": item.attempt_no,
+        "retry_of_item_id": item.retry_of_item_id,
+        "account_id": item.account_id,
+        "email": item.email,
+        "credential": public_credential,
+        "status": item.status,
+        "stage": item.stage,
+        "result": item.get_result() if include_secret else _public_json(item.get_result()),
+        "error_code": item.error_code,
+        "error_message": item.error_message,
+        "started_at": item.started_at,
+        "finished_at": _effective_finished_at(item.status, item.finished_at, item.updated_at),
+        "updated_at": item.updated_at,
+    }
+
+
+class WorkbenchesRepository:
+    def get_profile(self, module_key: str) -> dict | None:
+        with Session(engine) as session:
+            item = session.exec(
+                select(WorkbenchProfileModel)
+                .where(WorkbenchProfileModel.module_key == module_key)
+                .where(WorkbenchProfileModel.is_default == True)  # noqa: E712
+            ).first()
+            return _profile_dict(item) if item else None
+
+    def get_profile_by_id(self, profile_id: int) -> dict | None:
+        with Session(engine) as session:
+            item = session.get(WorkbenchProfileModel, int(profile_id))
+            return _profile_dict(item) if item else None
+
+    def list_profiles(self, module_key: str) -> list[dict]:
+        with Session(engine) as session:
+            items = session.exec(
+                select(WorkbenchProfileModel)
+                .where(WorkbenchProfileModel.module_key == module_key)
+                .order_by(
+                    WorkbenchProfileModel.is_default.desc(),
+                    WorkbenchProfileModel.updated_at.desc(),
+                )
+            ).all()
+            return [_profile_dict(item) for item in items]
+
+    def save_profile(
+        self,
+        module_key: str,
+        config: dict,
+        *,
+        expected_revision: int | None = None,
+    ) -> dict:
+        with Session(engine) as session:
+            item = session.exec(
+                select(WorkbenchProfileModel)
+                .where(WorkbenchProfileModel.module_key == module_key)
+                .where(WorkbenchProfileModel.is_default == True)  # noqa: E712
+            ).first()
+            if item is None:
+                if expected_revision not in (None, 0):
+                    raise RuntimeError("profile_revision_conflict")
+                item = WorkbenchProfileModel(module_key=module_key, name="default")
+            elif expected_revision is not None and int(item.revision) != int(expected_revision):
+                raise RuntimeError("profile_revision_conflict")
+            item.set_config(config)
+            item.revision = int(item.revision or 0) + (0 if item.id is None else 1)
+            item.updated_at = _utcnow()
+            session.add(item)
+            session.commit()
+            session.refresh(item)
+            return _profile_dict(item)
+
+    def get_run_by_client_request(self, client_request_id: str) -> dict | None:
+        if not client_request_id:
+            return None
+        with Session(engine) as session:
+            item = session.exec(
+                select(WorkbenchRunModel).where(
+                    WorkbenchRunModel.client_request_id == client_request_id
+                )
+            ).first()
+            return _run_dict(item) if item else None
+
+    def create_run(self, run: WorkbenchRunModel, items: list[WorkbenchRunItemModel]) -> dict:
+        with Session(engine) as session:
+            session.add(run)
+            # The models use scalar foreign keys without ORM relationships, so
+            # SQLAlchemy cannot infer that the parent must be inserted first.
+            session.flush()
+            for item in items:
+                session.add(item)
+            session.commit()
+            session.refresh(run)
+            return _run_dict(run)
+
+    def get_run(self, run_id: str, *, include_secret: bool = False) -> dict | None:
+        with Session(engine) as session:
+            item = session.get(WorkbenchRunModel, run_id)
+            return _run_dict(item, include_secret=include_secret) if item else None
+
+    def list_runs(
+        self,
+        module_key: str = "",
+        *,
+        status: str = "",
+        page: int = 1,
+        page_size: int = 30,
+    ) -> tuple[int, list[dict]]:
+        page = max(1, int(page or 1))
+        page_size = max(1, min(int(page_size or 30), 200))
+        with Session(engine) as session:
+            query = select(WorkbenchRunModel)
+            total_query = select(func.count()).select_from(WorkbenchRunModel)
+            if module_key:
+                query = query.where(WorkbenchRunModel.module_key == module_key)
+                total_query = total_query.where(WorkbenchRunModel.module_key == module_key)
+            if status:
+                query = query.where(WorkbenchRunModel.status == status)
+                total_query = total_query.where(WorkbenchRunModel.status == status)
+            total = int(session.exec(total_query).one() or 0)
+            items = session.exec(
+                query.order_by(WorkbenchRunModel.created_at.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            ).all()
+            return total, [_run_dict(item) for item in items]
+
+    def get_active_run(self, module_key: str) -> dict | None:
+        with Session(engine) as session:
+            item = session.exec(
+                select(WorkbenchRunModel)
+                .where(WorkbenchRunModel.module_key == module_key)
+                .where(
+                    WorkbenchRunModel.status.in_(
+                        ["pending", "claimed", "running", "cancel_requested"]
+                    )
+                )
+                .order_by(WorkbenchRunModel.created_at.desc())
+            ).first()
+            return _run_dict(item) if item else None
+
+    def list_items(self, run_id: str, *, include_secret: bool = False) -> list[dict]:
+        with Session(engine) as session:
+            items = session.exec(
+                select(WorkbenchRunItemModel)
+                .where(WorkbenchRunItemModel.run_id == run_id)
+                .order_by(WorkbenchRunItemModel.sequence, WorkbenchRunItemModel.attempt_no)
+            ).all()
+            return [_item_dict(item, include_secret=include_secret) for item in items]
+
+    def list_failed_items(self, run_id: str, *, include_secret: bool = False) -> list[dict]:
+        with Session(engine) as session:
+            items = session.exec(
+                select(WorkbenchRunItemModel)
+                .where(WorkbenchRunItemModel.run_id == run_id)
+                .where(WorkbenchRunItemModel.status.in_(["failed", "interrupted"]))
+                .order_by(WorkbenchRunItemModel.sequence, WorkbenchRunItemModel.attempt_no)
+            ).all()
+            return [_item_dict(item, include_secret=include_secret) for item in items]
+
+    def list_recent_successful_items(
+        self,
+        module_key: str,
+        *,
+        limit: int = 20,
+    ) -> list[dict]:
+        safe_limit = max(1, min(int(limit or 20), 100))
+        with Session(engine) as session:
+            run_ids = select(WorkbenchRunModel.id).where(
+                WorkbenchRunModel.module_key == str(module_key or "").strip().lower()
+            )
+            items = session.exec(
+                select(WorkbenchRunItemModel)
+                .where(WorkbenchRunItemModel.run_id.in_(run_ids))
+                .where(WorkbenchRunItemModel.status == "succeeded")
+                .order_by(
+                    WorkbenchRunItemModel.finished_at.desc(),
+                    WorkbenchRunItemModel.updated_at.desc(),
+                    WorkbenchRunItemModel.id.desc(),
+                )
+                .limit(safe_limit)
+            ).all()
+            return [_item_dict(item) for item in items]
+
+    def get_item_model(self, item_id: int) -> WorkbenchRunItemModel | None:
+        with Session(engine) as session:
+            item = session.get(WorkbenchRunItemModel, item_id)
+            if not item:
+                return None
+            session.expunge(item)
+            return item
+
+    def update_run(self, run_id: str, **changes) -> dict | None:
+        with Session(engine) as session:
+            item = session.get(WorkbenchRunModel, run_id)
+            if not item:
+                return None
+            now = _utcnow()
+            for key, value in changes.items():
+                if hasattr(item, key):
+                    setattr(item, key, value)
+            if item.finished_at is None and str(item.status or "").strip().lower() in _TERMINAL_RUN_STATUSES:
+                item.finished_at = now
+            item.updated_at = now
+            session.add(item)
+            session.commit()
+            session.refresh(item)
+            return _run_dict(item)
+
+    def update_item(
+        self,
+        item_id: int,
+        *,
+        result: dict | None = None,
+        credential: dict | None = None,
+        **changes,
+    ) -> dict | None:
+        with Session(engine) as session:
+            item = session.get(WorkbenchRunItemModel, item_id)
+            if not item:
+                return None
+            now = _utcnow()
+            for key, value in changes.items():
+                if hasattr(item, key):
+                    setattr(item, key, value)
+            if result is not None:
+                item.set_result(result)
+            if credential is not None:
+                item.set_credential(credential)
+            if item.finished_at is None and str(item.status or "").strip().lower() in _TERMINAL_RUN_STATUSES:
+                item.finished_at = now
+            item.updated_at = now
+            session.add(item)
+            session.commit()
+            session.refresh(item)
+            return _item_dict(item)
+
+    def summarize_run(self, run_id: str) -> dict | None:
+        with Session(engine) as session:
+            run = session.get(WorkbenchRunModel, run_id)
+            if not run:
+                return None
+            items = session.exec(
+                select(WorkbenchRunItemModel).where(WorkbenchRunItemModel.run_id == run_id)
+            ).all()
+            run.success_count = sum(1 for item in items if item.status == "succeeded")
+            run.error_count = sum(1 for item in items if item.status == "failed")
+            if items and all(item.status in _TERMINAL_ITEM_STATUSES for item in items):
+                run.finished_at = run.finished_at or _utcnow()
+                if run.success_count and run.error_count:
+                    run.status = "partially_succeeded"
+                elif run.success_count:
+                    run.status = "succeeded"
+                elif all(item.status == "cancelled" for item in items):
+                    run.status = "cancelled"
+                else:
+                    run.status = "failed"
+                run.stage = "completed"
+            run.updated_at = _utcnow()
+            session.add(run)
+            session.commit()
+            session.refresh(run)
+            return _run_dict(run)
+
+    def list_results(
+        self,
+        run_id: str,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> tuple[int, list[dict]]:
+        page = max(1, int(page or 1))
+        page_size = max(1, min(int(page_size or 50), 200))
+        with Session(engine) as session:
+            run = session.get(WorkbenchRunModel, run_id)
+            if not run:
+                return 0, []
+            total = int(
+                session.exec(
+                    select(func.count())
+                    .select_from(WorkbenchRunItemModel)
+                    .where(WorkbenchRunItemModel.run_id == run_id)
+                ).one()
+                or 0
+            )
+            items = session.exec(
+                select(WorkbenchRunItemModel)
+                .where(WorkbenchRunItemModel.run_id == run_id)
+                .order_by(WorkbenchRunItemModel.sequence, WorkbenchRunItemModel.attempt_no)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            ).all()
+            item_ids = [int(item.id or 0) for item in items if int(item.id or 0) > 0]
+            links = (
+                session.exec(
+                    select(ExtractedLinkModel)
+                    .where(ExtractedLinkModel.run_item_id.in_(item_ids))
+                    .order_by(ExtractedLinkModel.created_at.desc())
+                ).all()
+                if item_ids
+                else []
+            )
+            link_by_item: dict[int, ExtractedLinkModel] = {}
+            for link in links:
+                link_by_item.setdefault(int(link.run_item_id), link)
+            results: list[dict] = []
+            for item in items:
+                serialized = _item_dict(item)
+                link = link_by_item.get(int(item.id or 0))
+                serialized.update(
+                    {
+                        "run_item_id": item.id,
+                        "module_key": run.module_key,
+                        "entry_mode": run.entry_mode,
+                        "url": link.url if link else "",
+                        "link_type": link.link_type if link else "",
+                        "url_fingerprint": link.url_fingerprint if link else "",
+                        "details": link.get_details() if link else {},
+                    }
+                )
+                results.append(serialized)
+            return total, results
+
+    def list_accounts(
+        self,
+        *,
+        search: str = "",
+        page: int = 1,
+        page_size: int = 50,
+        platform: str = "chatgpt",
+        plan: str = "",
+        validity_status: str = "",
+        display_status: str = "",
+        codex_status: str = "",
+    ) -> tuple[int, list[AccountModel]]:
+        page = max(1, int(page or 1))
+        page_size = max(1, min(int(page_size or 50), 200))
+        with Session(engine) as session:
+            query = select(AccountModel).join(
+                AccountOverviewModel,
+                AccountOverviewModel.account_id == AccountModel.id,
+                isouter=True,
+            )
+            total_query = select(func.count()).select_from(AccountModel).join(
+                AccountOverviewModel,
+                AccountOverviewModel.account_id == AccountModel.id,
+                isouter=True,
+            )
+            canonical_ids_query = select(func.min(AccountModel.id).label("account_id"))
+            if platform:
+                canonical_ids_query = canonical_ids_query.where(
+                    AccountModel.platform == platform
+                ).group_by(func.lower(AccountModel.email))
+            else:
+                canonical_ids_query = canonical_ids_query.group_by(
+                    AccountModel.platform,
+                    func.lower(AccountModel.email),
+                )
+            canonical_ids = canonical_ids_query.subquery()
+            canonical_condition = AccountModel.id.in_(select(canonical_ids.c.account_id))
+            query = query.where(canonical_condition)
+            total_query = total_query.where(canonical_condition)
+            if platform:
+                query = query.where(AccountModel.platform == platform)
+                total_query = total_query.where(AccountModel.platform == platform)
+            normalized_search = str(search or "").strip()
+            if normalized_search:
+                pattern = f"%{normalized_search}%"
+                search_condition = AccountModel.email.ilike(pattern)
+                if normalized_search.isdigit():
+                    search_condition = or_(
+                        search_condition,
+                        AccountModel.id == int(normalized_search),
+                    )
+                query = query.where(search_condition)
+                total_query = total_query.where(search_condition)
+
+            normalized_plan = str(plan or "").strip().lower()
+            if normalized_plan == "plus":
+                condition = or_(
+                    AccountOverviewModel.plan_state == "subscribed",
+                    func.lower(AccountOverviewModel.plan_name) == "plus",
+                )
+                query = query.where(condition)
+                total_query = total_query.where(condition)
+            elif normalized_plan == "free":
+                query = query.where(AccountOverviewModel.plan_state == "free")
+                total_query = total_query.where(AccountOverviewModel.plan_state == "free")
+            elif normalized_plan == "unknown":
+                condition = or_(
+                    AccountOverviewModel.account_id.is_(None),
+                    AccountOverviewModel.plan_state.in_(["", "unknown"]),
+                )
+                query = query.where(condition)
+                total_query = total_query.where(condition)
+            elif normalized_plan:
+                query = query.where(func.lower(AccountOverviewModel.plan_name) == normalized_plan)
+                total_query = total_query.where(func.lower(AccountOverviewModel.plan_name) == normalized_plan)
+
+            normalized_validity = str(validity_status or "").strip().lower()
+            if normalized_validity:
+                query = query.where(AccountOverviewModel.validity_status == normalized_validity)
+                total_query = total_query.where(AccountOverviewModel.validity_status == normalized_validity)
+
+            normalized_display = str(display_status or "").strip().lower()
+            if normalized_display:
+                query = query.where(AccountOverviewModel.display_status == normalized_display)
+                total_query = total_query.where(AccountOverviewModel.display_status == normalized_display)
+
+            normalized_codex = str(codex_status or "").strip().lower()
+            if normalized_codex == "not_run":
+                condition = or_(
+                    AccountOverviewModel.account_id.is_(None),
+                    AccountOverviewModel.codex_status.in_(["", "not_run"]),
+                )
+                query = query.where(condition)
+                total_query = total_query.where(condition)
+            elif normalized_codex:
+                query = query.where(AccountOverviewModel.codex_status == normalized_codex)
+                total_query = total_query.where(AccountOverviewModel.codex_status == normalized_codex)
+            total = int(session.exec(total_query).one() or 0)
+            items = session.exec(
+                query.order_by(AccountModel.created_at.desc(), AccountModel.id.desc())
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            ).all()
+            for item in items:
+                session.expunge(item)
+            return total, list(items)
+
+    def list_never_run_upi_accounts(
+        self,
+        *,
+        exclude_account_ids: list[int] | None = None,
+        scan_limit: int = 200,
+        limit: int = 100,
+    ) -> list[dict]:
+        """Return eligible accounts from the newest never-run inventory window.
+
+        A queued or failed UPI item still counts as having run. This keeps the
+        automatic inventory path from silently retrying accounts whose remote
+        state may already have changed. The newest window is cut before known
+        Plus/invalid accounts are filtered, so the caller's scan limit is a
+        real upper bound instead of silently walking farther back in history.
+        """
+
+        excluded = sorted(
+            {
+                int(account_id)
+                for account_id in (exclude_account_ids or [])
+                if int(account_id or 0) > 0
+            }
+        )
+        normalized_limit = max(1, min(int(limit or 1), 1000))
+        normalized_scan_limit = max(1, min(int(scan_limit or 200), 1_000_000))
+        upi_item_exists = (
+            select(WorkbenchRunItemModel.id)
+            .join(
+                WorkbenchRunModel,
+                WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
+            )
+            .where(WorkbenchRunItemModel.account_id == AccountModel.id)
+            .where(WorkbenchRunModel.module_key == "upi")
+            .exists()
+        )
+        token_exists = (
+            select(AccountCredentialModel.id)
+            .where(AccountCredentialModel.account_id == AccountModel.id)
+            .where(AccountCredentialModel.scope == "platform")
+            .where(
+                AccountCredentialModel.key.in_(
+                    [
+                        "access_token",
+                        "accessToken",
+                        "legacy_token",
+                        "session_token",
+                        "sessionToken",
+                    ]
+                )
+            )
+            .where(AccountCredentialModel.value != "")
+            .exists()
+        )
+        with Session(engine) as session:
+            query = (
+                select(AccountModel, AccountOverviewModel)
+                .join(
+                    AccountOverviewModel,
+                    AccountOverviewModel.account_id == AccountModel.id,
+                    isouter=True,
+                )
+                .where(AccountModel.platform == "chatgpt")
+                .where(token_exists)
+                .where(~upi_item_exists)
+            )
+            if excluded:
+                query = query.where(~AccountModel.id.in_(excluded))
+            window_rows = session.exec(
+                query.order_by(AccountModel.created_at.desc(), AccountModel.id.desc())
+                .limit(normalized_scan_limit)
+            ).all()
+            items = [
+                account
+                for account, overview in window_rows
+                if _is_claimable_upi_overview(overview)
+            ][:normalized_limit]
+            account_ids = [int(item.id or 0) for item in items if int(item.id or 0) > 0]
+            credentials = (
+                session.exec(
+                    select(AccountCredentialModel)
+                    .where(AccountCredentialModel.account_id.in_(account_ids))
+                    .where(AccountCredentialModel.scope == "platform")
+                    .where(
+                        AccountCredentialModel.key.in_(
+                            [
+                                "access_token",
+                                "accessToken",
+                                "legacy_token",
+                                "session_token",
+                                "sessionToken",
+                            ]
+                        )
+                    )
+                ).all()
+                if account_ids
+                else []
+            )
+            priority = {
+                key: index
+                for index, key in enumerate(
+                    [
+                        "access_token",
+                        "accessToken",
+                        "legacy_token",
+                        "session_token",
+                        "sessionToken",
+                    ]
+                )
+            }
+            token_by_account: dict[int, tuple[int, str]] = {}
+            for credential in credentials:
+                value = str(credential.value or "").strip()
+                if not value:
+                    continue
+                account_id = int(credential.account_id)
+                rank = priority.get(str(credential.key or ""), len(priority))
+                current = token_by_account.get(account_id)
+                if current is None or rank < current[0]:
+                    token_by_account[account_id] = (rank, value)
+            return [
+                {
+                    "account_id": int(item.id or 0),
+                    "email": item.email,
+                    "access_token": token_by_account[int(item.id or 0)][1],
+                }
+                for item in items
+                if int(item.id or 0) in token_by_account
+            ]
+
+    def get_upi_banned_account_ids(self) -> set[int]:
+        with Session(engine) as session:
+            items = session.exec(
+                select(WorkbenchRunItemModel)
+                .join(
+                    WorkbenchRunModel,
+                    WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
+                )
+                .where(WorkbenchRunModel.module_key == "upi")
+                .where(WorkbenchRunItemModel.account_id.is_not(None))
+            ).all()
+        return {
+            int(item.account_id or 0)
+            for item in items
+            if int(item.account_id or 0) > 0
+            and is_upi_unauthorized_failure(
+                error_code=item.error_code,
+                error_message=item.error_message,
+                result=item.get_result(),
+            )
+        }
+
+    def list_upi_banned_accounts(self, *, limit: int = 200) -> list[dict]:
+        safe_limit = max(1, min(int(limit or 200), 1000))
+        with Session(engine) as session:
+            rows = session.exec(
+                select(WorkbenchRunItemModel, AccountModel)
+                .join(AccountModel, WorkbenchRunItemModel.account_id == AccountModel.id)
+                .join(
+                    WorkbenchRunModel,
+                    WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
+                )
+                .where(WorkbenchRunModel.module_key == "upi")
+                .order_by(WorkbenchRunItemModel.updated_at.desc(), WorkbenchRunItemModel.id.desc())
+            ).all()
+        banned: list[dict] = []
+        seen: set[int] = set()
+        for item, account in rows:
+            account_id = int(account.id or 0)
+            if account_id <= 0 or account_id in seen:
+                continue
+            if not is_upi_unauthorized_failure(
+                error_code=item.error_code,
+                error_message=item.error_message,
+                result=item.get_result(),
+            ):
+                continue
+            seen.add(account_id)
+            banned.append(
+                {
+                    "account_id": account_id,
+                    "email": account.email,
+                    "run_id": item.run_id,
+                    "run_item_id": item.id,
+                    "reason": "HTTP 401 / unauthorized",
+                    "banned_at": item.finished_at or item.updated_at,
+                }
+            )
+            if len(banned) >= safe_limit:
+                break
+        return banned
+
+    def is_upi_account_banned(self, account_id: int) -> bool:
+        normalized = int(account_id or 0)
+        return normalized > 0 and normalized in self.get_upi_banned_account_ids()
+
+    def get_upi_inventory_summary(self, *, scan_limit: int = 200) -> dict:
+        """Summarize the newest bounded window of never-run UPI accounts."""
+
+        upi_item_exists = (
+            select(WorkbenchRunItemModel.id)
+            .join(
+                WorkbenchRunModel,
+                WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
+            )
+            .where(WorkbenchRunItemModel.account_id == AccountModel.id)
+            .where(WorkbenchRunModel.module_key == "upi")
+            .exists()
+        )
+        token_exists = (
+            select(AccountCredentialModel.id)
+            .where(AccountCredentialModel.account_id == AccountModel.id)
+            .where(AccountCredentialModel.scope == "platform")
+            .where(
+                AccountCredentialModel.key.in_(
+                    [
+                        "access_token",
+                        "accessToken",
+                        "legacy_token",
+                        "session_token",
+                        "sessionToken",
+                    ]
+                )
+            )
+            .where(AccountCredentialModel.value != "")
+            .exists()
+        )
+        with Session(engine) as session:
+            rows = session.exec(
+                select(AccountModel, AccountOverviewModel)
+                .join(
+                    AccountOverviewModel,
+                    AccountOverviewModel.account_id == AccountModel.id,
+                    isouter=True,
+                )
+                .where(AccountModel.platform == "chatgpt")
+                .where(token_exists)
+                .where(~upi_item_exists)
+                .order_by(AccountModel.created_at.desc(), AccountModel.id.desc())
+            ).all()
+        normalized_scan_limit = max(1, min(int(scan_limit or 200), 1_000_000))
+        window_rows = rows[:normalized_scan_limit]
+        eligible_rows = [
+            (account, overview)
+            for account, overview in window_rows
+            if _is_claimable_upi_overview(overview)
+        ]
+        all_eligible_rows = [
+            (account, overview)
+            for account, overview in rows
+            if _is_claimable_upi_overview(overview)
+        ]
+        unused_free = sum(
+            1
+            for _account, overview in eligible_rows
+            if str(getattr(overview, "plan_state", "") or "unknown").lower() == "free"
+        )
+        newest = window_rows[0][0] if window_rows else None
+        oldest = window_rows[-1][0] if window_rows else None
+        banned_items = self.list_upi_banned_accounts(limit=200)
+        return {
+            "unused_total": len(all_eligible_rows),
+            "scan_limit": normalized_scan_limit,
+            "scanned_total": len(window_rows),
+            "eligible_in_window": len(eligible_rows),
+            "skipped_in_window": len(window_rows) - len(eligible_rows),
+            "unused_free": unused_free,
+            "unused_unknown": len(eligible_rows) - unused_free,
+            "banned_total": len(self.get_upi_banned_account_ids()),
+            "banned_items": banned_items,
+            "newest_account_id": int(newest.id or 0) if newest else 0,
+            "newest_registered_at": newest.created_at if newest else None,
+            "oldest_scanned_account_id": int(oldest.id or 0) if oldest else 0,
+            "oldest_scanned_registered_at": oldest.created_at if oldest else None,
+            "selection_order": "created_at_desc",
+        }
+
+    def save_link(
+        self,
+        *,
+        module_key: str,
+        run_id: str,
+        run_item_id: int,
+        account_id: int | None,
+        url: str,
+        details: dict,
+    ) -> dict:
+        fingerprint = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        link_type = "upi" if module_key == "upi" else "pix"
+        with Session(engine) as session:
+            existing = session.exec(
+                select(ExtractedLinkModel)
+                .where(ExtractedLinkModel.run_item_id == run_item_id)
+                .where(ExtractedLinkModel.link_type == link_type)
+                .where(ExtractedLinkModel.url_fingerprint == fingerprint)
+            ).first()
+            item = existing or ExtractedLinkModel(
+                module_key=module_key,
+                run_id=run_id,
+                run_item_id=run_item_id,
+                account_id=account_id,
+                link_type=link_type,
+                url=url,
+                url_fingerprint=fingerprint,
+            )
+            item.set_details(details)
+            item.updated_at = _utcnow()
+            session.add(item)
+            session.commit()
+            session.refresh(item)
+            return {
+                "id": item.id,
+                "link_type": item.link_type,
+                "url": item.url,
+                "status": item.status,
+                "details": item.get_details(),
+            }

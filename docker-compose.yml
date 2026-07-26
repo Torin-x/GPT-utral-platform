@@ -7,11 +7,11 @@ services:
       - "8889:8889"   # Turnstile Solver
     environment:
       - DISPLAY=:99
-      - ACCOUNT_MANAGER_DATABASE_URL=sqlite:////app/data/account_manager.db
+      - APP_DATA_DIR=/app/data
       # 可选：设置访问密码，不设置则无密码保护
       # - APP_PASSWORD=changeme
       # 可选：设置 VNC 密码
       # - VNC_PASSWORD=changeme
     volumes:
-      - ./data:/app/data   # 持久化 SQLite 数据库
+      - ./data:/app/data   # 持久化 SQLite、JSON 备份和运行产物
     restart: unless-stopped
