@@ -1620,7 +1620,14 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 if logger.is_cancel_requested():
                     raise LegacyBridgeError("任务已取消")
                 final_result["last_stage"] = "extracting"
-                repository.update_item(item_id, stage="extracting")
+                if module_key == "upi":
+                    assert upi_recorder is not None
+                    upi_recorder.transition(
+                        "extracting",
+                        "正在生成 UPI 链接",
+                    )
+                else:
+                    repository.update_item(item_id, stage="extracting")
                 operation = {
                     "upi": "upi.extract",
                     "pix": "pix.extract",

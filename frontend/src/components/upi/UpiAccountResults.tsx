@@ -1,26 +1,38 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import {
   Activity,
   AlertCircle,
   Check,
   CheckCircle2,
   ChevronDown,
+  Clipboard,
   Clock3,
   Copy,
+  Ellipsis,
   ExternalLink,
   Link2,
   Loader2,
   FileKey2,
+  Mail,
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldCheck,
   TerminalSquare,
   Users,
 } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Card } from '@/components/ui/card'
+import {
+  UPI_PROGRESS_STAGES,
+  buildUpiProgress,
+  upiStageIndexFromRaw,
+  type UpiProgressModel,
+  type UpiWorkflowStatus,
+} from '@/lib/upi-progress'
 import { apiFetch, cn } from '@/lib/utils'
 
 type UpiAccountResultsProps = {
@@ -29,37 +41,23 @@ type UpiAccountResultsProps = {
   language: string
   currentRunId?: string
   selectedItemId?: string
-  onSelectItem?: (item: any | null) => void
+  paymentEnabled?: boolean
+  codexEnabled?: boolean
+  onSelectItem?: (item: any | null, itemId?: string) => void
+  onCodexStatusesChange?: (statuses: Record<string, any>) => void
   onHistoryChanged?: () => void | Promise<void>
   onRunCreated?: (response: any) => void
 }
 
-type WorkflowStatus =
-  | 'not_run'
-  | 'queued'
-  | 'registering'
-  | 'free_preflight'
-  | 'extracting_link'
-  | 'waiting_payment'
-  | 'paying'
-  | 'plus_rechecking'
-  | 'completed'
-  | 'link_expired'
-  | 'link_failed'
-  | 'payment_failed'
-  | 'plus_recheck_failed'
-  | 'banned'
-  | 'not_eligible'
-  | 'uncertain'
-  | 'cancelled'
+type WorkflowStatus = UpiWorkflowStatus
 
 type FilterValue = 'all' | WorkflowStatus
 type ViewMode = 'current' | 'history'
 type BadgeVariant = 'default' | 'success' | 'warning' | 'danger' | 'secondary'
-type StageTone = 'success' | 'active' | 'error' | 'warning' | 'neutral'
+type StageTone = 'success' | 'active' | 'error' | 'warning' | 'neutral' | 'skipped'
 
 type StageDetail = {
-  key: 'preflight' | 'link' | 'payment' | 'plus' | 'complete'
+  key: 'preflight' | 'link' | 'payment' | 'plus' | 'codex' | 'complete'
   zh: string
   en: string
   value: string
@@ -83,9 +81,8 @@ type AccountMeta = {
   finishedAt: unknown
   errorMessage: string
   codex: any
+  progressModel: UpiProgressModel
 }
-
-const DEFAULT_UPI_LINK_WINDOW_MS = 5 * 60_000
 
 const STATUS_LABELS: Record<WorkflowStatus, [string, string]> = {
   not_run: ['未运行', 'Not run'],
@@ -145,26 +142,6 @@ const ATTENTION_STATUSES = new Set<WorkflowStatus>([
   'cancelled',
 ])
 
-const PROGRESS_BY_STATUS: Record<WorkflowStatus, number> = {
-  not_run: 0,
-  queued: 5,
-  registering: 15,
-  free_preflight: 28,
-  extracting_link: 45,
-  waiting_payment: 60,
-  paying: 76,
-  plus_rechecking: 90,
-  completed: 100,
-  link_expired: 60,
-  link_failed: 45,
-  payment_failed: 76,
-  plus_recheck_failed: 90,
-  banned: 28,
-  not_eligible: 28,
-  uncertain: 76,
-  cancelled: 0,
-}
-
 function t(language: string, zh: string, en: string) {
   return language === 'zh-CN' ? zh : en
 }
@@ -194,107 +171,6 @@ function parseDateMs(value: unknown) {
     : raw
   const parsed = new Date(normalizedValue).getTime()
   return Number.isFinite(parsed) ? parsed : 0
-}
-
-function safeUrl(value: unknown) {
-  const raw = String(value || '').trim()
-  if (!raw) return ''
-  try {
-    const parsed = new URL(raw)
-    return ['http:', 'https:'].includes(parsed.protocol) ? parsed.toString() : ''
-  } catch {
-    return ''
-  }
-}
-
-function linkUrl(item: any) {
-  const result = resultOf(item)
-  const state = stateOf(item)
-  const extraction = result.extraction && typeof result.extraction === 'object' ? result.extraction : {}
-  const fields = extraction.fields && typeof extraction.fields === 'object' ? extraction.fields : {}
-  return safeUrl(
-    result.url
-      || result.link
-      || result.long_link
-      || state.link_window?.link
-      || extraction.upi_url
-      || fields.hosted_instructions_url
-      || item?.url,
-  )
-}
-
-function linkExpiryMs(item: any) {
-  const result = resultOf(item)
-  const state = stateOf(item)
-  const linkWindow = state.link_window && typeof state.link_window === 'object' ? state.link_window : {}
-  const explicitExpiry = parseDateMs(
-    result.link_expires_at
-      || state.link_expires_at
-      || linkWindow.link_expires_at
-      || linkWindow.deadline_at
-      || item?.link_expires_at,
-  )
-  if (explicitExpiry > 0) return explicitExpiry
-  if (!linkUrl(item)) return 0
-
-  const history = Array.isArray(state.history) ? state.history : []
-  const linkReadyAt = history.find((entry: any) => normalized(entry?.stage) === 'link_ready')?.at
-  const extractedAt = parseDateMs(linkWindow.extracted_at || result.extracted_at || linkReadyAt)
-  if (!extractedAt) return 0
-
-  const configuredWindowSeconds = Number(linkWindow.max_window_seconds)
-  const windowMs = Number.isFinite(configuredWindowSeconds) && configuredWindowSeconds > 0
-    ? configuredWindowSeconds * 1000
-    : DEFAULT_UPI_LINK_WINDOW_MS
-  return extractedAt + windowMs
-}
-
-function workflowStatus(item: any, now: number): WorkflowStatus {
-  const result = resultOf(item)
-  const state = stateOf(item)
-  const itemStatus = normalized(item?.status)
-  const stage = normalized(state.current_stage || item?.stage)
-  const terminal = normalized(state.terminal)
-  const errorCode = normalized(item?.error_code || state.error?.code || result.bridge_error?.error_code)
-  const errorStage = normalized(state.error?.stage || result.failed_stage)
-  const errorMessage = normalized(item?.error_message || state.error?.message || result.bridge_error?.message)
-  const remoteStatus = normalized(result.remote_status || state.remote_status || item?.remote_status)
-  const postflightPlan = normalized(result.postflight_plan || state.postflight_plan || state.postcheck?.plan)
-  const expiryMs = linkExpiryMs(item)
-  const url = linkUrl(item)
-
-  if (
-    result.account_banned?.banned
-    || Number(result.account_banned?.status_code || result.bridge_error?.status_code || 0) === 401
-    || ['account_banned_401', 'unauthorized'].includes(errorCode)
-    || errorMessage.includes('http 401')
-  ) return 'banned'
-
-  if (itemStatus === 'cancelled' || itemStatus === 'interrupted' || terminal === 'cancelled') return 'cancelled'
-  if (terminal === 'plus_confirmed' || postflightPlan === 'plus') return 'completed'
-  if (expiryMs > 0 && expiryMs <= now && url) return 'link_expired'
-
-  if (errorCode.includes('not_eligible') || errorCode.includes('not_free') || terminal === 'not_eligible') return 'not_eligible'
-  if (errorCode.includes('plus_not_confirmed') || errorCode.includes('plus_verification') || errorStage.includes('postcheck')) return 'plus_recheck_failed'
-  if (
-    errorCode.includes('api_payment')
-    || errorCode.includes('api_task')
-    || ['failed', 'rejected', 'cancelled', 'canceled'].includes(remoteStatus)
-  ) return 'payment_failed'
-  if (itemStatus === 'failed' && (url || errorStage.includes('payment'))) return 'payment_failed'
-  if (itemStatus === 'failed') return 'link_failed'
-  if (terminal === 'uncertain' || errorCode.includes('uncertain')) return 'uncertain'
-
-  if (stage.includes('plus') || stage.includes('postcheck')) return 'plus_rechecking'
-  if (stage.includes('payment') || stage.includes('api_task')) return 'paying'
-  if (url || terminal === 'link_ready' || stage.includes('waiting_payment') || stage.includes('countdown')) return 'waiting_payment'
-  if (stage.includes('extract') || stage.includes('generate') || stage.includes('promotion') || stage.includes('checkout')) return 'extracting_link'
-  if (stage.includes('preflight') || stage.includes('free_check')) return 'free_preflight'
-  if (stage.includes('register')) return 'registering'
-  if (['pending', 'claimed', 'queued'].includes(itemStatus)) return 'queued'
-  if (itemStatus === 'running') return 'free_preflight'
-  if (itemStatus === 'succeeded') return url ? 'waiting_payment' : 'completed'
-  return 'not_run'
 }
 
 function planLabel(item: any) {
@@ -364,12 +240,7 @@ function paymentSucceeded(status: WorkflowStatus, paymentStatus: string) {
 }
 
 function codexStatus(meta: AccountMeta) {
-  const live = normalized(meta.codex?.status)
-  if (live) return live
-  const followup = resultOf(meta.item).codex_followup
-  if (followup?.queued) return 'queued'
-  if (followup?.reason === 'source_completed') return 'succeeded'
-  return 'not_run'
+  return meta.progressModel.codexStatus
 }
 
 function codexLabel(meta: AccountMeta, language: string) {
@@ -409,58 +280,9 @@ const UPI_STAGE_DEFINITIONS: Array<Pick<StageDetail, 'key' | 'zh' | 'en'>> = [
   { key: 'link', zh: '生成链接', en: 'Generate link' },
   { key: 'payment', zh: 'API 支付', en: 'API payment' },
   { key: 'plus', zh: 'Plus 复检', en: 'Plus recheck' },
+  { key: 'codex', zh: 'Codex 补跑', en: 'Codex follow-up' },
   { key: 'complete', zh: '完成', en: 'Complete' },
 ]
-
-function stageIndexFromRaw(value: unknown) {
-  const stage = normalized(value)
-  if (!stage) return -1
-  if (stage.startsWith('terminal_') || stage === 'completed') return 4
-  if (stage.includes('postflight') || stage.includes('postcheck') || stage.includes('plus_')) return 3
-  if (stage.includes('payment') || stage === 'paid_remote' || stage.includes('api_task')) return 2
-  if (stage.includes('link') || stage.includes('bridge') || stage.includes('extract') || stage.includes('checkout') || stage.includes('promotion')) return 1
-  if (stage.includes('preflight') || stage.includes('free_check') || stage.includes('register')) return 0
-  return -1
-}
-
-function currentStageIndex(meta: AccountMeta) {
-  const result = resultOf(meta.item)
-  const state = stateOf(meta.item)
-  const errorStage = stageIndexFromRaw(state.error?.stage || result.failed_stage)
-  if (errorStage >= 0 && ATTENTION_STATUSES.has(meta.status)) return errorStage
-  const statusIndexes: Partial<Record<WorkflowStatus, number>> = {
-    not_run: 0,
-    queued: 0,
-    registering: 0,
-    free_preflight: 0,
-    banned: 0,
-    not_eligible: 0,
-    extracting_link: 1,
-    link_failed: 1,
-    waiting_payment: 2,
-    paying: 2,
-    link_expired: 2,
-    payment_failed: 2,
-    uncertain: 2,
-    plus_rechecking: 3,
-    plus_recheck_failed: 3,
-    completed: 4,
-    cancelled: 4,
-  }
-  const statusIndex = statusIndexes[meta.status]
-  const rawIndex = stageIndexFromRaw(state.current_stage || meta.item?.stage)
-  return Math.max(statusIndex ?? 0, rawIndex >= 0 && rawIndex < 4 ? rawIndex : 0)
-}
-
-function stageTone(meta: AccountMeta, index: number, currentIndex: number): StageTone {
-  if (meta.status === 'completed') return 'success'
-  if (index < currentIndex) return 'success'
-  if (index > currentIndex) return 'neutral'
-  if (meta.status === 'not_eligible' || meta.status === 'uncertain' || meta.status === 'cancelled' || meta.status === 'waiting_payment') return 'warning'
-  if (ATTENTION_STATUSES.has(meta.status)) return 'error'
-  if (meta.status === 'not_run') return 'neutral'
-  return 'active'
-}
 
 function formatStageElapsed(milliseconds: number) {
   const seconds = Math.max(0, Math.round(milliseconds / 1000))
@@ -478,20 +300,34 @@ function stageBoundaries(meta: AccountMeta) {
     .filter((entry: { stage: string; at: number }) => Boolean(entry.stage) && entry.at > 0)
     .sort((left: { at: number }, right: { at: number }) => left.at - right.at)
   const firstMatching = (predicate: (stage: string) => boolean) => entries.find((entry: { stage: string }) => predicate(entry.stage))?.at || 0
+  const codexStartedAt = parseDateMs(meta.codex?.started_at || meta.codex?.queued_at)
+    || firstMatching((stage) => stage === 'terminal_plus_confirmed')
+  const codexFinishedAt = parseDateMs(meta.codex?.finished_at)
   return [
     firstMatching((stage) => stage.includes('preflight')),
-    firstMatching((stage) => stage === 'preflight_free') || firstMatching((stage) => stageIndexFromRaw(stage) === 1),
-    firstMatching((stage) => stage === 'link_ready') || firstMatching((stage) => stageIndexFromRaw(stage) === 2),
-    firstMatching((stage) => ['paid_remote', 'payment_uncertain'].includes(stage) || stage.includes('postflight')) || firstMatching((stage) => stageIndexFromRaw(stage) === 3),
-    firstMatching((stage) => stage.startsWith('terminal_')) || (entries.length > 0 && meta.status === 'completed' ? parseDateMs(meta.finishedAt) : 0),
+    firstMatching((stage) => stage === 'preflight_free') || firstMatching((stage) => upiStageIndexFromRaw(stage) === 1),
+    firstMatching((stage) => stage === 'link_ready') || firstMatching((stage) => upiStageIndexFromRaw(stage) === 2),
+    firstMatching((stage) => ['paid_remote', 'payment_uncertain'].includes(stage) || stage.includes('postflight')) || firstMatching((stage) => upiStageIndexFromRaw(stage) === 3),
+    codexStartedAt,
+    codexFinishedAt || (entries.length > 0 && meta.status === 'completed' ? parseDateMs(meta.finishedAt) : 0),
   ]
 }
 
 function stageValue(meta: AccountMeta, key: StageDetail['key'], tone: StageTone, language: string) {
   const result = resultOf(meta.item)
   const state = stateOf(meta.item)
-  if (tone === 'neutral') return t(language, '未开始', 'Not started')
+  if (tone === 'skipped') {
+    return key === 'payment'
+      ? t(language, '本次未启用 API 支付', 'API payment disabled for this run')
+      : key === 'plus'
+        ? t(language, '等待手动支付后再校验', 'Pending manual payment')
+        : key === 'codex'
+          ? codexLabel(meta, language)
+          : t(language, '已跳过', 'Skipped')
+  }
+  if (tone === 'neutral') return key === 'codex' ? codexLabel(meta, language) : t(language, '未开始', 'Not started')
   if (tone === 'error' || tone === 'warning') {
+    if (key === 'codex') return String(meta.codex?.error || meta.codex?.message || codexLabel(meta, language))
     if (key === 'payment' && meta.status === 'waiting_payment') return t(language, '等待支付', 'Waiting payment')
     if (key === 'payment') return paymentLabel(meta, language)
     return meta.errorMessage || t(language, ...STATUS_LABELS[meta.status])
@@ -512,23 +348,25 @@ function stageValue(meta: AccountMeta, key: StageDetail['key'], tone: StageTone,
     if (tone === 'active') return t(language, '正在确认 Plus', 'Verifying Plus')
     return meta.plan === 'Plus' || meta.status === 'completed' ? t(language, 'Plus 已确认', 'Plus confirmed') : t(language, '复检完成', 'Recheck completed')
   }
+  if (key === 'codex') return codexLabel(meta, language)
+  if (meta.progressModel.linkOnlyComplete) return t(language, '链接已就绪', 'Link ready')
   return meta.status === 'completed' ? t(language, '全流程完成', 'Workflow complete') : t(language, '正在收尾', 'Finalizing')
 }
 
 function buildStageDetails(meta: AccountMeta, now: number, language: string): StageDetail[] {
-  const currentIndex = currentStageIndex(meta)
   const boundaries = stageBoundaries(meta)
   return UPI_STAGE_DEFINITIONS.map((definition, index) => {
-    const tone = stageTone(meta, index, currentIndex)
+    const state = meta.progressModel.stageStates[UPI_PROGRESS_STAGES[index]]
+    const tone: StageTone = state === 'waiting' ? 'neutral' : state
     const start = boundaries[index]
-    const nextBoundary = boundaries.slice(index + 1).find((value) => value > 0) || 0
-    const terminalEnd = parseDateMs(meta.finishedAt)
+    const nextBoundary = boundaries.slice(index + 1).find((value) => value > start) || 0
+    const terminalEnd = Math.max(parseDateMs(meta.finishedAt), parseDateMs(meta.codex?.finished_at))
     const end = nextBoundary || (tone === 'active' || tone === 'warning' ? now : terminalEnd)
     return {
       ...definition,
       tone,
       value: stageValue(meta, definition.key, tone, language),
-      elapsed: start > 0 && end >= start ? formatStageElapsed(end - start) : '—',
+      elapsed: tone !== 'neutral' && start > 0 && end >= start ? formatStageElapsed(end - start) : '—',
     }
   })
 }
@@ -576,6 +414,42 @@ async function copyText(value: string) {
   textarea.select()
   document.execCommand('copy')
   document.body.removeChild(textarea)
+}
+
+function getPrimaryToken(account: any) {
+  if (account?.primary_token) return String(account.primary_token)
+  const credentials = Array.isArray(account?.credentials) ? account.credentials : []
+  const primary = credentials.find((entry: any) => entry?.scope === 'platform' && entry?.is_primary && entry?.value)
+    || credentials.find((entry: any) => entry?.scope === 'platform' && entry?.credential_type === 'token' && entry?.value)
+  return String(primary?.value || '')
+}
+
+function ActionMenuItem({ icon, title, description, tone, disabled = false, onSelect }: {
+  icon: ReactNode
+  title: string
+  description: string
+  tone: 'sky' | 'violet' | 'amber' | 'red' | 'emerald' | 'neutral'
+  disabled?: boolean
+  onSelect: () => void
+}) {
+  const toneClass = {
+    sky: 'bg-sky-500/12 text-sky-500',
+    violet: 'bg-violet-500/12 text-violet-500',
+    amber: 'bg-amber-500/12 text-amber-500',
+    red: 'bg-red-500/12 text-red-500',
+    emerald: 'bg-emerald-500/12 text-emerald-500',
+    neutral: 'bg-[var(--bg-input)] text-[var(--text-secondary)]',
+  }[tone]
+  return (
+    <DropdownMenu.Item
+      disabled={disabled}
+      onSelect={onSelect}
+      className="flex cursor-pointer items-center gap-3 rounded-md px-2.5 py-2 outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)] data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45"
+    >
+      <span className={cn('flex h-8 w-8 shrink-0 items-center justify-center rounded-md', toneClass)}>{icon}</span>
+      <span className="min-w-0"><span className="block text-xs font-semibold text-[var(--text-primary)]">{title}</span><span className="mt-0.5 block text-[10px] leading-4 text-[var(--text-muted)]">{description}</span></span>
+    </DropdownMenu.Item>
+  )
 }
 
 const DEMO_BASE_TIME = Date.now()
@@ -683,7 +557,7 @@ function buildDemoItems(runId: string) {
       id: 'demo-completed',
       run_id: runId,
       account_id: '10245',
-      email: 'completed.plus@example.com',
+      email: 'codex.running@example.com',
       plan_name: 'Plus',
       status: 'succeeded',
       stage: 'completed',
@@ -696,6 +570,13 @@ function buildDemoItems(runId: string) {
         link_expires_at: timestamp(2 * 60_000),
         payment_task_id: 'upi-pay-demo-883106',
         remote_status: 'completed',
+        codex_followup: {
+          queued: true,
+          status: 'running',
+          task_id: 'codex-demo-883106',
+          queued_at: timestamp(-68_000),
+          started_at: timestamp(-62_000),
+        },
         upi_state: {
           current_stage: 'completed',
           terminal: 'plus_confirmed',
@@ -854,7 +735,10 @@ export function UpiAccountResults({
   language,
   currentRunId = '',
   selectedItemId = '',
+  paymentEnabled = true,
+  codexEnabled = false,
   onSelectItem,
+  onCodexStatusesChange,
   onHistoryChanged,
   onRunCreated,
 }: UpiAccountResultsProps) {
@@ -869,6 +753,7 @@ export function UpiAccountResults({
   const [historyLoading, setHistoryLoading] = useState(!demoEnabled)
   const [historyError, setHistoryError] = useState('')
   const [codexByAccount, setCodexByAccount] = useState<Record<string, any>>({})
+  const [verifiedPlans, setVerifiedPlans] = useState<Record<string, string>>({})
   const [actionId, setActionId] = useState('')
   const [actionMessage, setActionMessage] = useState('')
   const [codexLogTaskId, setCodexLogTaskId] = useState('')
@@ -916,26 +801,35 @@ export function UpiAccountResults({
     return sourceItems.map((item) => {
       const result = resultOf(item)
       const state = stateOf(item)
-      const status = workflowStatus(item, now)
+      const accountId = String(item?.account_id || result.account_id || '')
+      const codex = codexByAccount[accountId] || result.codex_followup || {}
+      const progressModel = buildUpiProgress(item, {
+        now,
+        paymentEnabled: demoEnabled || paymentEnabled,
+        codexEnabled: view === 'current' ? codexEnabled : undefined,
+        codex,
+      })
+      const status = progressModel.status
       return {
         item,
         id: String(item?.id || item?.run_item_id || `${item?.email || 'account'}-${item?.sequence || 0}`),
-        accountId: String(item?.account_id || result.account_id || ''),
+        accountId,
         email: String(item?.email || item?.credential?.email || result.email || '—'),
-        plan: planLabel(item),
+        plan: verifiedPlans[accountId] || planLabel(item),
         status,
-        url: linkUrl(item),
-        progress: PROGRESS_BY_STATUS[status],
+        url: progressModel.url,
+        progress: progressModel.progress,
         paymentStatus: String(result.remote_status || state.remote_status || item?.remote_status || ''),
         paymentTaskId: String(result.payment_task_id || state.payment_task_id || item?.payment_task_id || ''),
-        expiryMs: linkExpiryMs(item),
+        expiryMs: progressModel.expiryMs,
         startedAt: item?.started_at,
         finishedAt: item?.finished_at || (['succeeded', 'failed', 'cancelled', 'interrupted'].includes(normalized(item?.status)) ? item?.updated_at : ''),
         errorMessage: String(item?.error_message || state.error?.message || result.bridge_error?.message || ''),
-        codex: codexByAccount[String(item?.account_id || result.account_id || '')] || result.codex_followup || {},
+        codex,
+        progressModel,
       }
     })
-  }, [codexByAccount, currentSourceItems, historySourceItems, now, view])
+  }, [codexByAccount, codexEnabled, currentSourceItems, demoEnabled, historySourceItems, now, paymentEnabled, verifiedPlans, view])
 
   const codexAccountKey = useMemo(() => Array.from(new Set(metas.map((meta) => Number(meta.accountId || 0)).filter((id) => id > 0))).join(','), [metas])
 
@@ -953,6 +847,7 @@ export function UpiAccountResults({
         const next: Record<string, any> = {}
         for (const entry of response?.items || []) next[String(entry?.account_id || '')] = entry?.latest_codex || {}
         setCodexByAccount(next)
+        onCodexStatusesChange?.(next)
       } catch {
         // The persisted run result remains available when live Codex status cannot be loaded.
       }
@@ -963,7 +858,7 @@ export function UpiAccountResults({
       closed = true
       window.clearInterval(timer)
     }
-  }, [codexAccountKey, demoEnabled])
+  }, [codexAccountKey, demoEnabled, onCodexStatusesChange])
 
   const visibleMetas = useMemo(() => {
     const needle = search.trim().toLowerCase()
@@ -993,6 +888,32 @@ export function UpiAccountResults({
     window.setTimeout(() => setCopiedId((current) => current === meta.id ? '' : current), 1600)
   }
 
+  const copyAccountMaterial = async (meta: AccountMeta, kind: 'email' | 'token' | 'line') => {
+    setActionMessage('')
+    try {
+      let value = meta.email
+      if (kind !== 'email') {
+        const accountId = Number(meta.accountId || 0)
+        if (!accountId) return
+        if (kind === 'line') {
+          const response = await apiFetch(`/workbenches/accounts/${accountId}/export-line`)
+          value = String(response?.line || '')
+        } else {
+          const account = await apiFetch(`/accounts/${accountId}`)
+          value = getPrimaryToken(account)
+        }
+      }
+      if (!value) return
+      await copyText(value)
+      const copiedKey = `${meta.id}:${kind}`
+      setCopiedId(copiedKey)
+      setActionMessage(t(language, `${meta.email} 的${kind === 'email' ? '邮箱' : kind === 'token' ? ' Token' : '账号整行'}已复制`, `${meta.email} copied`))
+      window.setTimeout(() => setCopiedId((current) => current === copiedKey ? '' : current), 1600)
+    } catch (caught) {
+      setActionMessage(caught instanceof Error ? caught.message : String(caught))
+    }
+  }
+
   const refreshAfterAction = async () => {
     await Promise.all([loadHistory(), onHistoryChanged?.()])
   }
@@ -1020,6 +941,22 @@ export function UpiAccountResults({
       setActionMessage(t(language, '已为该账号创建新的补跑任务', 'A new retry run was created for this account'))
       onRunCreated?.(response)
       await refreshAfterAction()
+    } catch (caught) {
+      setActionMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setActionId('')
+    }
+  }
+
+  const verifySubscription = async (meta: AccountMeta) => {
+    if (!meta.accountId) return
+    setActionId(`verify:${meta.id}`)
+    setActionMessage('')
+    try {
+      const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(meta.accountId)}/subscription/verify`, { method: 'POST' })
+      const plan = String(response?.plan || 'unknown').toLowerCase()
+      setVerifiedPlans((current) => ({ ...current, [meta.accountId]: plan === 'plus' ? 'Plus' : plan === 'free' ? 'Free' : plan }))
+      setActionMessage(t(language, `${meta.email} 已验证为 ${plan === 'plus' ? 'Plus' : plan === 'free' ? 'Free' : plan}`, `${meta.email} verified as ${plan}`))
     } catch (caught) {
       setActionMessage(caught instanceof Error ? caught.message : String(caught))
     } finally {
@@ -1069,7 +1006,7 @@ export function UpiAccountResults({
   const toggleExpanded = (meta: AccountMeta) => {
     const nextExpanded = expandedId !== meta.id
     setExpandedId(nextExpanded ? meta.id : '')
-    if (nextExpanded) onSelectItem?.(meta.item)
+    if (nextExpanded) onSelectItem?.(meta.item, meta.id)
     if (!nextExpanded) {
       setCodexLogTaskId('')
       setCodexLogs([])
@@ -1172,13 +1109,24 @@ export function UpiAccountResults({
       </div>
 
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[1180px] text-xs">
+        <table className="table-fixed w-full min-w-[1320px] text-xs">
+          <colgroup>
+            <col className="w-[20%]" />
+            <col className="w-[6%]" />
+            <col className="w-[21%]" />
+            <col className="w-[7%]" />
+            <col className="w-[9%]" />
+            <col className="w-[9%]" />
+            <col className="w-[6%]" />
+            <col className="w-[22%]" />
+          </colgroup>
           <thead>
             <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)] text-left">
               <th className="px-4 py-2.5 font-medium text-[var(--text-muted)]">{t(language, '账号', 'Account')}</th>
               <th className="px-4 py-2.5 font-medium text-[var(--text-muted)]">{t(language, '套餐', 'Plan')}</th>
               <th className="px-4 py-2.5 font-medium text-[var(--text-muted)]">{t(language, 'UPI 进度', 'UPI progress')}</th>
               <th className="px-4 py-2.5 font-medium text-[var(--text-muted)]">{t(language, '支付', 'Payment')}</th>
+              <th className="px-4 py-2.5 font-medium text-[var(--text-muted)]">{t(language, 'Codex 补跑', 'Codex follow-up')}</th>
               <th className="px-4 py-2.5 font-medium text-[var(--text-muted)]">{t(language, '链接有效期', 'Link validity')}</th>
               <th className="px-4 py-2.5 font-medium text-[var(--text-muted)]">{t(language, '耗时', 'Elapsed')}</th>
               <th className="px-4 py-2.5 text-right font-medium text-[var(--text-muted)]">{t(language, '操作', 'Actions')}</th>
@@ -1187,7 +1135,7 @@ export function UpiAccountResults({
           <tbody>
             {visibleMetas.length === 0 ? (
               <tr>
-                <td colSpan={7} className="px-4 py-14 text-center text-sm text-[var(--text-muted)]">
+                <td colSpan={8} className="px-4 py-14 text-center text-sm text-[var(--text-muted)]">
                   {loadingForView
                     ? view === 'current'
                       ? t(language, '正在加载当前任务账号…', 'Loading current task accounts…')
@@ -1207,6 +1155,7 @@ export function UpiAccountResults({
               const canReconcile = Boolean(meta.accountId) && ['waiting_payment', 'paying', 'payment_failed', 'plus_recheck_failed', 'uncertain', 'cancelled'].includes(meta.status)
               const canRetry = ['failed', 'interrupted', 'cancelled'].includes(rawItemStatus)
               const currentCodexStatus = codexStatus(meta)
+              const codexActive = ['queued', 'running'].includes(currentCodexStatus)
               const canRunCodex = Boolean(meta.accountId) && (meta.plan === 'Plus' || meta.status === 'completed') && !['queued', 'running', 'succeeded'].includes(currentCodexStatus)
               const codexTaskId = String(meta.codex?.task_id || resultOf(meta.item).codex_followup?.task_id || '')
               return (
@@ -1230,7 +1179,7 @@ export function UpiAccountResults({
                       <div
                         className={cn(
                           'h-full rounded-full transition-all',
-                          ATTENTION_STATUSES.has(meta.status) ? 'bg-red-500' : meta.status === 'completed' ? 'bg-emerald-500' : 'bg-[var(--accent)]',
+                          ATTENTION_STATUSES.has(meta.status) ? 'bg-red-500' : meta.progressModel.stageStates.upi_complete === 'success' ? 'bg-emerald-500' : 'bg-[var(--accent)]',
                         )}
                         style={{ width: `${meta.progress}%` }}
                       />
@@ -1240,6 +1189,10 @@ export function UpiAccountResults({
                   <td className="px-4 py-3">
                     <Badge variant={paymentVariant(meta.status, meta.paymentStatus)}>{paymentLabel(meta, language)}</Badge>
                     {meta.paymentTaskId ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]" title={meta.paymentTaskId}>#{shortId(meta.paymentTaskId)}</div> : null}
+                  </td>
+                  <td className="px-4 py-3">
+                    <Badge variant={codexVariant(meta)}>{codexLabel(meta, language)}</Badge>
+                    {codexTaskId ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]" title={codexTaskId}>#{shortId(codexTaskId)}</div> : null}
                   </td>
                   <td className="px-4 py-3">
                     {meta.expiryMs > 0 && !hideLinkValidity ? (
@@ -1298,12 +1251,31 @@ export function UpiAccountResults({
                         {expanded ? t(language, '收起', 'Collapse') : t(language, '详情', 'Details')}
                         <ChevronDown className={cn('ml-1 h-3.5 w-3.5 transition-transform', expanded && 'rotate-180')} />
                       </button>
+                      <DropdownMenu.Root>
+                        <DropdownMenu.Trigger asChild>
+                          <button type="button" className="table-action-btn h-8 w-8" aria-label={t(language, '打开账号操作', 'Open account actions')} title={t(language, '账号操作', 'Account actions')}>
+                            {actionId.endsWith(`:${meta.id}`) ? <Loader2 className="h-4 w-4 animate-spin" /> : <Ellipsis className="h-4 w-4" />}
+                          </button>
+                        </DropdownMenu.Trigger>
+                        <DropdownMenu.Portal>
+                          <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
+                            <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{t(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
+                            <ActionMenuItem icon={actionId === `verify:${meta.id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />} title={t(language, '验证订阅', 'Verify subscription')} description={t(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!meta.accountId || Boolean(actionId)} onSelect={() => { void verifySubscription(meta) }} />
+                            <ActionMenuItem icon={actionId === `codex:${meta.id}` || codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? t(language, 'Codex 补跑中', 'Codex follow-up running') : t(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? t(language, '状态会自动刷新', 'Status refreshes automatically') : t(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!canRunCodex || Boolean(actionId)} onSelect={() => { void runCodex(meta) }} />
+                            <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
+                            <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{t(language, '复制账号资料', 'Copy account data')}</DropdownMenu.Label>
+                            <ActionMenuItem icon={<Mail className="h-4 w-4" />} title={t(language, '复制邮箱', 'Copy email')} description={t(language, '复制账号邮箱地址', 'Copy the account email')} tone="neutral" onSelect={() => { void copyAccountMaterial(meta, 'email') }} />
+                            <ActionMenuItem icon={<FileKey2 className="h-4 w-4" />} title={t(language, '复制 Token', 'Copy token')} description={t(language, '复制 ChatGPT Access Token', 'Copy the ChatGPT access token')} tone="amber" disabled={!meta.accountId} onSelect={() => { void copyAccountMaterial(meta, 'token') }} />
+                            <ActionMenuItem icon={<Clipboard className="h-4 w-4" />} title={t(language, '复制整行', 'Copy full row')} description={t(language, '复制邮箱管理器五段格式', 'Copy the five-field mailbox-manager row')} tone="emerald" disabled={!meta.accountId} onSelect={() => { void copyAccountMaterial(meta, 'line') }} />
+                          </DropdownMenu.Content>
+                        </DropdownMenu.Portal>
+                      </DropdownMenu.Root>
                     </div>
                   </td>
                 </tr>
                 {expanded ? (
                   <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]/35">
-                    <td colSpan={7} className="px-4 py-3">
+                    <td colSpan={8} className="px-4 py-3">
                       <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-3">
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0">
@@ -1314,7 +1286,7 @@ export function UpiAccountResults({
                           </div>
                           <Badge variant={statusVariant(meta.status)}>{statusLabel}</Badge>
                         </div>
-                        <div className="mt-3 grid grid-cols-5 gap-2" aria-label={t(language, 'UPI 处理阶段', 'UPI processing stages')}>
+                        <div className="mt-3 grid grid-cols-6 gap-2" aria-label={t(language, 'UPI 处理阶段', 'UPI processing stages')}>
                           {stages.map((stage) => {
                             const StageIcon = stage.tone === 'success'
                               ? CheckCircle2
@@ -1332,6 +1304,7 @@ export function UpiAccountResults({
                                   stage.tone === 'warning' && 'border-amber-500/25 bg-amber-500/5',
                                   stage.tone === 'success' && 'border-emerald-500/20 bg-emerald-500/5',
                                   stage.tone === 'active' && 'border-[var(--accent)]/35 bg-[var(--accent-soft)]',
+                                  stage.tone === 'skipped' && 'border-dashed border-[var(--border)] bg-[var(--bg-input)]/45',
                                   stage.tone === 'neutral' && 'border-[var(--border)] bg-[var(--bg-input)]/45',
                                 )}
                               >
@@ -1342,6 +1315,7 @@ export function UpiAccountResults({
                                     stage.tone === 'success' && 'text-emerald-500',
                                     stage.tone === 'error' && 'text-red-500',
                                     stage.tone === 'warning' && 'text-amber-500',
+                                    stage.tone === 'skipped' && 'text-[var(--text-muted)]',
                                     stage.tone === 'neutral' && 'text-[var(--text-muted)]',
                                   )} />
                                   {t(language, stage.zh, stage.en)}
