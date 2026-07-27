@@ -25,6 +25,22 @@ def _utcnow():
 
 _TERMINAL_ITEM_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
 _TERMINAL_RUN_STATUSES = _TERMINAL_ITEM_STATUSES | {"partially_succeeded"}
+_KAKAO_TIMED_STAGES = frozenset(
+    {
+        "preparing",
+        "registering",
+        "credential_ready",
+        "parse_credentials",
+        "select_accounts",
+        "preflight",
+        "extracting",
+        "saving",
+        "api_payment",
+        "plus_recheck",
+        "subscription_cancel",
+        "codex_followup",
+    }
+)
 _KAKAO_CDK_LOCK = Lock()
 _KAKAO_CDK_RESERVATIONS: dict[int, set[str]] = {}
 
@@ -39,6 +55,104 @@ def _effective_finished_at(
     if str(status or "").strip().lower() in _TERMINAL_RUN_STATUSES:
         return updated_at
     return None
+
+
+def _parse_stage_timestamp(value) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _stage_timestamp(value: datetime) -> str:
+    normalized = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return normalized.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _merge_kakao_stage_timings(
+    item: WorkbenchRunItemModel,
+    run: WorkbenchRunModel | None,
+    result: dict | None,
+    changes: dict,
+    now: datetime,
+) -> dict | None:
+    if run is None or str(run.module_key or "").strip().lower() != "kakao":
+        return result
+
+    stored_result = item.get_result()
+    payload = dict(stored_result)
+    if isinstance(result, dict):
+        payload.update(result)
+
+    stored_timings = stored_result.get("stage_timings")
+    incoming_timings = payload.get("stage_timings")
+    timings: dict[str, dict] = {}
+    for source in (stored_timings, incoming_timings):
+        if not isinstance(source, dict):
+            continue
+        for raw_stage, raw_entry in source.items():
+            if not isinstance(raw_entry, dict):
+                continue
+            stage = str(raw_stage or "").strip().lower()
+            timings[stage] = {**timings.get(stage, {}), **dict(raw_entry)}
+
+    previous_stage = str(item.stage or "").strip().lower()
+    next_stage = str(changes.get("stage", previous_stage) or "").strip().lower()
+    next_status = str(changes.get("status", item.status) or "").strip().lower()
+    transition_at = changes.get("started_at")
+    transition_time = transition_at if isinstance(transition_at, datetime) else now
+    finish_at = changes.get("finished_at")
+    finish_time = finish_at if isinstance(finish_at, datetime) else now
+
+    def start_stage(stage: str, started_at: datetime) -> None:
+        if stage not in _KAKAO_TIMED_STAGES:
+            return
+        entry = dict(timings.get(stage) or {})
+        if entry.get("started_at") and not entry.get("finished_at"):
+            timings[stage] = entry
+            return
+        entry["started_at"] = _stage_timestamp(started_at)
+        entry["finished_at"] = None
+        entry["elapsed_seconds"] = float(entry.get("elapsed_seconds") or 0)
+        entry["attempts"] = int(entry.get("attempts") or 0) + 1
+        timings[stage] = entry
+
+    def finish_stage(stage: str, finished_at: datetime) -> None:
+        if stage not in _KAKAO_TIMED_STAGES:
+            return
+        normalized_finished_at = _parse_stage_timestamp(finished_at) or now
+        entry = dict(timings.get(stage) or {})
+        started_at = _parse_stage_timestamp(entry.get("started_at"))
+        if started_at is None:
+            started_at = _parse_stage_timestamp(item.started_at) or normalized_finished_at
+            entry["started_at"] = _stage_timestamp(started_at)
+            entry["attempts"] = max(1, int(entry.get("attempts") or 0))
+        if not entry.get("finished_at"):
+            elapsed = max(0.0, (normalized_finished_at - started_at).total_seconds())
+            entry["elapsed_seconds"] = float(entry.get("elapsed_seconds") or 0) + elapsed
+            entry["finished_at"] = _stage_timestamp(normalized_finished_at)
+        timings[stage] = entry
+
+    if previous_stage != next_stage:
+        finish_stage(previous_stage, now)
+        start_stage(next_stage, transition_time)
+    else:
+        start_stage(next_stage, item.started_at or transition_time)
+
+    if next_status in _TERMINAL_ITEM_STATUSES:
+        terminal_stage = next_stage if next_stage in _KAKAO_TIMED_STAGES else previous_stage
+        finish_stage(terminal_stage, finish_time)
+
+    payload["stage_timings"] = timings
+    if isinstance(result, dict):
+        result["stage_timings"] = timings
+    return payload
 
 
 def _link_workbench_failure(
@@ -679,11 +793,13 @@ class WorkbenchesRepository:
             if not item:
                 return None
             now = _utcnow()
+            run = session.get(WorkbenchRunModel, item.run_id)
+            merged_result = _merge_kakao_stage_timings(item, run, result, changes, now)
             for key, value in changes.items():
                 if hasattr(item, key):
                     setattr(item, key, value)
-            if result is not None:
-                item.set_result(result)
+            if merged_result is not None:
+                item.set_result(merged_result)
             if credential is not None:
                 item.set_credential(credential)
             if item.finished_at is None and str(item.status or "").strip().lower() in _TERMINAL_RUN_STATUSES:

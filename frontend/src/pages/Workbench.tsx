@@ -45,6 +45,7 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { KakaoAccountResults } from '@/components/kakao/KakaoAccountResults'
 import { useI18n } from '@/lib/i18n-context'
 import { API_BASE, apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
 import {
@@ -2148,7 +2149,16 @@ function ResultActionMenuItem({ icon, title, description, tone, disabled = false
   )
 }
 
-function ResultsTable({ items, loading, language, moduleKey, entryMode, currentRunId = '', selectedItemId = '', onSelectItem, onHistoryChanged }: { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; currentRunId?: string; selectedItemId?: string; onSelectItem?: (item: any) => void; onHistoryChanged?: () => void | Promise<void> }) {
+type ResultsTableProps = { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; currentRunId?: string; selectedItemId?: string; onSelectItem?: (item: any | null) => void; onHistoryChanged?: () => void | Promise<void> }
+
+function ResultsTable(props: ResultsTableProps) {
+  if (props.moduleKey === 'kakao') {
+    return <KakaoAccountResults items={props.items} loading={props.loading} language={props.language} currentRunId={props.currentRunId} selectedItemId={props.selectedItemId} onSelectItem={props.onSelectItem} onHistoryChanged={props.onHistoryChanged} />
+  }
+  return <GenericResultsTable {...props} />
+}
+
+function GenericResultsTable({ items, loading, language, moduleKey, entryMode, currentRunId = '', selectedItemId = '', onSelectItem, onHistoryChanged }: ResultsTableProps) {
   const [filter, setFilter] = useState(moduleKey === 'kakao' ? 'linked' : 'all')
   const [copied, setCopied] = useState('')
   const [cancellingAccountId, setCancellingAccountId] = useState('')
@@ -2996,11 +3006,12 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const selectedProgressItem = progressItems.find(
     (item) => String(item?.id || item?.run_item_id || '') === selectedProgressItemId,
   )
-  const activeItem = selectedProgressItem
+  const fallbackActiveItem = selectedProgressItem
     || progressItems.find((item) => !TERMINAL_RUN_STATUSES.has(String(item.status || '')))
     || (run?.current_item && typeof run.current_item === 'object' ? run.current_item : null)
     || progressItems[0]
     || null
+  const activeItem = moduleKey === 'kakao' ? selectedProgressItem || null : fallbackActiveItem
   const itemResult = activeItem?.result && typeof activeItem.result === 'object'
     ? activeItem.result
     : activeItem?.result_summary_json && typeof activeItem.result_summary_json === 'object'
@@ -3062,11 +3073,15 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       return
     }
     if (selectedProgressItem) return
+    if (moduleKey === 'kakao') {
+      if (selectedProgressItemId) setSelectedProgressItemId('')
+      return
+    }
     const next = progressItems.find(
       (item) => !TERMINAL_RUN_STATUSES.has(String(item?.status || '')),
     ) || progressItems[0]
     setSelectedProgressItemId(String(next?.id || next?.run_item_id || ''))
-  }, [progressItems, selectedProgressItem, selectedProgressItemId])
+  }, [moduleKey, progressItems, selectedProgressItem, selectedProgressItemId])
 
   return (
     <div className="workbench-page space-y-5 text-[15px]">
@@ -3396,6 +3411,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               </div>
             ) : (
               <div className="mt-4 rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">{run ? text(language, '当前没有正在执行的账号；可在下方结果表查看每个账号的进度与结果。', 'No account is active; review per-account progress and results in the table below.') : text(language, '任务启动后，这里会按并发账号分别显示进度。', 'Per-account progress will appear here after the run starts.')}</div>
+            ) : moduleKey === 'kakao' ? (
+              <div className="mt-4 rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">{text(language, '账号阶段时间线已移到下方账号列表中；点击任意账号即可在该行下方展开，不会自动切换或自动选中。', 'Account timelines are shown inline in the account list below. Click an account to expand it; selection never changes automatically.')}</div>
             ) : (
               <div className="mt-4"><StageProgress stages={stages} currentStage={currentStage} status={activeItemStatus || runStatus} language={language} /></div>
             )}
@@ -3405,7 +3422,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
       {moduleKey === 'register'
         ? <RecentRegistrationSuccesses language={language} refreshKey={`${runStatus}-${success}-${run?.updated_at || ''}`} />
-        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} onSelectItem={(item) => { setSelectedProgressItemId(String(item?.id || item?.run_item_id || '')); setLogAccountScope('selected') }} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : undefined} />}
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} onSelectItem={(item) => { const nextId = String(item?.id || item?.run_item_id || ''); setSelectedProgressItemId(nextId); setLogAccountScope(nextId ? 'selected' : 'all') }} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : undefined} />}
 
       {moduleKey === 'register' ? null : moduleKey === 'upi' ? (
         <UpiRunReviewPanel items={runItems} historicalBanned={Array.isArray(workbenchInventory?.accounts?.banned_items) ? workbenchInventory.accounts.banned_items : []} language={language} />
