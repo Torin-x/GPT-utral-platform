@@ -1,13 +1,16 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import {
   AlertCircle,
   Archive,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clipboard,
   Clock3,
   Download,
+  Ellipsis,
   FileJson2,
   FileKey2,
   FileUp,
@@ -15,6 +18,7 @@ import {
   Inbox,
   ListFilter,
   Loader2,
+  Mail,
   MailPlus,
   RefreshCw,
   RotateCcw,
@@ -191,6 +195,55 @@ function ActionLog({ items, language }: { items: ActivityItem[]; language: strin
       </div>
     </Card>
   )
+}
+
+function AccountActionMenuItem({ icon, title, description, tone, disabled = false, onSelect }: {
+  icon: React.ReactNode
+  title: string
+  description: string
+  tone: 'sky' | 'violet' | 'amber' | 'red' | 'emerald' | 'neutral'
+  disabled?: boolean
+  onSelect: () => void
+}) {
+  const toneClass = {
+    sky: 'bg-sky-500/12 text-sky-500',
+    violet: 'bg-violet-500/12 text-violet-500',
+    amber: 'bg-amber-500/12 text-amber-500',
+    red: 'bg-red-500/12 text-red-500',
+    emerald: 'bg-emerald-500/12 text-emerald-500',
+    neutral: 'bg-[var(--bg-input)] text-[var(--text-secondary)]',
+  }[tone]
+  return (
+    <DropdownMenu.Item
+      disabled={disabled}
+      onSelect={onSelect}
+      className="flex cursor-pointer items-center gap-3 rounded-md px-2.5 py-2 outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)] data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45"
+    >
+      <span className={cn('flex h-8 w-8 shrink-0 items-center justify-center rounded-md', toneClass)}>{icon}</span>
+      <span className="min-w-0"><span className="block text-xs font-semibold text-[var(--text-primary)]">{title}</span><span className="mt-0.5 block text-[10px] leading-4 text-[var(--text-muted)]">{description}</span></span>
+    </DropdownMenu.Item>
+  )
+}
+
+async function writeClipboard(value: string) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(value)
+    return
+  }
+  const element = document.createElement('textarea')
+  element.value = value
+  document.body.appendChild(element)
+  element.select()
+  document.execCommand('copy')
+  document.body.removeChild(element)
+}
+
+function getAccountPrimaryToken(account: any) {
+  if (account?.primary_token) return String(account.primary_token)
+  const credentials = Array.isArray(account?.credentials) ? account.credentials : []
+  const primary = credentials.find((item: any) => item?.scope === 'platform' && item?.is_primary && item?.value)
+    || credentials.find((item: any) => item?.scope === 'platform' && item?.credential_type === 'token' && item?.value)
+  return String(primary?.value || '')
 }
 
 function CodexSettingsDialog({
@@ -525,6 +578,64 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     }
   }
 
+  const verifySubscription = async (item: any) => {
+    const id = Number(item?.id || 0)
+    if (!id) return
+    setBusyAction(`verify-${id}`)
+    try {
+      const response = await apiFetch(`/workbenches/accounts/${id}/subscription/verify`, { method: 'POST' })
+      addActivity(text(language, `${item?.email || id} 订阅验证完成：${response?.plan_name || response?.plan || '-'}`, `${item?.email || id} subscription verified: ${response?.plan_name || response?.plan || '-'}`), 'success')
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const copyAccountMaterial = async (item: any, kind: 'email' | 'token' | 'line') => {
+    const id = Number(item?.id || 0)
+    const email = String(item?.email || '')
+    if (!id || (kind === 'email' && !email)) return
+    setBusyAction(`copy-${kind}-${id}`)
+    try {
+      let value = email
+      if (kind === 'token') {
+        const account = await apiFetch(`/accounts/${id}`)
+        value = getAccountPrimaryToken(account)
+      } else if (kind === 'line') {
+        const response = await apiFetch(`/workbenches/accounts/${id}/export-line`)
+        value = String(response?.line || '')
+      }
+      if (!value) throw new Error(text(language, '当前账号没有可复制的数据。', 'This account has no data to copy.'))
+      await writeClipboard(value)
+      addActivity(text(language, `${item?.email || id} 的${kind === 'email' ? '邮箱' : kind === 'token' ? ' Token' : '整行凭证'}已复制。`, `${kind === 'email' ? 'Email' : kind === 'token' ? 'Token' : 'Full credential row'} copied for ${item?.email || id}.`), 'success')
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const confirmAccountExported = async (item: any) => {
+    const id = Number(item?.id || 0)
+    if (!id) return
+    const accountLabel = String(item?.email || id)
+    if (!window.confirm(text(language, `确认已复制 ${accountLabel} 的完整邮箱凭证，并标记为已导出？标记后将不再进入未导出列表。`, `Confirm that the full mailbox credential for ${accountLabel} has been copied and mark it exported? It will no longer appear in the unexported list.`))) return
+    setBusyAction(`confirm-export-${id}`)
+    try {
+      const response = await apiFetch(`/workbenches/accounts/${id}/export-confirmation`, { method: 'POST' })
+      addActivity(response?.already_exported
+        ? text(language, `${accountLabel} 已经是已导出状态。`, `${accountLabel} was already marked exported.`)
+        : text(language, `${accountLabel} 已确认导出，后续不会重复进入未导出列表。`, `${accountLabel} marked exported and removed from future unexported results.`), 'success')
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
   const submitCodex = async (ids: number[], retryOnly = false, actionKey = '') => {
     const normalizedIds = Array.from(new Set(ids.filter((id) => Number.isFinite(id) && id > 0)))
     if (normalizedIds.length === 0) {
@@ -805,8 +916,9 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 const planIsPlus = String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus'
                 const codexTime = codex.finished_at || codex.updated_at || codex.started_at || codex.queued_at
                 const codexActive = ['queued', 'running'].includes(codexState.value)
-                const rowBusy = busyAction === `codex-${id}`
+                const rowBusy = busyAction.endsWith(`-${id}`)
                 const retryLabel = ['failed', 'cancelled', 'interrupted'].includes(codexState.value)
+                const accountExported = codex.export_status === 'exported' || countValue(codex.exported_count) > 0
                 return (
                   <tr key={id} className="border-b border-[var(--border)]/60 align-top hover:bg-[var(--bg-hover)]">
                     <td className="px-4 py-3.5"><input type="checkbox" checked={selected.has(id)} onChange={() => toggleOne(id)} className="checkbox-accent h-4 w-4" aria-label={text(language, `选择 ${item.email || id}`, `Select ${item.email || id}`)} /></td>
@@ -831,10 +943,26 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                     </td>
                     <td className="px-4 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(filters.sortBy === 'recent_plus' ? item.plus_confirmed_at : item.updated_at || item.checked_at)}</td>
                     <td className="sticky right-0 bg-[var(--bg-card)] px-4 py-3.5 text-right">
-                      <Button type="button" variant="outline" size="sm" disabled={codexActive || rowBusy} onClick={() => { void submitCodex([Number(id)], retryLabel, `codex-${id}`) }}>
-                        {codexActive || rowBusy ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : retryLabel ? <RotateCcw className="mr-1.5 h-4 w-4" /> : <FileKey2 className="mr-1.5 h-4 w-4" />}
-                        {codexActive ? text(language, '补跑中', 'Running') : retryLabel ? text(language, '重新补跑', 'Retry') : text(language, '补跑', 'Run')}
-                      </Button>
+                      <DropdownMenu.Root>
+                        <DropdownMenu.Trigger asChild>
+                          <button type="button" className="table-action-btn h-8 w-8" aria-label={text(language, '打开账号操作', 'Open account actions')} title={text(language, '账号操作', 'Account actions')}>
+                            {rowBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Ellipsis className="h-4 w-4" />}
+                          </button>
+                        </DropdownMenu.Trigger>
+                        <DropdownMenu.Portal>
+                          <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
+                            <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
+                            <AccountActionMenuItem icon={busyAction === `verify-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />} title={text(language, '验证订阅', 'Verify subscription')} description={text(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!item.has_token || Boolean(busyAction)} onSelect={() => { void verifySubscription(item) }} />
+                            <AccountActionMenuItem icon={codexActive || busyAction === `codex-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : retryLabel ? <RotateCcw className="h-4 w-4" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? text(language, 'Codex 补跑中', 'Codex follow-up running') : retryLabel ? text(language, '重新补跑 Codex', 'Retry Codex follow-up') : text(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? text(language, '页面会自动刷新成功或失败结果', 'The page will refresh the result automatically') : text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={codexActive || Boolean(busyAction)} onSelect={() => { void submitCodex([Number(id)], retryLabel, `codex-${id}`) }} />
+                            <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
+                            <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '复制与导出', 'Copy and export')}</DropdownMenu.Label>
+                            <AccountActionMenuItem icon={<Mail className="h-4 w-4" />} title={text(language, '复制邮箱', 'Copy email')} description={text(language, '只复制账号邮箱地址', 'Copy only the account email')} tone="neutral" disabled={!item.email || Boolean(busyAction)} onSelect={() => { void copyAccountMaterial(item, 'email') }} />
+                            <AccountActionMenuItem icon={<FileKey2 className="h-4 w-4" />} title={text(language, '复制 Token', 'Copy token')} description={text(language, '复制 ChatGPT Access Token', 'Copy the ChatGPT access token')} tone="amber" disabled={!item.has_token || Boolean(busyAction)} onSelect={() => { void copyAccountMaterial(item, 'token') }} />
+                            <AccountActionMenuItem icon={<Clipboard className="h-4 w-4" />} title={text(language, '复制整行', 'Copy full row')} description={text(language, '复制邮箱管理器格式的完整凭证', 'Copy the mailbox-manager credential row')} tone="emerald" disabled={!item.has_token || Boolean(busyAction)} onSelect={() => { void copyAccountMaterial(item, 'line') }} />
+                            <AccountActionMenuItem icon={busyAction === `confirm-export-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />} title={accountExported ? text(language, '已确认导出', 'Export confirmed') : text(language, '确认已导出', 'Confirm exported')} description={accountExported ? text(language, '该账号不会再次进入未导出列表', 'This account will not appear in the unexported list again') : text(language, '确认整行凭证已复制，并排除后续重复导出', 'Confirm the full row was copied and prevent duplicate export')} tone="emerald" disabled={accountExported || Boolean(busyAction)} onSelect={() => { void confirmAccountExported(item) }} />
+                          </DropdownMenu.Content>
+                        </DropdownMenu.Portal>
+                      </DropdownMenu.Root>
                     </td>
                   </tr>
                 )

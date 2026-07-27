@@ -971,6 +971,64 @@ class WorkbenchesService:
             "line": "----".join(parts),
         }
 
+    def confirm_account_exported(self, account_id: int) -> dict[str, Any]:
+        normalized_account_id = int(account_id or 0)
+        if normalized_account_id <= 0:
+            raise ValueError("账号 ID 无效")
+        from core.account_graph import patch_account_graph
+
+        now = _utcnow()
+        now_iso = now.isoformat().replace("+00:00", "Z")
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if not model:
+                raise ValueError("账号不存在")
+            if str(model.platform or "").strip().lower() != "chatgpt":
+                raise ValueError("仅支持确认 ChatGPT 账号导出状态")
+            overview = session.get(AccountOverviewModel, normalized_account_id)
+            summary = overview.get_summary() if overview else {}
+            codex = dict(summary.get("codex_oauth") or {})
+            previous_count = int(codex.get("exported_count") or 0)
+            already_exported = previous_count > 0
+            if not already_exported:
+                codex["exported_at"] = now_iso
+                codex["exported_count"] = 1
+                codex["export_format"] = "manual_mailbox_line"
+                codex["manual_export_confirmed"] = True
+                codex["manual_export_confirmed_at"] = now_iso
+                patch_account_graph(
+                    session,
+                    model,
+                    summary_updates={"codex_oauth": codex},
+                )
+                session.commit()
+            email = str(model.email or "").strip()
+
+        self._record_account_action(
+            normalized_account_id,
+            action_id=f"confirm_export_{uuid.uuid4().hex[:12]}",
+            action="manual_export_confirmed",
+            status="succeeded",
+            message="账号已手动确认导出，后续不再进入未导出列表",
+            details={"already_exported": already_exported, "export_format": "manual_mailbox_line"},
+        )
+        try:
+            from services.workbench_backup import workbench_backup
+
+            workbench_backup.request_snapshot("account_export_manually_confirmed")
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "account_id": normalized_account_id,
+            "email": email,
+            "already_exported": already_exported,
+            "exported": True,
+            "exported_count": max(1, previous_count),
+            "exported_at": str(codex.get("exported_at") or now_iso),
+            "export_format": str(codex.get("export_format") or "manual_mailbox_line"),
+        }
+
     def cancel_account_subscription(self, account_id: int) -> dict[str, Any]:
         normalized_account_id = int(account_id or 0)
         if normalized_account_id <= 0:

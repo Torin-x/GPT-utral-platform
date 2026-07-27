@@ -183,6 +183,14 @@ def get_account_export_line(account_id: int):
         _raise_validation(exc)
 
 
+@router.post("/accounts/{account_id}/export-confirmation")
+def confirm_account_exported(account_id: int):
+    try:
+        return service.confirm_account_exported(account_id)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
 @router.post("/upi/proxy-test")
 def test_upi_proxy_pool(body: ProxyPoolTestRequest):
     try:

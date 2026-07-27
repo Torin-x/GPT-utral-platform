@@ -644,6 +644,48 @@ def test_export_status_filter_uses_export_history_for_all_account_states(client)
     assert exported.json()["summary"]["unexported"] >= 1
 
 
+def test_manual_export_confirmation_marks_failed_account_and_is_idempotent(client):
+    account_id = _make_codex_account("manual-failed-export@example.com", status="failed")
+
+    first = client.post(
+        f"/api/workbenches/accounts/{account_id}/export-confirmation"
+    )
+    second = client.post(
+        f"/api/workbenches/accounts/{account_id}/export-confirmation"
+    )
+
+    assert first.status_code == 200
+    assert first.json()["exported"] is True
+    assert first.json()["already_exported"] is False
+    assert first.json()["exported_count"] == 1
+    assert first.json()["export_format"] == "manual_mailbox_line"
+    assert second.status_code == 200
+    assert second.json()["already_exported"] is True
+    assert second.json()["exported_count"] == 1
+
+    exported = client.get(
+        "/api/workbenches/accounts?codex_export_status=exported&page_size=50"
+    )
+    unexported = client.get(
+        "/api/workbenches/accounts?codex_export_status=unexported&page_size=50"
+    )
+    assert account_id in {item["id"] for item in exported.json()["items"]}
+    exported_item = next(
+        item for item in exported.json()["items"] if item["id"] == account_id
+    )
+    assert exported_item["latest_codex"]["status"] == "failed"
+    assert exported_item["latest_codex"]["export_status"] == "exported"
+    assert account_id not in {item["id"] for item in unexported.json()["items"]}
+
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        codex = overview.get_summary()["codex_oauth"]
+    assert codex["exported_count"] == 1
+    assert codex["manual_export_confirmed"] is True
+    assert codex["manual_export_confirmed_at"]
+
+
 @pytest.mark.parametrize("export_format", ["cpa", "sub2api"])
 def test_codex_cpa_and_sub2api_exports_use_source_compatible_batch_formats(
     client,
