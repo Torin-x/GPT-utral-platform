@@ -564,6 +564,57 @@ def test_kakao_module_results_append_runs_in_persistent_order(client):
     assert body["items"][0]["run_id"] != body["items"][1]["run_id"]
 
 
+def test_kakao_run_item_records_stage_timings_for_account_timeline():
+    repository = WorkbenchesRepository()
+    run_id = "run_kakao_stage_timings"
+    repository.create_run(
+        WorkbenchRunModel(
+            id=run_id,
+            task_id="task_kakao_stage_timings",
+            module_key="kakao",
+            entry_mode="existing_accounts",
+            status="running",
+            stage="running",
+            total=1,
+        ),
+        [
+            WorkbenchRunItemModel(
+                run_id=run_id,
+                sequence=1,
+                email="stage-timing@example.com",
+                status="pending",
+                stage="pending",
+            )
+        ],
+    )
+    item_id = int(repository.list_items(run_id)[0]["id"])
+    started_at = datetime.now(timezone.utc)
+
+    repository.update_item(
+        item_id,
+        status="running",
+        stage="preflight",
+        started_at=started_at,
+        result={"preflight_plan": "free"},
+    )
+    repository.update_item(item_id, stage="extracting", result={"preflight_plan": "free"})
+    completed = repository.update_item(
+        item_id,
+        status="succeeded",
+        stage="completed",
+        finished_at=datetime.now(timezone.utc),
+        result={"preflight_plan": "free", "link": "https://pay.example/timing"},
+    )
+
+    timings = completed["result"]["stage_timings"]
+    assert set(timings) >= {"preflight", "extracting"}
+    assert timings["preflight"]["attempts"] == 1
+    assert timings["preflight"]["finished_at"]
+    assert timings["preflight"]["elapsed_seconds"] >= 0
+    assert timings["extracting"]["finished_at"]
+    assert timings["extracting"]["elapsed_seconds"] >= 0
+
+
 def test_clear_kakao_failed_results_keeps_successful_rows_and_links(client):
     repository = WorkbenchesRepository()
     run_id = "run_kakao_clear_mixed"
