@@ -533,6 +533,7 @@ function Shell({
   }, []);
 
   const isWorkbench = location.pathname.startsWith("/workbench/");
+  const isUpiWorkbench = location.pathname === "/workbench/upi";
   const isWideDirectory = location.pathname.startsWith("/account-tools/");
 
   return (
@@ -543,7 +544,7 @@ function Shell({
         collapsed={collapsed || compactViewport}
         setCollapsed={setCollapsed}
       />
-      <main className="min-w-0 flex-1 overflow-y-auto">
+      <main className={cn("min-w-0 flex-1 overflow-y-auto", isUpiWorkbench && "[overflow-anchor:none]")}>
         <div
           className={cn(
             "mx-auto px-4 py-4 sm:px-6 lg:px-8",

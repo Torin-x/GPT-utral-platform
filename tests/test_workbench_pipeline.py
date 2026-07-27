@@ -777,6 +777,14 @@ def test_upi_registration_pool_prepares_and_persists_before_main_flow(monkeypatc
                 },
             }
         assert operation == "upi.extract"
+        running_item = {
+            int(entry["id"]): entry
+            for entry in repository.list_items(run.id, include_secret=True)
+        }[int(run_item_id)]
+        running_state = running_item["result"]["upi_state"]
+        assert running_item["stage"] == "extracting"
+        assert running_state["current_stage"] == "extracting"
+        assert running_state["history"][-1]["stage"] == "extracting"
         if run_item_id == int(existing["id"]):
             upi_started.set()
             assert registration_finished.wait(timeout=5)
