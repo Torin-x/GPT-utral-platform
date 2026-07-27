@@ -18,6 +18,7 @@ from core.db import (
     WorkbenchRunModel,
     engine,
 )
+from core.datetime_utils import serialize_datetime
 
 
 def _utcnow():
@@ -73,14 +74,14 @@ def _foarge_credential_dict(item: FoargeCredentialModel, *, include_secret: bool
         "auth_mode": item.auth_mode,
         "status": item.status,
         "failure_count": int(item.failure_count or 0),
-        "retry_after": item.retry_after,
+        "retry_after": serialize_datetime(item.retry_after),
         "retry_after_epoch": item.retry_after.timestamp() if item.retry_after else 0.0,
         "last_error": item.last_error,
-        "last_checked_at": item.last_checked_at,
-        "last_used_at": item.last_used_at,
+        "last_checked_at": serialize_datetime(item.last_checked_at),
+        "last_used_at": serialize_datetime(item.last_used_at),
         "removed": bool(item.removed),
-        "created_at": item.created_at,
-        "updated_at": item.updated_at,
+        "created_at": serialize_datetime(item.created_at),
+        "updated_at": serialize_datetime(item.updated_at),
     }
     if include_secret:
         value["credential"] = item.credential

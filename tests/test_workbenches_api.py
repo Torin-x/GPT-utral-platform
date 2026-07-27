@@ -840,6 +840,55 @@ def test_foarge_pool_deduplicates_resets_and_soft_deletes_credentials(client):
     assert removed.json()["items"][0]["id"] == first_id
 
 
+def test_foarge_pool_internal_records_are_bridge_json_serializable(client):
+    secret = "PBK-BRIDGE-SERIALIZATION-SECRET"
+    saved = client.put(
+        "/api/workbenches/upi/profile",
+        json={
+            "config": {
+                "api_payment": {
+                    "enabled": True,
+                    "credential": secret,
+                    "auth_mode": "pbk",
+                }
+            },
+            "expected_revision": 0,
+        },
+    )
+    assert saved.status_code == 200
+
+    profile_id = int(saved.json()["profile"]["id"])
+    repository = WorkbenchesRepository()
+    pool = repository.list_foarge_credentials(profile_id, include_secret=True)
+    credential_id = pool["items"][0]["id"]
+    repository.mark_foarge_credential(
+        credential_id,
+        "cooldown",
+        error="capacity exhausted",
+    )
+    pool = repository.list_foarge_credentials(
+        profile_id,
+        include_secret=True,
+        usable_only=True,
+    )
+
+    request = {"config": {"api_payment": {"credentials": pool["items"]}}}
+    json.dumps(request, ensure_ascii=False)
+
+    record = pool["items"][0]
+    assert record["credential"] == secret
+    for field in (
+        "retry_after",
+        "last_checked_at",
+        "last_used_at",
+        "created_at",
+        "updated_at",
+    ):
+        assert record[field] is None or isinstance(record[field], str)
+    assert record["retry_after"].endswith("Z")
+    assert record["created_at"].endswith("Z")
+
+
 def test_new_upi_run_uses_pool_metadata_without_persisting_foarge_plaintext():
     service = WorkbenchesService()
     secret = "PBK-RUN-SNAPSHOT-SECRET"
