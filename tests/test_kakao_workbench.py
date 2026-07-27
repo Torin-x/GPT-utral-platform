@@ -489,6 +489,104 @@ def test_at_plus_does_not_wait_forever_for_refreshing_remote_job(monkeypatch):
     assert result["cancellation"]["route"] == "registration_proxy_via_local"
 
 
+def test_local_cancel_http_500_retries_then_accepts_remote_success(monkeypatch):
+    from application import workbench_pipeline as pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from workbenches import kakao_open_api
+
+    class Repository:
+        def consume_kakao_cdks(self, *_args, **_kwargs):
+            return {"removed": 1, "remaining": 0, "used": 1, "revision": 2}
+
+        def update_item(self, *_args, **_kwargs):
+            return None
+
+    class Logger:
+        def log(self, *_args, **_kwargs):
+            return None
+
+        def is_cancel_requested(self):
+            return False
+
+    remote_statuses = iter(["refreshing", "done"])
+    monkeypatch.setattr(
+        kakao_open_api,
+        "submit_redeem",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "cancel_job_id": "eventually-done-job",
+            "message": "accepted",
+            "redeemed_at": "2026-07-27T04:25:03Z",
+        },
+    )
+
+    def fake_get_cancel_job(*_args, **_kwargs):
+        status = next(remote_statuses)
+        return {
+            "ok": True,
+            "job_id": "eventually-done-job",
+            "status": status,
+            "plan": "free" if status == "refreshing" else "plus",
+            "result": (
+                {"ok": True, "message": "renewal cancelled"}
+                if status == "done"
+                else {"ok": None, "message": ""}
+            ),
+        }
+
+    monkeypatch.setattr(kakao_open_api, "get_cancel_job", fake_get_cancel_job)
+    monkeypatch.setattr(
+        pipeline,
+        "_verify_upi_subscription",
+        lambda **_kwargs: {"plan": "plus", "source": "subscriptions"},
+    )
+    attempted_pools = []
+
+    def failing_local_cancel(operation, **kwargs):
+        assert operation == "kakao.subscription_cancel"
+        attempted_pools.append(kwargs["config"]["registration_proxy_pool"].splitlines())
+        raise bridge_module.LegacyBridgeError("ChatGPT 订阅详情查询失败（HTTP 500）")
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", failing_local_cancel)
+    monkeypatch.setattr(pipeline.time, "sleep", lambda _seconds: None)
+
+    result = pipeline._run_kakao_open_api_flow(
+        item_index=0,
+        profile_id=1,
+        run_item_id=1,
+        account_id=None,
+        token="AT",
+        link="https://pay.nicepay.co.kr/demo",
+        config={
+            "registration_proxy_pool": "\n".join(
+                [
+                    "http://register-1.example:8080",
+                    "http://register-2.example:8080",
+                    "http://register-3.example:8080",
+                ]
+            ),
+            "api_payment": {
+                "enabled": True,
+                "cdk_pool": "AAAA-BBBB-CCCC-DDDD",
+                "poll_interval": 0.1,
+            },
+        },
+        registration=None,
+        final_result={},
+        repository=Repository(),
+        logger=Logger(),
+    )
+
+    assert [pool[0] for pool in attempted_pools] == [
+        "http://register-1.example:8080",
+        "http://register-2.example:8080",
+        "http://register-3.example:8080",
+    ]
+    assert result["cancellation_confirmed"] is True
+    assert result["cancellation"]["route"] == "kakao_open_api"
+    assert result["cancellation"]["message"] == "renewal cancelled"
+
+
 def test_expired_remote_job_keeps_waiting_for_at_plus(monkeypatch):
     from application import workbench_pipeline as pipeline
     from services import legacy_engine_bridge as bridge_module

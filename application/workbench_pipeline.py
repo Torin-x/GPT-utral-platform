@@ -370,25 +370,46 @@ def _mark_account_subscription(account_id: int | None, checked: dict[str, Any]) 
         model = session.get(AccountModel, int(account_id))
         if not model:
             return
+        overview = session.get(AccountOverviewModel, int(account_id))
+        was_plus = bool(
+            overview
+            and (
+                str(overview.plan_state or "").strip().lower() == "subscribed"
+                or str(overview.plan_name or "").strip().lower() == "plus"
+            )
+        )
+        checked_at = str(
+            checked.get("checked_at")
+            or _utcnow().isoformat().replace("+00:00", "Z")
+        )
+        summary_updates = {
+            "valid": True,
+            "plan_state": plan,
+            "plan_name": plan.title(),
+            "plan": plan,
+            "membership_type": plan,
+            "individual_membership_type": plan,
+            "subscription_source": str(checked.get("source") or ""),
+            "checked_at": checked_at,
+        }
+        if plan == "plus" and (
+            not was_plus
+            or checked.get("record_plus_confirmation") is True
+        ):
+            summary_updates["plus_confirmed_at"] = checked_at
         patch_account_graph(
             session,
             model,
-            summary_updates={
-                "valid": True,
-                "plan_state": plan,
-                "plan_name": plan.title(),
-                "plan": plan,
-                "membership_type": plan,
-                "individual_membership_type": plan,
-                "subscription_source": str(checked.get("source") or ""),
-                "checked_at": str(checked.get("checked_at") or ""),
-            },
+            summary_updates=summary_updates,
         )
         session.commit()
 
 
 def _mark_account_plus(account_id: int | None, postcheck: dict[str, Any]) -> None:
-    _mark_account_subscription(account_id, {**postcheck, "plan": "plus"})
+    _mark_account_subscription(
+        account_id,
+        {**postcheck, "plan": "plus", "record_plus_confirmation": True},
+    )
 
 
 def _mark_account_subscription_cancelled(
@@ -639,7 +660,7 @@ def _run_kakao_open_api_flow(
         )
         return state
 
-    def cancel_with_registration_proxy(reason: str) -> dict[str, Any]:
+    def cancel_with_registration_proxy(reason: str) -> dict[str, Any] | None:
         logger.log(
             f"Plus 已确认，改用注册代理执行本地取消订阅：{reason}",
             event_type="state",
@@ -654,47 +675,138 @@ def _run_kakao_open_api_flow(
             result=final_result,
             stage="subscription_cancel",
         )
-        cancelled = legacy_engine_bridge.run(
-            "kakao.subscription_cancel",
-            run_item_id=run_item_id,
-            input_data={
-                "account_id": account_id or 0,
-                "access_token": token,
-            },
-            config=verification_config,
-            on_event=lambda event: _handle_bridge_event(
-                repository,
-                run_item_id,
-                logger,
-                event,
-                final_result=final_result,
-            ),
-            should_cancel=logger.is_cancel_requested,
-            timeout=_bridge_timeout(verification_config),
+        proxy_lines = normalize_proxy_lines(
+            str(verification_config.get("registration_proxy_pool") or "")
         )
-        subscription = dict(cancelled.get("subscription") or {})
-        cancellation_ok = bool(cancelled.get("ok")) and (
-            cancelled.get("already_cancelled") is True
-            or subscription.get("will_renew") is False
+        attempt_limit = max(
+            1,
+            min(5, int(payment.get("local_cancel_attempts") or 3)),
         )
-        if not cancellation_ok:
-            raise RuntimeError("注册代理取消 Kakao 自动续订未确认成功")
-        cancelled_at = _utcnow().isoformat().replace("+00:00", "Z")
-        return finish_cancellation(
-            {
-                "status": "cancelled",
-                "will_renew": False,
-                "cancellation_outcome": str(
-                    subscription.get("cancellation_outcome") or "deactivate"
-                ),
-                "active_until": subscription.get("active_until"),
-                "route": str(cancelled.get("route") or "registration_proxy"),
-                "source": "local_subscription_api",
-                "job_id": job_id,
-                "message": "已通过注册代理确认取消自动续订",
-                "cancelled_at": cancelled_at,
-            }
+        if proxy_lines:
+            attempt_limit = min(attempt_limit, len(proxy_lines))
+        last_error: Exception | None = None
+
+        def is_transient_local_error(exc: Exception) -> bool:
+            message = str(exc or "").lower()
+            return any(
+                marker in message
+                for marker in (
+                    "http 403",
+                    "http 429",
+                    "http 500",
+                    "http 502",
+                    "http 503",
+                    "http 504",
+                    "network",
+                    "timeout",
+                    "timed out",
+                    "sslerror",
+                    "curl=",
+                    "connection",
+                    "网络失败",
+                    "请求过于频繁",
+                )
+            )
+
+        for attempt_index in range(attempt_limit):
+            attempt_config = dict(verification_config)
+            if proxy_lines:
+                rotated = proxy_lines[attempt_index:] + proxy_lines[:attempt_index]
+                attempt_config["registration_proxy_pool"] = "\n".join(rotated)
+                attempt_config["upi_inout_proxy_pool"] = "\n".join(rotated)
+            try:
+                cancelled = legacy_engine_bridge.run(
+                    "kakao.subscription_cancel",
+                    run_item_id=run_item_id,
+                    input_data={
+                        "account_id": account_id or 0,
+                        "access_token": token,
+                    },
+                    config=attempt_config,
+                    on_event=lambda event: _handle_bridge_event(
+                        repository,
+                        run_item_id,
+                        logger,
+                        event,
+                        final_result=final_result,
+                    ),
+                    should_cancel=logger.is_cancel_requested,
+                    timeout=max(
+                        45.0,
+                        float(attempt_config.get("subscription_cancel_timeout") or 25.0)
+                        * 5
+                        + 15.0,
+                    ),
+                )
+                subscription = dict(cancelled.get("subscription") or {})
+                cancellation_ok = bool(cancelled.get("ok")) and (
+                    cancelled.get("already_cancelled") is True
+                    or subscription.get("will_renew") is False
+                )
+                if not cancellation_ok:
+                    raise RuntimeError("注册代理取消 Kakao 自动续订未确认成功")
+                cancelled_at = _utcnow().isoformat().replace("+00:00", "Z")
+                return finish_cancellation(
+                    {
+                        "status": "cancelled",
+                        "will_renew": False,
+                        "cancellation_outcome": str(
+                            subscription.get("cancellation_outcome") or "deactivate"
+                        ),
+                        "active_until": subscription.get("active_until"),
+                        "route": str(cancelled.get("route") or "registration_proxy"),
+                        "source": "local_subscription_api",
+                        "job_id": job_id,
+                        "message": "已通过注册代理确认取消自动续订",
+                        "cancelled_at": cancelled_at,
+                    }
+                )
+            except Exception as exc:
+                if logger.is_cancel_requested():
+                    raise
+                last_error = exc
+                transient = is_transient_local_error(exc)
+                state["local_cancel_attempts"] = int(
+                    state.get("local_cancel_attempts") or 0
+                ) + 1
+                state["local_cancel_error"] = f"{type(exc).__name__}: {exc}"[:500]
+                final_result["payment"] = state
+                repository.update_item(
+                    run_item_id,
+                    result=final_result,
+                    stage="subscription_cancel",
+                )
+                logger.log(
+                    (
+                        f"本地取消订阅第 {attempt_index + 1}/{attempt_limit} 次暂时失败，"
+                        "将更换注册代理重试"
+                        if transient and attempt_index + 1 < attempt_limit
+                        else f"本地取消订阅未确认：{type(exc).__name__}: {exc}"
+                    ),
+                    level="warning",
+                    event_type="state",
+                    detail={
+                        "stage": "subscription_cancel",
+                        "run_item_id": run_item_id,
+                        "attempt": attempt_index + 1,
+                        "attempt_limit": attempt_limit,
+                        "transient": transient,
+                    },
+                )
+                if not transient:
+                    break
+
+        if remote_poll_disabled and last_error is not None:
+            raise RuntimeError(
+                f"Kakao 远端任务已失效，且本地取消订阅重试失败：{last_error}"
+            ) from last_error
+        logger.log(
+            "本地取消订阅暂未确认，继续等待 Kakao 远端取消结果",
+            level="warning",
+            event_type="state",
+            detail={"stage": "subscription_cancel", "run_item_id": run_item_id},
         )
+        return None
 
     next_at_check = 0.0
     last_remote: dict[str, Any] = {}
@@ -884,25 +996,6 @@ def _run_kakao_open_api_flow(
             },
         )
 
-        if state["plus_confirmed"] and (
-            last_remote_error
-            or remote_status in {"refreshing", "timeout_released", "error", "undetermined"}
-        ):
-            return cancel_with_registration_proxy(
-                last_remote_error
-                or f"远端状态为 {remote_status}，不再等待取消任务推进"
-            )
-        if state["status"] == "error":
-            raise RuntimeError(
-                str(state.get("remote_result", {}).get("message") or "Kakao 取消订阅任务异常结束")
-            )
-        if state["status"] in {"timeout_released", "undetermined"}:
-            raise RuntimeError(
-                str(
-                    state.get("remote_result", {}).get("message")
-                    or f"Kakao 取消订阅任务结束：{state['status']}"
-                )
-            )
         if state["status"] == "done":
             if not state["plus_confirmed"]:
                 raise RuntimeError("Kakao 取消任务已结束，但 API 与 AT 均未确认 Plus")
@@ -924,6 +1017,27 @@ def _run_kakao_open_api_flow(
             }
             return finish_cancellation(cancellation)
 
+        if state["plus_confirmed"] and (
+            last_remote_error
+            or remote_status in {"refreshing", "timeout_released", "error", "undetermined"}
+        ):
+            local_result = cancel_with_registration_proxy(
+                last_remote_error
+                or f"远端状态为 {remote_status}，尝试本地取消订阅"
+            )
+            if local_result is not None:
+                return local_result
+        if state["status"] == "error":
+            raise RuntimeError(
+                str(state.get("remote_result", {}).get("message") or "Kakao 取消订阅任务异常结束")
+            )
+        if state["status"] in {"timeout_released", "undetermined"}:
+            raise RuntimeError(
+                str(
+                    state.get("remote_result", {}).get("message")
+                    or f"Kakao 取消订阅任务结束：{state['status']}"
+                )
+            )
         time.sleep(max(0.1, float(payment.get("poll_interval") or 15.0)))
 
 

@@ -2191,14 +2191,21 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
   }, [loadCodexStatuses])
 
   const hasActiveCodex = Object.values(codexByAccount).some((codex: any) => ['queued', 'running'].includes(getCodexFollowupStatus(codex?.status).value))
+  const hasPendingFollowup = items.some((item) => {
+    const accountId = String(item?.account_id || runItemResult(item).account_id || '')
+    const followup = runItemResult(item).codex_followup
+    if (!followup?.queued || !followup?.task_id) return false
+    const currentStatus = getCodexFollowupStatus(codexByAccount[accountId]?.status).value
+    return ['not_run', 'skipped', 'queued', 'running'].includes(currentStatus)
+  })
 
   useEffect(() => {
-    if (moduleKey !== 'kakao' || !hasActiveCodex) return undefined
+    if (moduleKey !== 'kakao' || (!hasActiveCodex && !hasPendingFollowup)) return undefined
     const timer = window.setInterval(() => {
       void loadCodexStatuses()
     }, 2500)
     return () => window.clearInterval(timer)
-  }, [hasActiveCodex, loadCodexStatuses, moduleKey])
+  }, [hasActiveCodex, hasPendingFollowup, loadCodexStatuses, moduleKey])
   const resultUrl = (item: any) => String(item.url || item.link || item.long_link || item.checkout_url || item.result_url || item.result?.url || '')
   const filtered = items.filter((item) => {
     if (filter === 'all') return true
@@ -2393,7 +2400,17 @@ function ResultsTable({ items, loading, language, moduleKey, entryMode, currentR
               const itemStages = getStages(moduleKey, itemEntryMode)
               const rawPlan = String(verifiedPlans[accountId] || item.plan_name || item.plan_state || runItemResult(item).preflight_plan || 'unknown').toLowerCase()
               const planLabel = rawPlan === 'plus' || rawPlan === 'subscribed' ? 'Plus' : rawPlan === 'free' ? 'Free' : rawPlan === 'team' ? 'Team' : text(language, '待验证', 'Unverified')
-              const latestCodex = codexByAccount[accountId]
+              const followup = runItemResult(item).codex_followup
+              const cachedCodex = codexByAccount[accountId]
+              const cachedStatus = getCodexFollowupStatus(cachedCodex?.status).value
+              const latestCodex = followup?.queued && followup?.task_id && ['not_run', 'skipped'].includes(cachedStatus)
+                ? {
+                    ...(cachedCodex || {}),
+                    status: 'queued',
+                    task_id: String(followup.task_id),
+                    message: text(language, 'Codex OAuth 补跑已进入独立队列', 'Codex OAuth follow-up is queued'),
+                  }
+                : cachedCodex
               const codexStatus = getCodexFollowupStatus(latestCodex?.status)
               const codexActive = ['queued', 'running'].includes(codexStatus.value)
               const cancellation = item?.subscription_cancellation && typeof item.subscription_cancellation === 'object' ? item.subscription_cancellation : {}

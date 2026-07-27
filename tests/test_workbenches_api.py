@@ -73,6 +73,7 @@ def _record_workbench_attempt(
     *,
     module_key: str,
     suffix: str,
+    result: dict | None = None,
 ) -> None:
     with Session(engine) as session:
         run = WorkbenchRunModel(
@@ -93,6 +94,7 @@ def _record_workbench_attempt(
             stage="completed",
             error_code="test_failure",
         )
+        item.set_result(result or {})
         session.add(run)
         session.add(item)
         session.commit()
@@ -478,8 +480,8 @@ def test_kakao_inventory_uses_the_same_account_library_dispatch_as_upi(client):
 
 def test_account_list_can_sort_by_latest_workbench_activity():
     older = _save_chatgpt_account("recently-active@example.com")
-    newer = _save_chatgpt_account("newer-registration@example.com")
     _record_workbench_attempt(older, module_key="kakao", suffix="recent-activity")
+    newer = _save_chatgpt_account("newer-registration@example.com")
 
     listed = WorkbenchesService().list_accounts(
         page=1,
@@ -491,6 +493,46 @@ def test_account_list_can_sort_by_latest_workbench_activity():
     assert listed["items"][0]["id"] == older["id"]
     assert listed["items"][0]["last_activity_at"] is not None
     assert listed["items"][0]["id"] != newer["id"]
+
+
+def test_account_list_can_sort_by_plus_confirmation_time():
+    older_plus = _save_chatgpt_account("older-plus-confirmation@example.com")
+    newer_plus = _save_chatgpt_account("newer-plus-confirmation@example.com")
+    newest_account_without_plus = _save_chatgpt_account("no-plus-confirmation@example.com")
+    _record_workbench_attempt(
+        older_plus,
+        module_key="kakao",
+        suffix="older-plus",
+        result={
+            "payment": {
+                "plus_confirmed": True,
+                "at_verification": {"checked_at": "2026-07-27T01:00:00Z"},
+            }
+        },
+    )
+    _record_workbench_attempt(
+        newer_plus,
+        module_key="kakao",
+        suffix="newer-plus",
+        result={
+            "payment": {
+                "plus_confirmed": True,
+                "at_verification": {"checked_at": "2026-07-27T02:00:00Z"},
+            }
+        },
+    )
+
+    listed = WorkbenchesService().list_accounts(
+        page=1,
+        page_size=20,
+        sort_by="recent_plus",
+    )
+
+    ids = [item["id"] for item in listed["items"]]
+    assert ids.index(newer_plus["id"]) < ids.index(older_plus["id"])
+    assert ids.index(older_plus["id"]) < ids.index(newest_account_without_plus["id"])
+    newer_item = next(item for item in listed["items"] if item["id"] == newer_plus["id"])
+    assert newer_item["plus_confirmed_at"] == "2026-07-27T02:00:00Z"
 
 
 def test_kakao_module_results_append_runs_in_persistent_order(client):

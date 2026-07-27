@@ -36,7 +36,7 @@ import { apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
 export type AccountToolMode = 'filter' | 'import' | 'codex'
 
 type BadgeVariant = 'default' | 'success' | 'warning' | 'danger' | 'secondary'
-type AccountSortBy = 'recent_activity' | 'created_at'
+type AccountSortBy = 'recent_plus' | 'created_at'
 type AccountFilters = {
   search: string
   plan: string
@@ -63,13 +63,13 @@ const EMPTY_FILTERS: AccountFilters = {
   validity: '',
   displayStatus: '',
   codexStatus: '',
-  sortBy: 'recent_activity',
+  sortBy: 'recent_plus',
 }
 
 function savedAccountSort(): AccountSortBy {
   return localStorage.getItem(ACCOUNT_SORT_STORAGE_KEY) === 'created_at'
     ? 'created_at'
-    : 'recent_activity'
+    : 'recent_plus'
 }
 
 const CODEX_STATUS_OPTIONS = [
@@ -366,11 +366,21 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       if (filters.displayStatus) params.set('display_status', filters.displayStatus)
       if (filters.codexStatus) params.set('codex_status', filters.codexStatus)
       params.set('sort_by', filters.sortBy)
-      if (mode === 'codex' && codexExportStatus !== 'all') params.set('codex_export_status', codexExportStatus)
-      const response = await apiFetch(`/workbenches/accounts?${params}`)
+      if (codexExportStatus !== 'all') params.set('codex_export_status', codexExportStatus)
+      let clientRecentPlusFallback = false
+      let response
+      try {
+        response = await apiFetch(`/workbenches/accounts?${params}`)
+      } catch (error) {
+        if (mode !== 'filter' || filters.sortBy !== 'recent_plus') throw error
+        clientRecentPlusFallback = true
+        params.set('sort_by', 'created_at')
+        params.set('page', '1')
+        response = await apiFetch(`/workbenches/accounts?${params}`)
+      }
       let nextItems = Array.isArray(response?.items) ? response.items : Array.isArray(response) ? response : []
       const responseTotal = countValue(response?.total ?? nextItems.length)
-      if (mode === 'codex' && nextItems.length < responseTotal) {
+      if ((mode === 'codex' || clientRecentPlusFallback) && nextItems.length < responseTotal) {
         const collected = [...nextItems]
         let sourcePage = 2
         while (collected.length < responseTotal) {
@@ -382,6 +392,33 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           sourcePage += 1
         }
         nextItems = collected
+      }
+      if (clientRecentPlusFallback) {
+        const [kakaoResults, upiResults] = await Promise.all([
+          apiFetch('/workbenches/kakao/results?page=1&page_size=1000'),
+          apiFetch('/workbenches/upi/results?page=1&page_size=1000'),
+        ])
+        const plusTimeByAccount = new Map<string, string>()
+        const rememberPlusTime = (entry: any) => {
+          const result = entry?.result && typeof entry.result === 'object' ? entry.result : {}
+          const payment = result.payment && typeof result.payment === 'object' ? result.payment : {}
+          const reconciliation = result.reconciliation && typeof result.reconciliation === 'object' ? result.reconciliation : {}
+          const upiState = result.upi_state && typeof result.upi_state === 'object' ? result.upi_state : {}
+          const postcheck = reconciliation.postcheck && typeof reconciliation.postcheck === 'object'
+            ? reconciliation.postcheck
+            : upiState.postcheck && typeof upiState.postcheck === 'object'
+              ? upiState.postcheck
+              : {}
+          const confirmed = payment.plus_confirmed === true || reconciliation.terminal === 'plus_confirmed' || upiState.terminal === 'plus_confirmed'
+          const confirmedAt = String(payment?.at_verification?.checked_at || postcheck.checked_at || '')
+          const accountId = String(entry?.account_id || result.account_id || '')
+          if (confirmed && confirmedAt && accountId && confirmedAt > (plusTimeByAccount.get(accountId) || '')) plusTimeByAccount.set(accountId, confirmedAt)
+        }
+        ;[...(kakaoResults?.items || []), ...(upiResults?.items || [])].forEach(rememberPlusTime)
+        nextItems = nextItems
+          .map((item: any) => ({ ...item, plus_confirmed_at: plusTimeByAccount.get(String(item?.id || '')) || null }))
+          .sort((left: any, right: any) => String(right?.plus_confirmed_at || '').localeCompare(String(left?.plus_confirmed_at || '')) || Number(right?.id || 0) - Number(left?.id || 0))
+          .slice((requestPage - 1) * PAGE_SIZE, requestPage * PAGE_SIZE)
       }
       if (requestId !== loadRequestRef.current) return
       nextItems.forEach((item: any) => {
@@ -707,7 +744,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         <option value="plus">Plus</option><option value="subscribed">Subscribed</option><option value="trial">Trial</option><option value="free">Free</option><option value="registered">Registered</option><option value="active">Active</option><option value="invalid">Invalid</option><option value="expired">Expired</option><option value="unknown">Unknown</option>
       </select> : null}
       {!compact ? <select value={filters.sortBy} onChange={(event) => updateFilter('sortBy', event.target.value as AccountSortBy)} className="control-surface h-11 text-[15px]" aria-label={text(language, '账号排序', 'Account sorting')}>
-        <option value="recent_activity">{text(language, '最近活动优先', 'Recent activity first')}</option>
+        <option value="recent_plus">{text(language, '最近生成 Plus 优先', 'Newest Plus first')}</option>
         <option value="created_at">{text(language, '最近注册优先', 'Newest registration first')}</option>
       </select> : null}
     </div>
@@ -756,7 +793,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 <th className="px-4 py-3">{text(language, '账号状态', 'Account state')}</th>
                 <th className="min-w-64 px-4 py-3">Codex</th>
                 <th className="min-w-48 px-4 py-3">{text(language, '凭证 / 导出', 'Credentials / export')}</th>
-                <th className="px-4 py-3">{text(language, '更新时间', 'Updated')}</th>
+                <th className="px-4 py-3">{filters.sortBy === 'recent_plus' ? text(language, 'Plus 生成时间', 'Plus created') : text(language, '更新时间', 'Updated')}</th>
                 <th className="sticky right-0 bg-[var(--bg-pane)] px-4 py-3 text-right">{text(language, '操作', 'Action')}</th>
               </tr>
             </thead>
@@ -792,7 +829,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                       {countValue(codex.exported_count) > 0 ? <div className="mt-1.5 text-xs text-[var(--text-muted)]">{text(language, `累计导出 ${countValue(codex.exported_count)} 次`, `Exported ${countValue(codex.exported_count)} times`)}</div> : null}
                       {codex.exported_at ? <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(codex.exported_at)}</div> : null}
                     </td>
-                    <td className="px-4 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(item.updated_at || item.checked_at)}</td>
+                    <td className="px-4 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(filters.sortBy === 'recent_plus' ? item.plus_confirmed_at : item.updated_at || item.checked_at)}</td>
                     <td className="sticky right-0 bg-[var(--bg-card)] px-4 py-3.5 text-right">
                       <Button type="button" variant="outline" size="sm" disabled={codexActive || rowBusy} onClick={() => { void submitCodex([Number(id)], retryLabel, `codex-${id}`) }}>
                         {codexActive || rowBusy ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : retryLabel ? <RotateCcw className="mr-1.5 h-4 w-4" /> : <FileKey2 className="mr-1.5 h-4 w-4" />}
@@ -877,7 +914,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           </div>
           {renderFilterControls(mode === 'codex')}
           {mode === 'filter' ? <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">Codex</span><button type="button" onClick={() => updateFilter('codexStatus', '')} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', !filters.codexStatus ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {summary.total ?? total}</button>{CODEX_STATUS_OPTIONS.map((item) => <button key={item.value} type="button" onClick={() => updateFilter('codexStatus', item.value)} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', filters.codexStatus === item.value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, item.zh, item.en)} {summary[item.summaryKey] ?? 0}</button>)}</div> : <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '凭证完整度', 'Credential readiness')}</span><button type="button" onClick={() => { setPage(1); setReadiness('exportable') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'exportable' ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '可导出', 'Exportable')} {summary.codex_exportable ?? 0}</button><button type="button" onClick={() => { setPage(1); setReadiness('incomplete') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'incomplete' ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '凭证不完整', 'Incomplete')} {summary.codex_incomplete ?? 0}</button><button type="button" onClick={() => { setPage(1); setReadiness('all') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部成功', 'All successful')} {summary.codex_succeeded ?? total}</button></div>}
-          {mode === 'codex' ? <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '导出状态', 'Export status')}</span><button type="button" onClick={() => { setPage(1); setCodexExportStatus('all') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {summary.codex_exportable ?? 0}</button><button type="button" onClick={() => { setPage(1); setCodexExportStatus('unexported') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'unexported' ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '未导出', 'Unexported')} {summary.codex_unexported ?? 0}</button><button type="button" onClick={() => { setPage(1); setCodexExportStatus('exported') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'exported' ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '已导出', 'Exported')} {summary.codex_exported ?? 0}</button></div> : null}
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '导出状态', 'Export status')}</span><button type="button" onClick={() => { setPage(1); setCodexExportStatus('all') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {mode === 'codex' ? summary.codex_exportable ?? 0 : countValue(summary.exported) + countValue(summary.unexported)}</button><button type="button" onClick={() => { setPage(1); setCodexExportStatus('unexported') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'unexported' ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '未导出', 'Unexported')} {mode === 'codex' ? summary.codex_unexported ?? 0 : summary.unexported ?? 0}</button><button type="button" onClick={() => { setPage(1); setCodexExportStatus('exported') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'exported' ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '已导出', 'Exported')} {mode === 'codex' ? summary.codex_exported ?? 0 : summary.exported ?? 0}</button></div>
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-pane)] p-3">
             <div className="flex flex-wrap gap-2"><Badge variant="secondary" className="px-3 py-1 text-xs">{text(language, `匹配 ${total}`, `${total} matched`)}</Badge><Badge variant="success" className="px-3 py-1 text-xs">Plus {summary.plus ?? 0}</Badge><Badge variant="secondary" className="px-3 py-1 text-xs">Free {summary.free ?? 0}</Badge><Badge variant={countValue(summary.invalid) ? 'danger' : 'secondary'} className="px-3 py-1 text-xs">{text(language, `失效 ${summary.invalid ?? 0}`, `Invalid ${summary.invalid ?? 0}`)}</Badge><Badge variant="default" className="px-3 py-1 text-xs">{text(language, `已选 ${selected.size}`, `${selected.size} selected`)}</Badge></div>
             <div className="flex flex-wrap items-center gap-2">

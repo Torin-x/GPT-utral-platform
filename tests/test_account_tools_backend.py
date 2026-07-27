@@ -612,6 +612,38 @@ def test_codex_export_status_filter_distinguishes_exported_and_unexported(client
     assert exported.json()["summary"]["codex_unexported"] >= 1
 
 
+def test_export_status_filter_uses_export_history_for_all_account_states(client):
+    exported_id = _make_codex_account("historically-exported@example.com", status="failed")
+    unexported_id = _make_codex_account("never-exported@example.com", status="not_run")
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, exported_id)
+        assert overview is not None
+        summary = overview.get_summary()
+        codex = dict(summary.get("codex_oauth") or {})
+        codex["exported_count"] = 1
+        codex["exported_at"] = "2026-07-26T00:00:00Z"
+        summary["codex_oauth"] = codex
+        overview.set_summary(summary)
+        session.add(overview)
+        session.commit()
+
+    exported = client.get(
+        "/api/workbenches/accounts?codex_export_status=exported&page_size=50"
+    )
+    unexported = client.get(
+        "/api/workbenches/accounts?codex_export_status=unexported&page_size=50"
+    )
+
+    assert exported.status_code == 200
+    assert unexported.status_code == 200
+    exported_item = next(item for item in exported.json()["items"] if item["id"] == exported_id)
+    assert exported_item["latest_codex"]["export_status"] == "exported"
+    assert unexported_id in {item["id"] for item in unexported.json()["items"]}
+    assert exported_id not in {item["id"] for item in unexported.json()["items"]}
+    assert exported.json()["summary"]["exported"] >= 1
+    assert exported.json()["summary"]["unexported"] >= 1
+
+
 @pytest.mark.parametrize("export_format", ["cpa", "sub2api"])
 def test_codex_cpa_and_sub2api_exports_use_source_compatible_batch_formats(
     client,

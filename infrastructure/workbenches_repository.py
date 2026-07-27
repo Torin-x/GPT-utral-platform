@@ -4,7 +4,7 @@ import hashlib
 from datetime import datetime, timezone
 from threading import Lock
 
-from sqlalchemy import or_
+from sqlalchemy import case, or_
 from sqlmodel import Session, func, select
 
 from core.db import (
@@ -1008,7 +1008,7 @@ class WorkbenchesRepository:
         page = max(1, int(page or 1))
         page_size = max(1, min(int(page_size or 50), 200))
         normalized_sort = str(sort_by or "created_at").strip().lower()
-        if normalized_sort not in {"created_at", "recent_activity"}:
+        if normalized_sort not in {"created_at", "recent_activity", "recent_plus"}:
             raise ValueError(f"unsupported account sort: {normalized_sort}")
         normalized_activity_module = str(activity_module or "").strip().lower()
         if normalized_activity_module not in {"", "register", "pix", "upi", "kakao"}:
@@ -1097,7 +1097,87 @@ class WorkbenchesRepository:
                 query = query.where(AccountOverviewModel.codex_status == normalized_codex)
                 total_query = total_query.where(AccountOverviewModel.codex_status == normalized_codex)
             total = int(session.exec(total_query).one() or 0)
-            if normalized_sort == "recent_activity":
+            if normalized_sort == "recent_plus":
+                kakao_plus_time = func.json_extract(
+                    WorkbenchRunItemModel.result_json,
+                    "$.payment.at_verification.checked_at",
+                )
+                upi_plus_time = func.coalesce(
+                    func.json_extract(
+                        WorkbenchRunItemModel.result_json,
+                        "$.reconciliation.postcheck.checked_at",
+                    ),
+                    func.json_extract(
+                        WorkbenchRunItemModel.result_json,
+                        "$.upi_state.postcheck.checked_at",
+                    ),
+                )
+                plus_activity = (
+                    select(
+                        WorkbenchRunItemModel.account_id.label("account_id"),
+                        func.max(
+                            func.coalesce(kakao_plus_time, upi_plus_time)
+                        ).label("plus_confirmed_at"),
+                    )
+                    .where(WorkbenchRunItemModel.account_id.is_not(None))
+                    .where(
+                        or_(
+                            func.json_extract(
+                                WorkbenchRunItemModel.result_json,
+                                "$.payment.plus_confirmed",
+                            )
+                            == 1,
+                            func.json_extract(
+                                WorkbenchRunItemModel.result_json,
+                                "$.reconciliation.terminal",
+                            )
+                            == "plus_confirmed",
+                            func.json_extract(
+                                WorkbenchRunItemModel.result_json,
+                                "$.upi_state.terminal",
+                            )
+                            == "plus_confirmed",
+                        )
+                    )
+                    .group_by(WorkbenchRunItemModel.account_id)
+                    .subquery()
+                )
+                query = query.join(
+                    plus_activity,
+                    plus_activity.c.account_id == AccountModel.id,
+                    isouter=True,
+                )
+                stored_plus_time = func.json_extract(
+                    AccountOverviewModel.summary_json,
+                    "$.plus_confirmed_at",
+                )
+                legacy_plan = func.lower(
+                    func.json_extract(
+                        AccountOverviewModel.summary_json,
+                        "$.legacy_extra.plan_type",
+                    )
+                )
+                legacy_plus_time = case(
+                    (
+                        legacy_plan == "plus",
+                        func.json_extract(
+                            AccountOverviewModel.summary_json,
+                            "$.legacy_extra.legacy_updated_at",
+                        ),
+                    ),
+                    else_=None,
+                )
+                effective_plus_time = func.coalesce(
+                    stored_plus_time,
+                    plus_activity.c.plus_confirmed_at,
+                    legacy_plus_time,
+                )
+                order_by = (
+                    effective_plus_time.is_(None),
+                    effective_plus_time.desc(),
+                    AccountModel.id.desc(),
+                )
+            elif normalized_sort == "recent_activity":
                 activity_query = (
                     select(
                         WorkbenchRunItemModel.account_id.label("account_id"),
@@ -1117,14 +1197,21 @@ class WorkbenchesRepository:
                     activity.c.account_id == AccountModel.id,
                     isouter=True,
                 )
-                order_by = (
-                    func.coalesce(
-                        activity.c.last_activity_at,
-                        AccountModel.updated_at,
-                        AccountModel.created_at,
-                    ).desc(),
-                    AccountModel.id.desc(),
-                )
+                if normalized_activity_module:
+                    order_by = (
+                        activity.c.last_activity_at.is_(None),
+                        activity.c.last_activity_at.desc(),
+                        AccountModel.id.desc(),
+                    )
+                else:
+                    order_by = (
+                        func.coalesce(
+                            activity.c.last_activity_at,
+                            AccountModel.updated_at,
+                            AccountModel.created_at,
+                        ).desc(),
+                        AccountModel.id.desc(),
+                    )
             else:
                 order_by = (AccountModel.created_at.desc(), AccountModel.id.desc())
             items = session.exec(

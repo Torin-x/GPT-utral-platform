@@ -469,7 +469,7 @@ def _serialize_latest_codex(
         "exported_count": exported_count,
         "export_status": (
             "exported"
-            if ready_to_export and exported_count > 0
+            if exported_count > 0
             else "unexported"
             if ready_to_export
             else "incomplete"
@@ -478,6 +478,24 @@ def _serialize_latest_codex(
         ),
         "exportable": ready_to_export,
     }
+
+
+def _plus_confirmation_from_result(result: dict[str, Any]) -> str:
+    payment = dict(result.get("payment") or {})
+    if payment.get("plus_confirmed") is True:
+        verification = dict(payment.get("at_verification") or {})
+        checked_at = str(verification.get("checked_at") or "").strip()
+        if checked_at:
+            return checked_at
+    reconciliation = dict(result.get("reconciliation") or {})
+    upi_state = dict(result.get("upi_state") or {})
+    if (
+        str(reconciliation.get("terminal") or "") == "plus_confirmed"
+        or str(upi_state.get("terminal") or "") == "plus_confirmed"
+    ):
+        postcheck = dict(reconciliation.get("postcheck") or upi_state.get("postcheck") or {})
+        return str(postcheck.get("checked_at") or "").strip()
+    return ""
 
 
 def _latest_upi_workflows(account_ids: list[int]) -> dict[int, dict[str, Any]]:
@@ -1301,26 +1319,11 @@ class WorkbenchesService:
                         )
                     ).all()
                 }
-                candidate_keys: dict[int, set[str]] = {}
-                for credential in session.exec(
-                    select(AccountCredentialModel)
-                    .where(AccountCredentialModel.account_id.in_(candidate_ids))
-                    .where(AccountCredentialModel.scope == "platform")
-                ).all():
-                    if str(credential.value or "").strip():
-                        candidate_keys.setdefault(int(credential.account_id), set()).add(
-                            str(credential.key or "")
-                        )
-            required_export_keys = {"access_token", "id_token", "account_id"}
 
             def matches_export_status(model: AccountModel) -> bool:
                 account_id = int(model.id or 0)
                 overview = candidate_overviews.get(account_id)
-                if overview is None or normalize_codex_status(overview.codex_status) != "succeeded":
-                    return False
-                if not required_export_keys.issubset(candidate_keys.get(account_id, set())):
-                    return False
-                codex = dict(overview.get_summary().get("codex_oauth") or {})
+                codex = dict(overview.get_summary().get("codex_oauth") or {}) if overview else {}
                 exported = int(codex.get("exported_count") or 0) > 0
                 return exported if normalized_export_status == "exported" else not exported
 
@@ -1330,7 +1333,7 @@ class WorkbenchesService:
             models = matched_models[start : start + max(1, min(int(page_size or 50), 200))]
             workflow_by_id = _latest_upi_workflows([int(model.id or 0) for model in models])
         items: list[dict[str, Any]] = []
-        summary = {"total": 0, "matched": total, "plus": 0, "free": 0, "unknown": 0, "valid": 0, "invalid": 0, "codex_exportable": 0, "codex_incomplete": 0, "codex_exported": 0, "codex_unexported": 0}
+        summary = {"total": 0, "matched": total, "plus": 0, "free": 0, "unknown": 0, "valid": 0, "invalid": 0, "exported": 0, "unexported": 0, "codex_exportable": 0, "codex_incomplete": 0, "codex_exported": 0, "codex_unexported": 0}
         summary.update({f"codex_{status}": 0 for status in CODEX_STATUSES})
         with Session(engine) as session:
             account_query = select(AccountModel)
@@ -1342,6 +1345,17 @@ class WorkbenchesService:
                 for item in session.exec(select(AccountOverviewModel)).all()
             }
             page_account_ids = [int(model.id or 0) for model in models if int(model.id or 0) > 0]
+            plus_confirmation_by_id: dict[int, str] = {}
+            if page_account_ids:
+                for run_item in session.exec(
+                    select(WorkbenchRunItemModel).where(
+                        WorkbenchRunItemModel.account_id.in_(page_account_ids)
+                    )
+                ).all():
+                    confirmed_at = _plus_confirmation_from_result(run_item.get_result())
+                    account_id = int(run_item.account_id or 0)
+                    if confirmed_at and confirmed_at > plus_confirmation_by_id.get(account_id, ""):
+                        plus_confirmation_by_id[account_id] = confirmed_at
             activity_query = (
                 select(
                     WorkbenchRunItemModel.account_id,
@@ -1400,13 +1414,21 @@ class WorkbenchesService:
                     if account_overview
                     else ""
                 )
+                codex_summary = (
+                    dict(account_overview.get_summary().get("codex_oauth") or {})
+                    if account_overview
+                    else {}
+                )
+                if int(codex_summary.get("exported_count") or 0) > 0:
+                    summary["exported"] += 1
+                else:
+                    summary["unexported"] += 1
                 summary[f"codex_{codex_state}"] += 1
                 if codex_state == "succeeded":
                     if required_export_keys.issubset(
                         credential_keys_by_id.get(int(account_model.id or 0), set())
                     ):
                         summary["codex_exportable"] += 1
-                        codex_summary = dict(account_overview.get_summary().get("codex_oauth") or {})
                         if int(codex_summary.get("exported_count") or 0) > 0:
                             summary["codex_exported"] += 1
                         else:
@@ -1417,6 +1439,17 @@ class WorkbenchesService:
                 model = detached
                 overview = overview_by_id.get(int(model.id or 0))
                 overview_summary = overview.get_summary() if overview else {}
+                legacy_extra = dict(overview_summary.get("legacy_extra") or {})
+                plus_confirmed_at = str(
+                    overview_summary.get("plus_confirmed_at")
+                    or plus_confirmation_by_id.get(int(model.id or 0))
+                    or (
+                        legacy_extra.get("legacy_updated_at")
+                        if str(legacy_extra.get("plan_type") or "").strip().lower() == "plus"
+                        else ""
+                    )
+                    or ""
+                ).strip()
                 cancellation = overview_summary.get("subscription_cancellation")
                 if not isinstance(cancellation, dict):
                     cancellation = {}
@@ -1430,6 +1463,7 @@ class WorkbenchesService:
                         "plan_state": str(getattr(overview, "plan_state", "") or "unknown"),
                         "plan_name": str(getattr(overview, "plan_name", "") or ""),
                         "checked_at": getattr(overview, "checked_at", None),
+                        "plus_confirmed_at": plus_confirmed_at or None,
                         "has_token": int(model.id or 0) in has_token_by_id,
                         "latest_workflow": workflow_by_id.get(
                             int(model.id or 0),
