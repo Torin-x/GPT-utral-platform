@@ -1069,7 +1069,7 @@ export function UpiAccountResults({
   const toggleExpanded = (meta: AccountMeta) => {
     const nextExpanded = expandedId !== meta.id
     setExpandedId(nextExpanded ? meta.id : '')
-    onSelectItem?.(nextExpanded ? meta.item : null)
+    if (nextExpanded) onSelectItem?.(meta.item)
     if (!nextExpanded) {
       setCodexLogTaskId('')
       setCodexLogs([])
