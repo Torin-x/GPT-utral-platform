@@ -55,6 +55,12 @@ class FoargeTestRequest(BaseModel):
     base_url: str = "https://foarge.com/api/publisher/v1"
 
 
+class FoargeCredentialPoolRequest(BaseModel):
+    credentials: list[str] = Field(default_factory=list)
+    profile_id: int | None = None
+    auth_mode: str = "api_key"
+
+
 class CodexAccountExportRequest(BaseModel):
     format: str = "cpa"
     ids: list[int] = Field(default_factory=list)
@@ -249,6 +255,62 @@ def list_module_results(
 def clear_module_failed_results(module_key: str):
     try:
         return service.clear_module_failed_results(module_key)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.get("/upi/foarge-credentials")
+def list_upi_foarge_credentials(profile_id: int | None = None):
+    try:
+        return service.list_foarge_credentials(profile_id)
+    except (ValueError, RuntimeError) as exc:
+        _raise_validation(ValueError(str(exc)))
+
+
+@router.post("/upi/foarge-credentials")
+def add_upi_foarge_credentials(body: FoargeCredentialPoolRequest):
+    try:
+        return service.add_foarge_credentials(body.model_dump())
+    except (ValueError, RuntimeError) as exc:
+        _raise_validation(ValueError(str(exc)))
+
+
+@router.post("/upi/foarge-credentials/{credential_id}/test")
+def test_upi_foarge_credential(credential_id: str):
+    try:
+        return service.test_foarge_credential(credential_id)
+    except (ValueError, RuntimeError) as exc:
+        _raise_validation(ValueError(str(exc)))
+
+
+@router.post("/upi/foarge-credentials/{credential_id}/reset")
+def reset_upi_foarge_credential(credential_id: str):
+    try:
+        return service.reset_foarge_credential(credential_id)
+    except (ValueError, RuntimeError) as exc:
+        _raise_validation(ValueError(str(exc)))
+
+
+@router.delete("/upi/foarge-credentials/{credential_id}")
+def remove_upi_foarge_credential(credential_id: str):
+    try:
+        return service.remove_foarge_credential(credential_id)
+    except (ValueError, RuntimeError) as exc:
+        _raise_validation(ValueError(str(exc)))
+
+
+@router.post("/upi/items/{item_id}/reconcile")
+def reconcile_upi_item(item_id: int):
+    try:
+        return service.reconcile_upi_item(item_id)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.post("/upi/items/{item_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+def retry_upi_item(item_id: int):
+    try:
+        return service.retry_upi_item(item_id)
     except ValueError as exc:
         _raise_validation(exc)
 

@@ -750,20 +750,134 @@ def run_upi(request: dict[str, Any]) -> dict[str, Any]:
 
     payment = dict(config.get("api_payment") or {})
     if payment.get("enabled"):
-        credential = str(payment.get("credential") or "").strip()
-        if not credential:
-            raise ValueError("Foarge API payment is enabled but credential is empty")
-        from core.foarge_client import FoargeClient
+        records = [
+            dict(item)
+            for item in payment.get("credentials") or []
+            if isinstance(item, dict) and str(item.get("credential") or "").strip()
+        ]
+        legacy_credential = str(payment.get("credential") or "").strip()
+        if not records and legacy_credential:
+            records = [{
+                "id": "legacy_single",
+                "credential": legacy_credential,
+                "status": "ready",
+                "retry_after_epoch": 0.0,
+            }]
+        if not records:
+            raise ValueError("Foarge API payment is enabled but the CDK pool is empty")
+        from core.foarge_client import FoargeClient, FoargeError
         from core.foarge_payment import run_upi_payment
+
+        exhausted_codes = {
+            "balance_exhausted", "cdk_exhausted", "credential_exhausted",
+            "insufficient_balance", "insufficient_credits", "no_remaining_uses",
+            "pbk_exhausted", "quota_exhausted",
+        }
+        invalid_codes = {"invalid_api_key", "invalid_credential", "invalid_pbk", "not_found"}
+
+        class FoargeCredentialPoolClient:
+            def __init__(self) -> None:
+                self._client = None
+                self.credential_id = ""
+                self._deadline = time.monotonic() + min(
+                    300.0,
+                    max(15.0, float(payment.get("queue_timeout") or 1800)),
+                )
+
+            def create_task(self, **kwargs: Any) -> dict[str, Any]:
+                last_error = None
+                while True:
+                    retry_times: list[float] = []
+                    recoverable = 0
+                    for index, record in enumerate(records, start=1):
+                        status = str(record.get("status") or "ready").strip().lower()
+                        if status == "invalid":
+                            continue
+                        recoverable += 1
+                        retry_after = float(record.get("retry_after_epoch") or record.get("retry_after") or 0.0)
+                        if status == "cooldown" and retry_after > time.time():
+                            retry_times.append(retry_after)
+                            continue
+                        credential_id = str(record.get("id") or f"pool_{index}")
+                        client = FoargeClient(
+                            str(record.get("credential") or ""),
+                            base_url=str(payment.get("base_url") or "https://foarge.com/api/publisher/v1"),
+                            timeout=5.0,
+                            max_retries=0,
+                        )
+                        try:
+                            task = client.create_task(**kwargs)
+                        except FoargeError as exc:
+                            code = str(getattr(exc, "error_code", "") or "").strip().lower()
+                            status_code = getattr(exc, "status_code", None)
+                            if status_code == 402 or code in exhausted_codes:
+                                failures = max(0, int(record.get("failure_count") or 0)) + 1
+                                delay = min(300.0, 15.0 * (2 ** min(failures - 1, 5)))
+                                retry_at = time.time() + delay
+                                record.update(status="cooldown", failure_count=failures, retry_after_epoch=retry_at)
+                                emit(
+                                    "foarge_credential",
+                                    stage="api_payment",
+                                    credential_id=credential_id,
+                                    status="cooldown",
+                                    retry_after=retry_at,
+                                    error=safe_message(exc),
+                                    message=f"Foarge CDK #{index} capacity is cooling down",
+                                )
+                                last_error = exc
+                                retry_times.append(retry_at)
+                                continue
+                            if status_code in {401, 403, 404} or code in invalid_codes:
+                                record["status"] = "invalid"
+                                emit(
+                                    "foarge_credential",
+                                    stage="api_payment",
+                                    credential_id=credential_id,
+                                    status="invalid",
+                                    error=safe_message(exc),
+                                    message=f"Foarge CDK #{index} is invalid; switching to the next one",
+                                )
+                                last_error = exc
+                                continue
+                            emit(
+                                "foarge_credential",
+                                stage="api_payment",
+                                credential_id=credential_id,
+                                status="error",
+                                error=safe_message(exc),
+                                message=f"Foarge CDK #{index} returned an uncertain error",
+                            )
+                            raise
+                        self._client = client
+                        self.credential_id = credential_id
+                        record.update(status="ready", failure_count=0, retry_after_epoch=0.0)
+                        emit(
+                            "foarge_credential",
+                            stage="api_payment",
+                            credential_id=credential_id,
+                            status="ready",
+                            selected=True,
+                            message=f"Foarge CDK #{index} selected",
+                        )
+                        return task
+                    if recoverable <= 0:
+                        if last_error is not None:
+                            raise last_error
+                        raise ValueError("Foarge CDK pool has no usable credential")
+                    if time.monotonic() >= self._deadline:
+                        raise ValueError("Foarge CDK capacity release wait timed out")
+                    now = time.time()
+                    next_retry = min((value for value in retry_times if value > 0), default=now + 0.5)
+                    time.sleep(min(1.0, max(0.1, next_retry - now)))
+
+            def __getattr__(self, name: str) -> Any:
+                if self._client is None:
+                    raise AttributeError(name)
+                return getattr(self._client, name)
 
         captured: dict[str, Any] = {}
         payment_updates: list[dict[str, Any]] = []
-        client = FoargeClient(
-            credential,
-            base_url=str(payment.get("base_url") or "https://foarge.com/api/publisher/v1"),
-            timeout=5.0,
-            max_retries=0,
-        )
+        client = FoargeCredentialPoolClient()
 
         def extract_checkout() -> dict[str, Any]:
             result = extract()
@@ -772,6 +886,8 @@ def run_upi(request: dict[str, Any]) -> dict[str, Any]:
 
         def on_payment_update(update: dict[str, Any]) -> None:
             public = dict(update or {})
+            if client.credential_id:
+                public["credential_id"] = client.credential_id
             payment_updates.append(public)
             del payment_updates[:-50]
             emit("payment", stage="api_payment", update=public)
@@ -781,7 +897,7 @@ def run_upi(request: dict[str, Any]) -> dict[str, Any]:
             captured["extraction"] = dict(event["checkout"])
             emit("checkout", stage="link_ready", **event)
 
-        pay_result = run_upi_payment(
+        raw_pay_result = run_upi_payment(
             client,
             account_email=str(data.get("email") or ""),
             access_token=token,
@@ -797,6 +913,11 @@ def run_upi(request: dict[str, Any]) -> dict[str, Any]:
             existing_task_id=str(payment.get("existing_task_id") or ""),
             should_cancel=_CANCEL_REQUESTED.is_set,
         )
+        if not isinstance(raw_pay_result, dict):
+            raise ValueError("Foarge payment returned an invalid result")
+        pay_result = dict(raw_pay_result)
+        if client.credential_id:
+            pay_result["credential_id"] = client.credential_id
         payment_verification = _validate_foarge_payment_result(pay_result, payment_updates)
         extraction = dict(captured.get("extraction") or {})
         return {
@@ -1205,6 +1326,48 @@ def run_upi_foarge_test(request: dict[str, Any]) -> dict[str, Any]:
         "provider": "foarge",
         "publisher": publisher,
         "capacity": capacity,
+    }
+
+
+def run_upi_payment_status(request: dict[str, Any]) -> dict[str, Any]:
+    """Read one existing Foarge task without creating or resubmitting payment."""
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    payment = dict(config.get("api_payment") or {})
+    credential = str(payment.get("credential") or "").strip()
+    task_id = str(data.get("task_id") or payment.get("existing_task_id") or "").strip()
+    if not credential:
+        raise ValueError("Foarge API payment credential is empty")
+    if not task_id:
+        raise ValueError("Foarge payment task id is empty")
+
+    from core.foarge_client import FoargeClient
+    from core.foarge_payment import account_payment_status, payment_link_expiry
+
+    client = FoargeClient(
+        credential,
+        base_url=str(payment.get("base_url") or "https://foarge.com/api/publisher/v1"),
+        timeout=float(payment.get("status_timeout") or 15.0),
+    )
+    task = client.get_task(task_id)
+    remote_status = str(task.get("status") or "unknown").strip().lower()
+    local_status = account_payment_status(
+        task,
+        expires_at=data.get("link_expires_at") or "",
+    )
+    return {
+        "payment": {
+            "job_id": str(task.get("task_id") or task.get("id") or task_id),
+            "provider": "foarge",
+            "status": local_status,
+            "remote_status": remote_status,
+            "message": str(task.get("message") or task.get("hint") or ""),
+            "link_expires_at": payment_link_expiry(
+                task,
+                data.get("link_expires_at") or "",
+            ),
+        },
+        "task": _public_foarge_payload(task),
     }
 
 
@@ -1946,6 +2109,7 @@ OPERATIONS = {
     "codex.oauth": run_codex_oauth,
     "upi.extract": run_upi,
     "upi.subscription": run_subscription,
+    "upi.payment_status": run_upi_payment_status,
     "upi.proxy_test": run_upi_proxy_test,
     "upi.foarge_test": run_upi_foarge_test,
     "pix.extract": run_pix,
