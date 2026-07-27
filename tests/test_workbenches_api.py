@@ -564,6 +564,57 @@ def test_kakao_module_results_append_runs_in_persistent_order(client):
     assert body["items"][0]["run_id"] != body["items"][1]["run_id"]
 
 
+def test_kakao_run_item_records_stage_timings_for_account_timeline():
+    repository = WorkbenchesRepository()
+    run_id = "run_kakao_stage_timings"
+    repository.create_run(
+        WorkbenchRunModel(
+            id=run_id,
+            task_id="task_kakao_stage_timings",
+            module_key="kakao",
+            entry_mode="existing_accounts",
+            status="running",
+            stage="running",
+            total=1,
+        ),
+        [
+            WorkbenchRunItemModel(
+                run_id=run_id,
+                sequence=1,
+                email="stage-timing@example.com",
+                status="pending",
+                stage="pending",
+            )
+        ],
+    )
+    item_id = int(repository.list_items(run_id)[0]["id"])
+    started_at = datetime.now(timezone.utc)
+
+    repository.update_item(
+        item_id,
+        status="running",
+        stage="preflight",
+        started_at=started_at,
+        result={"preflight_plan": "free"},
+    )
+    repository.update_item(item_id, stage="extracting", result={"preflight_plan": "free"})
+    completed = repository.update_item(
+        item_id,
+        status="succeeded",
+        stage="completed",
+        finished_at=datetime.now(timezone.utc),
+        result={"preflight_plan": "free", "link": "https://pay.example/timing"},
+    )
+
+    timings = completed["result"]["stage_timings"]
+    assert set(timings) >= {"preflight", "extracting"}
+    assert timings["preflight"]["attempts"] == 1
+    assert timings["preflight"]["finished_at"]
+    assert timings["preflight"]["elapsed_seconds"] >= 0
+    assert timings["extracting"]["finished_at"]
+    assert timings["extracting"]["elapsed_seconds"] >= 0
+
+
 def test_clear_kakao_failed_results_keeps_successful_rows_and_links(client):
     repository = WorkbenchesRepository()
     run_id = "run_kakao_clear_mixed"
@@ -716,6 +767,111 @@ def test_manifest_profile_and_credential_parse_api(client):
     assert "signature" not in body["items"][0]["token_preview"]
 
 
+def test_foarge_pool_migrates_legacy_credential_and_never_returns_plaintext(client):
+    secret = "PBK-LEGACY-FOARGE-SECRET"
+    saved = client.put(
+        "/api/workbenches/upi/profile",
+        json={
+            "config": {
+                "api_payment": {
+                    "enabled": True,
+                    "credential": secret,
+                    "auth_mode": "pbk",
+                    "base_url": "https://foarge.com/api/publisher/v1",
+                }
+            },
+            "expected_revision": 0,
+        },
+    )
+
+    assert saved.status_code == 200
+    assert secret not in saved.text
+    pool = client.get("/api/workbenches/upi/foarge-credentials")
+    assert pool.status_code == 200
+    payload = pool.json()
+    assert payload["total"] == 1
+    assert payload["available"] == 1
+    assert payload["items"][0]["auth_mode"] == "pbk"
+    assert payload["items"][0]["masked"].startswith("PBK-L")
+    assert secret not in pool.text
+    assert "credential" not in payload["items"][0]
+
+    profile = client.get("/api/workbenches/upi/profile")
+    assert profile.status_code == 200
+    assert secret not in profile.text
+    assert "credential" not in profile.json()["profile"]["config"]["api_payment"]
+
+
+def test_foarge_pool_deduplicates_resets_and_soft_deletes_credentials(client):
+    saved = client.put(
+        "/api/workbenches/upi/profile",
+        json={"config": {"api_payment": {"enabled": False}}, "expected_revision": 0},
+    )
+    assert saved.status_code == 200
+
+    added = client.post(
+        "/api/workbenches/upi/foarge-credentials",
+        json={
+            "credentials": ["PBK-FIRST-SECRET", "PBK-FIRST-SECRET", "PBK-SECOND-SECRET"],
+            "auth_mode": "pbk",
+        },
+    )
+    assert added.status_code == 200
+    pool = added.json()
+    assert pool["total"] == 2
+    first_id = pool["items"][0]["id"]
+    second_id = pool["items"][1]["id"]
+
+    repository = WorkbenchesRepository()
+    repository.mark_foarge_credential(first_id, "cooldown", error="capacity exhausted")
+    cooling = client.get("/api/workbenches/upi/foarge-credentials").json()
+    assert cooling["cooldown"] == 1
+    assert next(item for item in cooling["items"] if item["id"] == first_id)["last_error"] == "capacity exhausted"
+
+    reset = client.post(f"/api/workbenches/upi/foarge-credentials/{first_id}/reset")
+    assert reset.status_code == 200
+    restored = next(item for item in reset.json()["items"] if item["id"] == first_id)
+    assert restored["status"] == "ready"
+    assert restored["failure_count"] == 0
+
+    removed = client.delete(f"/api/workbenches/upi/foarge-credentials/{second_id}")
+    assert removed.status_code == 200
+    assert removed.json()["total"] == 1
+    assert removed.json()["items"][0]["id"] == first_id
+
+
+def test_new_upi_run_uses_pool_metadata_without_persisting_foarge_plaintext():
+    service = WorkbenchesService()
+    secret = "PBK-RUN-SNAPSHOT-SECRET"
+    saved = service.save_profile(
+        "upi",
+        {
+            "api_payment": {
+                "enabled": True,
+                "credential": secret,
+                "auth_mode": "pbk",
+            }
+        },
+        expected_revision=0,
+    )
+    created = service.create_run(
+        "upi",
+        {
+            "entry_mode": "manual_token",
+            "profile_id": saved["profile"]["id"],
+            "credential_text": _token("pool-run@example.com"),
+        },
+    )
+
+    stored = service.repository.get_run(created["run"]["id"], include_secret=True)
+    payment = stored["config_snapshot"]["api_payment"]
+    assert payment["credential_pool_enabled"] is True
+    assert payment["credential_pool_count"] == 1
+    assert "credential" not in payment
+    assert "credentials" not in payment
+    assert secret not in repr(stored)
+
+
 def test_create_manual_run_is_idempotent_and_cancel_pending():
     service = WorkbenchesService()
     request = {
@@ -799,6 +955,121 @@ def test_retry_failed_creates_a_new_run():
     public_retry_run = WorkbenchesRepository().get_run(retried["run"]["id"])
     assert "upi_inout_proxy_pool" not in public_retry_run["config_snapshot"]
     assert "foarge_credential" not in public_retry_run["config_snapshot"]
+
+
+def test_retry_single_upi_item_creates_a_new_run():
+    service = WorkbenchesService()
+    created = service.create_run(
+        "upi",
+        {
+            "entry_mode": "manual_token",
+            "credential_text": _token("retry-one@example.com"),
+        },
+    )
+    source_run_id = created["run"]["id"]
+    item = service.repository.list_items(source_run_id, include_secret=True)[0]
+    service.repository.update_item(
+        int(item["id"]),
+        status="interrupted",
+        stage="completed",
+        error_code="service_restart",
+        error_message="restart",
+    )
+
+    retried = service.retry_upi_item(int(item["id"]))
+
+    assert retried["source_run_id"] == source_run_id
+    assert retried["source_item_id"] == int(item["id"])
+    assert retried["run"]["id"] != source_run_id
+    retry_items = service.repository.list_items(retried["run"]["id"], include_secret=True)
+    assert len(retry_items) == 1
+    assert retry_items[0]["credential"]["access_token"] == _token("retry-one@example.com")
+
+
+def test_reconcile_upi_item_refreshes_foarge_and_confirms_plus(monkeypatch):
+    service = WorkbenchesService()
+    account = _save_chatgpt_account("reconcile@example.com")
+    run = WorkbenchRunModel(
+        id="run_upi_reconcile",
+        task_id="task_upi_reconcile",
+        module_key="upi",
+        entry_mode="existing_accounts",
+        status="interrupted",
+        stage="completed",
+        total=1,
+    )
+    run.set_config_snapshot(
+        {
+            "upi_inout_proxy_pool": "http://proxy.example:8080",
+            "api_payment": {
+                "enabled": True,
+                "credential": "foarge-secret",
+                "base_url": "https://foarge.example/api",
+            },
+            "codex_followup": {"enabled": True},
+        }
+    )
+    item = WorkbenchRunItemModel(
+        run_id=run.id,
+        sequence=1,
+        account_id=account["id"],
+        email=account["email"],
+        status="interrupted",
+        stage="completed",
+        error_code="service_restart",
+        error_message="restart",
+    )
+    item.set_credential({"access_token": _token(account["email"])})
+    item.set_result(
+        {
+            "account_id": account["id"],
+            "payment_task_id": "foarge-task-1",
+            "upi_state": {"current_stage": "api_payment", "history": []},
+        }
+    )
+    service.repository.create_run(run, [item])
+    stored_item = service.repository.list_items(run.id, include_secret=True)[0]
+    calls = []
+
+    def fake_bridge(operation, **kwargs):
+        calls.append((operation, kwargs))
+        if operation == "upi.payment_status":
+            return {
+                "payment": {
+                    "job_id": "foarge-task-1",
+                    "provider": "foarge",
+                    "status": "paid",
+                    "remote_status": "completed",
+                }
+            }
+        if operation == "upi.subscription":
+            return {
+                "subscription": {
+                    "status": "plus",
+                    "source": "test",
+                    "active": True,
+                    "route": "channel",
+                }
+            }
+        raise AssertionError(operation)
+
+    monkeypatch.setattr("application.workbenches.legacy_engine_bridge.run", fake_bridge)
+    monkeypatch.setattr("application.workbench_pipeline._resolve_local_proxy", lambda _config: "")
+    monkeypatch.setattr(
+        "application.workbench_pipeline._schedule_codex_oauth_followup",
+        lambda *_args, **_kwargs: {"queued": True, "task_id": "codex-task-1"},
+    )
+
+    reconciled = service.reconcile_upi_item(int(stored_item["id"]))
+
+    assert reconciled["ok"] is True
+    assert reconciled["payment"]["remote_status"] == "completed"
+    assert reconciled["subscription"]["plan"] == "plus"
+    updated = service.repository.list_items(run.id, include_secret=True)[0]
+    assert updated["status"] == "succeeded"
+    assert updated["result"]["upi_state"]["terminal"] == "plus_confirmed"
+    assert updated["result"]["codex_followup"]["task_id"] == "codex-task-1"
+    assert [call[0] for call in calls] == ["upi.payment_status", "upi.subscription"]
 
 
 def test_manual_run_honors_selected_fingerprints():
@@ -931,6 +1202,7 @@ def test_profile_migrates_legacy_sms_followup_to_canonical_codex_followup():
     assert config["codex_followup"] == {
         "enabled": True,
         "browser_mode": "bitbrowser_hidden",
+        "concurrency": 1,
     }
 
 

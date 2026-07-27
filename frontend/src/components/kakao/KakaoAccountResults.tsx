@@ -1,0 +1,930 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
+import {
+  Activity,
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  CircleStop,
+  Clipboard,
+  Copy,
+  Ellipsis,
+  ExternalLink,
+  FileKey2,
+  Loader2,
+  Mail,
+  Minus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Trash2,
+  XCircle,
+} from 'lucide-react'
+
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card } from '@/components/ui/card'
+import { apiFetch, cn } from '@/lib/utils'
+
+type KakaoAccountResultsProps = {
+  items: any[]
+  loading: boolean
+  language: string
+  currentRunId?: string
+  selectedItemId?: string
+  onSelectItem?: (item: any | null) => void
+  onHistoryChanged?: () => void | Promise<void>
+}
+
+type ViewMode = 'current' | 'history'
+type FilterValue =
+  | 'all'
+  | 'running'
+  | 'linked'
+  | 'failed'
+  | 'post_pending'
+  | 'payment_issue'
+  | 'plus_pending'
+  | 'renewal_pending'
+  | 'codex_pending'
+  | 'complete'
+  | 'attention'
+
+type StateTone = 'success' | 'active' | 'error' | 'warning' | 'neutral'
+
+type StageState = {
+  key: string
+  zh: string
+  en: string
+  valueZh: string
+  valueEn: string
+  tone: StateTone
+  elapsed: string
+}
+
+type PostState = {
+  key: 'payment' | 'plus' | 'renewal' | 'codex'
+  zh: string
+  en: string
+  valueZh: string
+  valueEn: string
+  tone: StateTone
+  pending: boolean
+}
+
+type AccountMeta = {
+  item: any
+  id: string
+  accountId: string
+  email: string
+  url: string
+  planLabel: string
+  rawStatus: string
+  active: boolean
+  mainFailed: boolean
+  mainLabelZh: string
+  mainLabelEn: string
+  mainTone: StateTone
+  progress: number
+  elapsed: string
+  activity: string
+  post: PostState[]
+  stages: StageState[]
+  fullComplete: boolean
+  needsAttention: boolean
+  paymentIssue: boolean
+  plusPending: boolean
+  renewalPending: boolean
+  codexPending: boolean
+  postPending: boolean
+  codex: any
+  subscriptionCancelled: boolean
+}
+
+const ACTIVE_STATUSES = new Set(['pending', 'claimed', 'queued', 'running', 'registering', 'extracting', 'cancel_requested'])
+const FAILURE_STATUSES = new Set(['failed', 'cancelled', 'interrupted', 'banned'])
+const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'interrupted', 'banned'])
+const PAYMENT_ERROR_STATUSES = new Set(['error', 'failed', 'cancelled', 'expired'])
+const CODEX_ACTIVE_STATUSES = new Set(['queued', 'running'])
+const CODEX_ERROR_STATUSES = new Set(['failed', 'interrupted', 'deactivated'])
+
+const FILTER_GROUPS: Array<{ labelZh: string; labelEn: string; options: Array<{ value: FilterValue; zh: string; en: string }> }> = [
+  {
+    labelZh: '主流程',
+    labelEn: 'Main flow',
+    options: [
+      { value: 'running', zh: '正在运行', en: 'Running' },
+      { value: 'linked', zh: '提链成功', en: 'Link succeeded' },
+      { value: 'failed', zh: '提链失败', en: 'Link failed' },
+    ],
+  },
+  {
+    labelZh: '后处理',
+    labelEn: 'Post-processing',
+    options: [
+      { value: 'post_pending', zh: '后处理待完成', en: 'Post-processing pending' },
+      { value: 'payment_issue', zh: '支付 API 异常', en: 'Payment API issue' },
+      { value: 'plus_pending', zh: 'Plus 待确认', en: 'Plus pending' },
+      { value: 'renewal_pending', zh: '续订待处理', en: 'Renewal pending' },
+      { value: 'codex_pending', zh: 'Codex 待补跑', en: 'Codex pending' },
+    ],
+  },
+  {
+    labelZh: '结果',
+    labelEn: 'Result',
+    options: [
+      { value: 'complete', zh: '全流程完成', en: 'Full workflow complete' },
+      { value: 'attention', zh: '需要处理', en: 'Needs attention' },
+    ],
+  },
+]
+
+function t(language: string, zh: string, en: string) {
+  return language === 'zh-CN' ? zh : en
+}
+
+function runItemResult(item: any) {
+  if (item?.result && typeof item.result === 'object') return item.result
+  if (item?.result_summary_json && typeof item.result_summary_json === 'object') return item.result_summary_json
+  return {}
+}
+
+function parseDate(value: unknown) {
+  if (!value) return null
+  const date = new Date(String(value))
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function formatDurationSeconds(value: number | null | undefined) {
+  if (!Number.isFinite(Number(value)) || Number(value) < 0) return '—'
+  const seconds = Math.max(0, Math.round(Number(value)))
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const rest = seconds % 60
+  if (minutes < 60) return `${minutes}m ${rest}s`
+  const hours = Math.floor(minutes / 60)
+  return `${hours}h ${minutes % 60}m`
+}
+
+function formatDuration(startedAt: unknown, finishedAt: unknown, now: number, active = false) {
+  const started = parseDate(startedAt)
+  const finished = parseDate(finishedAt)
+  if (!started) return '—'
+  const end = finished?.getTime() ?? (active ? now : 0)
+  if (!end) return '—'
+  return formatDurationSeconds((end - started.getTime()) / 1000)
+}
+
+function formatActivity(value: unknown, language: string, now: number) {
+  const date = parseDate(value)
+  if (!date) return '—'
+  const seconds = Math.max(0, Math.round((now - date.getTime()) / 1000))
+  if (seconds < 45) return t(language, '刚刚', 'Just now')
+  if (seconds < 3600) return t(language, `${Math.floor(seconds / 60)} 分钟前`, `${Math.floor(seconds / 60)}m ago`)
+  if (seconds < 86400) return t(language, `${Math.floor(seconds / 3600)} 小时前`, `${Math.floor(seconds / 3600)}h ago`)
+  return new Intl.DateTimeFormat(language === 'zh-CN' ? 'zh-CN' : 'en-US', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(date)
+}
+
+function normalizeStage(value: unknown) {
+  const raw = String(value || '').trim().toLowerCase()
+  const aliases: Record<string, string> = {
+    preparation: 'preparing',
+    register: 'registering',
+    registration: 'registering',
+    credential: 'credential_ready',
+    credentials: 'credential_ready',
+    parse: 'parse_credentials',
+    select: 'select_accounts',
+    extract: 'extracting',
+    checkout: 'extracting',
+    promotion: 'extracting',
+    provider: 'extracting',
+    save: 'saving',
+    persisted: 'saving',
+  }
+  return aliases[raw] || raw
+}
+
+function normalizeCodexStatus(value: unknown) {
+  const raw = String(value || 'not_run').trim().toLowerCase()
+  if (raw === 'success') return 'succeeded'
+  if (raw === 'retrying') return 'running'
+  return raw || 'not_run'
+}
+
+function stageElapsed(result: any, keys: string[], now: number, active: boolean) {
+  const timings = result?.stage_timings && typeof result.stage_timings === 'object' ? result.stage_timings : {}
+  let total = 0
+  let found = false
+  keys.forEach((key) => {
+    const timing = timings[key]
+    if (!timing || typeof timing !== 'object') return
+    const explicit = Number(timing.elapsed_seconds)
+    if (Number.isFinite(explicit) && explicit >= 0) {
+      total += explicit
+      found = true
+      return
+    }
+    const started = parseDate(timing.started_at)
+    const finished = parseDate(timing.finished_at)
+    if (!started || (!finished && !active)) return
+    total += Math.max(0, ((finished?.getTime() ?? now) - started.getTime()) / 1000)
+    found = true
+  })
+  return found ? formatDurationSeconds(total) : '—'
+}
+
+function codexElapsed(codex: any, now: number) {
+  if (!codex || typeof codex !== 'object') return '—'
+  const status = normalizeCodexStatus(codex.status)
+  const started = codex.started_at || codex.queued_at || codex.created_at
+  const finished = codex.finished_at || (TERMINAL_STATUSES.has(status) || status === 'succeeded' ? codex.updated_at : null)
+  return formatDuration(started, finished, now, CODEX_ACTIVE_STATUSES.has(status))
+}
+
+function toneVariant(tone: StateTone): 'default' | 'success' | 'warning' | 'danger' | 'secondary' {
+  if (tone === 'success') return 'success'
+  if (tone === 'error') return 'danger'
+  if (tone === 'warning') return 'warning'
+  if (tone === 'active') return 'default'
+  return 'secondary'
+}
+
+function stageFailure(result: any, item: any) {
+  return normalizeStage(result.failed_stage || result.last_stage || (FAILURE_STATUSES.has(String(item?.status || '').toLowerCase()) ? item?.stage : ''))
+}
+
+function statusForStage(args: {
+  reached: boolean
+  active: boolean
+  failed: boolean
+  success: boolean
+  waitingZh?: string
+  waitingEn?: string
+  activeZh?: string
+  activeEn?: string
+  successZh?: string
+  successEn?: string
+}) {
+  if (args.failed) return { valueZh: '失败', valueEn: 'Failed', tone: 'error' as StateTone }
+  if (args.success) return { valueZh: args.successZh || '完成', valueEn: args.successEn || 'Completed', tone: 'success' as StateTone }
+  if (args.active) return { valueZh: args.activeZh || '处理中', valueEn: args.activeEn || 'In progress', tone: 'active' as StateTone }
+  if (args.reached) return { valueZh: '待确认', valueEn: 'Pending confirmation', tone: 'warning' as StateTone }
+  return { valueZh: args.waitingZh || '未执行', valueEn: args.waitingEn || 'Not run', tone: 'neutral' as StateTone }
+}
+
+function buildAccountMeta(
+  item: any,
+  codexByAccount: Record<string, any>,
+  verifiedPlans: Record<string, string>,
+  cancelledAccounts: Set<string>,
+  language: string,
+  now: number,
+): AccountMeta {
+  const result = runItemResult(item)
+  const id = String(item?.id || item?.run_item_id || `${item?.run_id || 'item'}-${item?.sequence || 0}`)
+  const accountId = String(item?.account_id || result.account_id || '')
+  const email = String(item?.email || item?.account_email || result.email || t(language, '未知账号', 'Unknown account'))
+  const url = String(item?.url || item?.link || item?.long_link || item?.checkout_url || item?.result_url || result.url || result.link || '')
+  const rawStatus = String(item?.status || item?.result_status || 'pending').trim().toLowerCase()
+  const currentStage = normalizeStage(item?.stage || result.last_stage || '')
+  const failedStage = stageFailure(result, item)
+  const active = ACTIVE_STATUSES.has(rawStatus) && !TERMINAL_STATUSES.has(rawStatus)
+  const mainFailed = FAILURE_STATUSES.has(rawStatus) && !url
+  const rawPlan = String(verifiedPlans[accountId] || item?.plan_name || item?.plan_state || result.preflight_plan || 'unknown').trim().toLowerCase()
+  const planLabel = ['plus', 'subscribed'].includes(rawPlan) ? 'Plus' : rawPlan === 'free' ? 'Free' : rawPlan === 'team' ? 'Team' : t(language, '待验证', 'Unverified')
+  const payment = result.payment && typeof result.payment === 'object' ? result.payment : {}
+  const cancellation = item?.subscription_cancellation && typeof item.subscription_cancellation === 'object'
+    ? item.subscription_cancellation
+    : payment.cancellation && typeof payment.cancellation === 'object'
+      ? payment.cancellation
+      : {}
+  const subscriptionCancelled = cancelledAccounts.has(accountId) || cancellation.status === 'cancelled' || cancellation.will_renew === false || payment.cancellation_confirmed === true
+  const followup = result.codex_followup && typeof result.codex_followup === 'object' ? result.codex_followup : {}
+  const cachedCodex = codexByAccount[accountId] || {}
+  const cachedCodexStatus = normalizeCodexStatus(cachedCodex.status)
+  const codex = followup.queued && followup.task_id && ['not_run', 'skipped'].includes(cachedCodexStatus)
+    ? { ...cachedCodex, status: 'queued', task_id: String(followup.task_id), message: t(language, 'Codex OAuth 补跑已进入队列', 'Codex OAuth follow-up is queued') }
+    : cachedCodex
+  const codexStatus = normalizeCodexStatus(codex.status)
+
+  const paymentStatus = String(payment.status || '').trim().toLowerCase()
+  const paymentFailed = PAYMENT_ERROR_STATUSES.has(paymentStatus)
+    || (failedStage === 'api_payment' && FAILURE_STATUSES.has(rawStatus))
+    || (payment.remote_result && typeof payment.remote_result === 'object' && payment.remote_result.ok === false && paymentStatus === 'error')
+  const paymentSucceeded = !paymentFailed && Boolean(payment.cancellation_confirmed || payment.plus_confirmed || paymentStatus === 'done')
+  const paymentPresent = Object.keys(payment).length > 0
+  const paymentActive = active && ['api_payment', 'plus_recheck', 'subscription_cancel'].includes(currentStage) && !paymentSucceeded && !paymentFailed
+  const paymentState: PostState = paymentFailed
+    ? { key: 'payment', zh: '支付 API', en: 'Payment API', valueZh: '异常', valueEn: 'Issue', tone: 'error', pending: false }
+    : paymentSucceeded
+      ? { key: 'payment', zh: '支付 API', en: 'Payment API', valueZh: '成功', valueEn: 'Succeeded', tone: 'success', pending: false }
+      : paymentActive || paymentPresent
+        ? { key: 'payment', zh: '支付 API', en: 'Payment API', valueZh: paymentActive ? '处理中' : '待完成', valueEn: paymentActive ? 'Processing' : 'Pending', tone: paymentActive ? 'active' : 'warning', pending: true }
+        : url
+          ? { key: 'payment', zh: '支付 API', en: 'Payment API', valueZh: '未启用', valueEn: 'Disabled', tone: 'neutral', pending: true }
+          : { key: 'payment', zh: '支付 API', en: 'Payment API', valueZh: '未执行', valueEn: 'Not run', tone: 'neutral', pending: true }
+
+  const plusConfirmed = ['plus', 'subscribed'].includes(rawPlan) || payment.plus_confirmed === true
+  const plusFailed = !plusConfirmed && failedStage === 'plus_recheck' && FAILURE_STATUSES.has(rawStatus)
+  const plusActive = active && currentStage === 'plus_recheck'
+  const plusState: PostState = plusConfirmed
+    ? { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '已确认', valueEn: 'Confirmed', tone: 'success', pending: false }
+    : plusFailed
+      ? { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '确认失败', valueEn: 'Verification failed', tone: 'error', pending: false }
+      : plusActive
+        ? { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '复检中', valueEn: 'Verifying', tone: 'active', pending: true }
+        : url
+          ? { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '待确认', valueEn: 'Pending', tone: 'warning', pending: true }
+          : { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '未执行', valueEn: 'Not run', tone: 'neutral', pending: true }
+
+  const renewalFailed = !subscriptionCancelled && failedStage === 'subscription_cancel' && FAILURE_STATUSES.has(rawStatus)
+  const renewalActive = active && currentStage === 'subscription_cancel'
+  const renewalState: PostState = subscriptionCancelled
+    ? { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '已取消', valueEn: 'Cancelled', tone: 'success', pending: false }
+    : renewalFailed
+      ? { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '取消失败', valueEn: 'Cancel failed', tone: 'error', pending: false }
+      : renewalActive
+        ? { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '处理中', valueEn: 'Processing', tone: 'active', pending: true }
+        : plusConfirmed
+          ? { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '待处理', valueEn: 'Pending', tone: 'warning', pending: true }
+          : { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '未执行', valueEn: 'Not run', tone: 'neutral', pending: true }
+
+  const codexSucceeded = codexStatus === 'succeeded'
+  const codexFailed = CODEX_ERROR_STATUSES.has(codexStatus)
+  const codexActive = CODEX_ACTIVE_STATUSES.has(codexStatus)
+  const codexState: PostState = codexSucceeded
+    ? { key: 'codex', zh: 'Codex', en: 'Codex', valueZh: '成功', valueEn: 'Succeeded', tone: 'success', pending: false }
+    : codexFailed
+      ? { key: 'codex', zh: 'Codex', en: 'Codex', valueZh: '失败', valueEn: 'Failed', tone: 'error', pending: false }
+      : codexActive
+        ? { key: 'codex', zh: 'Codex', en: 'Codex', valueZh: codexStatus === 'queued' ? '等待补跑' : '补跑中', valueEn: codexStatus === 'queued' ? 'Queued' : 'Running', tone: codexStatus === 'queued' ? 'warning' : 'active', pending: true }
+        : { key: 'codex', zh: 'Codex', en: 'Codex', valueZh: '未补跑', valueEn: 'Not run', tone: 'neutral', pending: true }
+
+  const setupKeys = ['preparing', 'registering', 'credential_ready', 'parse_credentials', 'select_accounts']
+  const setupReached = Boolean(item?.started_at) || !['pending', 'queued'].includes(rawStatus)
+  const setupActive = active && setupKeys.includes(currentStage)
+  const setupFailed = mainFailed && setupKeys.includes(failedStage)
+  const setupSuccess = Boolean(result.account_id || item?.account_id || ['preflight', 'extracting', 'saving', 'api_payment', 'plus_recheck', 'subscription_cancel', 'codex_followup', 'completed'].includes(currentStage) || url)
+  const setupStatus = statusForStage({ reached: setupReached, active: setupActive, failed: setupFailed, success: setupSuccess })
+  const preflightReached = setupSuccess || currentStage === 'preflight'
+  const preflightActive = active && currentStage === 'preflight'
+  const preflightFailed = mainFailed && failedStage === 'preflight'
+  const preflightSuccess = Boolean(result.preflight_plan || ['extracting', 'saving', 'api_payment', 'plus_recheck', 'subscription_cancel', 'codex_followup', 'completed'].includes(currentStage) || url)
+  const preflightStatus = statusForStage({ reached: preflightReached, active: preflightActive, failed: preflightFailed, success: preflightSuccess })
+  const extractActive = active && ['extracting', 'saving'].includes(currentStage)
+  const extractFailed = mainFailed && ['extracting', 'saving'].includes(failedStage)
+  const extractStatus = statusForStage({ reached: preflightSuccess, active: extractActive, failed: extractFailed, success: Boolean(url), successZh: '已提链', successEn: 'Linked' })
+
+  const codexDuration = codexElapsed(codex, now)
+  const stages: StageState[] = [
+    { key: 'setup', zh: '账号准备', en: 'Account setup', ...setupStatus, elapsed: stageElapsed(result, setupKeys, now, setupActive) },
+    { key: 'preflight', zh: '运行预检', en: 'Preflight', ...preflightStatus, elapsed: stageElapsed(result, ['preflight'], now, preflightActive) },
+    { key: 'extracting', zh: '提取链接', en: 'Extract link', ...extractStatus, elapsed: stageElapsed(result, ['extracting', 'saving'], now, extractActive) },
+    { key: 'api_payment', zh: '支付 API', en: 'Payment API', valueZh: paymentState.valueZh, valueEn: paymentState.valueEn, tone: paymentState.tone, elapsed: stageElapsed(result, ['api_payment'], now, paymentActive) },
+    { key: 'plus_recheck', zh: 'Plus 复检', en: 'Plus verification', valueZh: plusState.valueZh, valueEn: plusState.valueEn, tone: plusState.tone, elapsed: stageElapsed(result, ['plus_recheck'], now, plusActive) },
+    { key: 'subscription_cancel', zh: '取消续订', en: 'Cancel renewal', valueZh: renewalState.valueZh, valueEn: renewalState.valueEn, tone: renewalState.tone, elapsed: stageElapsed(result, ['subscription_cancel'], now, renewalActive) },
+    { key: 'codex_followup', zh: 'Codex 补跑', en: 'Codex follow-up', valueZh: codexState.valueZh, valueEn: codexState.valueEn, tone: codexState.tone, elapsed: codexDuration !== '—' ? codexDuration : stageElapsed(result, ['codex_followup'], now, codexActive) },
+  ]
+
+  const mainLabel = url
+    ? { zh: '提链成功', en: 'Link succeeded', tone: 'success' as StateTone, progress: 100 }
+    : mainFailed
+      ? {
+          zh: failedStage === 'preflight' ? '预检失败' : failedStage === 'extracting' || failedStage === 'saving' ? '提链失败' : '流程失败',
+          en: failedStage === 'preflight' ? 'Preflight failed' : failedStage === 'extracting' || failedStage === 'saving' ? 'Link failed' : 'Workflow failed',
+          tone: 'error' as StateTone,
+          progress: failedStage === 'preflight' ? 35 : failedStage === 'extracting' || failedStage === 'saving' ? 70 : 15,
+        }
+      : active
+        ? {
+            zh: currentStage === 'preflight' ? '运行预检' : ['extracting', 'saving'].includes(currentStage) ? '提取链接' : '准备账号',
+            en: currentStage === 'preflight' ? 'Preflight' : ['extracting', 'saving'].includes(currentStage) ? 'Extracting link' : 'Preparing account',
+            tone: 'active' as StateTone,
+            progress: currentStage === 'preflight' ? 45 : ['extracting', 'saving'].includes(currentStage) ? 70 : 20,
+          }
+        : { zh: '等待运行', en: 'Pending', tone: 'neutral' as StateTone, progress: 0 }
+
+  const post = [paymentState, plusState, renewalState, codexState]
+  const fullComplete = post.every((state) => state.tone === 'success')
+  const paymentIssue = paymentState.tone === 'error'
+  const plusPending = plusState.pending
+  const renewalPending = renewalState.pending
+  const codexPending = codexState.pending
+  const postPending = Boolean(url) && !fullComplete
+  const needsAttention = mainFailed || paymentIssue || (Boolean(url) && !fullComplete)
+  const finishedAt = item?.finished_at || (TERMINAL_STATUSES.has(rawStatus) ? item?.updated_at : null)
+
+  return {
+    item,
+    id,
+    accountId,
+    email,
+    url,
+    planLabel,
+    rawStatus,
+    active,
+    mainFailed,
+    mainLabelZh: mainLabel.zh,
+    mainLabelEn: mainLabel.en,
+    mainTone: mainLabel.tone,
+    progress: mainLabel.progress,
+    elapsed: formatDuration(item?.started_at, finishedAt, now, active),
+    activity: formatActivity(item?.updated_at || item?.finished_at || item?.started_at, language, now),
+    post,
+    stages,
+    fullComplete,
+    needsAttention,
+    paymentIssue,
+    plusPending,
+    renewalPending,
+    codexPending,
+    postPending,
+    codex,
+    subscriptionCancelled,
+  }
+}
+
+function matchesFilter(meta: AccountMeta, filter: FilterValue) {
+  if (filter === 'all') return true
+  if (filter === 'running') return meta.active
+  if (filter === 'linked') return Boolean(meta.url)
+  if (filter === 'failed') return meta.mainFailed
+  if (filter === 'post_pending') return meta.postPending
+  if (filter === 'payment_issue') return meta.paymentIssue
+  if (filter === 'plus_pending') return meta.plusPending
+  if (filter === 'renewal_pending') return meta.renewalPending
+  if (filter === 'codex_pending') return meta.codexPending
+  if (filter === 'complete') return meta.fullComplete
+  if (filter === 'attention') return meta.needsAttention
+  return true
+}
+
+function StateIcon({ tone, className = 'h-3 w-3' }: { tone: StateTone; className?: string }) {
+  if (tone === 'success') return <Check className={className} />
+  if (tone === 'active') return <Loader2 className={cn(className, 'animate-spin')} />
+  if (tone === 'error') return <XCircle className={className} />
+  if (tone === 'warning') return <AlertCircle className={className} />
+  return <Minus className={className} />
+}
+
+function ActionMenuItem({ icon, title, description, tone, disabled = false, onSelect }: {
+  icon: ReactNode
+  title: string
+  description: string
+  tone: 'sky' | 'violet' | 'amber' | 'red' | 'emerald' | 'neutral'
+  disabled?: boolean
+  onSelect: () => void
+}) {
+  const toneClass = {
+    sky: 'bg-sky-500/12 text-sky-500',
+    violet: 'bg-violet-500/12 text-violet-500',
+    amber: 'bg-amber-500/12 text-amber-500',
+    red: 'bg-red-500/12 text-red-500',
+    emerald: 'bg-emerald-500/12 text-emerald-500',
+    neutral: 'bg-[var(--bg-input)] text-[var(--text-secondary)]',
+  }[tone]
+  return (
+    <DropdownMenu.Item
+      disabled={disabled}
+      onSelect={onSelect}
+      className="flex cursor-pointer items-center gap-3 rounded-md px-2.5 py-2 outline-none hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)] data-[disabled]:cursor-not-allowed data-[disabled]:opacity-45"
+    >
+      <span className={cn('flex h-8 w-8 shrink-0 items-center justify-center rounded-md', toneClass)}>{icon}</span>
+      <span className="min-w-0"><span className="block text-xs font-semibold text-[var(--text-primary)]">{title}</span><span className="mt-0.5 block text-[10px] leading-4 text-[var(--text-muted)]">{description}</span></span>
+    </DropdownMenu.Item>
+  )
+}
+
+async function writeClipboard(value: string) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(value)
+    return
+  }
+  const element = document.createElement('textarea')
+  element.value = value
+  document.body.appendChild(element)
+  element.select()
+  document.execCommand('copy')
+  document.body.removeChild(element)
+}
+
+function getPrimaryToken(account: any) {
+  if (account?.primary_token) return String(account.primary_token)
+  const credentials = Array.isArray(account?.credentials) ? account.credentials : []
+  const primary = credentials.find((entry: any) => entry?.scope === 'platform' && entry?.is_primary && entry?.value)
+    || credentials.find((entry: any) => entry?.scope === 'platform' && entry?.credential_type === 'token' && entry?.value)
+  return String(primary?.value || '')
+}
+
+export function KakaoAccountResults({
+  items,
+  loading,
+  language,
+  currentRunId = '',
+  selectedItemId = '',
+  onSelectItem,
+  onHistoryChanged,
+}: KakaoAccountResultsProps) {
+  const [view, setView] = useState<ViewMode>('current')
+  const [search, setSearch] = useState('')
+  const [filter, setFilter] = useState<FilterValue>('all')
+  const [expandedId, setExpandedId] = useState('')
+  const [copied, setCopied] = useState('')
+  const [refreshing, setRefreshing] = useState(false)
+  const [clearingFailed, setClearingFailed] = useState(false)
+  const [cancellingAccountId, setCancellingAccountId] = useState('')
+  const [verifyingAccountId, setVerifyingAccountId] = useState('')
+  const [codexAccountId, setCodexAccountId] = useState('')
+  const [cancelledAccounts, setCancelledAccounts] = useState<Set<string>>(new Set())
+  const [verifiedPlans, setVerifiedPlans] = useState<Record<string, string>>({})
+  const [codexByAccount, setCodexByAccount] = useState<Record<string, any>>({})
+  const [message, setMessage] = useState('')
+  const [now, setNow] = useState(() => Date.now())
+
+  const accountIds = useMemo(() => Array.from(new Set(items.map((item) => Number(item?.account_id || runItemResult(item).account_id || 0)).filter((id) => Number.isFinite(id) && id > 0))), [items])
+  const accountIdsKey = accountIds.join(',')
+
+  const loadCodexStatuses = useCallback(async () => {
+    const ids = accountIdsKey.split(',').map(Number).filter((id) => Number.isFinite(id) && id > 0)
+    if (ids.length === 0) return
+    try {
+      const response = await apiFetch('/workbenches/accounts/codex-status', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      })
+      const nextItems = Array.isArray(response?.items) ? response.items : []
+      setCodexByAccount((current) => {
+        const next = { ...current }
+        nextItems.forEach((entry: any) => {
+          const accountId = String(entry?.account_id || '')
+          if (!accountId) return
+          const remote = entry?.latest_codex && typeof entry.latest_codex === 'object' ? entry.latest_codex : {}
+          if (current[accountId]?.optimistic && normalizeCodexStatus(remote?.status) === 'not_run') return
+          next[accountId] = remote
+        })
+        return next
+      })
+    } catch {
+      // Preserve the last visible state and retry on the next refresh/poll.
+    }
+  }, [accountIdsKey])
+
+  useEffect(() => {
+    void loadCodexStatuses()
+  }, [loadCodexStatuses])
+
+  const hasActiveCodex = Object.values(codexByAccount).some((codex: any) => CODEX_ACTIVE_STATUSES.has(normalizeCodexStatus(codex?.status)))
+  const hasActiveItem = items.some((item) => ACTIVE_STATUSES.has(String(item?.status || '').toLowerCase()))
+
+  useEffect(() => {
+    if (!hasActiveCodex) return undefined
+    const timer = window.setInterval(() => { void loadCodexStatuses() }, 2500)
+    return () => window.clearInterval(timer)
+  }, [hasActiveCodex, loadCodexStatuses])
+
+  useEffect(() => {
+    if (!hasActiveItem && !hasActiveCodex) return undefined
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [hasActiveCodex, hasActiveItem])
+
+  const allMetas = useMemo(
+    () => items.map((item) => buildAccountMeta(item, codexByAccount, verifiedPlans, cancelledAccounts, language, now)),
+    [cancelledAccounts, codexByAccount, items, language, now, verifiedPlans],
+  )
+  const currentMetas = useMemo(() => currentRunId ? allMetas.filter((meta) => String(meta.item?.run_id || '') === currentRunId) : [], [allMetas, currentRunId])
+  const viewMetas = view === 'current' ? currentMetas : allMetas
+  const normalizedSearch = search.trim().toLowerCase()
+  const visibleMetas = viewMetas.filter((meta) => {
+    const searchMatches = !normalizedSearch || meta.email.toLowerCase().includes(normalizedSearch) || meta.accountId.includes(normalizedSearch) || meta.id.includes(normalizedSearch)
+    return searchMatches && matchesFilter(meta, filter)
+  })
+  const runningCount = viewMetas.filter((meta) => meta.active).length
+  const linkedCount = viewMetas.filter((meta) => Boolean(meta.url)).length
+  const attentionCount = viewMetas.filter((meta) => meta.needsAttention).length
+  const failedOrCancelledCount = allMetas.filter((meta) => FAILURE_STATUSES.has(meta.rawStatus)).length
+
+  useEffect(() => {
+    if (expandedId && !visibleMetas.some((meta) => meta.id === expandedId)) {
+      setExpandedId('')
+      onSelectItem?.(null)
+    }
+  }, [expandedId, onSelectItem, visibleMetas])
+
+  const switchView = (nextView: ViewMode) => {
+    setView(nextView)
+    setFilter('all')
+    setSearch('')
+    setExpandedId('')
+    onSelectItem?.(null)
+  }
+
+  const refresh = async () => {
+    setRefreshing(true)
+    setMessage('')
+    try {
+      await Promise.all([onHistoryChanged?.(), loadCodexStatuses()])
+      setNow(Date.now())
+      setMessage(t(language, '状态已刷新。', 'Status refreshed.'))
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setRefreshing(false)
+    }
+  }
+
+  const clearFailedHistory = async () => {
+    if (!window.confirm(t(language, `确认清空 ${failedOrCancelledCount} 条失败、取消或中断记录？成功提链不会删除。`, `Clear ${failedOrCancelledCount} failed, cancelled, or interrupted records? Successful links will be kept.`))) return
+    setClearingFailed(true)
+    setMessage('')
+    try {
+      const response = await apiFetch('/workbenches/kakao/results/clear-failed', { method: 'POST' })
+      setMessage(t(language, `已清空 ${Number(response?.deleted_items || 0)} 条失败记录。`, `${Number(response?.deleted_items || 0)} failed records cleared.`))
+      await onHistoryChanged?.()
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setClearingFailed(false)
+    }
+  }
+
+  const copyValue = async (value: string, key: string, successMessage: string) => {
+    if (!value) return
+    await writeClipboard(value)
+    setCopied(key)
+    setMessage(successMessage)
+    window.setTimeout(() => setCopied(''), 1200)
+  }
+
+  const copyAccountMaterial = async (meta: AccountMeta, kind: 'email' | 'token' | 'line') => {
+    try {
+      let value = meta.email
+      if (kind !== 'email') {
+        const accountId = Number(meta.accountId || 0)
+        if (!accountId) return
+        if (kind === 'line') {
+          const response = await apiFetch(`/workbenches/accounts/${accountId}/export-line`)
+          value = String(response?.line || '')
+        } else {
+          const account = await apiFetch(`/accounts/${accountId}`)
+          value = getPrimaryToken(account)
+        }
+      }
+      await copyValue(value, `${meta.id}-${kind}`, t(language, `${meta.email} 的${kind === 'email' ? '邮箱' : kind === 'token' ? ' Token' : '账号整行'}已复制。`, `${meta.email} copied.`))
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : String(caught))
+    }
+  }
+
+  const verifySubscription = async (meta: AccountMeta) => {
+    if (!meta.accountId) return
+    setVerifyingAccountId(meta.accountId)
+    setMessage('')
+    try {
+      const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(meta.accountId)}/subscription/verify`, { method: 'POST' })
+      const plan = String(response?.plan || 'unknown').toLowerCase()
+      setVerifiedPlans((current) => ({ ...current, [meta.accountId]: plan }))
+      setMessage(t(language, `${meta.email} 已验证为 ${plan === 'plus' ? 'Plus' : plan === 'free' ? 'Free' : plan}。`, `${meta.email} verified as ${plan}.`))
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setVerifyingAccountId('')
+    }
+  }
+
+  const cancelSubscription = async (meta: AccountMeta) => {
+    if (!meta.accountId || !window.confirm(t(language, `确认使用注册代理取消 ${meta.email} 的自动续订？`, `Cancel auto-renewal for ${meta.email} through the registration proxy?`))) return
+    setCancellingAccountId(meta.accountId)
+    setMessage(t(language, `${meta.email} 正在取消自动续订…`, `${meta.email} is cancelling auto-renewal…`))
+    try {
+      const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(meta.accountId)}/subscription/cancel`, { method: 'POST' })
+      setCancelledAccounts((current) => new Set(current).add(meta.accountId))
+      setMessage(response?.already_cancelled
+        ? t(language, `${meta.email} 已经取消续订。`, `${meta.email} was already set not to renew.`)
+        : t(language, `${meta.email} 已取消续订。`, `${meta.email} auto-renewal was cancelled.`))
+      await onHistoryChanged?.()
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setCancellingAccountId('')
+    }
+  }
+
+  const rerunCodex = async (meta: AccountMeta) => {
+    if (!meta.accountId) return
+    const previous = codexByAccount[meta.accountId]
+    setCodexAccountId(meta.accountId)
+    setMessage('')
+    setCodexByAccount((current) => ({
+      ...current,
+      [meta.accountId]: { ...(current[meta.accountId] || {}), status: 'queued', message: t(language, '正在提交补跑任务…', 'Submitting follow-up task…'), queued_at: new Date().toISOString(), optimistic: true },
+    }))
+    try {
+      const response = await apiFetch('/tasks/codex-oauth', {
+        method: 'POST',
+        body: JSON.stringify({ platform: 'chatgpt', ids: [Number(meta.accountId)], browser_mode: 'legacy_cloak', concurrency: 1 }),
+      })
+      const taskId = String(response?.task_id || response?.id || '')
+      setCodexByAccount((current) => ({
+        ...current,
+        [meta.accountId]: { ...(current[meta.accountId] || {}), status: 'queued', task_id: taskId, message: t(language, '等待任务运行槽', 'Waiting for a task slot'), optimistic: false },
+      }))
+      setMessage(t(language, `${meta.email} 已进入 Codex 补跑队列。`, `${meta.email} queued for Codex follow-up.`))
+      void loadCodexStatuses()
+    } catch (caught) {
+      setCodexByAccount((current) => {
+        const next = { ...current }
+        if (previous) next[meta.accountId] = previous
+        else delete next[meta.accountId]
+        return next
+      })
+      setMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setCodexAccountId('')
+    }
+  }
+
+  const toggleDetails = (meta: AccountMeta) => {
+    const next = expandedId === meta.id ? '' : meta.id
+    setExpandedId(next)
+    onSelectItem?.(next ? meta.item : null)
+  }
+
+  return (
+    <Card className="overflow-hidden p-0">
+      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-3">
+        <div className="flex flex-wrap gap-1 rounded-lg bg-[var(--bg-input)] p-1" role="tablist" aria-label={t(language, '账号视图', 'Account view')}>
+          {([
+            ['current', t(language, '当前任务', 'Current run'), currentMetas.length],
+            ['history', t(language, '账号历史', 'Account history'), allMetas.length],
+          ] as Array<[ViewMode, string, number]>).map(([key, label, count]) => (
+            <button
+              key={key}
+              type="button"
+              role="tab"
+              aria-selected={view === key}
+              onClick={() => switchView(key)}
+              className={cn('inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors', view === key ? 'bg-[var(--accent)] text-white' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]')}
+            >
+              {key === 'current' ? <Activity className="h-3.5 w-3.5" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+              {label}<span className={cn('rounded px-1.5 py-0.5 font-mono text-[10px]', view === key ? 'bg-white/15' : 'bg-[var(--bg-card)]')}>{count}</span>
+            </button>
+          ))}
+        </div>
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={clearFailedHistory} disabled={clearingFailed || failedOrCancelledCount === 0} className="border-red-500/25 text-red-500 hover:bg-red-500/10">
+            {clearingFailed ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1.5 h-3.5 w-3.5" />}
+            {t(language, `清空失败/取消 ${failedOrCancelledCount}`, `Clear failed/cancelled ${failedOrCancelledCount}`)}
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={() => { void refresh() }} disabled={refreshing}>
+            <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', refreshing && 'animate-spin')} />{t(language, '刷新状态', 'Refresh status')}
+          </Button>
+        </div>
+      </div>
+
+      <div className="grid gap-2 border-b border-[var(--border)] bg-[var(--bg-pane)]/35 p-3 sm:grid-cols-3">
+        {[
+          [t(language, '当前账号', 'Accounts'), viewMetas.length, t(language, `${runningCount} 个运行中`, `${runningCount} running`)],
+          [t(language, '链接已生成', 'Links generated'), linkedCount, t(language, '可直接复制或打开', 'Ready to copy or open')],
+          [t(language, '需要处理', 'Needs attention'), attentionCount, t(language, '未执行不会显示为完成', 'Not-run stages stay incomplete')],
+        ].map(([label, value, description]) => (
+          <div key={String(label)} className="rounded-lg border border-[var(--border)] bg-[var(--bg-card)] px-3 py-2.5">
+            <div className="text-[11px] text-[var(--text-muted)]">{label}</div>
+            <div className="mt-0.5 text-xl font-semibold text-[var(--text-primary)]">{value}</div>
+            <div className="mt-0.5 text-[10px] text-[var(--text-muted)]">{description}</div>
+          </div>
+        ))}
+      </div>
+
+      <div className="flex flex-col gap-3 border-b border-[var(--border)] px-4 py-3 lg:flex-row lg:items-end">
+        <label className="min-w-0 flex-1 text-[11px] font-medium text-[var(--text-secondary)]">
+          {t(language, '搜索账号', 'Search account')}
+          <span className="relative mt-1 block">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+            <input value={search} onChange={(event) => setSearch(event.target.value)} type="search" placeholder={t(language, '邮箱或账号 ID', 'Email or account ID')} className="control-surface control-surface-compact w-full !pl-9" />
+          </span>
+        </label>
+        <label className="min-w-56 text-[11px] font-medium text-[var(--text-secondary)]">
+          {t(language, '状态筛选', 'Status filter')}
+          <select value={filter} onChange={(event) => setFilter(event.target.value as FilterValue)} className="control-surface control-surface-compact mt-1 w-full" aria-label={t(language, '状态筛选', 'Status filter')}>
+            <option value="all">{t(language, '全部状态', 'All statuses')}</option>
+            {FILTER_GROUPS.map((group) => (
+              <optgroup key={group.labelEn} label={t(language, group.labelZh, group.labelEn)}>
+                {group.options.map((option) => <option key={option.value} value={option.value}>{t(language, option.zh, option.en)}</option>)}
+              </optgroup>
+            ))}
+          </select>
+        </label>
+        <div className="whitespace-nowrap text-[11px] text-[var(--text-muted)]">{t(language, `显示 ${visibleMetas.length} / ${viewMetas.length}`, `${visibleMetas.length} / ${viewMetas.length} visible`)}</div>
+      </div>
+
+      {message ? <div className="border-b border-[var(--border)] px-4 py-2 text-xs text-[var(--text-secondary)]">{message}</div> : null}
+
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[1120px] text-xs">
+          <thead>
+            <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]">
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '账号', 'Account')}</th>
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '套餐', 'Plan')}</th>
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '主流程', 'Main flow')}</th>
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '后处理', 'Post-processing')}</th>
+              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '最近活动', 'Last activity')}</th>
+              <th className="sticky right-0 bg-[var(--bg-pane)] px-4 py-2.5 text-right font-medium text-[var(--text-muted)]">{t(language, '结果与操作', 'Result and actions')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {visibleMetas.length === 0 ? (
+              <tr><td colSpan={6} className="px-4 py-14 text-center text-sm text-[var(--text-muted)]">{loading ? t(language, '载入结果…', 'Loading results…') : t(language, '没有符合条件的账号', 'No matching accounts')}</td></tr>
+            ) : visibleMetas.map((meta) => {
+              const expanded = expandedId === meta.id
+              const rowSelected = selectedItemId === meta.id || expanded
+              const busy = [verifyingAccountId, codexAccountId, cancellingAccountId].includes(meta.accountId)
+              const codexStatus = normalizeCodexStatus(meta.codex?.status)
+              const codexActive = CODEX_ACTIVE_STATUSES.has(codexStatus)
+              return (
+                <Fragment key={meta.id}>
+                  <tr
+                    onClick={() => toggleDetails(meta)}
+                    aria-selected={rowSelected}
+                    className={cn('cursor-pointer border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]', rowSelected && 'bg-[var(--accent-soft)]')}
+                  >
+                    <td className="px-4 py-3">
+                      <div className="max-w-64 truncate font-medium text-[var(--text-primary)]" title={meta.email}>{meta.email}</div>
+                      <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">#{meta.accountId || meta.id}</div>
+                    </td>
+                    <td className="px-4 py-3"><Badge variant={meta.planLabel === 'Plus' ? 'success' : meta.planLabel === 'Free' ? 'secondary' : 'warning'}>{meta.planLabel}</Badge></td>
+                    <td className="px-4 py-3">
+                      <div className="flex items-center gap-1.5"><Badge variant={toneVariant(meta.mainTone)}><StateIcon tone={meta.mainTone} className="mr-1 h-3 w-3" />{t(language, meta.mainLabelZh, meta.mainLabelEn)}</Badge><span className="font-mono text-[10px] text-[var(--text-muted)]">{meta.progress}%</span></div>
+                      <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[var(--bg-input)]"><div className={cn('h-full rounded-full transition-all', meta.mainTone === 'error' ? 'bg-red-500' : meta.mainTone === 'success' ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${meta.progress}%` }} /></div>
+                      <div className="mt-1 text-[10px] text-[var(--text-muted)]">{meta.elapsed}</div>
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="flex max-w-[360px] flex-wrap gap-1.5">
+                        {meta.post.map((state) => <Badge key={state.key} variant={toneVariant(state.tone)}><StateIcon tone={state.tone} className="mr-1 h-3 w-3" />{t(language, state.zh, state.en)} · {t(language, state.valueZh, state.valueEn)}</Badge>)}
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3 text-[var(--text-muted)]">{meta.activity}</td>
+                    <td onClick={(event) => event.stopPropagation()} className={cn('sticky right-0 px-4 py-3', rowSelected ? 'bg-[var(--accent-soft)]' : 'bg-[var(--bg-card)]')}>
+                      <div className="flex items-center justify-end gap-1.5">
+                        {meta.url ? <button type="button" className="table-action-btn h-8 w-8" onClick={() => { void copyValue(meta.url, `${meta.id}-link`, t(language, `${meta.email} 的提链链接已复制。`, `${meta.email} link copied.`)) }} title={t(language, '复制提链链接', 'Copy payment link')}>{copied === `${meta.id}-link` ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}</button> : null}
+                        {meta.url ? <button type="button" className="table-action-btn h-8 w-8" onClick={() => window.open(meta.url, '_blank', 'noopener,noreferrer')} title={t(language, '打开提链链接', 'Open payment link')}><ExternalLink className="h-4 w-4" /></button> : null}
+                        <button type="button" className="table-action-btn h-8 px-2" onClick={() => toggleDetails(meta)}>{expanded ? t(language, '收起', 'Collapse') : t(language, '详情', 'Details')}<ChevronDown className={cn('ml-1 h-3.5 w-3.5 transition-transform', expanded && 'rotate-180')} /></button>
+                        <DropdownMenu.Root>
+                          <DropdownMenu.Trigger asChild>
+                            <button type="button" className="table-action-btn h-8 w-8" aria-label={t(language, '打开账号操作', 'Open account actions')} title={t(language, '账号操作', 'Account actions')}>{busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Ellipsis className="h-4 w-4" />}</button>
+                          </DropdownMenu.Trigger>
+                          <DropdownMenu.Portal>
+                            <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
+                              <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{t(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
+                              <ActionMenuItem icon={<ShieldCheck className="h-4 w-4" />} title={t(language, '验证订阅', 'Verify subscription')} description={t(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!meta.accountId || Boolean(verifyingAccountId)} onSelect={() => { void verifySubscription(meta) }} />
+                              <ActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? t(language, 'Codex 补跑中', 'Codex follow-up running') : t(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? t(language, '状态会自动刷新', 'Status refreshes automatically') : t(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!meta.accountId || Boolean(codexAccountId) || codexActive} onSelect={() => { void rerunCodex(meta) }} />
+                              <ActionMenuItem icon={cancellingAccountId === meta.accountId ? <Loader2 className="h-4 w-4 animate-spin" /> : meta.subscriptionCancelled ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={meta.subscriptionCancelled ? t(language, '已取消续订', 'Renewal cancelled') : t(language, '取消订阅', 'Cancel subscription')} description={meta.subscriptionCancelled ? t(language, '取消结果已持久化', 'Cancellation is persisted') : t(language, '使用注册代理关闭自动续订', 'Disable auto-renewal through the registration proxy')} tone={meta.subscriptionCancelled ? 'emerald' : 'red'} disabled={!meta.accountId || Boolean(cancellingAccountId) || meta.subscriptionCancelled} onSelect={() => { void cancelSubscription(meta) }} />
+                              <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
+                              <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{t(language, '复制账号资料', 'Copy account data')}</DropdownMenu.Label>
+                              <ActionMenuItem icon={<Mail className="h-4 w-4" />} title={t(language, '复制邮箱', 'Copy email')} description={t(language, '复制账号邮箱地址', 'Copy the account email')} tone="neutral" onSelect={() => { void copyAccountMaterial(meta, 'email') }} />
+                              <ActionMenuItem icon={<FileKey2 className="h-4 w-4" />} title={t(language, '复制 Token', 'Copy token')} description={t(language, '复制 ChatGPT Access Token', 'Copy the ChatGPT access token')} tone="amber" disabled={!meta.accountId} onSelect={() => { void copyAccountMaterial(meta, 'token') }} />
+                              <ActionMenuItem icon={<Clipboard className="h-4 w-4" />} title={t(language, '复制整行', 'Copy full row')} description={t(language, '复制邮箱管理器五段格式', 'Copy the five-field mailbox-manager row')} tone="emerald" disabled={!meta.accountId} onSelect={() => { void copyAccountMaterial(meta, 'line') }} />
+                            </DropdownMenu.Content>
+                          </DropdownMenu.Portal>
+                        </DropdownMenu.Root>
+                      </div>
+                    </td>
+                  </tr>
+                  {expanded ? (
+                    <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]/35">
+                      <td colSpan={6} className="px-4 py-3">
+                        <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-3">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0"><div className="truncate text-sm font-semibold text-[var(--text-primary)]">{meta.email}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{t(language, '每个并发账号独立记录阶段；缺少历史计时的数据明确显示 —。', 'Each concurrent account has an independent timeline; unavailable legacy timings show —.')}</div></div>
+                            <Badge variant={meta.fullComplete ? 'success' : meta.needsAttention ? 'warning' : toneVariant(meta.mainTone)}>{meta.fullComplete ? t(language, '全流程完成', 'Full workflow complete') : meta.needsAttention ? t(language, '需要处理', 'Needs attention') : t(language, meta.mainLabelZh, meta.mainLabelEn)}</Badge>
+                          </div>
+                          <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-7" aria-label={t(language, '账号处理阶段', 'Account processing stages')}>
+                            {meta.stages.map((stage) => (
+                              <div key={stage.key} className={cn('rounded-lg border px-3 py-2.5', stage.tone === 'error' ? 'border-red-500/25 bg-red-500/5' : stage.tone === 'success' ? 'border-emerald-500/20 bg-emerald-500/5' : stage.tone === 'active' ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)]/45')}>
+                                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)]"><StateIcon tone={stage.tone} className={cn('h-3.5 w-3.5', stage.tone === 'success' && 'text-emerald-500', stage.tone === 'error' && 'text-red-500', stage.tone === 'warning' && 'text-amber-500', stage.tone === 'active' && 'text-[var(--accent)]')} />{t(language, stage.zh, stage.en)}</div>
+                                <div className="mt-1 text-[10px] text-[var(--text-muted)]">{t(language, stage.valueZh, stage.valueEn)} · {stage.elapsed}</div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  ) : null}
+                </Fragment>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  )
+}

@@ -45,6 +45,8 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { KakaoAccountResults } from '@/components/kakao/KakaoAccountResults'
+import { UpiAccountResults } from '@/components/upi/UpiAccountResults'
 import { useI18n } from '@/lib/i18n-context'
 import { API_BASE, apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
 import {
@@ -1014,7 +1016,7 @@ function CompactProxyPoolRow({
   )
 }
 
-function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave, compact = false }: {
+function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave, compact = false, foargePool = {}, onFoargePoolChange }: {
   kind: 'foarge' | 'kakao' | 'codex'
   value: Record<string, any>
   savedAt?: string
@@ -1022,6 +1024,8 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
   language: string
   onSave: (value: Record<string, any>) => Promise<boolean>
   compact?: boolean
+  foargePool?: Record<string, any>
+  onFoargePoolChange?: (value: Record<string, any>) => void
 }) {
   const [open, setOpen] = useState(false)
   const [draft, setDraft] = useState<Record<string, any>>(value)
@@ -1029,6 +1033,8 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
   const [testing, setTesting] = useState(false)
   const [testMessage, setTestMessage] = useState('')
   const [cdkSearch, setCdkSearch] = useState('')
+  const [newFoargeCredentials, setNewFoargeCredentials] = useState('')
+  const [foargeActionId, setFoargeActionId] = useState('')
   const isFoarge = kind === 'foarge'
   const isKakao = kind === 'kakao'
   const isPaymentApi = isFoarge || isKakao
@@ -1067,27 +1073,68 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
       setDraft(value)
       setTestMessage('')
       setCdkSearch('')
+      setNewFoargeCredentials('')
     }
   }
   const save = async () => {
     setSaving(true)
-    const ok = await onSave(draft)
-    setSaving(false)
-    if (ok) setOpen(false)
+    try {
+      const ok = await onSave(draft)
+      if (!ok) return
+      if (isFoarge) {
+        const credentials = Array.from(new Set(newFoargeCredentials.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)))
+        if (credentials.length > 0) {
+          const pool = await apiFetch('/workbenches/upi/foarge-credentials', {
+            method: 'POST',
+            body: JSON.stringify({ credentials, auth_mode: credentials.every((entry) => /^PBK-/i.test(entry)) ? 'pbk' : 'api_key' }),
+          })
+          onFoargePoolChange?.(pool)
+          setNewFoargeCredentials('')
+        }
+      }
+      setOpen(false)
+    } catch (caught) {
+      setTestMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setSaving(false)
+    }
   }
   const testFoarge = async () => {
+    const credential = newFoargeCredentials.split(/\r?\n/).map((line) => line.trim()).find(Boolean) || String(draft.credential || '')
     setTesting(true)
     setTestMessage('')
     try {
       const response = await apiFetch('/workbenches/upi/foarge-test', {
         method: 'POST',
-        body: JSON.stringify({ credential: String(draft.credential || ''), base_url: String(draft.base_url || 'https://foarge.com/api/publisher/v1') }),
+        body: JSON.stringify({ credential, base_url: String(draft.base_url || 'https://foarge.com/api/publisher/v1') }),
       })
       setTestMessage(response?.ok === false ? text(language, '连接失败', 'Connection failed') : text(language, '连接通过', 'Connection passed'))
     } catch (caught) {
       setTestMessage(caught instanceof Error ? caught.message : String(caught))
     } finally {
       setTesting(false)
+    }
+  }
+  const actOnFoargeCredential = async (credentialId: string, action: 'test' | 'reset' | 'delete') => {
+    setFoargeActionId(`${action}:${credentialId}`)
+    setTestMessage('')
+    try {
+      const response = await apiFetch(`/workbenches/upi/foarge-credentials/${encodeURIComponent(credentialId)}${action === 'delete' ? '' : `/${action}`}`, {
+        method: action === 'delete' ? 'DELETE' : 'POST',
+      })
+      if (action === 'test') {
+        setTestMessage(text(language, 'CDK 连接测试通过', 'CDK connection test passed'))
+        const pool = await apiFetch('/workbenches/upi/foarge-credentials')
+        onFoargePoolChange?.(pool)
+      } else {
+        onFoargePoolChange?.(response)
+      }
+    } catch (caught) {
+      setTestMessage(caught instanceof Error ? caught.message : String(caught))
+      const pool = await apiFetch('/workbenches/upi/foarge-credentials').catch(() => null)
+      if (pool) onFoargePoolChange?.(pool)
+    } finally {
+      setFoargeActionId('')
     }
   }
 
@@ -1108,8 +1155,26 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
             <Checkbox checked={Boolean(draft.enabled)} onChange={(checked) => update('enabled', checked)} label={isFoarge ? text(language, '启用 Foarge API 支付和回调等待', 'Enable Foarge payment and callback wait') : isKakao ? text(language, '启用 Kakao CDK 支付、Plus 双检和自动取消', 'Enable Kakao CDK payment, dual Plus checks, and auto-cancel') : text(language, '启用 Plus 后自动补跑 Codex OAuth', 'Enable automatic post-Plus Codex OAuth')} />
             {isFoarge ? (
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div><FieldLabel>{text(language, 'API 凭证', 'API credential')}</FieldLabel><input type="password" value={draft.credential || ''} onChange={(event) => update('credential', event.target.value)} className="control-surface" autoComplete="off" /></div>
+              <div className="space-y-3">
+                <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="min-w-0 flex-1"><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, 'Foarge CDK 池', 'Foarge CDK pool')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, 'CDK 可复用；容量不足时会冷却并自动切换下一条。', 'Credentials are reusable and automatically rotate when capacity is cooling down.')}</div></div>
+                    <Badge variant="secondary">{text(language, `总数 ${Number(foargePool.total || 0)}`, `Total ${Number(foargePool.total || 0)}`)}</Badge>
+                    <Badge variant={Number(foargePool.available || 0) > 0 ? 'success' : 'secondary'}>{text(language, `可用 ${Number(foargePool.available || 0)}`, `Ready ${Number(foargePool.available || 0)}`)}</Badge>
+                    <Badge variant={Number(foargePool.cooldown || 0) > 0 ? 'warning' : 'secondary'}>{text(language, `等待释放 ${Number(foargePool.cooldown || 0)}`, `Cooling ${Number(foargePool.cooldown || 0)}`)}</Badge>
+                    <Badge variant={Number(foargePool.invalid || 0) > 0 ? 'danger' : 'secondary'}>{text(language, `无效 ${Number(foargePool.invalid || 0)}`, `Invalid ${Number(foargePool.invalid || 0)}`)}</Badge>
+                  </div>
+                  <div className="mt-3"><FieldLabel>{text(language, '新增 CDK（每行一条）', 'Add CDKs (one per line)')}</FieldLabel><textarea rows={4} value={newFoargeCredentials} onChange={(event) => setNewFoargeCredentials(event.target.value)} className="control-surface min-h-24 font-mono text-xs" autoComplete="off" placeholder="PBK-..." /></div>
+                  <div className="mt-3 max-h-56 overflow-auto rounded-md border border-[var(--border)] bg-[var(--bg-base)]/50">
+                    {Array.isArray(foargePool.items) && foargePool.items.length > 0 ? foargePool.items.map((item: any) => {
+                      const status = String(item?.status || 'error')
+                      const statusMeta = status === 'ready' ? { label: text(language, '可用', 'Ready'), variant: 'success' as const } : status === 'cooldown' ? { label: text(language, '等待释放', 'Cooling'), variant: 'warning' as const } : status === 'invalid' ? { label: text(language, '无效', 'Invalid'), variant: 'danger' as const } : { label: text(language, '待重试', 'Retry'), variant: 'secondary' as const }
+                      const busy = foargeActionId.endsWith(String(item?.id || ''))
+                      return <div key={String(item?.id)} className="flex items-center gap-2 border-b border-[var(--border)]/60 px-3 py-2.5 last:border-0"><div className="min-w-0 flex-1"><div className="flex items-center gap-2"><code className="text-xs font-semibold text-[var(--text-primary)]">{item?.masked || '-'}</code><Badge variant={statusMeta.variant}>{statusMeta.label}</Badge><span className="text-[10px] uppercase text-[var(--text-muted)]">{item?.auth_mode || 'api_key'}</span></div><div className="mt-1 truncate text-[10px] text-[var(--text-muted)]" title={String(item?.last_error || '')}>{item?.last_error || (item?.last_checked_at ? `${text(language, '最近检测', 'Last checked')} ${formatTime(item.last_checked_at)}` : text(language, '尚未检测', 'Not checked yet'))}</div></div><div className="flex shrink-0 gap-1"><button type="button" className="table-action-btn" disabled={busy} onClick={() => actOnFoargeCredential(String(item.id), 'test')} title={text(language, '测试', 'Test')}><Activity className="h-3 w-3" /></button>{status !== 'ready' ? <button type="button" className="table-action-btn" disabled={busy} onClick={() => actOnFoargeCredential(String(item.id), 'reset')} title={text(language, '重新启用', 'Reset')}><RotateCcw className="h-3 w-3" /></button> : null}<button type="button" className="table-action-btn" disabled={busy} onClick={() => actOnFoargeCredential(String(item.id), 'delete')} title={text(language, '删除', 'Delete')}><Trash2 className="h-3 w-3" /></button></div></div>
+                    }) : <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)]">{text(language, '暂无已保存 CDK', 'No saved CDKs')}</div>}
+                  </div>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
                 <div><FieldLabel>{text(language, 'API 地址', 'API base URL')}</FieldLabel><input value={draft.base_url || 'https://foarge.com/api/publisher/v1'} onChange={(event) => update('base_url', event.target.value)} className="control-surface" /></div>
                 <div><FieldLabel>{text(language, '加价（CNY）', 'Markup (CNY)')}</FieldLabel><input type="number" min="0" step="0.01" value={draft.markup_cny ?? 0} onChange={(event) => update('markup_cny', Number(event.target.value))} className="control-surface" /></div>
                 <div><FieldLabel>{text(language, '轮询间隔（秒）', 'Poll interval (s)')}</FieldLabel><input type="number" min="3" value={draft.poll_interval || 10} onChange={(event) => update('poll_interval', Number(event.target.value))} className="control-surface" /></div>
@@ -1117,6 +1182,7 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
                 <div><FieldLabel>{text(language, '支付超时（秒）', 'Payment timeout (s)')}</FieldLabel><input type="number" min="30" value={draft.payment_timeout || 1800} onChange={(event) => update('payment_timeout', Number(event.target.value))} className="control-surface" /></div>
                 <div><FieldLabel>{text(language, 'Plus 复检超时（秒）', 'Plus verify timeout (s)')}</FieldLabel><input type="number" min="5" value={draft.plus_verify_timeout || 90} onChange={(event) => update('plus_verify_timeout', Number(event.target.value))} className="control-surface" /></div>
                 <div><FieldLabel>{text(language, 'Plus 复检间隔（秒）', 'Plus verify interval (s)')}</FieldLabel><input type="number" min="1" value={draft.plus_verify_interval || 5} onChange={(event) => update('plus_verify_interval', Number(event.target.value))} className="control-surface" /></div>
+                </div>
               </div>
             ) : isKakao ? (
               <div className="space-y-3">
@@ -1142,7 +1208,7 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
             ) : <><div className="grid gap-3 sm:grid-cols-2"><div><FieldLabel>{text(language, '执行流程', 'Execution flow')}</FieldLabel><select value={draft.browser_mode || 'legacy_cloak'} onChange={(event) => update('browser_mode', event.target.value)} className="control-surface"><option value="legacy_cloak">{text(language, '旧项目原流程（Cloak）', 'Legacy source flow (Cloak)')}</option><option value="camoufox_headed">Camoufox 前台</option><option value="camoufox_headless">Camoufox 后台</option><option value="bitbrowser_headed">BitBrowser 前台</option><option value="bitbrowser_hidden">BitBrowser 隐藏</option><option value="bitbrowser_headless">BitBrowser 后台</option></select></div><div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={draft.concurrency || 1} onChange={(event) => update('concurrency', Number(event.target.value))} className="control-surface" /></div></div><div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, '默认直接复用旧项目 .env 中的 Cloak、邮箱 OTP、接码平台和国家配置。', 'By default this reuses the source project .env for Cloak, email OTP, SMS provider, and country settings.')}</div></>}
             {testMessage ? <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">{testMessage}</div> : null}
           </div>
-          <div className="flex items-center justify-end gap-2 border-t border-[var(--border)] bg-[var(--bg-pane)]/55 px-4 py-3">{isFoarge ? <Button type="button" variant="outline" size="sm" onClick={testFoarge} disabled={testing || !String(draft.credential || '').trim()}>{testing ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Activity className="mr-1.5 h-3.5 w-3.5" />}{text(language, '测试连接', 'Test connection')}</Button> : null}<Dialog.Close asChild><Button type="button" variant="outline" size="sm">{text(language, '取消', 'Cancel')}</Button></Dialog.Close><Button type="button" size="sm" onClick={save} disabled={saving}>{saving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1.5 h-3.5 w-3.5" />}{text(language, '保存设置', 'Save settings')}</Button></div>
+          <div className="flex items-center justify-end gap-2 border-t border-[var(--border)] bg-[var(--bg-pane)]/55 px-4 py-3">{isFoarge ? <Button type="button" variant="outline" size="sm" onClick={testFoarge} disabled={testing || (!newFoargeCredentials.trim() && !String(draft.credential || '').trim())}>{testing ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Activity className="mr-1.5 h-3.5 w-3.5" />}{text(language, '测试新增 CDK', 'Test new CDK')}</Button> : null}<Dialog.Close asChild><Button type="button" variant="outline" size="sm">{text(language, '取消', 'Cancel')}</Button></Dialog.Close><Button type="button" size="sm" onClick={save} disabled={saving}>{saving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1.5 h-3.5 w-3.5" />}{text(language, '保存设置', 'Save settings')}</Button></div>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -2011,7 +2077,7 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
   }, [selectedAccountId])
 
   useEffect(() => {
-    if (taskId || accountScope !== 'selected' || !selectedAccountId) return undefined
+    if (accountScope !== 'selected' || !selectedAccountId) return undefined
     const initial = window.setTimeout(() => {
       void loadAccountHistory()
     }, 0)
@@ -2022,18 +2088,22 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
       window.clearTimeout(initial)
       window.clearInterval(timer)
     }
-  }, [accountScope, loadAccountHistory, selectedAccountId, taskId])
+  }, [accountScope, loadAccountHistory, selectedAccountId])
 
   const accountScopedLogs = useMemo(() => {
     if (accountScope === 'all' || !selectedItem) return logs
-    if (!taskId && accountHistoryLoaded && accountHistoryAccountId === selectedAccountId) return accountHistoryLogs
     const normalizedLabel = selectedAccountLabel.trim().toLowerCase()
-    return logs.filter((log) => (
+    const live = logs.filter((log) => (
       (selectedRunItemId && (log.runItemId === selectedRunItemId || log.subtaskId === `workbench_item_${selectedRunItemId}`))
       || (selectedAccountId && log.accountId === selectedAccountId)
       || (normalizedLabel && log.item.trim().toLowerCase() === normalizedLabel)
     ))
-  }, [accountHistoryAccountId, accountHistoryLoaded, accountHistoryLogs, accountScope, logs, selectedAccountId, selectedAccountLabel, selectedItem, selectedRunItemId, taskId])
+    if (!accountHistoryLoaded || accountHistoryAccountId !== selectedAccountId) return live
+    const merged = new Map<string, StructuredLog>()
+    accountHistoryLogs.forEach((log) => merged.set(String(log.id), log))
+    live.forEach((log) => merged.set(String(log.id), log))
+    return Array.from(merged.values()).sort((left, right) => String(left.time).localeCompare(String(right.time)))
+  }, [accountHistoryAccountId, accountHistoryLoaded, accountHistoryLogs, accountScope, logs, selectedAccountId, selectedAccountLabel, selectedItem, selectedRunItemId])
   const stages = Array.from(new Set(accountScopedLogs.map((log) => log.stage).filter(Boolean)))
   const effectiveStageFilter = stages.includes(stageFilter) ? stageFilter : ''
   const filtered = useMemo(() => accountScopedLogs.filter((log) => {
@@ -2148,7 +2218,19 @@ function ResultActionMenuItem({ icon, title, description, tone, disabled = false
   )
 }
 
-function ResultsTable({ items, loading, language, moduleKey, entryMode, currentRunId = '', selectedItemId = '', onSelectItem, onHistoryChanged }: { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; currentRunId?: string; selectedItemId?: string; onSelectItem?: (item: any) => void; onHistoryChanged?: () => void | Promise<void> }) {
+type ResultsTableProps = { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; currentRunId?: string; selectedItemId?: string; onSelectItem?: (item: any | null) => void; onHistoryChanged?: () => void | Promise<void>; onRunCreated?: (response: any) => void }
+
+function ResultsTable(props: ResultsTableProps) {
+  if (props.moduleKey === 'kakao') {
+    return <KakaoAccountResults items={props.items} loading={props.loading} language={props.language} currentRunId={props.currentRunId} selectedItemId={props.selectedItemId} onSelectItem={props.onSelectItem} onHistoryChanged={props.onHistoryChanged} />
+  }
+  if (props.moduleKey === 'upi') {
+    return <UpiAccountResults items={props.items} loading={props.loading} language={props.language} currentRunId={props.currentRunId} selectedItemId={props.selectedItemId} onSelectItem={props.onSelectItem} onHistoryChanged={props.onHistoryChanged} onRunCreated={props.onRunCreated} />
+  }
+  return <GenericResultsTable {...props} />
+}
+
+function GenericResultsTable({ items, loading, language, moduleKey, entryMode, currentRunId = '', selectedItemId = '', onSelectItem, onHistoryChanged }: ResultsTableProps) {
   const [filter, setFilter] = useState(moduleKey === 'kakao' ? 'linked' : 'all')
   const [copied, setCopied] = useState('')
   const [cancellingAccountId, setCancellingAccountId] = useState('')
@@ -2608,6 +2690,9 @@ function UpiRunReviewPanel({ items, historicalBanned = [], language }: { items: 
   )
 }
 
+// Kept temporarily for history-data compatibility; the visible Codex review now lives in each UPI account row.
+void UpiRunReviewPanel
+
 function RecentRegistrationSuccesses({ language, refreshKey }: { language: string; refreshKey: string }) {
   const [items, setItems] = useState<any[]>([])
   const [loading, setLoading] = useState(false)
@@ -2684,6 +2769,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const [now, setNow] = useState(() => Date.now())
   const [emailInventory, setEmailInventory] = useState<Record<string, any>>({ available: 0, total: 0 })
   const [workbenchInventory, setWorkbenchInventory] = useState<Record<string, any>>({ accounts: {}, mailboxes: {} })
+  const [foargePool, setFoargePool] = useState<Record<string, any>>({ total: 0, available: 0, cooldown: 0, invalid: 0, usable: 0, items: [] })
   const refreshedProfileRunRef = useRef('')
 
   const runStatus = String(run?.status || task?.status || '')
@@ -2696,6 +2782,54 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const accountScanLimit = Math.max(1, Number(config.account_scan_limit || 200))
   const scannedAccountTotal = Number(workbenchInventory?.accounts?.scanned_total || 0)
   const eligibleAccountTotal = Number(workbenchInventory?.accounts?.eligible_in_window || 0)
+  const upiReadiness = useMemo(() => {
+    const errors: string[] = []
+    const warnings: string[] = []
+    if (moduleKey !== 'upi') return { ready: true, errors, warnings }
+
+    if (!String(config.upi_inout_proxy_pool || '').trim()) {
+      errors.push(text(language, '印度入口/出口代理池未配置', 'India ingress/egress proxy pool is not configured'))
+    }
+    if (!String(config.upi_promotion_proxy_pool || '').trim()) {
+      errors.push(text(language, 'Promotion 中间段代理池未配置', 'Promotion proxy pool is not configured'))
+    }
+
+    if (mode === 'manual_token') {
+      if (selectedCredentials.size === 0) {
+        errors.push(text(language, '尚未选择有效的手动凭证', 'No valid manual credential is selected'))
+      }
+    } else {
+      const target = Math.max(1, Number(config.account_batch_target || 10))
+      const deficit = Math.max(0, target - eligibleAccountTotal)
+      if (deficit > 0 && !smartAccountRefill) {
+        errors.push(text(language, `候选 Free 账号不足 ${deficit} 个，且智能补号已关闭`, `${deficit} more Free accounts are required and smart refill is disabled`))
+      }
+      if (deficit > 0 && smartAccountRefill) {
+        if (!String(config.registration_proxy_pool || '').trim()) {
+          errors.push(text(language, '补号代理池未配置', 'Registration refill proxy pool is not configured'))
+        }
+        const availableMailboxes = Number(workbenchInventory?.mailboxes?.available || 0)
+        if (availableMailboxes < deficit) {
+          errors.push(text(language, `补号邮箱不足：需要 ${deficit}，当前 ${availableMailboxes}`, `Insufficient refill mailboxes: ${deficit} required, ${availableMailboxes} available`))
+        }
+      }
+    }
+
+    const payment = config.api_payment && typeof config.api_payment === 'object' ? config.api_payment : {}
+    if (payment.enabled && Number(foargePool.usable || 0) <= 0 && !String(payment.credential || '').trim()) {
+      errors.push(text(language, 'Foarge 已启用但 CDK 池没有可用凭证', 'Foarge is enabled but the CDK pool has no usable credential'))
+    } else if (payment.enabled && Number(foargePool.available || 0) <= 0 && Number(foargePool.cooldown || 0) > 0) {
+      warnings.push(text(language, 'Foarge CDK 当前都在等待次数释放，启动后可能需要排队', 'All Foarge CDKs are cooling down; the run may wait for capacity'))
+    } else if (!payment.enabled) {
+      warnings.push(text(language, 'Foarge 未启用，本次只生成 UPI 链接，不会自动支付和确认 Plus', 'Foarge is disabled; this run will only generate UPI links'))
+    }
+    const codex = config.codex_followup && typeof config.codex_followup === 'object' ? config.codex_followup : {}
+    if (!codex.enabled) {
+      warnings.push(text(language, 'Codex 自动补跑未启用，确认 Plus 后需要手动提交', 'Automatic Codex follow-up is disabled'))
+    }
+    return { ready: errors.length === 0, errors, warnings }
+  }, [config, eligibleAccountTotal, foargePool.available, foargePool.cooldown, foargePool.usable, language, mode, moduleKey, selectedCredentials.size, smartAccountRefill, workbenchInventory?.mailboxes?.available])
+  const startDisabled = starting || saveState === 'loading' || (moduleKey === 'upi' && !upiReadiness.ready)
 
   const loadEmailInventory = useCallback(async () => {
     if (isInventoryWorkbench) {
@@ -2817,12 +2951,14 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     Promise.all([
       apiFetch(`/workbenches/${moduleKey}/profile`).catch(() => ({ profile: null })),
       apiFetch(`/workbenches/${moduleKey}/runs/active`).catch(() => ({ run: null })),
-    ]).then(([profileResponse, activeResponse]) => {
+      moduleKey === 'upi' ? apiFetch('/workbenches/upi/foarge-credentials').catch(() => ({ total: 0, available: 0, cooldown: 0, invalid: 0, usable: 0, items: [] })) : Promise.resolve(null),
+    ]).then(([profileResponse, activeResponse, poolResponse]) => {
       if (!alive) return
       const nextProfile = normalizeProfile(profileResponse)
       const merged = { ...DEFAULT_CONFIG[moduleKey], ...(nextProfile?.config || {}) }
       setProfile(nextProfile)
       setConfig(merged)
+      if (poolResponse) setFoargePool(poolResponse)
       if (nextProfile?.updated_at) {
         setProxySavedAt({
           registration_proxy_pool: String(nextProfile.updated_at),
@@ -2915,6 +3051,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
   const startRun = async () => {
     setPageError('')
+    if (moduleKey === 'upi' && !upiReadiness.ready) {
+      setPageError(upiReadiness.errors.join('；'))
+      return
+    }
     if (moduleKey === 'register' && mode === 'auto_register' && Number(config.count || 1) > Number(emailInventory.available || 0)) {
       setPageError(text(language, `未使用邮箱只剩 ${Number(emailInventory.available || 0)} 个，少于本次注册数量。`, `Only ${Number(emailInventory.available || 0)} unused mailboxes remain, fewer than this run requires.`))
       return
@@ -2987,6 +3127,17 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     }
   }
 
+  const adoptCreatedRun = (response: any) => {
+    const nextRun = normalizeRun(response)
+    setRun(nextRun)
+    setTask(response?.task || null)
+    setRunItems([])
+    setSelectedProgressItemId('')
+    setLogAccountScope('all')
+    const nextId = String(nextRun?.id || nextRun?.run_id || '')
+    if (nextId) loadRun(nextId).catch(() => {})
+  }
+
   const runEntryMode = String(run?.entry_mode || mode) as WorkbenchEntryMode
   const stages = getStages(moduleKey, runEntryMode)
   const currentRunItems = runId
@@ -2996,11 +3147,12 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const selectedProgressItem = progressItems.find(
     (item) => String(item?.id || item?.run_item_id || '') === selectedProgressItemId,
   )
-  const activeItem = selectedProgressItem
+  const fallbackActiveItem = selectedProgressItem
     || progressItems.find((item) => !TERMINAL_RUN_STATUSES.has(String(item.status || '')))
     || (run?.current_item && typeof run.current_item === 'object' ? run.current_item : null)
     || progressItems[0]
     || null
+  const activeItem = moduleKey === 'kakao' ? selectedProgressItem || null : fallbackActiveItem
   const itemResult = activeItem?.result && typeof activeItem.result === 'object'
     ? activeItem.result
     : activeItem?.result_summary_json && typeof activeItem.result_summary_json === 'object'
@@ -3062,11 +3214,15 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       return
     }
     if (selectedProgressItem) return
+    if (moduleKey === 'kakao' || moduleKey === 'upi') {
+      if (selectedProgressItemId) setSelectedProgressItemId('')
+      return
+    }
     const next = progressItems.find(
       (item) => !TERMINAL_RUN_STATUSES.has(String(item?.status || '')),
     ) || progressItems[0]
     setSelectedProgressItemId(String(next?.id || next?.run_item_id || ''))
-  }, [progressItems, selectedProgressItem, selectedProgressItemId])
+  }, [moduleKey, progressItems, selectedProgressItem, selectedProgressItemId])
 
   return (
     <div className="workbench-page space-y-5 text-[15px]">
@@ -3138,7 +3294,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             {mode === 'manual_token' ? (
               <div className="mt-4">
                 <ManualCredentialPanel value={manualValue} onChange={setManualValue} parsed={parsedCredentials} selected={selectedCredentials} onParsed={setParsedCredentials} onSelectedChange={setSelectedCredentials} disabled={runActive} language={language} />
-                <div className="mt-3 flex justify-end">{runActive ? <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading} className="w-full sm:w-auto">{runActionLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}{text(language, '停止当前任务', 'Stop current run')}</Button> : <Button size="sm" onClick={startRun} disabled={starting || saveState === 'loading'} className="w-full sm:w-auto">{starting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Play className="mr-1.5 h-3.5 w-3.5" />}{text(language, meta.actionZh, meta.actionEn)}</Button>}</div>
+                <div className="mt-3 flex justify-end">{runActive ? <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading} className="w-full sm:w-auto">{runActionLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}{text(language, '停止当前任务', 'Stop current run')}</Button> : <Button size="sm" onClick={startRun} disabled={startDisabled} className="w-full sm:w-auto">{starting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Play className="mr-1.5 h-3.5 w-3.5" />}{text(language, meta.actionZh, meta.actionEn)}</Button>}</div>
               </div>
             ) : (
               <>
@@ -3151,7 +3307,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                   <div><FieldLabel>{text(language, '本次 Free 目标', 'Free target')}</FieldLabel><input type="number" min="1" max="1000" value={config.account_batch_target || 10} disabled={runActive} onChange={(event) => updateConfig('account_batch_target', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '最新账号检查上限', 'Newest scan limit')}</FieldLabel><input type="number" min="1" max="1000000" value={accountScanLimit} disabled={runActive} onChange={(event) => updateConfig('account_scan_limit', Math.max(1, Number(event.target.value)))} className="control-surface" /></div>
                   <button type="button" role="switch" aria-checked={smartAccountRefill} disabled={runActive} onClick={() => updateConfig('smart_account_refill', !smartAccountRefill)} className="flex h-10 items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 text-left disabled:opacity-60"><span className="min-w-0 flex-1"><span className="block text-xs font-semibold text-[var(--text-primary)]">{text(language, '智能补号', 'Smart refill')}</span><span className="block truncate text-[11px] text-[var(--text-muted)]">{smartAccountRefill ? text(language, '库存不足时注册', 'Register when short') : text(language, '仅现有库存', 'Existing only')}</span></span><span className={cn('relative h-6 w-11 shrink-0 rounded-full', smartAccountRefill ? 'bg-[var(--accent)]' : 'bg-[var(--border)]')}><span className={cn('absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform', smartAccountRefill ? 'translate-x-5' : 'translate-x-0.5')} /></span></button>
-                  {runActive ? <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading} className="h-10 w-full md:w-auto">{runActionLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}{text(language, '停止', 'Stop')}</Button> : <Button size="sm" onClick={startRun} disabled={starting || saveState === 'loading'} className="h-10 w-full md:w-auto">{starting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Play className="mr-1.5 h-3.5 w-3.5" />}{text(language, meta.actionZh, meta.actionEn)}</Button>}
+                  {runActive ? <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading} className="h-10 w-full md:w-auto">{runActionLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}{text(language, '停止', 'Stop')}</Button> : <Button size="sm" onClick={startRun} disabled={startDisabled} className="h-10 w-full md:w-auto">{starting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Play className="mr-1.5 h-3.5 w-3.5" />}{text(language, meta.actionZh, meta.actionEn)}</Button>}
                 </div>
                 <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">
                   <Route className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
@@ -3166,7 +3322,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               {moduleKey === 'upi' ? <>
                 <CompactProxyPoolRow compact label={text(language, '印度代理池', 'India proxy pool')} description={text(language, '入口与出口共用', 'Shared ingress and egress')} routeLabel={text(language, '印度入口 + 印度出口', 'India ingress + India egress')} value={String(config.upi_inout_proxy_pool || '')} savedAt={proxySavedAt.upi_inout_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="socks5h://user:pass@india-host:port" language={language} testKind="inout" onSave={(value) => saveProxyPool('upi_inout_proxy_pool', value)} />
                 <CompactProxyPoolRow compact label={text(language, '中间段代理池', 'Middle proxy pool')} description="Promotion / Middle" routeLabel="Promotion / Middle" value={String(config.upi_promotion_proxy_pool || '')} savedAt={proxySavedAt.upi_promotion_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="socks5h://user:pass@other-host:port" language={language} testKind="promotion" onSave={(value) => saveProxyPool('upi_promotion_proxy_pool', value)} />
-                <UpiServiceDialogRow compact kind="foarge" value={config.api_payment || {}} savedAt={proxySavedAt.api_payment || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('api_payment', value)} />
+                <UpiServiceDialogRow compact kind="foarge" value={config.api_payment || {}} savedAt={proxySavedAt.api_payment || profile?.updated_at} disabled={runActive} language={language} foargePool={foargePool} onFoargePoolChange={setFoargePool} onSave={(value) => saveSettingsSection('api_payment', value)} />
                 <UpiServiceDialogRow compact kind="codex" value={config.codex_followup || {}} savedAt={proxySavedAt.codex_followup || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('codex_followup', value)} />
               </> : <>
                 <CompactProxyPoolRow compact label={text(language, '韩国 KR 代理池', 'Korea KR proxy pool')} description={text(language, 'Checkout、Provider、Approve 共用', 'Shared by checkout, provider, and approve')} routeLabel="KR Checkout / Provider / Approve" value={String(config.kakao_kr_proxy_pool || '')} savedAt={proxySavedAt.kakao_kr_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@kr-host:port" language={language} testKind="kakao" onSave={(value) => saveProxyPool('kakao_kr_proxy_pool', value)} />
@@ -3175,6 +3331,18 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 <UpiServiceDialogRow compact kind="codex" value={config.codex_followup || {}} savedAt={proxySavedAt.codex_followup || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('codex_followup', value)} />
               </>}
             </div>
+
+            {moduleKey === 'upi' ? (
+              <div className={cn('mt-3 rounded-lg border px-3 py-2.5', upiReadiness.ready ? 'border-emerald-500/25 bg-emerald-500/[0.05]' : 'border-red-500/25 bg-red-500/[0.05]')}>
+                <div className="flex items-center gap-2">
+                  {upiReadiness.ready ? <CheckCircle2 className="h-4 w-4 text-emerald-500" /> : <AlertCircle className="h-4 w-4 text-red-500" />}
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">{upiReadiness.ready ? text(language, '运行配置已就绪', 'Run configuration is ready') : text(language, '运行配置尚未就绪', 'Run configuration is not ready')}</span>
+                  <Badge variant={upiReadiness.ready ? 'success' : 'danger'} className="ml-auto">{upiReadiness.ready ? text(language, '可以启动', 'Ready') : text(language, `${upiReadiness.errors.length} 项缺失`, `${upiReadiness.errors.length} missing`)}</Badge>
+                </div>
+                {upiReadiness.errors.length > 0 ? <div className="mt-2 grid gap-1 text-[11px] text-red-400">{upiReadiness.errors.map((message) => <div key={message}>• {message}</div>)}</div> : null}
+                {upiReadiness.warnings.length > 0 ? <div className="mt-2 grid gap-1 text-[11px] text-amber-400">{upiReadiness.warnings.map((message) => <div key={message}>• {message}</div>)}</div> : null}
+              </div>
+            ) : null}
 
             {moduleKey === 'kakao' ? (
               <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5">
@@ -3396,6 +3564,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               </div>
             ) : (
               <div className="mt-4 rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">{run ? text(language, '当前没有正在执行的账号；可在下方结果表查看每个账号的进度与结果。', 'No account is active; review per-account progress and results in the table below.') : text(language, '任务启动后，这里会按并发账号分别显示进度。', 'Per-account progress will appear here after the run starts.')}</div>
+            ) : moduleKey === 'kakao' ? (
+              <div className="mt-4 rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">{text(language, '账号阶段时间线已移到下方账号列表中；点击任意账号即可在该行下方展开，不会自动切换或自动选中。', 'Account timelines are shown inline in the account list below. Click an account to expand it; selection never changes automatically.')}</div>
             ) : (
               <div className="mt-4"><StageProgress stages={stages} currentStage={currentStage} status={activeItemStatus || runStatus} language={language} /></div>
             )}
@@ -3405,11 +3575,9 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
       {moduleKey === 'register'
         ? <RecentRegistrationSuccesses language={language} refreshKey={`${runStatus}-${success}-${run?.updated_at || ''}`} />
-        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} onSelectItem={(item) => { setSelectedProgressItemId(String(item?.id || item?.run_item_id || '')); setLogAccountScope('selected') }} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : undefined} />}
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} onSelectItem={(item) => { const nextId = String(item?.id || item?.run_item_id || ''); setSelectedProgressItemId(nextId); setLogAccountScope(nextId ? 'selected' : 'all') }} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : moduleKey === 'upi' && runId ? () => loadResults(runId) : undefined} onRunCreated={moduleKey === 'upi' ? adoptCreatedRun : undefined} />}
 
-      {moduleKey === 'register' ? null : moduleKey === 'upi' ? (
-        <UpiRunReviewPanel items={runItems} historicalBanned={Array.isArray(workbenchInventory?.accounts?.banned_items) ? workbenchInventory.accounts.banned_items : []} language={language} />
-      ) : moduleKey === 'kakao' ? null : (
+      {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' ? null : (
         <Card className="overflow-hidden p-0">
           <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] px-4 py-3">
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]"><Users className="h-4 w-4" /></span>

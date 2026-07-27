@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import Lock
 
 from sqlalchemy import case, or_
@@ -12,6 +12,7 @@ from core.db import (
     AccountModel,
     AccountOverviewModel,
     ExtractedLinkModel,
+    FoargeCredentialModel,
     WorkbenchProfileModel,
     WorkbenchRunItemModel,
     WorkbenchRunModel,
@@ -25,8 +26,65 @@ def _utcnow():
 
 _TERMINAL_ITEM_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
 _TERMINAL_RUN_STATUSES = _TERMINAL_ITEM_STATUSES | {"partially_succeeded"}
+_KAKAO_TIMED_STAGES = frozenset(
+    {
+        "preparing",
+        "registering",
+        "credential_ready",
+        "parse_credentials",
+        "select_accounts",
+        "preflight",
+        "extracting",
+        "saving",
+        "api_payment",
+        "plus_recheck",
+        "subscription_cancel",
+        "codex_followup",
+    }
+)
 _KAKAO_CDK_LOCK = Lock()
 _KAKAO_CDK_RESERVATIONS: dict[int, set[str]] = {}
+_FOARGE_CREDENTIAL_LOCK = Lock()
+
+
+def _foarge_credential_id(credential: str) -> str:
+    digest = hashlib.sha256(str(credential or "").strip().encode("utf-8")).hexdigest()
+    return f"fc_{digest[:20]}"
+
+
+def _mask_foarge_credential(credential: str) -> str:
+    value = str(credential or "").strip()
+    if len(value) <= 10:
+        return "*" * max(4, len(value))
+    return f"{value[:5]}…{value[-5:]}"
+
+
+def _foarge_auth_mode(credential: str, fallback: str = "api_key") -> str:
+    if str(credential or "").strip().upper().startswith("PBK-"):
+        return "pbk"
+    return fallback if fallback in {"api_key", "pbk"} else "api_key"
+
+
+def _foarge_credential_dict(item: FoargeCredentialModel, *, include_secret: bool = False) -> dict:
+    value = {
+        "id": item.id,
+        "profile_id": item.profile_id,
+        "masked": _mask_foarge_credential(item.credential),
+        "auth_mode": item.auth_mode,
+        "status": item.status,
+        "failure_count": int(item.failure_count or 0),
+        "retry_after": item.retry_after,
+        "retry_after_epoch": item.retry_after.timestamp() if item.retry_after else 0.0,
+        "last_error": item.last_error,
+        "last_checked_at": item.last_checked_at,
+        "last_used_at": item.last_used_at,
+        "removed": bool(item.removed),
+        "created_at": item.created_at,
+        "updated_at": item.updated_at,
+    }
+    if include_secret:
+        value["credential"] = item.credential
+    return value
 
 
 def _effective_finished_at(
@@ -39,6 +97,104 @@ def _effective_finished_at(
     if str(status or "").strip().lower() in _TERMINAL_RUN_STATUSES:
         return updated_at
     return None
+
+
+def _parse_stage_timestamp(value) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _stage_timestamp(value: datetime) -> str:
+    normalized = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    return normalized.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _merge_kakao_stage_timings(
+    item: WorkbenchRunItemModel,
+    run: WorkbenchRunModel | None,
+    result: dict | None,
+    changes: dict,
+    now: datetime,
+) -> dict | None:
+    if run is None or str(run.module_key or "").strip().lower() != "kakao":
+        return result
+
+    stored_result = item.get_result()
+    payload = dict(stored_result)
+    if isinstance(result, dict):
+        payload.update(result)
+
+    stored_timings = stored_result.get("stage_timings")
+    incoming_timings = payload.get("stage_timings")
+    timings: dict[str, dict] = {}
+    for source in (stored_timings, incoming_timings):
+        if not isinstance(source, dict):
+            continue
+        for raw_stage, raw_entry in source.items():
+            if not isinstance(raw_entry, dict):
+                continue
+            stage = str(raw_stage or "").strip().lower()
+            timings[stage] = {**timings.get(stage, {}), **dict(raw_entry)}
+
+    previous_stage = str(item.stage or "").strip().lower()
+    next_stage = str(changes.get("stage", previous_stage) or "").strip().lower()
+    next_status = str(changes.get("status", item.status) or "").strip().lower()
+    transition_at = changes.get("started_at")
+    transition_time = transition_at if isinstance(transition_at, datetime) else now
+    finish_at = changes.get("finished_at")
+    finish_time = finish_at if isinstance(finish_at, datetime) else now
+
+    def start_stage(stage: str, started_at: datetime) -> None:
+        if stage not in _KAKAO_TIMED_STAGES:
+            return
+        entry = dict(timings.get(stage) or {})
+        if entry.get("started_at") and not entry.get("finished_at"):
+            timings[stage] = entry
+            return
+        entry["started_at"] = _stage_timestamp(started_at)
+        entry["finished_at"] = None
+        entry["elapsed_seconds"] = float(entry.get("elapsed_seconds") or 0)
+        entry["attempts"] = int(entry.get("attempts") or 0) + 1
+        timings[stage] = entry
+
+    def finish_stage(stage: str, finished_at: datetime) -> None:
+        if stage not in _KAKAO_TIMED_STAGES:
+            return
+        normalized_finished_at = _parse_stage_timestamp(finished_at) or now
+        entry = dict(timings.get(stage) or {})
+        started_at = _parse_stage_timestamp(entry.get("started_at"))
+        if started_at is None:
+            started_at = _parse_stage_timestamp(item.started_at) or normalized_finished_at
+            entry["started_at"] = _stage_timestamp(started_at)
+            entry["attempts"] = max(1, int(entry.get("attempts") or 0))
+        if not entry.get("finished_at"):
+            elapsed = max(0.0, (normalized_finished_at - started_at).total_seconds())
+            entry["elapsed_seconds"] = float(entry.get("elapsed_seconds") or 0) + elapsed
+            entry["finished_at"] = _stage_timestamp(normalized_finished_at)
+        timings[stage] = entry
+
+    if previous_stage != next_stage:
+        finish_stage(previous_stage, now)
+        start_stage(next_stage, transition_time)
+    else:
+        start_stage(next_stage, item.started_at or transition_time)
+
+    if next_status in _TERMINAL_ITEM_STATUSES:
+        terminal_stage = next_stage if next_stage in _KAKAO_TIMED_STAGES else previous_stage
+        finish_stage(terminal_stage, finish_time)
+
+    payload["stage_timings"] = timings
+    if isinstance(result, dict):
+        result["stage_timings"] = timings
+    return payload
 
 
 def _link_workbench_failure(
@@ -345,6 +501,210 @@ class WorkbenchesRepository:
             session.commit()
             session.refresh(item)
             return _profile_dict(item)
+
+    def _resolve_upi_profile_id(self, profile_id: int | None = None) -> int:
+        normalized = int(profile_id or 0)
+        with Session(engine) as session:
+            item = session.get(WorkbenchProfileModel, normalized) if normalized else session.exec(
+                select(WorkbenchProfileModel)
+                .where(WorkbenchProfileModel.module_key == "upi")
+                .where(WorkbenchProfileModel.is_default == True)  # noqa: E712
+            ).first()
+            if item is None or str(item.module_key or "").strip().lower() != "upi":
+                raise RuntimeError("upi_profile_missing")
+            return int(item.id or 0)
+
+    def import_legacy_foarge_credential(self, profile_id: int | None = None) -> dict:
+        normalized_profile_id = self._resolve_upi_profile_id(profile_id)
+        with Session(engine) as session:
+            profile = session.get(WorkbenchProfileModel, normalized_profile_id)
+            config = dict(profile.get_config() or {}) if profile else {}
+        payment = dict(config.get("api_payment") or {})
+        credential = str(payment.get("credential") or "").strip()
+        if credential:
+            self.add_foarge_credentials(
+                normalized_profile_id,
+                [credential],
+                auth_mode=str(payment.get("auth_mode") or "api_key"),
+            )
+        return self.list_foarge_credentials(normalized_profile_id)
+
+    def add_foarge_credentials(
+        self,
+        profile_id: int | None,
+        credentials: list[str],
+        *,
+        auth_mode: str = "api_key",
+    ) -> dict:
+        normalized_profile_id = self._resolve_upi_profile_id(profile_id)
+        mode = str(auth_mode or "api_key").strip().lower()
+        if mode not in {"api_key", "pbk"}:
+            raise ValueError("Foarge authentication mode must be api_key or pbk")
+        unique: list[str] = []
+        seen: set[str] = set()
+        for raw in credentials or []:
+            credential = str(raw or "").strip()
+            credential_id = _foarge_credential_id(credential) if credential else ""
+            if credential_id and credential_id not in seen:
+                seen.add(credential_id)
+                unique.append(credential)
+        if not unique:
+            return self.list_foarge_credentials(normalized_profile_id)
+        now = _utcnow()
+        with _FOARGE_CREDENTIAL_LOCK, Session(engine) as session:
+            for credential in unique:
+                credential_id = _foarge_credential_id(credential)
+                item = session.get(FoargeCredentialModel, credential_id)
+                if item is None:
+                    item = FoargeCredentialModel(
+                        id=credential_id,
+                        profile_id=normalized_profile_id,
+                        credential=credential,
+                    )
+                elif int(item.profile_id or 0) != normalized_profile_id:
+                    raise ValueError("Foarge credential already belongs to another profile")
+                item.credential = credential
+                item.auth_mode = _foarge_auth_mode(credential, mode)
+                item.status = "ready"
+                item.failure_count = 0
+                item.retry_after = None
+                item.last_error = ""
+                item.removed = False
+                item.updated_at = now
+                session.add(item)
+            session.commit()
+        return self.list_foarge_credentials(normalized_profile_id)
+
+    def list_foarge_credentials(
+        self,
+        profile_id: int | None = None,
+        *,
+        include_secret: bool = False,
+        usable_only: bool = False,
+    ) -> dict:
+        normalized_profile_id = self._resolve_upi_profile_id(profile_id)
+        with Session(engine) as session:
+            query = (
+                select(FoargeCredentialModel)
+                .where(FoargeCredentialModel.profile_id == normalized_profile_id)
+                .where(FoargeCredentialModel.removed == False)  # noqa: E712
+            )
+            if usable_only:
+                query = query.where(FoargeCredentialModel.status != "invalid")
+            items = session.exec(
+                query.order_by(
+                    case(
+                        (FoargeCredentialModel.status == "ready", 0),
+                        (FoargeCredentialModel.status == "error", 1),
+                        (FoargeCredentialModel.status == "cooldown", 2),
+                        else_=3,
+                    ),
+                    FoargeCredentialModel.last_used_at.asc(),
+                    FoargeCredentialModel.created_at.asc(),
+                )
+            ).all()
+        public_items = [
+            _foarge_credential_dict(item, include_secret=include_secret)
+            for item in items
+        ]
+        available = sum(item["status"] in {"ready", "error"} for item in public_items)
+        cooldown = sum(item["status"] == "cooldown" for item in public_items)
+        invalid = sum(item["status"] == "invalid" for item in public_items)
+        return {
+            "profile_id": normalized_profile_id,
+            "total": len(public_items),
+            "available": available,
+            "cooldown": cooldown,
+            "invalid": invalid,
+            "usable": available + cooldown,
+            "items": public_items,
+        }
+
+    def get_foarge_credential(self, credential_id: str, *, include_secret: bool = False) -> dict | None:
+        normalized_id = str(credential_id or "").strip()
+        if not normalized_id:
+            return None
+        with Session(engine) as session:
+            item = session.get(FoargeCredentialModel, normalized_id)
+            if item is None or item.removed:
+                return None
+            return _foarge_credential_dict(item, include_secret=include_secret)
+
+    def remove_foarge_credential(self, credential_id: str) -> dict:
+        normalized_id = str(credential_id or "").strip()
+        with _FOARGE_CREDENTIAL_LOCK, Session(engine) as session:
+            item = session.get(FoargeCredentialModel, normalized_id)
+            if item is None or item.removed:
+                raise ValueError("Foarge CDK does not exist")
+            profile_id = int(item.profile_id)
+            item.removed = True
+            item.updated_at = _utcnow()
+            session.add(item)
+            session.commit()
+        return self.list_foarge_credentials(profile_id)
+
+    def reset_foarge_credential(self, credential_id: str) -> dict:
+        normalized_id = str(credential_id or "").strip()
+        with _FOARGE_CREDENTIAL_LOCK, Session(engine) as session:
+            item = session.get(FoargeCredentialModel, normalized_id)
+            if item is None or item.removed:
+                raise ValueError("Foarge CDK does not exist")
+            profile_id = int(item.profile_id)
+            item.status = "ready"
+            item.failure_count = 0
+            item.retry_after = None
+            item.probe_locked_until = None
+            item.last_error = ""
+            item.last_checked_at = _utcnow()
+            item.updated_at = _utcnow()
+            session.add(item)
+            session.commit()
+        return self.list_foarge_credentials(profile_id)
+
+    def mark_foarge_credential(
+        self,
+        credential_id: str,
+        status: str,
+        *,
+        error: str = "",
+        retry_after_epoch: float = 0.0,
+        used: bool = False,
+    ) -> dict | None:
+        normalized_id = str(credential_id or "").strip()
+        normalized_status = str(status or "error").strip().lower()
+        if normalized_status == "exhausted":
+            normalized_status = "cooldown"
+        if normalized_status not in {"ready", "cooldown", "invalid", "error"}:
+            normalized_status = "error"
+        with _FOARGE_CREDENTIAL_LOCK, Session(engine) as session:
+            item = session.get(FoargeCredentialModel, normalized_id)
+            if item is None or item.removed:
+                return None
+            now = _utcnow()
+            item.status = normalized_status
+            if normalized_status == "ready":
+                item.failure_count = 0
+                item.retry_after = None
+                item.probe_locked_until = None
+                item.last_error = ""
+            elif normalized_status == "cooldown":
+                item.failure_count = max(0, int(item.failure_count or 0)) + 1
+                delay = min(300.0, 15.0 * (2 ** min(item.failure_count - 1, 5)))
+                if retry_after_epoch > 0:
+                    item.retry_after = datetime.fromtimestamp(retry_after_epoch, tz=timezone.utc)
+                else:
+                    item.retry_after = now + timedelta(seconds=delay)
+                item.last_error = str(error or "")[:1000]
+            else:
+                item.last_error = str(error or "")[:1000]
+            item.last_checked_at = now
+            if used:
+                item.last_used_at = now
+            item.updated_at = now
+            session.add(item)
+            session.commit()
+            session.refresh(item)
+            return _foarge_credential_dict(item)
 
     def consume_kakao_cdks(
         self,
@@ -679,11 +1039,13 @@ class WorkbenchesRepository:
             if not item:
                 return None
             now = _utcnow()
+            run = session.get(WorkbenchRunModel, item.run_id)
+            merged_result = _merge_kakao_stage_timings(item, run, result, changes, now)
             for key, value in changes.items():
                 if hasattr(item, key):
                     setattr(item, key, value)
-            if result is not None:
-                item.set_result(result)
+            if merged_result is not None:
+                item.set_result(merged_result)
             if credential is not None:
                 item.set_credential(credential)
             if item.finished_at is None and str(item.status or "").strip().lower() in _TERMINAL_RUN_STATUSES:

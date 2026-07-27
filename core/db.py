@@ -337,6 +337,25 @@ class WorkbenchProfileModel(SQLModel, table=True):
         self.config_json = json.dumps(data or {}, ensure_ascii=False)
 
 
+class FoargeCredentialModel(SQLModel, table=True):
+    __tablename__ = "foarge_credentials"
+
+    id: str = Field(primary_key=True)
+    profile_id: int = Field(index=True, foreign_key="workbench_profiles.id")
+    credential: str
+    auth_mode: str = Field(default="api_key", index=True)
+    status: str = Field(default="ready", index=True)
+    failure_count: int = 0
+    retry_after: Optional[datetime] = Field(default=None, index=True)
+    last_error: str = ""
+    last_checked_at: Optional[datetime] = None
+    last_used_at: Optional[datetime] = Field(default=None, index=True)
+    probe_locked_until: Optional[datetime] = None
+    removed: bool = Field(default=False, index=True)
+    created_at: datetime = Field(default_factory=_utcnow)
+    updated_at: datetime = Field(default_factory=_utcnow)
+
+
 class WorkbenchRunModel(SQLModel, table=True):
     __tablename__ = "workbench_runs"
     __table_args__ = (

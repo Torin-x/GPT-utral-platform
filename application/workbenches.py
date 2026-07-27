@@ -572,16 +572,35 @@ class WorkbenchesService:
 
     def get_profile(self, module_key: str) -> dict:
         key = _normalized_module(module_key)
-        return {"profile": _profile_with_canonical_followup(self.repository.get_profile(key))}
+        profile = _profile_with_canonical_followup(self.repository.get_profile(key))
+        if key == "upi" and profile:
+            pool = self.repository.import_legacy_foarge_credential(int(profile.get("id") or 0))
+            config = dict(profile.get("config") or {})
+            payment = dict(config.get("api_payment") or {})
+            payment.pop("credential", None)
+            payment["credential_pool_count"] = int(pool.get("total") or 0)
+            config["api_payment"] = payment
+            profile["config"] = config
+        return {"profile": profile}
 
     def list_profiles(self, module_key: str) -> dict:
         key = _normalized_module(module_key)
-        return {
-            "items": [
-                _profile_with_canonical_followup(profile)
-                for profile in self.repository.list_profiles(key)
-            ]
-        }
+        items = [
+            _profile_with_canonical_followup(profile)
+            for profile in self.repository.list_profiles(key)
+        ]
+        if key == "upi":
+            for profile in items:
+                if not profile:
+                    continue
+                pool = self.repository.import_legacy_foarge_credential(int(profile.get("id") or 0))
+                config = dict(profile.get("config") or {})
+                payment = dict(config.get("api_payment") or {})
+                payment.pop("credential", None)
+                payment["credential_pool_count"] = int(pool.get("total") or 0)
+                config["api_payment"] = payment
+                profile["config"] = config
+        return {"items": items}
 
     def list_recent_successes(self, module_key: str, *, limit: int = 20) -> dict[str, Any]:
         key = _normalized_module(module_key)
@@ -615,8 +634,14 @@ class WorkbenchesService:
     ) -> dict:
         key = _normalized_module(module_key)
         normalized_config = _canonical_followup_config(dict(config or {}))
+        legacy_credential = ""
+        legacy_auth_mode = "api_key"
         if key == "upi":
             normalized_config = canonical_upi_config(normalized_config)
+            payment = dict(normalized_config.get("api_payment") or {})
+            legacy_credential = str(payment.pop("credential", "") or "").strip()
+            legacy_auth_mode = str(payment.get("auth_mode") or "api_key")
+            normalized_config["api_payment"] = payment
         elif key == "kakao":
             normalized_config = canonical_kakao_config(normalized_config)
         try:
@@ -632,6 +657,12 @@ class WorkbenchesService:
         from services.workbench_backup import workbench_backup
 
         workbench_backup.request_snapshot("profile_saved")
+        if key == "upi" and legacy_credential:
+            self.repository.add_foarge_credentials(
+                int(profile.get("id") or 0),
+                [legacy_credential],
+                auth_mode=legacy_auth_mode,
+            )
         return {"ok": True, "profile": profile}
 
     def parse_credentials(self, value: str) -> dict:
@@ -1253,6 +1284,52 @@ class WorkbenchesService:
             raise ValueError(f"Foarge 连通性测试未能完成：{exc}") from exc
         return dict(result or {})
 
+    def list_foarge_credentials(self, profile_id: int | None = None) -> dict[str, Any]:
+        return self.repository.import_legacy_foarge_credential(profile_id)
+
+    def add_foarge_credentials(self, payload: dict[str, Any]) -> dict[str, Any]:
+        data = dict(payload or {})
+        credentials = [
+            str(value or "").strip()
+            for value in data.get("credentials") or []
+            if str(value or "").strip()
+        ]
+        if not credentials:
+            raise ValueError("Please add at least one Foarge CDK")
+        return self.repository.add_foarge_credentials(
+            data.get("profile_id"),
+            credentials,
+            auth_mode=str(data.get("auth_mode") or "api_key"),
+        )
+
+    def remove_foarge_credential(self, credential_id: str) -> dict[str, Any]:
+        return self.repository.remove_foarge_credential(credential_id)
+
+    def reset_foarge_credential(self, credential_id: str) -> dict[str, Any]:
+        return self.repository.reset_foarge_credential(credential_id)
+
+    def test_foarge_credential(self, credential_id: str) -> dict[str, Any]:
+        record = self.repository.get_foarge_credential(credential_id, include_secret=True)
+        if not record:
+            raise ValueError("Foarge CDK does not exist")
+        profile = self.repository.get_profile_by_id(int(record.get("profile_id") or 0)) or {}
+        payment = dict(dict(profile.get("config") or {}).get("api_payment") or {})
+        try:
+            result = self.test_foarge(
+                {
+                    "credential": record.get("credential"),
+                    "base_url": payment.get("base_url") or "https://foarge.com/api/publisher/v1",
+                }
+            )
+        except ValueError as exc:
+            message = str(exc)
+            lowered = message.lower()
+            status = "invalid" if any(value in lowered for value in ("401", "403", "404", "invalid")) else "error"
+            self.repository.mark_foarge_credential(credential_id, status, error=message)
+            raise
+        self.repository.mark_foarge_credential(credential_id, "ready", used=True)
+        return {"ok": True, "credential_id": credential_id, "result": result}
+
     def list_accounts(
         self,
         *,
@@ -1737,6 +1814,17 @@ class WorkbenchesService:
         config_snapshot = _canonical_followup_config(config_snapshot)
         if key == "upi":
             config_snapshot = canonical_upi_config(config_snapshot)
+            payment = dict(config_snapshot.get("api_payment") or {})
+            if payment.get("enabled"):
+                pool = self.repository.import_legacy_foarge_credential(
+                    int((profile or {}).get("id") or 0)
+                )
+                if int(pool.get("usable") or 0) <= 0:
+                    raise ValueError("Foarge is enabled but the CDK pool has no usable credential")
+                payment.pop("credential", None)
+                payment["credential_pool_enabled"] = True
+                payment["credential_pool_count"] = int(pool.get("total") or 0)
+                config_snapshot["api_payment"] = payment
         elif key == "kakao":
             config_snapshot = canonical_kakao_config(config_snapshot)
 
@@ -1828,6 +1916,276 @@ class WorkbenchesService:
 
         workbench_backup.request_snapshot("workbench_failed_results_cleared")
         return {"ok": True, **result}
+
+    def reconcile_upi_item(self, item_id: int) -> dict[str, Any]:
+        normalized_item_id = int(item_id or 0)
+        item = self.repository.get_item_model(normalized_item_id)
+        if not item:
+            raise ValueError("UPI 账号记录不存在")
+        source = self.repository.get_run(str(item.run_id or ""), include_secret=True)
+        if not source or str(source.get("module_key") or "") != "upi":
+            raise ValueError("该记录不属于 UPI 工作台")
+
+        result = dict(item.get_result() or {})
+        credential = dict(item.get_credential() or {})
+        account_id = int(item.account_id or result.get("account_id") or 0)
+        email = str(item.email or result.get("email") or "").strip()
+        token = str(
+            credential.get("access_token")
+            or credential.get("accessToken")
+            or credential.get("token")
+            or ""
+        ).strip()
+        if account_id and not token:
+            with Session(engine) as session:
+                account_model = session.get(AccountModel, account_id)
+                if account_model:
+                    account = build_platform_account(session, account_model)
+                    token = str(account.token or "").strip()
+                    email = email or str(account_model.email or "").strip()
+        if not token:
+            raise ValueError("该账号缺少 Access Token，无法重新检查套餐")
+
+        config = canonical_upi_config(dict(source.get("config_snapshot") or {}))
+        from application.workbench_pipeline import (
+            _mark_account_plus,
+            _mark_account_subscription,
+            _resolve_local_proxy,
+            _schedule_codex_oauth_followup,
+        )
+
+        config["local_proxy"] = _resolve_local_proxy(config)
+        checked_at = _utcnow().isoformat().replace("+00:00", "Z")
+        payment_task_id = str(
+            result.get("payment_task_id")
+            or dict(result.get("upi_state") or {}).get("payment_task_id")
+            or dict(result.get("payment") or {}).get("job_id")
+            or ""
+        ).strip()
+        payment_config = dict(config.get("api_payment") or {})
+        payment_result: dict[str, Any] = {}
+        payment_error = ""
+        if payment_task_id and payment_config.get("enabled"):
+            preferred_id = str(
+                result.get("foarge_credential_id")
+                or dict(result.get("payment") or {}).get("credential_id")
+                or ""
+            ).strip()
+            try:
+                pool = self.repository.list_foarge_credentials(
+                    int(source.get("profile_id") or 0),
+                    include_secret=True,
+                    usable_only=True,
+                )
+            except RuntimeError:
+                pool = {"items": []}
+            candidates = [dict(entry) for entry in pool.get("items") or []]
+            candidates.sort(key=lambda entry: str(entry.get("id") or "") != preferred_id)
+            legacy = str(payment_config.get("credential") or "").strip()
+            if legacy and not candidates:
+                candidates = [{"id": "legacy_single", "credential": legacy}]
+            errors: list[str] = []
+            for candidate in candidates:
+                candidate_config = dict(config)
+                candidate_payment = dict(payment_config)
+                candidate_payment["credential"] = str(candidate.get("credential") or "")
+                candidate_payment.pop("credentials", None)
+                candidate_config["api_payment"] = candidate_payment
+                try:
+                    payment_response = legacy_engine_bridge.run(
+                        "upi.payment_status",
+                        run_item_id=normalized_item_id,
+                        input_data={
+                            "task_id": payment_task_id,
+                            "link_expires_at": result.get("link_expires_at") or "",
+                        },
+                        config=candidate_config,
+                        timeout=max(20.0, float(payment_config.get("status_timeout") or 15.0) + 10.0),
+                    )
+                    payment_result = dict(payment_response.get("payment") or {})
+                    matched_id = str(candidate.get("id") or "")
+                    if matched_id:
+                        payment_result["credential_id"] = matched_id
+                        result["foarge_credential_id"] = matched_id
+                        if matched_id != "legacy_single":
+                            self.repository.mark_foarge_credential(matched_id, "ready", used=True)
+                    break
+                except Exception as exc:
+                    errors.append(f"{candidate.get('id') or 'credential'}: {type(exc).__name__}: {exc}")
+            if not payment_result and errors:
+                payment_error = "; ".join(errors)[-2000:]
+
+        subscription_error = ""
+        subscription: dict[str, Any] = {}
+        try:
+            response = legacy_engine_bridge.run(
+                "upi.subscription",
+                run_item_id=normalized_item_id,
+                input_data={"access_token": token},
+                config=config,
+                timeout=max(35.0, float(config.get("subscription_check_timeout") or 25.0) + 10.0),
+            )
+            raw_subscription = dict(response.get("subscription") or {})
+            plan = str(raw_subscription.get("status") or "unknown").strip().lower()
+            subscription = {
+                "plan": plan if plan in {"free", "plus", "team"} else "unknown",
+                "source": str(raw_subscription.get("source") or ""),
+                "account_id": str(raw_subscription.get("account_id") or ""),
+                "active": raw_subscription.get("active"),
+                "route": str(raw_subscription.get("route") or ""),
+                "checked_at": checked_at,
+            }
+        except Exception as exc:
+            subscription_error = f"{type(exc).__name__}: {exc}"
+
+        if not subscription and payment_error:
+            raise ValueError(f"支付状态与套餐状态均刷新失败：{payment_error}; {subscription_error}")
+
+        plan = str(subscription.get("plan") or "unknown")
+        if subscription:
+            _mark_account_subscription(account_id, subscription)
+        if payment_result:
+            result["payment"] = {**dict(result.get("payment") or {}), **payment_result}
+            result["payment_task_id"] = str(payment_result.get("job_id") or payment_task_id)
+            result["payment_status"] = str(payment_result.get("status") or "")
+            result["remote_status"] = str(payment_result.get("remote_status") or "")
+            if payment_result.get("link_expires_at"):
+                result["link_expires_at"] = payment_result["link_expires_at"]
+        if subscription:
+            result["postflight_plan"] = plan
+
+        reconciliation = {
+            "checked_at": checked_at,
+            "payment": payment_result,
+            "payment_error": payment_error,
+            "postcheck": subscription,
+            "subscription_error": subscription_error,
+            "terminal": "plus_confirmed" if plan in {"plus", "team"} else "not_confirmed",
+            "source": "manual_reconciliation",
+        }
+        result["manual_reconciliation"] = reconciliation
+        result["reconciliation"] = {**dict(result.get("reconciliation") or {}), **reconciliation}
+        upi_state = dict(result.get("upi_state") or {})
+        history = [dict(entry) for entry in upi_state.get("history") or [] if isinstance(entry, dict)]
+        history.append(
+            {
+                "stage": "terminal_plus_confirmed" if plan in {"plus", "team"} else "plus_recheck",
+                "at": checked_at,
+                "message": "手动对账确认 Plus" if plan in {"plus", "team"} else "手动对账完成，尚未确认 Plus",
+            }
+        )
+        upi_state.update(
+            {
+                "current_stage": "terminal_plus_confirmed" if plan in {"plus", "team"} else "plus_recheck",
+                "terminal": "plus_confirmed" if plan in {"plus", "team"} else upi_state.get("terminal"),
+                "postflight_plan": plan,
+                "postcheck": subscription,
+                "payment_task_id": str(result.get("payment_task_id") or payment_task_id),
+                "remote_status": str(result.get("remote_status") or ""),
+                "history": history[-200:],
+            }
+        )
+        result["upi_state"] = upi_state
+
+        followup: dict[str, Any] = dict(result.get("codex_followup") or {})
+        status_changes: dict[str, Any] = {
+            "result": result,
+            "stage": "plus_recheck",
+        }
+        if plan in {"plus", "team"}:
+            _mark_account_plus(account_id, subscription)
+
+            class _RecoveryLogger:
+                def log(_self, message: str, **kwargs: Any) -> None:
+                    self._record_account_action(
+                        account_id,
+                        action_id=f"upi_reconcile_{normalized_item_id}",
+                        action="codex_followup",
+                        status="info",
+                        message=message,
+                        details=dict(kwargs.get("detail") or {}),
+                    )
+
+            live_codex = self.get_codex_account_statuses([account_id]).get("items") or []
+            latest_codex = dict(live_codex[0].get("latest_codex") or {}) if live_codex else {}
+            if str(latest_codex.get("status") or "") != "succeeded":
+                followup = _schedule_codex_oauth_followup(
+                    config,
+                    account_id,
+                    _RecoveryLogger(),
+                    registration=(result.get("registration") if isinstance(result.get("registration"), dict) else None),
+                )
+                result["codex_followup"] = followup
+            status_changes.update(
+                status="succeeded",
+                stage="completed",
+                error_code="",
+                error_message="",
+                finished_at=_utcnow(),
+            )
+
+        updated = self.repository.update_item(normalized_item_id, **status_changes)
+        self.repository.summarize_run(str(item.run_id or ""))
+        self._record_account_action(
+            account_id,
+            action_id=f"upi_reconcile_{normalized_item_id}_{uuid.uuid4().hex[:8]}",
+            action="upi_payment_reconcile",
+            status="succeeded" if subscription else "failed",
+            message=(
+                f"UPI 支付与套餐状态已刷新：{plan}"
+                if subscription
+                else f"UPI 支付状态已刷新，但套餐检查失败：{subscription_error}"
+            ),
+            details=reconciliation,
+        )
+        from services.workbench_backup import workbench_backup
+
+        workbench_backup.request_snapshot("upi_payment_reconciled")
+        return {
+            "ok": True,
+            "item": updated,
+            "payment": payment_result,
+            "subscription": subscription,
+            "codex_followup": followup,
+            "warnings": [message for message in (payment_error, subscription_error) if message],
+        }
+
+    def retry_upi_item(self, item_id: int) -> dict[str, Any]:
+        normalized_item_id = int(item_id or 0)
+        item = self.repository.get_item_model(normalized_item_id)
+        if not item:
+            raise ValueError("UPI 账号记录不存在")
+        source = self.repository.get_run(str(item.run_id or ""), include_secret=True)
+        if not source or str(source.get("module_key") or "") != "upi":
+            raise ValueError("该记录不属于 UPI 工作台")
+        if str(item.status or "").strip().lower() not in {"failed", "interrupted", "cancelled"}:
+            raise ValueError("只有失败、中断或取消的账号可以创建补跑任务")
+        credential = dict(item.get_credential() or {})
+        if not credential:
+            raise ValueError("该账号缺少原始运行凭证，无法创建补跑任务")
+        profile = (
+            self.repository.get_profile_by_id(int(source["profile_id"]))
+            if source.get("profile_id")
+            else None
+        )
+        response = self._create_prepared_run(
+            module_key="upi",
+            entry_mode=str(source.get("entry_mode") or ENTRY_EXISTING_ACCOUNTS),
+            profile=profile,
+            config_snapshot=dict(source.get("config_snapshot") or {}),
+            prepared=[
+                {
+                    "account_id": item.account_id,
+                    "email": str(item.email or ""),
+                    "credential": credential,
+                }
+            ],
+            concurrency=1,
+            client_request_id=None,
+        )
+        response["source_run_id"] = str(item.run_id or "")
+        response["source_item_id"] = normalized_item_id
+        return response
 
     def cancel_run(self, run_id: str) -> dict | None:
         run = self.repository.get_run(str(run_id or ""))

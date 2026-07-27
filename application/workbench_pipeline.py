@@ -313,12 +313,19 @@ def _upi_item_config(config: dict[str, Any]) -> dict[str, Any]:
     item_config = dict(config or {})
     payment = dict(item_config.get("api_payment") or {})
     if payment.get("enabled"):
-        if not str(payment.get("credential") or "").strip():
+        candidates = [
+            dict(item)
+            for item in payment.get("credentials") or []
+            if isinstance(item, dict) and str(item.get("credential") or "").strip()
+        ]
+        if not str(payment.get("credential") or "").strip() and not candidates:
             raise UpiWorkflowError(
-                "Foarge API payment is enabled but credential is empty",
+                "Foarge API payment is enabled but the CDK pool is empty",
                 code="api_payment_credential_missing",
                 stage="preflight",
             )
+        if candidates:
+            payment["credentials"] = candidates
         payment["payment_timeout"] = max(
             1.0,
             float(payment.get("payment_timeout") or 1800.0),
@@ -1272,6 +1279,32 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         for assignment in proxy_assignments:
             assignment.update({key: value for key, value in config.items() if key not in assignment})
             assignment["local_proxy"] = config.get("local_proxy") or ""
+        payment = dict(config.get("api_payment") or {})
+        if payment.get("enabled"):
+            pool = repository.list_foarge_credentials(
+                profile_id,
+                include_secret=True,
+                usable_only=True,
+            )
+            credentials = [dict(item) for item in pool.get("items") or []]
+            if not credentials and str(payment.get("credential") or "").strip():
+                credentials = [{
+                    "id": "legacy_single",
+                    "credential": str(payment.get("credential") or "").strip(),
+                    "auth_mode": str(payment.get("auth_mode") or "api_key"),
+                    "status": "ready",
+                    "retry_after_epoch": 0.0,
+                }]
+            if not credentials:
+                logger.finish("failed", error="Foarge CDK pool has no usable credential")
+                return
+            for index, assignment in enumerate(proxy_assignments):
+                offset = index % len(credentials)
+                rotated = credentials[offset:] + credentials[:offset]
+                item_payment = dict(assignment.get("api_payment") or payment)
+                item_payment.pop("credential", None)
+                item_payment["credentials"] = rotated
+                assignment["api_payment"] = item_payment
         logger.log("UPI 两池游标已原子领取", detail={"run_id": run_id, "proxy_usage": proxy_usage})
     elif module_key == "kakao":
         from workbenches.kakao_proxy_allocator import reserve_kakao_proxy_assignments
@@ -2053,6 +2086,19 @@ def _handle_bridge_event(
     stage = str(event.get("stage") or "").strip()
     if event_type == "payment":
         stage = "api_payment"
+    if event_type == "foarge_credential":
+        stage = "api_payment"
+        credential_id = str(event.get("credential_id") or "").strip()
+        if credential_id and credential_id != "legacy_single":
+            repository.mark_foarge_credential(
+                credential_id,
+                str(event.get("status") or "error"),
+                error=str(event.get("error") or ""),
+                retry_after_epoch=float(event.get("retry_after") or 0.0),
+                used=bool(event.get("selected")),
+            )
+        if final_result is not None and credential_id:
+            final_result["foarge_credential_id"] = credential_id
 
     if upi_evidence is not None:
         upi_evidence.record(event)
@@ -2100,6 +2146,7 @@ def _handle_bridge_event(
                     "payment_task_id": str(update.get("job_id") or final_result.get("payment_task_id") or ""),
                     "remote_status": str(update.get("remote_status") or final_result.get("remote_status") or ""),
                     "payment_status": str(update.get("status") or final_result.get("payment_status") or ""),
+                    "foarge_credential_id": str(update.get("credential_id") or final_result.get("foarge_credential_id") or ""),
                 }
             )
         if upi_recorder is not None and upi_evidence is not None:
@@ -2133,9 +2180,9 @@ def _handle_bridge_event(
 
     if stage:
         repository.update_item(item_id, result=final_result, stage=stage)
-    elif final_result is not None and event_type in {"checkout", "payment", "error"}:
+    elif final_result is not None and event_type in {"checkout", "payment", "error", "foarge_credential"}:
         repository.update_item(item_id, result=final_result)
-    if event_type in {"log", "progress", "payment", "checkout", "error", "started"}:
+    if event_type in {"log", "progress", "payment", "checkout", "error", "started", "foarge_credential"}:
         message = str(event.get("message") or "")
         if not message and event_type == "payment":
             update = event.get("update") if isinstance(event.get("update"), dict) else {}
@@ -2144,6 +2191,8 @@ def _handle_bridge_event(
             message = "UPI 链接已生成"
         if not message and event_type == "error":
             message = str(event.get("error_code") or event.get("error_type") or "Bridge 异常")
+        if not message and event_type == "foarge_credential":
+            message = f"Foarge CDK status: {event.get('status') or 'unknown'}"
         if not message and event_type == "started":
             message = "Legacy Worker 已启动"
         logger.log(
