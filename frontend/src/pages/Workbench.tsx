@@ -2133,7 +2133,7 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
   }
 
   return (
-    <div className="flex min-h-[300px] max-h-[380px] flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[#0b1220] text-slate-200">
+    <div className="flex h-[380px] flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[#0b1220] text-slate-200">
       <div className="flex flex-wrap items-center gap-2 border-b border-white/10 bg-white/[0.04] px-3 py-2.5">
         <TerminalSquare className="h-4 w-4 text-sky-400" />
         <span className="text-sm font-semibold">{text(language, '实时运行日志', 'Live runtime log')}</span>
@@ -3575,7 +3575,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
       {moduleKey === 'register'
         ? <RecentRegistrationSuccesses language={language} refreshKey={`${runStatus}-${success}-${run?.updated_at || ''}`} />
-        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} onSelectItem={(item) => { const nextId = String(item?.id || item?.run_item_id || ''); setSelectedProgressItemId(nextId); setLogAccountScope(nextId ? 'selected' : 'all') }} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : moduleKey === 'upi' && runId ? () => loadResults(runId) : undefined} onRunCreated={moduleKey === 'upi' ? adoptCreatedRun : undefined} />}
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} onSelectItem={(item) => { const nextId = String(item?.id || item?.run_item_id || ''); if (nextId) { setSelectedProgressItemId(nextId); setLogAccountScope('selected') } else if (moduleKey !== 'upi') { setSelectedProgressItemId(''); setLogAccountScope('all') } }} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : moduleKey === 'upi' && runId ? () => loadResults(runId) : undefined} onRunCreated={moduleKey === 'upi' ? adoptCreatedRun : undefined} />}
 
       {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' ? null : (
         <Card className="overflow-hidden p-0">
