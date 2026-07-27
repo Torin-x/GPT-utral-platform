@@ -240,6 +240,7 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
       enabled: false,
       cdk_pool: '',
       used_cdk_pool: '',
+      api_key: '',
       base_url: 'http://kakao.sunny1023.tech',
       submit_timeout: 75,
       status_timeout: 30,
@@ -1129,6 +1130,7 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
                   </div>
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
+                  <div><FieldLabel>{text(language, 'API 认证密钥', 'API authentication key')}</FieldLabel><input type="password" value={draft.api_key || ''} onChange={(event) => update('api_key', event.target.value)} className="control-surface" autoComplete="off" placeholder="X-Api-Key" /></div>
                   <div><FieldLabel>{text(language, 'API 地址', 'API base URL')}</FieldLabel><input value={draft.base_url || 'http://kakao.sunny1023.tech'} onChange={(event) => update('base_url', event.target.value)} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '提交超时（秒）', 'Submit timeout (s)')}</FieldLabel><input type="number" min="5" max="300" value={draft.submit_timeout || 75} onChange={(event) => update('submit_timeout', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '状态轮询间隔（秒）', 'Status poll interval (s)')}</FieldLabel><input type="number" min="1" max="60" value={draft.poll_interval || 15} onChange={(event) => update('poll_interval', Number(event.target.value))} className="control-surface" /></div>
@@ -2009,7 +2011,7 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
   }, [selectedAccountId])
 
   useEffect(() => {
-    if (accountScope !== 'selected' || !selectedAccountId) return undefined
+    if (taskId || accountScope !== 'selected' || !selectedAccountId) return undefined
     const initial = window.setTimeout(() => {
       void loadAccountHistory()
     }, 0)
@@ -2020,18 +2022,18 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
       window.clearTimeout(initial)
       window.clearInterval(timer)
     }
-  }, [accountScope, loadAccountHistory, selectedAccountId])
+  }, [accountScope, loadAccountHistory, selectedAccountId, taskId])
 
   const accountScopedLogs = useMemo(() => {
     if (accountScope === 'all' || !selectedItem) return logs
-    if (accountHistoryLoaded && accountHistoryAccountId === selectedAccountId) return accountHistoryLogs
+    if (!taskId && accountHistoryLoaded && accountHistoryAccountId === selectedAccountId) return accountHistoryLogs
     const normalizedLabel = selectedAccountLabel.trim().toLowerCase()
     return logs.filter((log) => (
       (selectedRunItemId && (log.runItemId === selectedRunItemId || log.subtaskId === `workbench_item_${selectedRunItemId}`))
       || (selectedAccountId && log.accountId === selectedAccountId)
       || (normalizedLabel && log.item.trim().toLowerCase() === normalizedLabel)
     ))
-  }, [accountHistoryAccountId, accountHistoryLoaded, accountHistoryLogs, accountScope, logs, selectedAccountId, selectedAccountLabel, selectedItem, selectedRunItemId])
+  }, [accountHistoryAccountId, accountHistoryLoaded, accountHistoryLogs, accountScope, logs, selectedAccountId, selectedAccountLabel, selectedItem, selectedRunItemId, taskId])
   const stages = Array.from(new Set(accountScopedLogs.map((log) => log.stage).filter(Boolean)))
   const effectiveStageFilter = stages.includes(stageFilter) ? stageFilter : ''
   const filtered = useMemo(() => accountScopedLogs.filter((log) => {

@@ -11,12 +11,13 @@ from application.tasks import claim_next_runnable_task, execute_task, mark_incom
 @dataclass(slots=True)
 class TaskWorkerState:
     thread: threading.Thread
-    platform: str = ""
+    lane: str = ""
+    lane_weight: int = 1
     account_keys: set[str] = field(default_factory=set)
 
 
 class TaskRuntime:
-    def __init__(self, *, max_parallel_tasks: int = 3, max_parallel_per_platform: int = 1, poll_interval: float = 0.5):
+    def __init__(self, *, max_parallel_tasks: int = 12, max_parallel_per_platform: int = 1, poll_interval: float = 0.5):
         self.max_parallel_tasks = max_parallel_tasks
         self.max_parallel_per_platform = max_parallel_per_platform
         self.poll_interval = poll_interval
@@ -51,15 +52,18 @@ class TaskRuntime:
             self._reap_workers()
             with self._lock:
                 available_slots = self.max_parallel_tasks - len(self._workers)
-                running_platform_counts: dict[str, int] = {}
+                running_lane_usage: dict[str, int] = {}
                 busy_account_keys: set[str] = set()
                 for state in self._workers.values():
-                    if state.platform:
-                        running_platform_counts[state.platform] = running_platform_counts.get(state.platform, 0) + 1
+                    if state.lane:
+                        running_lane_usage[state.lane] = (
+                            running_lane_usage.get(state.lane, 0)
+                            + max(1, int(state.lane_weight or 1))
+                        )
                     busy_account_keys.update(state.account_keys)
             while available_slots > 0 and self._running:
                 task_info = claim_next_runnable_task(
-                    running_platform_counts=running_platform_counts,
+                    running_lane_usage=running_lane_usage,
                     busy_account_keys=busy_account_keys,
                     max_parallel_per_platform=self.max_parallel_per_platform,
                 )
@@ -75,11 +79,16 @@ class TaskRuntime:
                 with self._lock:
                     self._workers[task_id] = TaskWorkerState(
                         thread=worker,
-                        platform=str(task_info.get("platform", "") or ""),
+                        lane=str(task_info.get("lane", "") or ""),
+                        lane_weight=max(1, int(task_info.get("lane_weight") or 1)),
                         account_keys=set(task_info.get("account_keys") or []),
                     )
-                    if task_info.get("platform"):
-                        running_platform_counts[str(task_info["platform"])] = running_platform_counts.get(str(task_info["platform"]), 0) + 1
+                    if task_info.get("lane"):
+                        lane = str(task_info["lane"])
+                        running_lane_usage[lane] = (
+                            running_lane_usage.get(lane, 0)
+                            + max(1, int(task_info.get("lane_weight") or 1))
+                        )
                     busy_account_keys.update(set(task_info.get("account_keys") or []))
                 worker.start()
                 available_slots -= 1

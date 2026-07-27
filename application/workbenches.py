@@ -201,6 +201,9 @@ def _canonical_followup_config(config: dict[str, Any]) -> dict[str, Any]:
     if isinstance(followup, dict):
         normalized = dict(followup)
         normalized.pop("phone_lines", None)
+        normalized["concurrency"] = max(
+            1, min(int(normalized.get("concurrency") or 1), 10)
+        )
         data["codex_followup"] = normalized
     for legacy_key in (
         "codex_oauth_followup",

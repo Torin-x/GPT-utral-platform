@@ -94,6 +94,7 @@ def canonical_kakao_config(config: dict[str, Any]) -> dict[str, Any]:
     api_payment["cdk_usage_records"] = _normalized_cdk_usage_records(
         api_payment.get("cdk_usage_records")
     )
+    api_payment["api_key"] = str(api_payment.get("api_key") or "").strip()
     api_payment["base_url"] = str(
         api_payment.get("base_url") or "http://kakao.sunny1023.tech"
     ).strip().rstrip("/")

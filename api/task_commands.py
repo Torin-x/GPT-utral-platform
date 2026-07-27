@@ -42,7 +42,7 @@ class CodexOAuthTaskRequest(BaseModel):
     ids: list[int] = Field(default_factory=list)
     browser_mode: str = "legacy_cloak"
     bit_profile_id: str = ""
-    concurrency: int = 1
+    concurrency: int = Field(default=1, ge=1, le=10)
     sms_provider: str = ""
     sms_service: str = ""
     sms_country: str = ""

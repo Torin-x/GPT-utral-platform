@@ -13,6 +13,7 @@ class ConfigRepository:
         "team_manager_url", "team_manager_key",
         "any2api_url", "any2api_password",
         "global_local_proxy_url", "global_local_proxy_port",
+        "codex_oauth_concurrency",
     }
 
     def __init__(self, definitions: ProviderDefinitionsRepository | None = None):

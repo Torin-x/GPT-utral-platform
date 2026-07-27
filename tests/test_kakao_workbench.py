@@ -58,6 +58,7 @@ def test_kakao_config_and_allocator_preserve_http_proxy_scheme():
             "api_payment": {
                 "enabled": True,
                 "code": "AAAA-BBBB-CCCC-DDDD",
+                "api_key": "test-kakao-key",
             },
         }
     )
@@ -77,6 +78,8 @@ def test_kakao_config_and_allocator_preserve_http_proxy_scheme():
     assert usage["channel"]["nodes_per_account"] == 5
     assert usage["promotion"]["nodes_per_account"] == 1
     assert config["api_payment"]["cdk_pool"] == "AAAA-BBBB-CCCC-DDDD"
+    assert config["api_payment"]["api_key"] == "test-kakao-key"
+    assert config["api_payment"]["base_url"] == "http://kakao.sunny1023.tech"
     assert config["api_payment"]["poll_interval"] == 15
 
 
@@ -169,6 +172,7 @@ def test_kakao_open_api_submits_session_without_exposing_token_in_result():
         "AAAA-BBBB-CCCC-DDDD",
         "https://pay.nicepay.co.kr/demo",
         "secret-access-token",
+        api_key="secret-api-key",
         session=Client(),
     )
 
@@ -176,8 +180,10 @@ def test_kakao_open_api_submits_session_without_exposing_token_in_result():
     assert json.loads(captured["json"]["session"]) == {
         "accessToken": "secret-access-token"
     }
+    assert captured["headers"]["X-Api-Key"] == "secret-api-key"
     assert result["cancel_job_id"] == "job-123"
     assert "secret-access-token" not in json.dumps(result)
+    assert "secret-api-key" not in json.dumps(result)
 
 
 @pytest.mark.parametrize(
@@ -207,11 +213,37 @@ def test_kakao_open_api_identifies_used_cdk(status_code, message):
             "AAAA-BBBB-CCCC-DDDD",
             "https://pay.nicepay.co.kr/demo",
             "AT",
+            api_key="test-kakao-key",
             session=Client(),
         )
 
     assert raised.value.code == "cdk_already_used"
     assert raised.value.status_code == status_code
+
+
+def test_kakao_open_api_accepts_documented_status_response_without_ok_flag():
+    from workbenches.kakao_open_api import get_cancel_job
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {
+                "id": "job-documented",
+                "status": "timeout_released",
+                "isDone": True,
+                "result": {"ok": False, "message": "released"},
+            }
+
+    class Client:
+        def get(self, *_args, **_kwargs):
+            return Response()
+
+    result = get_cancel_job("job-documented", session=Client())
+
+    assert result["job_id"] == "job-documented"
+    assert result["status"] == "timeout_released"
+    assert result["result"] == {"ok": False, "message": "released"}
 
 
 def test_failed_kakao_submit_does_not_move_cdk_to_used_pool(monkeypatch):

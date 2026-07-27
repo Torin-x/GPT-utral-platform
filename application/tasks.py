@@ -154,6 +154,61 @@ def _task_account_keys(task_type: str, payload: dict[str, Any]) -> list[str]:
     return []
 
 
+def task_runtime_lane(
+    task_type: str,
+    payload: dict[str, Any],
+    platform: str = "",
+    *,
+    default_capacity: int = 1,
+) -> dict[str, Any]:
+    """Return the independent runtime lane and capacity consumed by a task."""
+
+    if task_type == TASK_TYPE_CODEX_OAUTH:
+        payload_concurrency = max(
+            1,
+            min(
+                int(
+                    payload.get("concurrency") or 1
+                ),
+                10,
+            ),
+        )
+        try:
+            from core.config_store import config_store
+
+            lane_capacity = max(
+                1,
+                min(
+                    int(
+                        config_store.get(
+                            "codex_oauth_concurrency",
+                            str(payload.get("queue_concurrency") or payload_concurrency),
+                        )
+                        or 1
+                    ),
+                    10,
+                ),
+            )
+        except (TypeError, ValueError):
+            lane_capacity = payload_concurrency
+        account_count = max(1, len(_task_account_keys(task_type, payload)))
+        return {
+            "lane": "codex_oauth",
+            "capacity": lane_capacity,
+            "weight": min(account_count, payload_concurrency),
+        }
+    if task_type == TASK_TYPE_WORKBENCH_PIPELINE and str(
+        payload.get("module_key") or ""
+    ).strip().lower() in {"pix", "upi", "kakao"}:
+        return {"lane": "link_payment", "capacity": 1, "weight": 1}
+    normalized_platform = str(platform or payload.get("platform") or "default").strip()
+    return {
+        "lane": f"platform:{normalized_platform or 'default'}",
+        "capacity": max(1, int(default_capacity or 1)),
+        "weight": 1,
+    }
+
+
 def serialize_task(task: TaskModel) -> dict[str, Any]:
     result = task.get_result()
     progress_total = int(task.progress_total or 0)
@@ -292,6 +347,19 @@ def create_phone_bind_task(payload: dict[str, Any]) -> dict[str, Any]:
 
 def create_codex_oauth_task(payload: dict[str, Any]) -> dict[str, Any]:
     normalized_payload = dict(payload or {})
+    normalized_payload["concurrency"] = max(
+        1, min(int(normalized_payload.get("concurrency") or 1), 10)
+    )
+    normalized_payload["queue_concurrency"] = max(
+        1,
+        min(
+            int(
+                normalized_payload.get("queue_concurrency")
+                or normalized_payload["concurrency"]
+            ),
+            10,
+        ),
+    )
     ids: list[int] = []
     seen: set[int] = set()
     for raw in normalized_payload.get("ids") or []:
@@ -502,11 +570,11 @@ def _request_cancel_mutation(task: TaskModel) -> None:
 
 def claim_next_runnable_task(
     *,
-    running_platform_counts: dict[str, int] | None = None,
+    running_lane_usage: dict[str, int] | None = None,
     busy_account_keys: set[str] | None = None,
     max_parallel_per_platform: int = 1,
 ) -> Optional[dict[str, Any]]:
-    running_platform_counts = dict(running_platform_counts or {})
+    running_lane_usage = dict(running_lane_usage or {})
     busy_account_keys = set(busy_account_keys or set())
     with Session(engine) as session:
         tasks = session.exec(
@@ -518,7 +586,17 @@ def claim_next_runnable_task(
             payload = task.get_payload()
             platform = task.platform or str(payload.get("platform", "") or "")
             account_keys = _task_account_keys(task.type, payload)
-            if platform and running_platform_counts.get(platform, 0) >= max_parallel_per_platform:
+            lane_info = task_runtime_lane(
+                task.type,
+                payload,
+                platform,
+                default_capacity=max_parallel_per_platform,
+            )
+            lane = str(lane_info["lane"])
+            lane_weight = int(lane_info["weight"])
+            if running_lane_usage.get(lane, 0) + lane_weight > int(
+                lane_info["capacity"]
+            ):
                 continue
             if account_keys and busy_account_keys.intersection(account_keys):
                 continue
@@ -527,7 +605,14 @@ def claim_next_runnable_task(
             task.updated_at = _utcnow()
             session.add(task)
             session.commit()
-            return {"id": task.id, "platform": platform, "account_keys": account_keys}
+            return {
+                "id": task.id,
+                "platform": platform,
+                "lane": lane,
+                "lane_weight": lane_weight,
+                "lane_capacity": int(lane_info["capacity"]),
+                "account_keys": account_keys,
+            }
     return None
 
 

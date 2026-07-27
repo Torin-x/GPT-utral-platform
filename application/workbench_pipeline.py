@@ -554,6 +554,7 @@ def _run_kakao_open_api_flow(
                 code,
                 link,
                 token,
+                api_key=str(payment.get("api_key") or ""),
                 api_base=str(payment.get("base_url") or ""),
                 timeout=float(payment.get("submit_timeout") or 75.0),
             )
@@ -885,7 +886,7 @@ def _run_kakao_open_api_flow(
 
         if state["plus_confirmed"] and (
             last_remote_error
-            or remote_status in {"refreshing", "error"}
+            or remote_status in {"refreshing", "timeout_released", "error", "undetermined"}
         ):
             return cancel_with_registration_proxy(
                 last_remote_error
@@ -894,6 +895,13 @@ def _run_kakao_open_api_flow(
         if state["status"] == "error":
             raise RuntimeError(
                 str(state.get("remote_result", {}).get("message") or "Kakao 取消订阅任务异常结束")
+            )
+        if state["status"] in {"timeout_released", "undetermined"}:
+            raise RuntimeError(
+                str(
+                    state.get("remote_result", {}).get("message")
+                    or f"Kakao 取消订阅任务结束：{state['status']}"
+                )
             )
         if state["status"] == "done":
             if not state["plus_confirmed"]:
@@ -1085,7 +1093,9 @@ def _schedule_codex_oauth_followup(
                 "ids": [int(account_id)],
                 "browser_mode": str(followup.get("browser_mode") or "legacy_cloak"),
                 "bit_profile_id": str(followup.get("bit_profile_id") or ""),
-                "concurrency": 1,
+                "concurrency": max(
+                    1, min(int(followup.get("concurrency") or 1), 10)
+                ),
             }
         )
         task_runtime.wake_up()

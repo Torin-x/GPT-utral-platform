@@ -9,7 +9,7 @@ import requests
 
 
 DEFAULT_API_BASE = "http://kakao.sunny1023.tech"
-TERMINAL_STATUSES = {"done", "error"}
+TERMINAL_STATUSES = {"done", "timeout_released", "error", "undetermined"}
 
 
 @dataclass(slots=True)
@@ -64,6 +64,7 @@ def submit_redeem(
     link: str,
     access_token: str,
     *,
+    api_key: str,
     api_base: str = DEFAULT_API_BASE,
     timeout: float = 75.0,
     session: requests.Session | None = None,
@@ -71,12 +72,15 @@ def submit_redeem(
     normalized_code = str(code or "").strip()
     normalized_link = str(link or "").strip()
     token = str(access_token or "").strip()
+    normalized_api_key = str(api_key or "").strip()
     if not normalized_code:
         raise KakaoOpenApiError("cdk_required", "请输入 Kakao CDK")
     if not normalized_link.startswith(("http://", "https://")):
         raise KakaoOpenApiError("invalid_link", "Kakao 支付链接格式无效")
     if not token:
         raise KakaoOpenApiError("access_token_required", "Kakao 自动取消需要 Access Token")
+    if not normalized_api_key:
+        raise KakaoOpenApiError("api_key_required", "Kakao 支付 API 认证密钥不能为空")
 
     client = session or requests.Session()
     try:
@@ -91,7 +95,10 @@ def submit_redeem(
                     separators=(",", ":"),
                 ),
             },
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "X-Api-Key": normalized_api_key,
+            },
             timeout=max(5.0, float(timeout)),
         )
     except requests.Timeout as exc:
@@ -170,7 +177,7 @@ def get_cancel_job(
         ) from exc
 
     body = _body(response)
-    if response.status_code != 200 or body.get("ok") is not True:
+    if response.status_code != 200:
         transient = response.status_code in {404, 409, 425, 429} or response.status_code >= 500
         raise KakaoOpenApiError(
             f"status_http_{response.status_code}",
@@ -182,7 +189,7 @@ def get_cancel_job(
     result = dict(body.get("result") or {}) if isinstance(body.get("result"), dict) else {}
     return {
         "ok": True,
-        "job_id": str(body.get("jobId") or normalized_job_id),
+        "job_id": str(body.get("jobId") or body.get("id") or normalized_job_id),
         "status": str(body.get("status") or "").strip().lower(),
         "plan": str(body.get("plan") or "unknown").strip().lower(),
         "result": {

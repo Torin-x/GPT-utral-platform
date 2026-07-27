@@ -36,12 +36,14 @@ import { apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
 export type AccountToolMode = 'filter' | 'import' | 'codex'
 
 type BadgeVariant = 'default' | 'success' | 'warning' | 'danger' | 'secondary'
+type AccountSortBy = 'recent_activity' | 'created_at'
 type AccountFilters = {
   search: string
   plan: string
   validity: string
   displayStatus: string
   codexStatus: string
+  sortBy: AccountSortBy
 }
 type ActivityItem = {
   id: number
@@ -53,6 +55,7 @@ type MailStatus = 'all' | 'available' | 'used' | 'failed' | 'disabled'
 type CodexExportStatus = 'all' | 'exported' | 'unexported'
 
 const PAGE_SIZE = 100
+const ACCOUNT_SORT_STORAGE_KEY = 'account-tools-sort-by'
 
 const EMPTY_FILTERS: AccountFilters = {
   search: '',
@@ -60,6 +63,13 @@ const EMPTY_FILTERS: AccountFilters = {
   validity: '',
   displayStatus: '',
   codexStatus: '',
+  sortBy: 'recent_activity',
+}
+
+function savedAccountSort(): AccountSortBy {
+  return localStorage.getItem(ACCOUNT_SORT_STORAGE_KEY) === 'created_at'
+    ? 'created_at'
+    : 'recent_activity'
 }
 
 const CODEX_STATUS_OPTIONS = [
@@ -221,7 +231,7 @@ function CodexSettingsDialog({
           </label>
           <label className="block">
             <span className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">{text(language, '补跑并发', 'Follow-up concurrency')}</span>
-            <input type="number" min={1} max={50} value={Math.max(1, Number(draft.concurrency || 1))} onChange={(event) => setDraft((current) => ({ ...current, concurrency: Math.max(1, Number(event.target.value || 1)) }))} className="control-surface" />
+            <input type="number" min={1} max={10} value={Math.max(1, Math.min(10, Number(draft.concurrency || 1)))} onChange={(event) => setDraft((current) => ({ ...current, concurrency: Math.max(1, Math.min(10, Number(event.target.value || 1))) }))} className="control-surface" />
           </label>
           <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-3 text-sm leading-5 text-[var(--text-muted)]">
             {text(language, '接码参数留空时使用全局设置；只有需要为本次补跑覆盖全局值时才填写。', 'Blank SMS fields use global settings. Fill them only to override global values for this follow-up.')}
@@ -259,7 +269,9 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const { language } = useI18n()
   const meta = MODE_META[mode]
   const HeaderIcon = meta.icon
-  const [filters, setFilters] = useState<AccountFilters>(() => mode === 'codex' ? { ...EMPTY_FILTERS, codexStatus: 'succeeded' } : { ...EMPTY_FILTERS })
+  const [filters, setFilters] = useState<AccountFilters>(() => mode === 'codex'
+    ? { ...EMPTY_FILTERS, codexStatus: 'succeeded', sortBy: savedAccountSort() }
+    : { ...EMPTY_FILTERS, sortBy: savedAccountSort() })
   const [page, setPage] = useState(1)
   const [items, setItems] = useState<any[]>([])
   const [total, setTotal] = useState(0)
@@ -281,6 +293,18 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     }
   })
 
+  useEffect(() => {
+    if (mode === 'import') return
+    apiFetch('/config')
+      .then((response) => {
+        setCodexSettings((current) => ({
+          ...current,
+          concurrency: Math.max(1, Math.min(10, Number(response?.codex_oauth_concurrency || current.concurrency || 1))),
+        }))
+      })
+      .catch(() => {})
+  }, [mode])
+
   const [mailSource, setMailSource] = useState<'outlook' | 'generic_api'>(() => (localStorage.getItem('account-tools-mail-source') === 'generic_api' ? 'generic_api' : 'outlook'))
   const [mailStatus, setMailStatus] = useState<MailStatus>('available')
   const [importText, setImportText] = useState('')
@@ -292,7 +316,9 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const requestPage = mode === 'codex' ? 1 : page
 
   useEffect(() => {
-    setFilters(mode === 'codex' ? { ...EMPTY_FILTERS, codexStatus: 'succeeded' } : { ...EMPTY_FILTERS })
+    setFilters((current) => mode === 'codex'
+      ? { ...EMPTY_FILTERS, codexStatus: 'succeeded', sortBy: current.sortBy }
+      : { ...EMPTY_FILTERS, sortBy: current.sortBy })
     setReadiness('all')
     setCodexExportStatus('all')
     setMailStatus('available')
@@ -339,6 +365,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       if (filters.validity) params.set('validity_status', filters.validity)
       if (filters.displayStatus) params.set('display_status', filters.displayStatus)
       if (filters.codexStatus) params.set('codex_status', filters.codexStatus)
+      params.set('sort_by', filters.sortBy)
       if (mode === 'codex' && codexExportStatus !== 'all') params.set('codex_export_status', codexExportStatus)
       const response = await apiFetch(`/workbenches/accounts?${params}`)
       let nextItems = Array.isArray(response?.items) ? response.items : Array.isArray(response) ? response : []
@@ -396,6 +423,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
 
   const updateFilter = <K extends keyof AccountFilters>(key: K, value: AccountFilters[K]) => {
     setPage(1)
+    if (key === 'sortBy') localStorage.setItem(ACCOUNT_SORT_STORAGE_KEY, String(value))
     setFilters((current) => ({ ...current, [key]: value }))
   }
 
@@ -637,23 +665,31 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     }
   }
 
-  const saveCodexSettings = (value: Record<string, any>) => {
+  const saveCodexSettings = async (value: Record<string, any>) => {
     const normalized = {
       browser_mode: String(value.browser_mode || 'legacy_cloak'),
       bit_profile_id: String(value.bit_profile_id || ''),
-      concurrency: Math.max(1, Number(value.concurrency || 1)),
+      concurrency: Math.max(1, Math.min(10, Number(value.concurrency || 1))),
       sms_provider: String(value.sms_provider || ''),
       sms_service: String(value.sms_service || ''),
       sms_country: String(value.sms_country || ''),
     }
-    setCodexSettings(normalized)
-    localStorage.setItem('account-tools-codex-settings', JSON.stringify(normalized))
-    setSettingsOpen(false)
-    addActivity(text(language, 'Codex 补跑参数已保存。', 'Codex follow-up settings saved.'), 'success')
+    try {
+      await apiFetch('/config', {
+        method: 'PUT',
+        body: JSON.stringify({ data: { codex_oauth_concurrency: String(normalized.concurrency) } }),
+      })
+      setCodexSettings(normalized)
+      localStorage.setItem('account-tools-codex-settings', JSON.stringify(normalized))
+      setSettingsOpen(false)
+      addActivity(text(language, `Codex 补跑参数已保存，总并发 ${normalized.concurrency}。`, `Codex follow-up settings saved with total concurrency ${normalized.concurrency}.`), 'success')
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    }
   }
 
   const renderFilterControls = (compact = false) => (
-    <div className={cn('grid gap-3', compact ? 'md:grid-cols-2 xl:grid-cols-4' : 'md:grid-cols-2 xl:grid-cols-5')}>
+    <div className={cn('grid gap-3', compact ? 'md:grid-cols-2 xl:grid-cols-4' : 'md:grid-cols-2 xl:grid-cols-6')}>
       <label className={cn('relative', compact ? 'xl:col-span-2' : 'xl:col-span-2')}>
         <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
         <input value={filters.search} onChange={(event) => updateFilter('search', event.target.value)} className="control-surface h-11 pl-10 text-[15px]" placeholder={text(language, '搜索邮箱或账号 ID', 'Search email or account ID')} />
@@ -669,6 +705,10 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       {!compact ? <select value={filters.displayStatus} onChange={(event) => updateFilter('displayStatus', event.target.value)} className="control-surface h-11 text-[15px]">
         <option value="">{text(language, '全部账号状态', 'All account states')}</option>
         <option value="plus">Plus</option><option value="subscribed">Subscribed</option><option value="trial">Trial</option><option value="free">Free</option><option value="registered">Registered</option><option value="active">Active</option><option value="invalid">Invalid</option><option value="expired">Expired</option><option value="unknown">Unknown</option>
+      </select> : null}
+      {!compact ? <select value={filters.sortBy} onChange={(event) => updateFilter('sortBy', event.target.value as AccountSortBy)} className="control-surface h-11 text-[15px]" aria-label={text(language, '账号排序', 'Account sorting')}>
+        <option value="recent_activity">{text(language, '最近活动优先', 'Recent activity first')}</option>
+        <option value="created_at">{text(language, '最近注册优先', 'Newest registration first')}</option>
       </select> : null}
     </div>
   )
