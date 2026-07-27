@@ -85,6 +85,8 @@ type AccountMeta = {
   codex: any
 }
 
+const DEFAULT_UPI_LINK_WINDOW_MS = 5 * 60_000
+
 const STATUS_LABELS: Record<WorkflowStatus, [string, string]> = {
   not_run: ['未运行', 'Not run'],
   queued: ['排队中', 'Queued'],
@@ -205,6 +207,48 @@ function safeUrl(value: unknown) {
   }
 }
 
+function linkUrl(item: any) {
+  const result = resultOf(item)
+  const state = stateOf(item)
+  const extraction = result.extraction && typeof result.extraction === 'object' ? result.extraction : {}
+  const fields = extraction.fields && typeof extraction.fields === 'object' ? extraction.fields : {}
+  return safeUrl(
+    result.url
+      || result.link
+      || result.long_link
+      || state.link_window?.link
+      || extraction.upi_url
+      || fields.hosted_instructions_url
+      || item?.url,
+  )
+}
+
+function linkExpiryMs(item: any) {
+  const result = resultOf(item)
+  const state = stateOf(item)
+  const linkWindow = state.link_window && typeof state.link_window === 'object' ? state.link_window : {}
+  const explicitExpiry = parseDateMs(
+    result.link_expires_at
+      || state.link_expires_at
+      || linkWindow.link_expires_at
+      || linkWindow.deadline_at
+      || item?.link_expires_at,
+  )
+  if (explicitExpiry > 0) return explicitExpiry
+  if (!linkUrl(item)) return 0
+
+  const history = Array.isArray(state.history) ? state.history : []
+  const linkReadyAt = history.find((entry: any) => normalized(entry?.stage) === 'link_ready')?.at
+  const extractedAt = parseDateMs(linkWindow.extracted_at || result.extracted_at || linkReadyAt)
+  if (!extractedAt) return 0
+
+  const configuredWindowSeconds = Number(linkWindow.max_window_seconds)
+  const windowMs = Number.isFinite(configuredWindowSeconds) && configuredWindowSeconds > 0
+    ? configuredWindowSeconds * 1000
+    : DEFAULT_UPI_LINK_WINDOW_MS
+  return extractedAt + windowMs
+}
+
 function workflowStatus(item: any, now: number): WorkflowStatus {
   const result = resultOf(item)
   const state = stateOf(item)
@@ -216,14 +260,8 @@ function workflowStatus(item: any, now: number): WorkflowStatus {
   const errorMessage = normalized(item?.error_message || state.error?.message || result.bridge_error?.message)
   const remoteStatus = normalized(result.remote_status || state.remote_status || item?.remote_status)
   const postflightPlan = normalized(result.postflight_plan || state.postflight_plan || state.postcheck?.plan)
-  const expiryMs = parseDateMs(
-    result.link_expires_at
-      || state.link_expires_at
-      || state.link_window?.link_expires_at
-      || state.link_window?.deadline_at
-      || item?.link_expires_at,
-  )
-  const url = safeUrl(result.url || result.link || result.long_link || item?.url)
+  const expiryMs = linkExpiryMs(item)
+  const url = linkUrl(item)
 
   if (
     result.account_banned?.banned
@@ -886,17 +924,11 @@ export function UpiAccountResults({
         email: String(item?.email || item?.credential?.email || result.email || '—'),
         plan: planLabel(item),
         status,
-        url: safeUrl(result.url || result.link || result.long_link || item?.url),
+        url: linkUrl(item),
         progress: PROGRESS_BY_STATUS[status],
         paymentStatus: String(result.remote_status || state.remote_status || item?.remote_status || ''),
         paymentTaskId: String(result.payment_task_id || state.payment_task_id || item?.payment_task_id || ''),
-        expiryMs: parseDateMs(
-          result.link_expires_at
-            || state.link_expires_at
-            || state.link_window?.link_expires_at
-            || state.link_window?.deadline_at
-            || item?.link_expires_at,
-        ),
+        expiryMs: linkExpiryMs(item),
         startedAt: item?.started_at,
         finishedAt: item?.finished_at || (['succeeded', 'failed', 'cancelled', 'interrupted'].includes(normalized(item?.status)) ? item?.updated_at : ''),
         errorMessage: String(item?.error_message || state.error?.message || result.bridge_error?.message || ''),
@@ -1210,7 +1242,7 @@ export function UpiAccountResults({
                     {meta.paymentTaskId ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]" title={meta.paymentTaskId}>#{shortId(meta.paymentTaskId)}</div> : null}
                   </td>
                   <td className="px-4 py-3">
-                    {meta.url && !hideLinkValidity ? (
+                    {meta.expiryMs > 0 && !hideLinkValidity ? (
                       <div className={cn('flex items-center gap-1.5', linkExpired ? 'text-red-500' : 'text-[var(--text-secondary)]')}>
                         <Clock3 className="h-3.5 w-3.5" />
                         <span>{formatRemaining(meta.expiryMs, now, language)}</span>

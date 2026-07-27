@@ -104,6 +104,7 @@ def _stripe_intent_state(
     page_payload: dict[str, Any],
     *,
     timeout: float,
+    proxy: str = "",
 ) -> dict[str, str]:
     client_secret = str(page_payload.get("client_secret") or "").strip()
     publishable_key = str(page_payload.get("publishable_key") or "").strip()
@@ -125,6 +126,7 @@ def _stripe_intent_state(
         timeout=timeout,
         allow_redirects=False,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        proxies={"http": proxy, "https": proxy} if proxy else None,
     )
     response.raise_for_status()
     payload = response.json()
@@ -156,7 +158,12 @@ def _stripe_intent_state(
     }
 
 
-def fetch_upi_status(url: str, *, timeout: float = 12.0) -> dict[str, str]:
+def fetch_upi_status(
+    url: str,
+    *,
+    timeout: float = 12.0,
+    proxy: str = "",
+) -> dict[str, str]:
     target = str(url or "").strip()
     parsed = urlsplit(target)
     if (
@@ -170,12 +177,17 @@ def fetch_upi_status(url: str, *, timeout: float = 12.0) -> dict[str, str]:
         timeout=timeout,
         allow_redirects=False,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        proxies={"http": proxy, "https": proxy} if proxy else None,
     )
     response.raise_for_status()
     page_payload = _html_payload(response.text)
     result = _status_from_payload(page_payload)
     try:
-        intent_result = _stripe_intent_state(page_payload, timeout=timeout)
+        intent_result = _stripe_intent_state(
+            page_payload,
+            timeout=timeout,
+            proxy=proxy,
+        )
     except Exception:
         intent_result = {}
     if intent_result:

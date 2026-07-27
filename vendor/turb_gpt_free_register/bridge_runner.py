@@ -691,6 +691,7 @@ def run_upi(request: dict[str, Any]) -> dict[str, Any]:
         # Keep the source proxy-chain allocator and the source Mode5 state
         # machine intact, while running them in this already-isolated Bridge
         # process so their run directory can be redirected outside vendor/.
+        live_status: dict[str, Any] | None = None
         with ExitStack() as stack:
             checkout_pool, promotion_pool, provider_pool = upi_worker._chain_worker_proxy_pools(
                 payload,
@@ -712,40 +713,44 @@ def run_upi(request: dict[str, Any]) -> dict[str, Any]:
                 promotion_proxy_pool=promotion_pool,
                 provider_proxy_pool=provider_pool,
             )
-        normalized = upi_worker.normalize_result(result)
-        normalized.update({key: value for key, value in latest_progress.items() if key not in normalized})
-        link = _extract_link(normalized)
-        if link:
-            try:
-                live_status = upi_status.fetch_upi_status(
-                    link,
-                    timeout=float(config.get("upi_status_timeout") or 12),
-                )
-            except Exception as exc:
-                log(
-                    f"UPI 状态与剩余时长读取失败：{type(exc).__name__}: {exc}",
-                    stage="link_status",
-                    level="warning",
-                )
-            else:
-                fields = normalized.get("fields")
-                if not isinstance(fields, dict):
-                    fields = {}
-                    normalized["fields"] = fields
-                if live_status.get("expires_at"):
-                    fields["expires_at"] = live_status["expires_at"]
-                    normalized["expires_at"] = live_status["expires_at"]
-                normalized["payment_status"] = live_status.get("status") or ""
-                normalized["intent_state"] = live_status.get("intent_state") or ""
-                normalized["expiry_source"] = "stripe_instructions"
-                emit(
-                    "link_status",
-                    stage="link_ready",
-                    status=normalized["payment_status"],
-                    intent_state=normalized["intent_state"],
-                    expires_at=fields.get("expires_at") or "",
-                    message="已读取 Stripe UPI 实时状态与剩余时长",
-                )
+            normalized = upi_worker.normalize_result(result)
+            normalized.update({key: value for key, value in latest_progress.items() if key not in normalized})
+            link = _extract_link(normalized)
+            if link:
+                status_proxy = upi_exe_engine.normalize_proxy_url(_first_line(checkout_pool))
+                try:
+                    live_status = upi_status.fetch_upi_status(
+                        link,
+                        timeout=float(config.get("upi_status_timeout") or 12),
+                        proxy=status_proxy,
+                    )
+                except Exception as exc:
+                    log(
+                        f"UPI 状态与剩余时长读取失败：{type(exc).__name__}: {exc}",
+                        stage="link_status",
+                        level="warning",
+                    )
+        if live_status is not None:
+            fields = normalized.get("fields")
+            if not isinstance(fields, dict):
+                fields = {}
+                normalized["fields"] = fields
+            if live_status.get("expires_at"):
+                fields["expires_at"] = live_status["expires_at"]
+                normalized["expires_at"] = live_status["expires_at"]
+            normalized["payment_status"] = live_status.get("status") or ""
+            normalized["intent_state"] = live_status.get("intent_state") or ""
+            normalized["expiry_source"] = (
+                "stripe_instructions" if live_status.get("expires_at") else "fallback_5m"
+            )
+            emit(
+                "link_status",
+                stage="link_ready",
+                status=normalized["payment_status"],
+                intent_state=normalized["intent_state"],
+                expires_at=fields.get("expires_at") or "",
+                message="已读取 Stripe UPI 实时状态与剩余时长",
+            )
         return normalized
 
     payment = dict(config.get("api_payment") or {})

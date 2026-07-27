@@ -143,12 +143,13 @@ def extract_link_window(
             terminal="timed_out",
             details={"link_expires_at": raw_expiry},
         )
-    deadline_timestamp = source_timestamp
-    deadline = (
-        datetime.fromtimestamp(deadline_timestamp, tz=timezone.utc)
-        if deadline_timestamp is not None
-        else None
+    window_seconds = max(1.0, float(max_window_seconds or 300.0))
+    deadline_timestamp = (
+        source_timestamp
+        if source_timestamp is not None
+        else current.timestamp() + window_seconds
     )
+    deadline = datetime.fromtimestamp(deadline_timestamp, tz=timezone.utc)
     return {
         "link": link,
         "extracted_at": _iso(current),
@@ -157,23 +158,15 @@ def extract_link_window(
             if source_timestamp is not None
             else ""
         ),
-        "link_expires_at": _iso(deadline) if deadline is not None else "",
-        "deadline_at": _iso(deadline) if deadline is not None else "",
-        "deadline_source": "stripe_instructions" if deadline is not None else "unknown",
+        "link_expires_at": _iso(deadline),
+        "deadline_at": _iso(deadline),
+        "deadline_source": "stripe_instructions" if source_timestamp is not None else "fallback_5m",
         "expiry_source": str(payload.get("expiry_source") or "").strip() or (
-            "checkout_fields" if source_timestamp is not None else "unavailable"
+            "checkout_fields" if source_timestamp is not None else "fallback_5m"
         ),
-        "max_window_seconds": int(max(1.0, float(max_window_seconds or 300.0))),
-        "remaining_seconds": (
-            max(0, int(deadline_timestamp - current.timestamp()))
-            if deadline_timestamp is not None
-            else -1
-        ),
-        "link_remaining_seconds": (
-            max(0, int(deadline_timestamp - current.timestamp()))
-            if deadline_timestamp is not None
-            else -1
-        ),
+        "max_window_seconds": int(window_seconds),
+        "remaining_seconds": max(0, int(deadline_timestamp - current.timestamp())),
+        "link_remaining_seconds": max(0, int(deadline_timestamp - current.timestamp())),
     }
 
 
