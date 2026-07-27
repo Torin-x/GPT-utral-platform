@@ -60,17 +60,17 @@ def test_link_window_uses_earlier_source_expiry():
     assert window["expiry_source"] == "stripe_instructions"
 
 
-def test_link_window_does_not_guess_when_expiry_is_unavailable():
+def test_link_window_uses_five_minute_fallback_when_expiry_is_unavailable():
     window = extract_link_window(
         {"link": "https://payments.stripe.com/upi/instructions/example"},
         now=NOW,
     )
-    assert window["remaining_seconds"] == -1
-    assert window["link_remaining_seconds"] == -1
-    assert window["link_expires_at"] == ""
+    assert window["remaining_seconds"] == 300
+    assert window["link_remaining_seconds"] == 300
+    assert window["link_expires_at"] == "2026-07-25T12:05:00Z"
     assert window["source_link_expires_at"] == ""
-    assert window["expiry_source"] == "unavailable"
-    assert window["deadline_source"] == "unknown"
+    assert window["expiry_source"] == "fallback_5m"
+    assert window["deadline_source"] == "fallback_5m"
 
 
 def test_link_window_uses_the_actual_source_expiry_without_a_local_cap():
