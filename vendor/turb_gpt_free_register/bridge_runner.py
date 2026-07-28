@@ -952,6 +952,11 @@ def run_upi(request: dict[str, Any]) -> dict[str, Any]:
         client = FoargeCredentialPoolClient()
 
         def extract_checkout() -> dict[str, Any]:
+            emit(
+                "progress",
+                stage="extracting",
+                message="Foarge 已确认支付空位，开始执行 UPI 提链",
+            )
             result = extract()
             captured["extraction"] = result
             return result
@@ -962,7 +967,11 @@ def run_upi(request: dict[str, Any]) -> dict[str, Any]:
                 public["credential_id"] = client.credential_id
             payment_updates.append(public)
             del payment_updates[:-50]
-            emit("payment", stage="api_payment", update=public)
+            emit(
+                "payment",
+                stage="api_payment" if captured.get("extraction") else "upi_create_task",
+                update=public,
+            )
 
         def on_checkout(checkout: dict[str, Any]) -> None:
             event = _checkout_event(checkout)
@@ -976,7 +985,10 @@ def run_upi(request: dict[str, Any]) -> dict[str, Any]:
             external_ref=str(request.get("run_item_id") or ""),
             extract_checkout=extract_checkout,
             markup_cny=float(payment.get("markup_cny") or 0),
-            log=lambda message: log(message, stage="api_payment"),
+            log=lambda message: log(
+                message,
+                stage="api_payment" if captured.get("extraction") else "upi_create_task",
+            ),
             on_update=on_payment_update,
             on_checkout=on_checkout,
             poll_interval=float(payment.get("poll_interval") or 10),

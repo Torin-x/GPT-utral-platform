@@ -240,6 +240,9 @@ def _workflow_message(
         latest = history[-1] if isinstance(history[-1], dict) else {}
         if str(latest.get("message") or "").strip():
             return str(latest["message"]).strip()[:500]
+    current_stage = str((state or {}).get("current_stage") or "").strip().lower()
+    if status == "queued" and current_stage == "upi_create_task":
+        return "Foarge 任务已创建，等待支付空位，尚未开始提链"
     if remote_status:
         if status == "link_expired" and remote_status == "expired":
             return "已提交支付但链接过期"
@@ -376,7 +379,13 @@ def _serialize_latest_upi_workflow(item: WorkbenchRunItemModel | None) -> dict[s
         "waiting_payment",
     }:
         status = "waiting_payment"
-    elif item_status in {"queued", "pending", "claimed"} or stage in {"created", "queued"}:
+    elif item_status in {"queued", "pending", "claimed"} or stage in {
+        "created",
+        "queued",
+        "upi_create_task",
+        "create_payment_task",
+        "payment_task_queued",
+    }:
         status = "queued"
     elif stage in {"registering", "credential_ready"}:
         status = "registering"
@@ -564,7 +573,7 @@ class WorkbenchesService:
             "accounts": accounts,
             "mailboxes": mailboxes,
             "selection_policy": (
-                "oldest_never_run_then_expired_within_newest_window_then_dynamic_refill"
+                "oldest_never_run_then_linked_free_within_newest_window_then_dynamic_refill"
                 if key == "upi"
                 else "newest_never_run_after_skip_then_dynamic_refill"
             ),

@@ -371,6 +371,19 @@ function paymentStatusLabel(status: unknown, language: string) {
   return pair ? text(language, pair[0], pair[1]) : normalized || '-'
 }
 
+function paymentTaskQueueStatusLabel(status: unknown, language: string) {
+  const normalized = String(status || '').trim().toLowerCase()
+  const labels: Record<string, [string, string]> = {
+    queued: ['排队中', 'Queued'],
+    awaiting_checkout: ['已获支付空位，准备提链', 'Slot ready; preparing extraction'],
+    pending: ['等待提链', 'Awaiting extraction'],
+    assigned: ['已分配任务，准备提链', 'Assigned; preparing extraction'],
+    processing: ['任务处理中，尚未提链', 'Task processing; link not extracted'],
+  }
+  const pair = labels[normalized]
+  return pair ? text(language, pair[0], pair[1]) : normalized || '-'
+}
+
 function upiItemProgressMeta(
   item: any,
   language: string,
@@ -403,14 +416,27 @@ function upiItemProgressMeta(
       : 0
   const paymentTaskId = String(result.payment_task_id || item?.payment_task_id || '-')
   const remoteStatus = String(result.remote_status || item?.remote_status || '-')
+  const hasLink = Boolean(String(result.url || result.link || result.long_link || '').trim())
+  const taskStatus = remoteStatus !== '-'
+    ? paymentTaskQueueStatusLabel(remoteStatus, language)
+    : paymentTaskId !== '-'
+      ? text(language, '任务已创建', 'Task created')
+      : ''
   const stageResults: Record<string, any> = {
     upi_free_preflight: result.preflight_plan || item?.preflight_plan,
+    upi_create_task: !paymentEnabled
+      ? { state: 'skipped', message: text(language, '本次未启用 API 支付', 'API payment disabled for this run') }
+      : !hasLink
+        ? `${taskStatus}${paymentTaskId !== '-' ? ` · ${shortId(paymentTaskId)}` : ''}`
+        : paymentTaskId !== '-'
+          ? `${text(language, '任务已就绪', 'Task ready')} · ${shortId(paymentTaskId)}`
+          : '',
     upi_generate_link: result.url || result.link || result.long_link
       ? text(language, '链接已生成', 'Link generated')
       : result.generate_link,
     upi_api_payment: !model.paymentEnabled
       ? { state: 'skipped', message: text(language, '本次未启用 API 支付', 'API payment disabled for this run') }
-      : remoteStatus !== '-'
+      : hasLink && remoteStatus !== '-'
         ? `${paymentStatusLabel(remoteStatus, language)}${paymentTaskId !== '-' ? ` · ${shortId(paymentTaskId)}` : ''}`
         : result.payment_status,
     upi_plus_recheck: !model.paymentEnabled
@@ -545,6 +571,7 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   saving: ['保存结果', 'Save'],
   save_account: ['账号入库', 'Save account'],
   upi_free_preflight: ['Free 预检', 'Free preflight'],
+  upi_create_task: ['创建任务/排队', 'Create task / queue'],
   upi_generate_link: ['生成链接', 'Generate link'],
   upi_api_payment: ['API 支付', 'API payment'],
   upi_plus_recheck: ['Plus 复检', 'Plus recheck'],
@@ -591,6 +618,10 @@ function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
     free_check: 'upi_free_preflight',
     preflight_checking: 'upi_free_preflight',
     preflight_free: 'upi_free_preflight',
+    upi_create_task: 'upi_create_task',
+    create_payment_task: 'upi_create_task',
+    payment_task_queued: 'upi_create_task',
+    task_queued: 'upi_create_task',
     extracting: 'upi_generate_link',
     checkout: 'upi_generate_link',
     promotion: 'upi_generate_link',
@@ -634,10 +665,17 @@ function resolveItemStage(item: any, moduleKey: WorkbenchKey, stages: string[]) 
   const status = String(item?.status || '')
   const persistedFailureStage = ['failed', 'cancelled', 'interrupted'].includes(status) ? result.failed_stage || result.last_stage : ''
   const stage = normalizeWorkbenchStage(persistedFailureStage || item?.stage || stages[0], moduleKey)
+  if (
+    moduleKey === 'upi'
+    && stage === 'upi_api_payment'
+    && (result.payment_task_id || result.remote_status)
+    && !(result.url || result.link || result.long_link)
+  ) return 'upi_create_task'
   if (stages.includes(stage)) return stage
   if (moduleKey === 'upi') {
     if (status === 'succeeded') return 'upi_complete'
     if (result.postflight_plan) return 'upi_plus_recheck'
+    if ((result.payment_task_id || result.remote_status) && !(result.url || result.link || result.long_link)) return 'upi_create_task'
     if (result.payment_task_id || result.remote_status) return 'upi_api_payment'
     if (result.link_expires_at || result.upi_state?.link_window) return 'upi_api_payment'
     if (result.url || result.link || result.long_link) return 'upi_generate_link'
@@ -3251,6 +3289,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   if (moduleKey === 'upi' && !stages.includes(currentStage)) {
     if (activeItemStatus === 'succeeded') currentStage = 'upi_complete'
     else if (itemResult.postflight_plan) currentStage = 'upi_plus_recheck'
+    else if ((itemResult.payment_task_id || itemResult.remote_status) && !(itemResult.url || itemResult.link || itemResult.long_link)) currentStage = 'upi_create_task'
     else if (itemResult.payment_task_id || itemResult.remote_status) currentStage = 'upi_api_payment'
     else if (itemResult.link_expires_at) currentStage = 'upi_api_payment'
     else if (itemResult.url || itemResult.link || itemResult.long_link) currentStage = 'upi_generate_link'
@@ -3381,7 +3420,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] pb-3">
               <div className="min-w-0 flex-1">
                 <h2 className="text-base font-semibold text-[var(--text-primary)]">{mode === 'manual_token' ? text(language, moduleKey === 'upi' ? '手动指定账号 / AT' : '手动多 AT 输入', moduleKey === 'upi' ? 'Manual account / token' : 'Manual token input') : text(language, '账号调度与运行配置', 'Account scheduling and run configuration')}</h2>
-                <p className="mt-0.5 text-xs text-[var(--text-muted)]">{mode === 'manual_token' ? text(language, moduleKey === 'upi' ? '可以从账号库精确选择一个账号，也可以粘贴 AT 后直接提链。' : '解析并选择凭证后直接进入韩国提链流程。', moduleKey === 'upi' ? 'Choose one stored account or paste an access token for extraction.' : 'Parse and select credentials before starting the Kakao flow.') : text(language, '范围固定为最新账号，但从范围末尾开始：未提链优先，其次链接过期，最后才动态补号。', 'Use a fixed newest-account window, drain it oldest-first: never-run, then expired links, then dynamic registration.')}</p>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)]">{mode === 'manual_token' ? text(language, moduleKey === 'upi' ? '可以从账号库精确选择一个账号，也可以粘贴 AT 后直接提链。' : '解析并选择凭证后直接进入韩国提链流程。', moduleKey === 'upi' ? 'Choose one stored account or paste an access token for extraction.' : 'Parse and select credentials before starting the Kakao flow.') : text(language, '范围固定为最新账号，但从范围末尾开始：未提链优先，其次历史出过链且当前为 Free 的账号，最后才动态补号。', 'Use a fixed newest-account window, drain it oldest-first: never-run, then current-Free accounts that produced a link before, then dynamic registration.')}</p>
               </div>
               {runActive ? <Badge variant="warning">{text(language, '当前使用配置快照', 'Using run snapshot')}</Badge> : null}
             </div>
@@ -3422,8 +3461,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               <>
                 <div className="mt-4 grid items-end gap-3 lg:grid-cols-[minmax(260px,1.4fr)_110px_130px_150px_minmax(190px,1fr)_auto]">
                   <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5">
-                    <div className="flex flex-wrap items-center gap-1.5"><Badge variant="success">{text(language, '范围末尾优先', 'Oldest in window first')}</Badge><Badge variant="secondary">{text(language, `最新 ${accountScanLimit} 个范围`, `Newest ${accountScanLimit} window`)}</Badge><Badge variant={Number(workbenchInventory?.accounts?.never_run_in_window || 0) > 0 ? 'default' : 'secondary'}>{text(language, `未提链 ${Number(workbenchInventory?.accounts?.never_run_in_window || 0)}`, `${Number(workbenchInventory?.accounts?.never_run_in_window || 0)} never run`)}</Badge><Badge variant={Number(workbenchInventory?.accounts?.expired_in_window || 0) > 0 ? 'warning' : 'secondary'}>{text(language, `链接过期 ${Number(workbenchInventory?.accounts?.expired_in_window || 0)}`, `${Number(workbenchInventory?.accounts?.expired_in_window || 0)} expired`)}</Badge><Badge variant={smartAccountRefill ? 'default' : 'secondary'}>{smartAccountRefill ? text(language, '前两类用完才补号', 'Refill after both groups') : text(language, '不补号', 'No refill')}</Badge></div>
-                    <div className="mt-1 text-[11px] text-[var(--text-muted)]">{text(language, `范围内可调度 ${eligibleAccountTotal}：未提链优先，链接/支付过期其次；其它提链失败 ${Number(workbenchInventory?.accounts?.failed_in_window || 0)} 个永久跳过。`, `${eligibleAccountTotal} dispatchable in range: never-run first, expired links/payments second; ${Number(workbenchInventory?.accounts?.failed_in_window || 0)} other failures stay excluded.`)}</div>
+                    <div className="flex flex-wrap items-center gap-1.5"><Badge variant="success">{text(language, '范围末尾优先', 'Oldest in window first')}</Badge><Badge variant="secondary">{text(language, `最新 ${accountScanLimit} 个范围`, `Newest ${accountScanLimit} window`)}</Badge><Badge variant={Number(workbenchInventory?.accounts?.never_run_in_window || 0) > 0 ? 'default' : 'secondary'}>{text(language, `未提链 ${Number(workbenchInventory?.accounts?.never_run_in_window || 0)}`, `${Number(workbenchInventory?.accounts?.never_run_in_window || 0)} never run`)}</Badge><Badge variant={Number(workbenchInventory?.accounts?.linked_free_in_window || 0) > 0 ? 'warning' : 'secondary'}>{text(language, `出过链且 Free ${Number(workbenchInventory?.accounts?.linked_free_in_window || 0)}`, `${Number(workbenchInventory?.accounts?.linked_free_in_window || 0)} linked and Free`)}</Badge><Badge variant={smartAccountRefill ? 'default' : 'secondary'}>{smartAccountRefill ? text(language, '前两类用完才补号', 'Refill after both groups') : text(language, '不补号', 'No refill')}</Badge></div>
+                    <div className="mt-1 text-[11px] text-[var(--text-muted)]">{text(language, `范围内可调度 ${eligibleAccountTotal}：未提链优先；历史出过链且当前为 Free 的账号继续进入候选池。仅封禁账号和从未成功出链的失败账号跳过（${Number(workbenchInventory?.accounts?.failed_in_window || 0)} 个）。`, `${eligibleAccountTotal} dispatchable in range: never-run first; current-Free accounts that produced a link before remain candidates. Only banned accounts and failed accounts that never produced a link are skipped (${Number(workbenchInventory?.accounts?.failed_in_window || 0)}).`)}</div>
                   </div>
                   <div><FieldLabel>{text(language, '并发', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={config.concurrency || 1} disabled={runActive} onChange={(event) => updateInventoryConcurrency(Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '本次 Free 目标', 'Free target')}</FieldLabel><input type="number" min="1" max="1000" value={config.account_batch_target || 10} disabled={runActive} onChange={(event) => updateConfig('account_batch_target', Number(event.target.value))} className="control-surface" /></div>
@@ -3434,7 +3473,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">
                   <Route className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                   <span className="font-semibold text-[var(--text-primary)]">{text(language, '调度规则', 'Scheduling rule')}</span>
-                  <span>{text(language, `固定最新 ${accountScanLimit} 个账号范围 → 从范围末尾开始未提链账号 → 链接/支付过期账号 → ${smartAccountRefill ? '范围内可用账号耗尽后自动注册' : '耗尽后停止'}；其它失败不重试；目标 ${Number(config.account_batch_target || 10)}，并发 ${Number(config.concurrency || 1)}`, `Fix the newest ${accountScanLimit} account window → drain never-run accounts from the oldest edge → retry expired links/payments → ${smartAccountRefill ? 'register only after reusable accounts are exhausted' : 'stop when exhausted'}; other failures are not retried; target ${Number(config.account_batch_target || 10)}, concurrency ${Number(config.concurrency || 1)}`)}</span>
+                  <span>{text(language, `固定最新 ${accountScanLimit} 个账号范围 → 从范围末尾开始未提链账号 → 历史出过链且当前为 Free 的账号 → ${smartAccountRefill ? '范围内可用账号耗尽后自动注册' : '耗尽后停止'}；封禁或从未成功出链的失败账号不重试；目标 ${Number(config.account_batch_target || 10)}，并发 ${Number(config.concurrency || 1)}`, `Fix the newest ${accountScanLimit} account window → drain never-run accounts from the oldest edge → retry current-Free accounts that produced a link before → ${smartAccountRefill ? 'register only after reusable accounts are exhausted' : 'stop when exhausted'}; banned accounts and failed accounts that never produced a link are not retried; target ${Number(config.account_batch_target || 10)}, concurrency ${Number(config.concurrency || 1)}`)}</span>
                 </div>
               </>
             )}

@@ -244,6 +244,19 @@ def _is_claimable_upi_overview(
     return plan_name not in {"plus", "team"}
 
 
+def _is_current_upi_free(overview: AccountOverviewModel | None) -> bool:
+    """Return whether the last known account plan is Free.
+
+    UPI inventory treats the persisted plan as the source of truth for an
+    account that has already produced a link.  A transient validity-check API
+    failure must not hide an otherwise Free account from the retry pool.
+    """
+
+    if overview is None:
+        return False
+    return str(overview.plan_state or "").strip().lower() == "free"
+
+
 _UPI_RETRYABLE_EXPIRY_CODES = frozenset(
     {
         "api_link_expired",
@@ -1732,6 +1745,20 @@ class WorkbenchesRepository:
                 if account_ids
                 else []
             )
+            extracted_links = (
+                session.exec(
+                    select(ExtractedLinkModel)
+                    .where(ExtractedLinkModel.module_key == "upi")
+                    .where(ExtractedLinkModel.account_id.in_(account_ids))
+                    .where(ExtractedLinkModel.url != "")
+                    .order_by(
+                        ExtractedLinkModel.updated_at.desc(),
+                        ExtractedLinkModel.id.desc(),
+                    )
+                ).all()
+                if account_ids
+                else []
+            )
 
         history_by_account: dict[int, list[WorkbenchRunItemModel]] = {}
         for item in history:
@@ -1739,9 +1766,15 @@ class WorkbenchesRepository:
             if account_id > 0:
                 history_by_account.setdefault(account_id, []).append(item)
 
+        latest_link_by_account: dict[int, ExtractedLinkModel] = {}
+        for link in extracted_links:
+            account_id = int(link.account_id or 0)
+            if account_id > 0 and account_id not in latest_link_by_account:
+                latest_link_by_account[account_id] = link
+
         banned_ids = self.get_upi_banned_account_ids()
         never_run: list[dict] = []
-        link_expired: list[dict] = []
+        linked_free: list[dict] = []
         hard_failed_ids: set[int] = set()
         unavailable_ids: set[int] = set()
 
@@ -1756,46 +1789,53 @@ class WorkbenchesRepository:
                 unavailable_ids.add(account_id)
                 continue
             items = history_by_account.get(account_id, [])
-            if not items:
-                if not _is_claimable_upi_overview(overview, "upi"):
+            previous_link = latest_link_by_account.get(account_id)
+            expiry_link_item = next(
+                (item for item in items if _is_retryable_upi_expiry(item)),
+                None,
+            )
+            if previous_link is not None or expiry_link_item is not None:
+                if not _is_current_upi_free(overview):
                     unavailable_ids.add(account_id)
                     continue
-                never_run.append(
+                latest = items[0] if items else None
+                linked_free.append(
                     {
                         "account_id": account_id,
                         "email": account.email,
                         "access_token": token,
-                        "inventory_source": "not_run",
+                        "inventory_source": "linked_free",
+                        "previous_run_item_id": int(
+                            previous_link.run_item_id
+                            if previous_link is not None
+                            else expiry_link_item.id or 0
+                        ),
+                        "latest_link_expired": bool(
+                            latest is not None and _is_retryable_upi_expiry(latest)
+                        ),
                     }
                 )
                 continue
 
-            hard_failed = any(
-                str(item.status or "").strip().lower() == "failed"
-                and not _is_retryable_upi_expiry(item)
-                for item in items
+            failed_without_link = any(
+                str(item.status or "").strip().lower() == "failed" for item in items
             )
-            if hard_failed:
+            if failed_without_link:
                 hard_failed_ids.add(account_id)
                 continue
-            latest = items[0]
-            if not _is_retryable_upi_expiry(latest):
-                unavailable_ids.add(account_id)
-                continue
-            if not _is_claimable_upi_overview(
-                overview,
-                "upi",
-                allow_module_failure=True,
+
+            if not (
+                _is_claimable_upi_overview(overview, "upi")
+                or _is_current_upi_free(overview)
             ):
                 unavailable_ids.add(account_id)
                 continue
-            link_expired.append(
+            never_run.append(
                 {
                     "account_id": account_id,
                     "email": account.email,
                     "access_token": token,
-                    "inventory_source": "link_expired",
-                    "previous_run_item_id": int(latest.id or 0),
+                    "inventory_source": "not_run",
                 }
             )
 
@@ -1803,7 +1843,7 @@ class WorkbenchesRepository:
             "scan_limit": normalized_scan_limit,
             "window_rows": list(window_rows),
             "never_run": never_run,
-            "link_expired": link_expired,
+            "linked_free": linked_free,
             "hard_failed_ids": hard_failed_ids,
             "unavailable_ids": unavailable_ids,
         }
@@ -1819,8 +1859,10 @@ class WorkbenchesRepository:
         """Return accounts eligible for automatic inventory dispatch.
 
         UPI uses a fixed newest-account window, drains never-run accounts from
-        its oldest edge, then reuses explicitly expired links. Other failures
-        remain excluded. Kakao retains the original newest-never-run behavior.
+        its oldest edge, then reuses current-Free accounts that have produced a
+        link before. Banned accounts and failed attempts that never produced a
+        link remain excluded. Kakao retains the original newest-never-run
+        behavior.
         """
 
         normalized_module = str(module_key or "").strip().lower()
@@ -1842,7 +1884,7 @@ class WorkbenchesRepository:
                 scan_limit=normalized_scan_limit,
             )
             return list(
-                (inventory["never_run"] + inventory["link_expired"])[
+                (inventory["never_run"] + inventory["linked_free"])[
                     :normalized_limit
                 ]
             )
@@ -2040,6 +2082,16 @@ class WorkbenchesRepository:
             overview = session.get(AccountOverviewModel, normalized_account_id)
             if overview is None:
                 return False
+            if normalized_module == "upi" and _is_current_upi_free(overview):
+                previous_link = session.exec(
+                    select(ExtractedLinkModel.id)
+                    .where(ExtractedLinkModel.module_key == "upi")
+                    .where(ExtractedLinkModel.account_id == normalized_account_id)
+                    .where(ExtractedLinkModel.url != "")
+                    .limit(1)
+                ).first()
+                if previous_link is not None:
+                    return False
         failure = _link_workbench_failure(overview, normalized_module)
         return failure.get("failed") is True
 
@@ -2048,6 +2100,15 @@ class WorkbenchesRepository:
         if normalized_account_id <= 0:
             return False
         with Session(engine) as session:
+            previous_link = session.exec(
+                select(ExtractedLinkModel.id)
+                .where(ExtractedLinkModel.module_key == "upi")
+                .where(ExtractedLinkModel.account_id == normalized_account_id)
+                .where(ExtractedLinkModel.url != "")
+                .limit(1)
+            ).first()
+            if previous_link is not None:
+                return False
             items = session.exec(
                 select(WorkbenchRunItemModel)
                 .join(
@@ -2057,11 +2118,9 @@ class WorkbenchesRepository:
                 .where(WorkbenchRunModel.module_key == "upi")
                 .where(WorkbenchRunItemModel.account_id == normalized_account_id)
             ).all()
-        return any(
-            str(item.status or "").strip().lower() == "failed"
-            and not _is_retryable_upi_expiry(item)
-            for item in items
-        )
+        if any(_is_retryable_upi_expiry(item) for item in items):
+            return False
+        return any(str(item.status or "").strip().lower() == "failed" for item in items)
 
     def get_workbench_inventory_summary(
         self,
@@ -2078,7 +2137,7 @@ class WorkbenchesRepository:
         if normalized_module == "upi":
             inventory = self._load_upi_inventory_window(scan_limit=scan_limit)
             window_rows = inventory["window_rows"]
-            eligible_entries = inventory["never_run"] + inventory["link_expired"]
+            eligible_entries = inventory["never_run"] + inventory["linked_free"]
             eligible_ids = {
                 int(item["account_id"])
                 for item in eligible_entries
@@ -2143,7 +2202,12 @@ class WorkbenchesRepository:
                 "scanned_total": len(window_rows),
                 "eligible_in_window": len(eligible_entries),
                 "never_run_in_window": len(inventory["never_run"]),
-                "expired_in_window": len(inventory["link_expired"]),
+                "linked_free_in_window": len(inventory["linked_free"]),
+                "expired_in_window": sum(
+                    1
+                    for item in inventory["linked_free"]
+                    if item.get("latest_link_expired") is True
+                ),
                 "skipped_in_window": len(window_rows) - len(eligible_entries),
                 "invalid_in_window": invalid_in_window,
                 "subscribed_in_window": subscribed_in_window,
@@ -2160,7 +2224,7 @@ class WorkbenchesRepository:
                 "selection_order": "created_at_asc_within_newest_window",
                 "selection_priority": [
                     "not_run",
-                    "link_expired",
+                    "linked_free",
                     "dynamic_register",
                 ],
             }

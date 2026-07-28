@@ -75,7 +75,7 @@ def _record_workbench_attempt(
     suffix: str,
     result: dict | None = None,
     error_code: str = "test_failure",
-) -> None:
+) -> int:
     with Session(engine) as session:
         run = WorkbenchRunModel(
             id=f"run_{module_key}_inventory_{suffix}",
@@ -99,10 +99,40 @@ def _record_workbench_attempt(
         session.add(run)
         session.add(item)
         session.commit()
+        session.refresh(item)
+        return int(item.id or 0)
 
 
 def _record_upi_attempt(account: dict, *, suffix: str) -> None:
     _record_workbench_attempt(account, module_key="upi", suffix=suffix)
+
+
+def _set_account_plan(
+    account: dict,
+    *,
+    plan_state: str,
+    validity_status: str = "valid",
+) -> None:
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, int(account["id"]))
+        assert overview is not None
+        overview.plan_state = plan_state
+        overview.plan_name = plan_state.title()
+        overview.validity_status = validity_status
+        overview.display_status = "invalid" if validity_status == "invalid" else "registered"
+        session.add(overview)
+        session.commit()
+
+
+def _save_upi_link(account: dict, *, run_item_id: int, suffix: str) -> None:
+    WorkbenchesRepository().save_link(
+        module_key="upi",
+        run_id=f"run_upi_inventory_{suffix}",
+        run_item_id=run_item_id,
+        account_id=int(account["id"]),
+        url=f"https://pay.example/{suffix}",
+        details={},
+    )
 
 
 def test_repository_creates_run_parent_before_items_with_foreign_keys(monkeypatch, tmp_path):
@@ -265,14 +295,14 @@ def test_upi_inventory_uses_never_run_then_expired_then_registration_oldest_firs
     newest_expired = _save_chatgpt_account("newest-expired@example.com")
     newest_never_run = _save_chatgpt_account("newest-never-run@example.com")
     hard_failed = _save_chatgpt_account("hard-failed@example.com")
-    _record_workbench_attempt(
+    oldest_expired_item_id = _record_workbench_attempt(
         oldest_expired,
         module_key="upi",
         suffix="oldest-expired",
         error_code="api_link_expired",
         result={"remote_status": "expired"},
     )
-    _record_workbench_attempt(
+    newest_expired_item_id = _record_workbench_attempt(
         newest_expired,
         module_key="upi",
         suffix="newest-expired",
@@ -285,6 +315,18 @@ def test_upi_inventory_uses_never_run_then_expired_then_registration_oldest_firs
         suffix="hard-failed",
         error_code="api_checkout_extraction_failed",
         result={"remote_status": "expired"},
+    )
+    _set_account_plan(oldest_expired, plan_state="free")
+    _set_account_plan(newest_expired, plan_state="free")
+    _save_upi_link(
+        oldest_expired,
+        run_item_id=oldest_expired_item_id,
+        suffix="oldest-expired",
+    )
+    _save_upi_link(
+        newest_expired,
+        run_item_id=newest_expired_item_id,
+        suffix="newest-expired",
     )
 
     prepared = service._prepare_inputs(
@@ -311,21 +353,63 @@ def test_upi_inventory_uses_never_run_then_expired_then_registration_oldest_firs
     assert [item["credential"]["inventory_source"] for item in prepared] == [
         "not_run",
         "not_run",
-        "link_expired",
-        "link_expired",
+        "linked_free",
+        "linked_free",
         "registration",
         "registration",
     ]
     assert hard_failed["id"] not in {item["account_id"] for item in prepared}
     summary = WorkbenchesRepository().get_upi_inventory_summary(scan_limit=5)
     assert summary["never_run_in_window"] == 2
+    assert summary["linked_free_in_window"] == 2
     assert summary["expired_in_window"] == 2
     assert summary["failed_in_window"] == 1
     assert summary["selection_priority"] == [
         "not_run",
-        "link_expired",
+        "linked_free",
         "dynamic_register",
     ]
+
+
+def test_upi_inventory_keeps_previously_linked_free_account_after_later_failure():
+    service = WorkbenchesService()
+    linked_free = _save_chatgpt_account("linked-free-after-failure@example.com")
+    first_item_id = _record_workbench_attempt(
+        linked_free,
+        module_key="upi",
+        suffix="linked-free-first-link",
+        error_code="api_link_expired",
+        result={"remote_status": "expired"},
+    )
+    _save_upi_link(
+        linked_free,
+        run_item_id=first_item_id,
+        suffix="linked-free-first-link",
+    )
+    _record_workbench_attempt(
+        linked_free,
+        module_key="upi",
+        suffix="linked-free-later-failure",
+        error_code="api_checkout_extraction_failed",
+    )
+    _set_account_plan(linked_free, plan_state="free", validity_status="invalid")
+
+    prepared = service._prepare_inputs(
+        "upi",
+        "existing_accounts",
+        {
+            "account_ids": [],
+            "options": {
+                "account_batch_target": 1,
+                "account_scan_limit": 1,
+                "smart_account_refill": False,
+            },
+        },
+    )
+
+    assert [item["account_id"] for item in prepared] == [linked_free["id"]]
+    assert prepared[0]["credential"]["inventory_source"] == "linked_free"
+    assert WorkbenchesRepository().is_upi_account_permanently_failed(linked_free["id"]) is False
 
 
 def test_upi_manual_token_mode_can_use_one_stored_expired_account_without_refill():
@@ -1711,6 +1795,31 @@ def test_latest_workflow_maps_submitted_remote_expiry_to_link_expired():
     workflow = _serialize_latest_upi_workflow(item)
     assert workflow["status"] == "link_expired"
     assert workflow["message"] == "已提交支付但链接过期"
+
+
+def test_latest_workflow_keeps_foarge_task_queue_before_link_out_of_paying():
+    item = WorkbenchRunItemModel(
+        run_id="run_queued_before_link",
+        sequence=1,
+        account_id=1,
+        email="queued-before-link@example.com",
+        status="running",
+        stage="upi_create_task",
+    )
+    item.set_result(
+        {
+            "payment_task_id": "job-queued",
+            "remote_status": "assigned",
+            "upi_state": {
+                "current_stage": "upi_create_task",
+            },
+        }
+    )
+
+    workflow = _serialize_latest_upi_workflow(item)
+
+    assert workflow["status"] == "queued"
+    assert workflow["message"] == "Foarge 任务已创建，等待支付空位，尚未开始提链"
 
 
 def test_register_recent_successes_only_returns_successful_items_newest_first(client):
