@@ -3,7 +3,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import UniqueConstraint, event, inspect
 from sqlmodel import Field, SQLModel, Session, create_engine, select
@@ -25,15 +25,22 @@ def _default_database_url() -> str:
 
 
 DATABASE_URL = os.getenv("ACCOUNT_MANAGER_DATABASE_URL", _default_database_url())
-engine = create_engine(
-    DATABASE_URL,
-    connect_args=(
+_engine_options: dict[str, Any] = {
+    "connect_args": (
         {"check_same_thread": False, "timeout": 30}
         if DATABASE_URL.startswith("sqlite")
         else {}
     ),
-    pool_pre_ping=True,
-)
+    "pool_pre_ping": True,
+}
+if DATABASE_URL.startswith("sqlite") and ":memory:" not in DATABASE_URL:
+    _engine_options.update(
+        pool_size=max(5, int(os.getenv("SQLITE_POOL_SIZE", "20"))),
+        max_overflow=max(0, int(os.getenv("SQLITE_MAX_OVERFLOW", "20"))),
+        pool_timeout=max(1, int(os.getenv("SQLITE_POOL_TIMEOUT", "10"))),
+    )
+
+engine = create_engine(DATABASE_URL, **_engine_options)
 
 
 if DATABASE_URL.startswith("sqlite"):

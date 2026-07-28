@@ -2102,8 +2102,12 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
     if (!taskId) return
     let closed = false
     let source: EventSource | null = null
+    let sseConnected = false
+    let polling = false
 
     const poll = async () => {
+      if (closed || document.hidden || polling || sseConnected) return
+      polling = true
       try {
         const response = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/events?since=${cursorRef.current}`)
         normalizeList(response).forEach(append)
@@ -2111,6 +2115,8 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
         else if (!source || source.readyState !== EventSource.OPEN) setConnection('polling')
       } catch {
         if (!closed) setConnection(terminal ? 'closed' : 'polling')
+      } finally {
+        polling = false
       }
     }
 
@@ -2121,7 +2127,11 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
       }
     }
     source = new EventSource(`${API_BASE}/tasks/${encodeURIComponent(taskId)}/logs/stream`)
-    source.onopen = () => !closed && setConnection('connected')
+    source.onopen = () => {
+      if (closed) return
+      sseConnected = true
+      setConnection('connected')
+    }
     source.onmessage = (event) => {
       try {
         append(JSON.parse(event.data))
@@ -2129,12 +2139,21 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
         append({ line: event.data })
       }
     }
-    source.onerror = () => !closed && setConnection('polling')
+    source.onerror = () => {
+      if (closed) return
+      sseConnected = false
+      setConnection('polling')
+    }
     const timer = window.setInterval(poll, 1800)
+    const onVisibilityChange = () => {
+      if (!document.hidden && !sseConnected) void poll()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       closed = true
       source?.close()
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [append, taskId, runId, terminal])
 
@@ -3098,13 +3117,31 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
   useEffect(() => {
     if (!runId) return
-    loadResults(runId).catch(() => {})
+    let closed = false
+    let inFlight = false
+    const poll = async () => {
+      if (closed || document.hidden || inFlight) return
+      inFlight = true
+      try {
+        await Promise.all([loadRun(runId), loadResults(runId)])
+      } catch {
+        // Keep the last known run state while the backend is busy.
+      } finally {
+        inFlight = false
+      }
+    }
+    void poll()
     if (TERMINAL_RUN_STATUSES.has(runStatus)) return
-    const timer = window.setInterval(() => {
-      loadRun(runId).catch(() => {})
-      loadResults(runId).catch(() => {})
-    }, 1800)
-    return () => window.clearInterval(timer)
+    const timer = window.setInterval(poll, 1800)
+    const onVisibilityChange = () => {
+      if (!document.hidden) void poll()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      closed = true
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
   }, [loadResults, loadRun, runId, runStatus])
 
   useEffect(() => {
