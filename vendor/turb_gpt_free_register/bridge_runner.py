@@ -636,6 +636,14 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
         )
     email_config.USE_EMAIL_SERVICE = bool(use_email_service)
     legacy_config.USE_EMAIL_SERVICE = bool(use_email_service)
+    outlook_proxy = str(
+        config.get("outlook_proxy")
+        or config.get("local_proxy")
+        or runtime_env.get("OUTLOOK_PROXY")
+        or ""
+    ).strip()
+    email_config.OUTLOOK_PROXY = outlook_proxy
+    legacy_config.OUTLOOK_PROXY = outlook_proxy
     proxy_config._PROXY_STATE_FILE = runtime / "注册代理状态.json"
     registration_pool = str(config.get("registration_proxy_pool") or "").strip()
     if not registration_pool:

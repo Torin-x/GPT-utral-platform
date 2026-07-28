@@ -11,9 +11,11 @@
     - socks5h://           SOCKS5（DNS 在代理端解析，推荐，避免 DNS-IP 错配）
 """
 from config.env_loader import apply_env_overrides
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -151,15 +153,71 @@ def _load_proxy_state() -> dict:
     }
 
 
+@contextmanager
+def _proxy_state_process_lock(timeout: float = 15.0):
+    """Serialize proxy cursor reads/writes across isolated worker processes."""
+    lock_path = _PROXY_STATE_FILE.with_suffix(_PROXY_STATE_FILE.suffix + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(b"0")
+        handle.flush()
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    acquired = False
+    try:
+        while not acquired:
+            handle.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except (OSError, BlockingIOError):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("registration proxy state lock timed out")
+                time.sleep(0.02)
+        yield
+    finally:
+        if acquired:
+            handle.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
 def _save_proxy_state(state: dict) -> None:
     payload = {
         "cursor": max(0, int(state.get("cursor") or 0)),
         "pool_fingerprint": str(state.get("pool_fingerprint") or ""),
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    tmp = _PROXY_STATE_FILE.with_suffix(_PROXY_STATE_FILE.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(_PROXY_STATE_FILE)
+    _PROXY_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _PROXY_STATE_FILE.with_name(
+        f"{_PROXY_STATE_FILE.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+    )
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, _PROXY_STATE_FILE)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def pick_proxy() -> str:
@@ -169,12 +227,13 @@ def pick_proxy() -> str:
         return ""
     fingerprint = _pool_fingerprint(pool)
     with _PROXY_LOCK:
-        state = _load_proxy_state()
-        if state["pool_fingerprint"] != fingerprint:
-            state = {"cursor": 0, "pool_fingerprint": fingerprint}
-        index = state["cursor"] % len(pool)
-        state["cursor"] += 1
-        _save_proxy_state(state)
+        with _proxy_state_process_lock():
+            state = _load_proxy_state()
+            if state["pool_fingerprint"] != fingerprint:
+                state = {"cursor": 0, "pool_fingerprint": fingerprint}
+            index = state["cursor"] % len(pool)
+            state["cursor"] += 1
+            _save_proxy_state(state)
     proxy = pool[index]
     logger.info(
         "[代理池] 注册代理分配：第 %s/%s 条，累计领取 %s 条，proxy=%s",
@@ -193,8 +252,9 @@ def proxy_cursor_status() -> dict:
         return {"pool_count": 0, "cursor": 0, "next_index": 0}
     fingerprint = _pool_fingerprint(pool)
     with _PROXY_LOCK:
-        state = _load_proxy_state()
-        cursor = state["cursor"] if state["pool_fingerprint"] == fingerprint else 0
+        with _proxy_state_process_lock():
+            state = _load_proxy_state()
+            cursor = state["cursor"] if state["pool_fingerprint"] == fingerprint else 0
     return {
         "pool_count": len(pool),
         "cursor": cursor,
