@@ -80,8 +80,29 @@ class OutlookCredentialError(OutlookClientError):
     """Outlook OAuth 凭据已经失效，继续轮询不会恢复。"""
 
 
+class OutlookTransportError(OutlookClientError):
+    """Outlook 取信网络不可达或上游服务暂不可用。"""
+
+
+def _outlook_proxy_url() -> str:
+    raw = str(getattr(_email_cfg, "OUTLOOK_PROXY", "") or "").strip()
+    if not raw:
+        return ""
+    from config.proxy import normalize_proxy_url
+
+    return normalize_proxy_url(raw)
+
+
+def _apply_outlook_proxy(session: CurlSession) -> str:
+    proxy = _outlook_proxy_url()
+    if proxy:
+        session.proxies = {"http": proxy, "https": proxy}
+    return proxy
+
+
 def _http_session() -> CurlSession:
     s = CurlSession(impersonate=IMPERSONATE)
+    _apply_outlook_proxy(s)
     s.headers.update({
         "User-Agent": USER_AGENT,
         "Origin": OUTLOOK_API_BASE.rstrip("/"),
@@ -386,6 +407,7 @@ def _ms_token_cache_key(account: OutlookAccount, kind: str) -> str:
 
 def _ms_http() -> CurlSession:
     s = CurlSession(impersonate=IMPERSONATE)
+    _apply_outlook_proxy(s)
     s.headers.update({
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
@@ -738,7 +760,10 @@ def _fetch_imap_direct_messages(account: OutlookAccount) -> list[dict]:
         raise
     except Exception as exc:
         logger.warning("[Outlook] 本地 IMAP 直连失败: %s: %s", type(exc).__name__, exc)
-        return []
+        proxy_hint = "；当前已配置 Outlook HTTP 代理，但原生 IMAP TCP 不经过该代理" if _outlook_proxy_url() else ""
+        raise OutlookTransportError(
+            f"Outlook IMAP 连接失败: {type(exc).__name__}: {exc}{proxy_hint}"
+        ) from exc
     finally:
         try:
             if mail is not None:
@@ -771,7 +796,9 @@ def _fetch_via_graph_direct(account: OutlookAccount) -> list[dict]:
         raise
     except Exception as exc:
         logger.warning(f"[Outlook] Microsoft/Outlook 直连失败: {type(exc).__name__}: {exc}")
-        return []
+        raise OutlookTransportError(
+            f"Microsoft Outlook API 连接失败: {type(exc).__name__}: {exc}"
+        ) from exc
     finally:
         http.close()
 
@@ -786,6 +813,14 @@ def _fetch_via(session: CurlSession, protocol: str, account: OutlookAccount) -> 
     """
     global _REMOTE_DISABLED, _REMOTE_IMAP_UNSUPPORTED
     mode = _outlook_fetch_mode()
+
+    def direct_fallback(reason: str) -> list[dict]:
+        logger.warning("[Outlook] %s，切换本地 Microsoft 取信: %s", protocol, reason)
+        if protocol == "graph":
+            return _fetch_via_graph_direct(account)
+        if protocol == "imap":
+            return _fetch_imap_direct_messages(account)
+        return []
 
     if mode in ("imap", "imap_direct"):
         return _fetch_imap_direct_messages(account) if protocol == "imap" else []
@@ -826,24 +861,29 @@ def _fetch_via(session: CurlSession, protocol: str, account: OutlookAccount) -> 
             _REMOTE_IMAP_UNSUPPORTED = True
             logger.warning("[Outlook] 远端 IMAP 不支持 TCP/TLS，自动切换为本地 IMAP XOAUTH2")
             return _fetch_imap_direct_messages(account)
-        if mode == "auto" and _is_remote_disabled_error(exc):
-            _REMOTE_DISABLED = True
-            logger.warning("[Outlook] 远端取件服务已禁用，自动切换为 Microsoft Graph 直连模式")
-            if protocol == "graph":
-                return _fetch_via_graph_direct(account)
-            if protocol == "imap":
-                return _fetch_imap_direct_messages(account)
-        return []
+        if mode == "auto":
+            if _is_remote_disabled_error(exc):
+                _REMOTE_DISABLED = True
+            return direct_fallback(str(exc))
+        raise OutlookTransportError(
+            f"Outlook 远端取信失败: {type(exc).__name__}: {exc}"
+        ) from exc
     except Exception as exc:
         logger.warning(f"[Outlook] {protocol} 请求异常: {type(exc).__name__}: {exc}")
-        return []
+        if mode == "auto":
+            return direct_fallback(f"{type(exc).__name__}: {exc}")
+        raise OutlookTransportError(
+            f"Outlook 远端取信连接失败: {type(exc).__name__}: {exc}"
+        ) from exc
 
     if not data.get("success"):
         error = str(data.get("error") or data.get("detail") or data)
         if _is_terminal_oauth_error(error):
             raise OutlookCredentialError(error)
-        logger.debug(f"[Outlook] {protocol} success=False: {error}")
-        return []
+        logger.warning(f"[Outlook] {protocol} success=False: {error}")
+        if mode == "auto":
+            return direct_fallback(error)
+        raise OutlookTransportError(f"Outlook 远端取信服务返回失败: {error}")
 
     emails = data.get("emails") or []
     logger.debug(f"[Outlook] {protocol} 拿到 {len(emails)} 封邮件")
@@ -928,11 +968,32 @@ def fetch_latest_otp(
     while time.time() < deadline:
         # 每轮都重新拉，因为可能有新邮件，也可能旧邮件因延迟才出现
         all_candidates: list[tuple[str, dict, float]] = []
-        for protocol in ("graph", "imap"):
-            emails = _fetch_via(session, protocol, account)
+        transport_errors: list[str] = []
+        successful_fetches = 0
+        protocols = (
+            ("imap",)
+            if _outlook_fetch_mode() in ("imap", "imap_direct")
+            else ("graph", "imap")
+        )
+        for protocol in protocols:
+            try:
+                emails = _fetch_via(session, protocol, account)
+            except OutlookCredentialError:
+                raise
+            except OutlookTransportError as exc:
+                transport_errors.append(f"{protocol}: {exc}")
+                continue
+            successful_fetches += 1
             for item in emails:
                 ts = _parse_email_ts(item) or 0.0
                 all_candidates.append((protocol, item, ts))
+
+        if successful_fetches == 0 and transport_errors:
+            proxy_state = "已配置代理" if _outlook_proxy_url() else "未配置代理"
+            raise OutlookTransportError(
+                f"Outlook 取信网络不可达（{proxy_state}）："
+                + "；".join(transport_errors)
+            )
 
         # 按时间降序，最新的在前
         all_candidates.sort(key=lambda x: x[2], reverse=True)
