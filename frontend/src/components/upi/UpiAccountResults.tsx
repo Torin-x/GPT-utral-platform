@@ -90,6 +90,7 @@ const STATUS_LABELS: Record<WorkflowStatus, [string, string]> = {
   registering: ['注册中', 'Registering'],
   free_preflight: ['Free 预检', 'Free preflight'],
   extracting_link: ['提链中', 'Extracting link'],
+  link_ready: ['链接已生成', 'Link ready'],
   waiting_payment: ['等待支付', 'Waiting payment'],
   paying: ['支付处理中', 'Payment processing'],
   plus_rechecking: ['Plus 复检中', 'Plus recheck'],
@@ -117,7 +118,7 @@ const FILTER_GROUPS: Array<{
   {
     zh: '最终状态',
     en: 'Final status',
-    options: ['completed', 'link_expired', 'link_failed', 'payment_failed', 'plus_recheck_failed', 'banned', 'not_eligible', 'uncertain', 'cancelled', 'not_run'],
+    options: ['completed', 'link_ready', 'link_expired', 'link_failed', 'payment_failed', 'plus_recheck_failed', 'banned', 'not_eligible', 'uncertain', 'cancelled', 'not_run'],
   },
 ]
 
@@ -195,6 +196,7 @@ function planLabel(item: any) {
 function paymentLabel(meta: Pick<AccountMeta, 'status' | 'paymentStatus' | 'paymentTaskId' | 'progressModel'>, language: string) {
   const remote = normalized(meta.paymentStatus)
   if (!meta.progressModel.paymentReached) {
+    if (meta.progressModel.linkOnlyComplete) return t(language, '未进入 API 支付', 'API payment not entered')
     return ATTENTION_STATUSES.has(meta.status)
       ? t(language, '未进入支付', 'Payment not entered')
       : t(language, '等待提链完成', 'Waiting for link extraction')
@@ -228,7 +230,7 @@ function paymentLabel(meta: Pick<AccountMeta, 'status' | 'paymentStatus' | 'paym
 }
 
 function statusVariant(status: WorkflowStatus): BadgeVariant {
-  if (status === 'completed') return 'success'
+  if (status === 'completed' || status === 'link_ready') return 'success'
   if (RUNNING_STATUSES.has(status)) return status === 'waiting_payment' ? 'warning' : 'default'
   if (ATTENTION_STATUSES.has(status)) return ['uncertain', 'not_eligible', 'cancelled'].includes(status) ? 'warning' : 'danger'
   return 'secondary'
@@ -351,7 +353,14 @@ function stageValue(meta: AccountMeta, key: StageDetail['key'], tone: StageTone,
     return meta.plan
   }
   if (key === 'link') {
-    if (tone === 'active') return t(language, '正在生成链接', 'Generating link')
+    if (tone === 'active') {
+      const remoteStatus = normalized(result.remote_status || state.remote_status)
+      const checkoutReceived = state.bridge_evidence?.checkout_received === true
+      if (!checkoutReceived && ['queued', 'awaiting_checkout', 'pending', 'assigned'].includes(remoteStatus)) {
+        return t(language, '等待 Foarge 支付空位，随后生成链接', 'Waiting for a Foarge payment slot before generating the link')
+      }
+      return t(language, '正在生成链接', 'Generating link')
+    }
     return meta.url ? t(language, '链接已生成', 'Link generated') : t(language, '已完成', 'Completed')
   }
   if (key === 'payment') return paymentLabel(meta, language)
@@ -481,9 +490,16 @@ function buildDemoItems(runId: string) {
       started_at: timestamp(-49_000),
       result: {
         preflight_plan: 'free',
+        payment_task_id: 'upi-slot-demo-10241',
+        remote_status: 'awaiting_checkout',
         upi_state: {
-          current_stage: 'generate_link',
+          current_stage: 'api_payment',
           preflight_plan: 'free',
+          bridge_evidence: {
+            checkout_received: false,
+            payment_task_id: 'upi-slot-demo-10241',
+            remote_status: 'awaiting_checkout',
+          },
           history: history(
             ['preflight_checking', -49_000, '正在检查套餐'],
             ['preflight_free', -42_000, 'Free 预检通过'],

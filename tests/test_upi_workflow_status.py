@@ -65,6 +65,39 @@ def test_legacy_checkout_extraction_failure_is_not_exposed_as_paying() -> None:
     assert status == "link_failed"
 
 
+def test_foarge_queue_before_checkout_remains_link_extraction() -> None:
+    status = classify_upi_workflow_status(
+        item_status="running",
+        item_stage="api_payment",
+        result={
+            "payment_task_id": "job-queued",
+            "remote_status": "awaiting_checkout",
+            "upi_state": {
+                "current_stage": "api_payment",
+                "bridge_evidence": {"checkout_received": False},
+            },
+        },
+    )
+
+    assert status == "extracting_link"
+
+
+def test_link_only_success_has_its_own_terminal_status() -> None:
+    status = classify_upi_workflow_status(
+        item_status="succeeded",
+        item_stage="completed",
+        result={
+            "link": "https://pay.example.test/upi/link-only",
+            "upi_state": {
+                "current_stage": "terminal_link_ready",
+                "terminal": "link_ready",
+            },
+        },
+    )
+
+    assert status == "link_ready"
+
+
 def test_repository_persists_and_exposes_canonical_upi_workflow_status() -> None:
     repository = WorkbenchesRepository()
     run = WorkbenchRunModel(

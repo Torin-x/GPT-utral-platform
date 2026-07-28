@@ -376,3 +376,46 @@ def test_checkout_and_payment_events_incrementally_persist_structured_fields():
     assert persisted[-1]["payment_task_id"] == "job-1"
     assert persisted[0]["link_window"]["source_link_expires_at"] == "2099-07-25T12:05:00Z"
     assert repository.updates[-1][1]["result"]["remote_status"] == "completed"
+
+
+def test_precheckout_foarge_updates_do_not_advance_to_api_payment():
+    from application.workbench_pipeline import _handle_bridge_event
+
+    class Repository:
+        def __init__(self):
+            self.updates = []
+
+        def update_item(self, item_id, **changes):
+            self.updates.append((item_id, changes))
+
+    class Logger:
+        def log(self, *_args, **_kwargs):
+            pass
+
+    repository = Repository()
+    result: dict = {}
+    evidence = UpiBridgeEvidence()
+    recorder = UpiStateRecorder()
+
+    _handle_bridge_event(
+        repository,
+        18,
+        Logger(),
+        {
+            "type": "payment",
+            "stage": "api_payment",
+            "update": {
+                "job_id": "job-queued",
+                "status": "awaiting_checkout",
+                "remote_status": "awaiting_checkout",
+                "provider": "foarge",
+            },
+        },
+        final_result=result,
+        upi_evidence=evidence,
+        upi_recorder=recorder,
+    )
+
+    assert recorder.state["current_stage"] == "extracting"
+    assert recorder.state["bridge_evidence"]["checkout_received"] is False
+    assert repository.updates[-1][1]["stage"] == "extracting"

@@ -221,6 +221,7 @@ def _workflow_message(
         "registering": "正在完成账号注册",
         "free_preflight": "正在检查账号是否为 Free 套餐",
         "extracting_link": "正在生成 UPI 支付链接",
+        "link_ready": "UPI 支付链接已生成",
         "waiting_payment": "UPI 链接已生成，等待支付",
         "paying": "正在等待支付终态或 Plus 复检",
         "link_expired": "本次 UPI 链接已经过期",

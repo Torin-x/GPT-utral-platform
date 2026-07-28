@@ -1263,6 +1263,7 @@ const UPI_WORKFLOW_STATUS_OPTIONS = [
   { value: 'registering', zh: '注册中', en: 'Registering', variant: 'default' },
   { value: 'free_preflight', zh: 'Free 预检', en: 'Free preflight', variant: 'default' },
   { value: 'extracting_link', zh: '提链中', en: 'Extracting link', variant: 'default' },
+  { value: 'link_ready', zh: '链接已生成', en: 'Link ready', variant: 'success' },
   { value: 'waiting_payment', zh: '等待支付', en: 'Waiting payment', variant: 'warning' },
   { value: 'paying', zh: '支付中', en: 'Paying', variant: 'warning' },
   { value: 'plus_rechecking', zh: 'Plus 复检中', en: 'Plus rechecking', variant: 'default' },

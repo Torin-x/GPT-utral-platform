@@ -11,6 +11,7 @@ UPI_WORKFLOW_STATUSES = frozenset(
         "registering",
         "free_preflight",
         "extracting_link",
+        "link_ready",
         "waiting_payment",
         "paying",
         "link_expired",
@@ -32,6 +33,7 @@ UPI_WORKFLOW_LABELS = {
     "registering": "注册中",
     "free_preflight": "Free 预检",
     "extracting_link": "提链中",
+    "link_ready": "链接已生成",
     "waiting_payment": "等待支付",
     "paying": "支付处理中",
     "link_expired": "链接已过期",
@@ -152,6 +154,21 @@ def classify_upi_workflow_status(
         or (state.get("postcheck") or {}).get("plan")
     )
     error_stage = _normalized(state_error.get("stage") or payload.get("failed_stage"))
+    bridge_evidence = (
+        dict(state.get("bridge_evidence") or {})
+        if isinstance(state.get("bridge_evidence"), dict)
+        else {}
+    )
+    checkout_received = bool(
+        bridge_evidence.get("checkout_received")
+        or payload.get("checkout_received")
+    )
+    link_present = bool(
+        payload.get("link")
+        or payload.get("url")
+        or payload.get("long_link")
+        or (state.get("link_window") or {}).get("link")
+    )
     link_expires_at = (
         payload.get("link_expires_at")
         or state.get("link_expires_at")
@@ -222,6 +239,8 @@ def classify_upi_workflow_status(
         return "cancelled"
     if terminal == "not_eligible" or code == "at_not_free" or "not_eligible" in code or "not_free" in code:
         return "not_eligible"
+    if terminal == "link_ready" and status == "succeeded":
+        return "link_ready"
     if terminal == "link_ready" or stage in {
         "link_ready",
         "terminal_link_ready",
@@ -236,6 +255,15 @@ def classify_upi_workflow_status(
     if stage.startswith("preflight") or stage in {"free_precheck", "precheck_free", "free_preflight"}:
         return "free_preflight"
     if stage in {"extracting", "extracting_link", "checkout", "promotion", "provider", "generate_link"}:
+        return "extracting_link"
+    # Foarge reserves a payment slot before checkout extraction starts.  A
+    # queued/awaiting_checkout task is therefore evidence of orchestration,
+    # not evidence that the UPI link has reached the payment step.
+    if (
+        not checkout_received
+        and not link_present
+        and remote_status in {"queued", "awaiting_checkout", "pending", "assigned"}
+    ):
         return "extracting_link"
     if stage in {"postflight_checking", "postcheck_plus", "plus_rechecking", "plus_confirmed"}:
         return "plus_rechecking"
