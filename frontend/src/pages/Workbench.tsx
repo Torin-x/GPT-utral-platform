@@ -1683,14 +1683,42 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const subscriptionCancelled = cancellation.status === 'cancelled' || cancellation.will_renew === false
                 const workbenchFailures = item.link_workbench_failures && typeof item.link_workbench_failures === 'object' ? item.link_workbench_failures : {}
                 const moduleFailure = activityModule ? workbenchFailures[activityModule] : null
-                const linkSelectionFailed = Boolean(moduleFailure?.failed)
+                const upiPool = item.upi_pool && typeof item.upi_pool === 'object' ? item.upi_pool : {}
+                const upiPoolUnavailable = activityModule === 'upi' && upiPool.selectable === false
+                const selectionBlocked = activityModule === 'upi' ? upiPoolUnavailable : Boolean(moduleFailure?.failed)
+                const upiPoolLabel = ({
+                  in_use: text(language, '运行中', 'In use'),
+                  holding_link: text(language, '链接有效', 'Link active'),
+                  reconciling: text(language, '支付核对中', 'Reconciling'),
+                  completed: text(language, '已完成', 'Completed'),
+                  blocked: text(language, '不可用', 'Blocked'),
+                } as Record<string, string>)[String(upiPool.status || '')]
+                const upiPoolReason = ({
+                  active_run_item: text(language, '账号正在其他 UPI 任务中', 'Account is active in another UPI run'),
+                  link_still_active: text(language, '当前支付链接仍在有效期内', 'The current payment link is still active'),
+                  payment_closed_link_still_active: text(language, '支付任务已关闭，等待当前链接失效', 'Payment closed; waiting for the current link to expire'),
+                  payment_task_active: text(language, '远端支付任务仍在处理', 'The remote payment task is still active'),
+                  payment_result_unknown: text(language, '支付结果待核对', 'Payment result requires reconciliation'),
+                  payment_failure_not_terminal: text(language, '支付失败尚未得到远端终态确认', 'Payment failure is not terminal yet'),
+                  payment_succeeded_plus_unconfirmed: text(language, '支付已完成，等待确认 Plus', 'Payment completed; Plus confirmation is pending'),
+                  plus_confirmation_required: text(language, '需要继续核对 Plus 状态', 'Plus status requires reconciliation'),
+                  plus_confirmed: text(language, '账号已确认升级', 'Account upgrade is confirmed'),
+                  workflow_completed: text(language, 'UPI 流程已经完成', 'UPI workflow is completed'),
+                  account_banned_401: text(language, '账号返回 HTTP 401', 'Account returned HTTP 401'),
+                  account_subscribed: text(language, '账号已经订阅', 'Account is already subscribed'),
+                  account_ineligible: text(language, '账号当前不可用于 UPI', 'Account is not eligible for UPI'),
+                  missing_access_token: text(language, '账号缺少 Access Token', 'Account is missing an access token'),
+                } as Record<string, string>)[String(upiPool.reason || '')]
+                const selectionReason = activityModule === 'upi'
+                  ? upiPoolReason || String(upiPool.reason || upiPool.status || '')
+                  : String(moduleFailure?.error || '')
                 return (
-                  <tr key={id} className={cn('border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]', linkSelectionFailed && 'bg-red-500/[0.035]')}>
+                  <tr key={id} className={cn('border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]', selectionBlocked && 'bg-red-500/[0.035]')}>
                     <td className="px-3 py-2.5">
                       <input
                         type="checkbox"
                         checked={selected.has(id)}
-                        disabled={disabled || !selectable || linkSelectionFailed}
+                        disabled={disabled || !selectable || selectionBlocked}
                         onChange={() => toggle(id)}
                         className="checkbox-accent"
                         aria-label={text(language, `选择账号 ${item.email || id}`, `Select account ${item.email || id}`)}
@@ -1702,7 +1730,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                     </td>
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'success' : 'secondary'}>{String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'Plus' : String(item.plan_state || 'Unknown')}</Badge></td> : null}
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge></td> : null}
-                    <td className="px-3 py-2.5"><Badge variant={linkSelectionFailed ? 'danger' : 'secondary'}>{linkSelectionFailed ? text(language, '提链失败', 'Link failed') : item.display_status || item.plan_state || '-'}</Badge>{linkSelectionFailed ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(moduleFailure?.error || '')}>{String(moduleFailure?.error || text(language, '已禁止再次选择', 'Selection disabled'))}</div> : null}</td>
+                    <td className="px-3 py-2.5"><Badge variant={selectionBlocked ? 'danger' : 'secondary'}>{selectionBlocked ? upiPoolLabel || text(language, '提链失败', 'Link failed') : item.display_status || item.plan_state || '-'}</Badge>{selectionBlocked ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={selectionReason}>{selectionReason || text(language, '当前不可选择', 'Selection disabled')}</div> : null}</td>
                     {allowCodexFollowup ? (
                       <td className="px-3 py-2.5 align-top">
                         <Badge variant={codexStatus.variant}>{text(language, codexStatus.zh, codexStatus.en)}</Badge>
@@ -2462,12 +2490,20 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
     }
   }
   const clearFailedHistory = async () => {
-    if (!window.confirm(text(language, `确认清空 ${failedOrCancelledCount} 条失败、取消或中断记录？成功提链不会删除。`, `Clear ${failedOrCancelledCount} failed, cancelled, or interrupted records? Successful links will be kept.`))) return
+    const clearPrompt = moduleKey === 'upi'
+      ? text(language, `确认清理 ${failedOrCancelledCount} 条失败、取消或中断记录？存在有效链接或未决支付的记录会保留。`, `Review ${failedOrCancelledCount} failed, cancelled, or interrupted records? Entries with an active link or unresolved payment will be kept.`)
+      : text(language, `确认清空 ${failedOrCancelledCount} 条失败、取消或中断记录？成功提链不会删除。`, `Clear ${failedOrCancelledCount} failed, cancelled, or interrupted records? Successful links will be kept.`)
+    if (!window.confirm(clearPrompt)) return
     setClearingFailed(true)
     setSubscriptionMessage('')
     try {
       const response = await apiFetch(`/workbenches/${moduleKey}/results/clear-failed`, { method: 'POST' })
-      setSubscriptionMessage(text(language, `已清空 ${Number(response?.deleted_items || 0)} 条失败记录。`, `${Number(response?.deleted_items || 0)} failed records cleared.`))
+      const retained = Number(response?.retained_items || 0)
+      setSubscriptionMessage(text(
+        language,
+        `已清空 ${Number(response?.deleted_items || 0)} 条失败记录${retained ? `，保留 ${retained} 条待核对记录` : ''}。`,
+        `${Number(response?.deleted_items || 0)} failed records cleared${retained ? `; ${retained} reconciliation record(s) kept` : ''}.`,
+      ))
       await onHistoryChanged?.()
     } catch (caught) {
       setSubscriptionMessage(caught instanceof Error ? caught.message : String(caught))

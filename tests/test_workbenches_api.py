@@ -74,7 +74,7 @@ def _record_workbench_attempt(
     module_key: str,
     suffix: str,
     result: dict | None = None,
-) -> None:
+) -> int:
     with Session(engine) as session:
         run = WorkbenchRunModel(
             id=f"run_{module_key}_inventory_{suffix}",
@@ -98,10 +98,12 @@ def _record_workbench_attempt(
         session.add(run)
         session.add(item)
         session.commit()
+        session.refresh(item)
+        return int(item.id or 0)
 
 
-def _record_upi_attempt(account: dict, *, suffix: str) -> None:
-    _record_workbench_attempt(account, module_key="upi", suffix=suffix)
+def _record_upi_attempt(account: dict, *, suffix: str) -> int:
+    return _record_workbench_attempt(account, module_key="upi", suffix=suffix)
 
 
 def test_repository_creates_run_parent_before_items_with_foreign_keys(monkeypatch, tmp_path):
@@ -189,7 +191,7 @@ def test_terminal_workbench_records_have_stable_finished_times():
     assert repository.list_items(run.id)[0]["finished_at"] == expected_legacy_finished_at
 
 
-def test_upi_inventory_preparation_prioritizes_selected_then_never_run_then_registration():
+def test_upi_inventory_preparation_reuses_safe_failures_before_registration():
     service = WorkbenchesService()
     selected = _save_chatgpt_account("selected@example.com")
     _record_upi_attempt(selected, suffix="selected")
@@ -215,21 +217,122 @@ def test_upi_inventory_preparation_prioritizes_selected_then_never_run_then_regi
     assert [item["account_id"] for item in prepared] == [
         selected["id"],
         unused["id"],
-        None,
+        attempted["id"],
         None,
     ]
     assert [item["credential"]["inventory_source"] for item in prepared] == [
         "selected",
         "not_run",
-        "registration",
+        "returned",
         "registration",
     ]
     assert [item["credential"]["needs_registration"] for item in prepared] == [
         False,
         False,
-        True,
+        False,
         True,
     ]
+
+
+def test_upi_account_queued_under_cancelled_run_returns_to_inventory():
+    account = _save_chatgpt_account("cancelled-queue@example.com")
+    with Session(engine) as session:
+        run = WorkbenchRunModel(
+            id="run_upi_cancelled_queue",
+            task_id="task_upi_cancelled_queue",
+            module_key="upi",
+            entry_mode="existing_accounts",
+            status="cancelled",
+            stage="completed",
+            total=1,
+        )
+        item = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=1,
+            account_id=account["id"],
+            email=account["email"],
+            status="queued",
+            stage="queued",
+        )
+        session.add(run)
+        session.add(item)
+        session.commit()
+
+    repository = WorkbenchesRepository()
+
+    assert repository.get_upi_account_pool_state(account["id"])["status"] == "available"
+    assert account["id"] in {
+        entry["account_id"]
+        for entry in repository.list_never_run_upi_accounts(scan_limit=200, limit=100)
+    }
+
+
+def test_upi_account_with_pending_payment_is_not_returned_to_inventory():
+    account = _save_chatgpt_account("pending-payment@example.com")
+    _record_workbench_attempt(
+        account,
+        module_key="upi",
+        suffix="pending-payment",
+        result={
+            "payment_task_id": "job-pending",
+            "remote_status": "processing",
+        },
+    )
+    repository = WorkbenchesRepository()
+
+    pool_state = repository.get_upi_account_pool_state(account["id"])
+
+    assert pool_state["status"] == "reconciling"
+    assert pool_state["selectable"] is False
+    assert account["id"] not in {
+        entry["account_id"]
+        for entry in repository.list_never_run_upi_accounts(scan_limit=200, limit=100)
+    }
+
+
+def test_upi_pending_payment_cannot_bypass_reconciliation_via_retry():
+    account = _save_chatgpt_account("pending-payment-retry@example.com")
+    item_id = _record_workbench_attempt(
+        account,
+        module_key="upi",
+        suffix="pending-payment-retry",
+        result={
+            "payment_task_id": "job-pending-retry",
+            "remote_status": "processing",
+        },
+    )
+
+    with pytest.raises(ValueError, match="未决支付"):
+        WorkbenchesService().retry_upi_item(item_id)
+
+
+def test_clear_upi_failures_retains_payment_evidence_but_releases_safe_account():
+    safe_account = _save_chatgpt_account("clear-safe-upi@example.com")
+    pending_account = _save_chatgpt_account("clear-pending-upi@example.com")
+    safe_item_id = _record_workbench_attempt(
+        safe_account,
+        module_key="upi",
+        suffix="clear-safe",
+    )
+    pending_item_id = _record_workbench_attempt(
+        pending_account,
+        module_key="upi",
+        suffix="clear-pending",
+        result={
+            "payment_task_id": "job-clear-pending",
+            "remote_status": "processing",
+        },
+    )
+    repository = WorkbenchesRepository()
+
+    cleared = repository.clear_module_failed_results("upi")
+
+    assert cleared == {"deleted_items": 1, "deleted_runs": 1, "retained_items": 1}
+    with Session(engine) as session:
+        assert session.get(WorkbenchRunItemModel, safe_item_id) is None
+        assert session.get(WorkbenchRunItemModel, pending_item_id) is not None
+    assert repository.get_upi_account_pool_state(safe_account["id"])["status"] == "available"
+    assert repository.get_upi_account_pool_state(pending_account["id"])["status"] == "reconciling"
 
 
 def test_upi_inventory_allows_empty_selection_and_stops_at_existing_stock_when_refill_off():
@@ -405,16 +508,17 @@ def test_upi_inventory_summary_counts_only_confirmed_free_as_free_stock():
 
     summary = WorkbenchesRepository().get_upi_inventory_summary()
 
-    assert summary["unused_total"] == 2
-    assert summary["unused_free"] == 1
+    assert summary["unused_total"] == 3
+    assert summary["unused_free"] == 2
     assert summary["unused_unknown"] == 1
     assert summary["scan_limit"] == 200
-    assert summary["scanned_total"] == 2
-    assert summary["eligible_in_window"] == 2
+    assert summary["scanned_total"] == 3
+    assert summary["eligible_in_window"] == 3
+    assert summary["pool_status_counts"] == {"available": 3}
     assert summary["invalid_in_window"] == 0
     assert summary["subscribed_in_window"] == 0
     assert summary["invalid_free_in_window"] == 0
-    assert summary["newest_account_id"] == newest["id"]
+    assert summary["newest_account_id"] == used["id"]
     assert summary["selection_order"] == "created_at_desc"
 
 

@@ -22,6 +22,7 @@ from workbenches.credential_parser import ParsedCredential, parse_credentials
 from workbenches.kakao_config import canonical_kakao_config
 from workbenches.proxy_config import canonical_upi_config, normalize_proxy_lines
 from workbenches.registry import get_workbench, list_workbenches
+from workbenches.upi_account_pool import classify_upi_account_pool_state
 from workbenches.upi_workflow_status import (
     UPI_WORKFLOW_ALIASES,
     UPI_WORKFLOW_LABELS,
@@ -428,7 +429,11 @@ class WorkbenchesService:
         return {
             "accounts": accounts,
             "mailboxes": mailboxes,
-            "selection_policy": "newest_never_run_after_skip_then_dynamic_refill",
+            "selection_policy": (
+                "newest_available_after_skip_then_dynamic_refill"
+                if key == "upi"
+                else "newest_never_run_after_skip_then_dynamic_refill"
+            ),
             "dynamic_refill": True,
         }
 
@@ -1341,6 +1346,8 @@ class WorkbenchesService:
         items: list[dict[str, Any]] = []
         summary = {"total": 0, "matched": total, "plus": 0, "free": 0, "unknown": 0, "valid": 0, "invalid": 0, "exported": 0, "unexported": 0, "codex_exportable": 0, "codex_incomplete": 0, "codex_exported": 0, "codex_unexported": 0}
         summary.update({f"codex_{status}": 0 for status in CODEX_STATUSES})
+        page_account_ids = [int(model.id or 0) for model in models if int(model.id or 0) > 0]
+        upi_pool_by_id = self.repository.get_upi_account_pool_states(page_account_ids)
         with Session(engine) as session:
             account_query = select(AccountModel)
             if platform:
@@ -1350,7 +1357,6 @@ class WorkbenchesService:
                 int(item.account_id): item
                 for item in session.exec(select(AccountOverviewModel)).all()
             }
-            page_account_ids = [int(model.id or 0) for model in models if int(model.id or 0) > 0]
             plus_confirmation_by_id: dict[int, str] = {}
             if page_account_ids:
                 for run_item in session.exec(
@@ -1475,6 +1481,7 @@ class WorkbenchesService:
                             int(model.id or 0),
                             _serialize_latest_upi_workflow(None),
                         ),
+                        "upi_pool": upi_pool_by_id.get(int(model.id or 0), {}),
                         "latest_codex": _serialize_latest_codex(
                             overview,
                             exportable=required_export_keys.issubset(
@@ -2031,6 +2038,22 @@ class WorkbenchesService:
             raise ValueError("该记录不属于 UPI 工作台")
         if str(item.status or "").strip().lower() not in {"failed", "interrupted", "cancelled"}:
             raise ValueError("只有失败、中断或取消的账号可以创建补跑任务")
+        if item.account_id:
+            pool_state = self.repository.get_upi_account_pool_state(int(item.account_id))
+        else:
+            pool_state = classify_upi_account_pool_state(
+                item_status=item.status,
+                item_stage=item.stage,
+                result=item.get_result(),
+                error_code=item.error_code,
+                error_message=item.error_message,
+                updated_at=item.updated_at,
+            )
+        if not pool_state.get("selectable"):
+            raise ValueError(
+                "该账号存在有效链接或未决支付，不能直接补跑："
+                f"{pool_state.get('status')} ({pool_state.get('reason')})"
+            )
         credential = dict(item.get_credential() or {})
         if not credential:
             raise ValueError("该账号缺少原始运行凭证，无法创建补跑任务")
@@ -2105,6 +2128,36 @@ class WorkbenchesService:
         failed = self.repository.list_failed_items(source["id"], include_secret=True)
         if not failed:
             raise ValueError("该运行没有可重试的失败项")
+        skipped_items: list[dict[str, Any]] = []
+        if str(source.get("module_key") or "").strip().lower() == "upi":
+            retryable: list[dict[str, Any]] = []
+            for item in failed:
+                account_id = int(item.get("account_id") or 0)
+                pool_state = (
+                    self.repository.get_upi_account_pool_state(account_id)
+                    if account_id > 0
+                    else classify_upi_account_pool_state(
+                        item_status=str(item.get("status") or ""),
+                        item_stage=str(item.get("stage") or ""),
+                        result=dict(item.get("result") or {}),
+                        error_code=str(item.get("error_code") or ""),
+                        error_message=str(item.get("error_message") or ""),
+                        updated_at=item.get("updated_at"),
+                    )
+                )
+                if pool_state.get("selectable"):
+                    retryable.append(item)
+                else:
+                    skipped_items.append(
+                        {
+                            "item_id": int(item.get("id") or 0),
+                            "account_id": account_id or None,
+                            "pool_state": pool_state,
+                        }
+                    )
+            failed = retryable
+            if not failed:
+                raise ValueError("失败项均存在有效链接或未决支付，必须先完成状态核对")
         prepared = [
             {
                 "account_id": item.get("account_id"),
@@ -2128,6 +2181,8 @@ class WorkbenchesService:
             client_request_id=None,
         )
         response["source_run_id"] = source["id"]
+        if skipped_items:
+            response["skipped_items"] = skipped_items
         return response
 
     def _resolve_profile(self, module_key: str, profile_id: Any) -> dict | None:
@@ -2257,10 +2312,26 @@ class WorkbenchesService:
         prepared: list[dict] = []
         with Session(engine) as session:
             for account_id in selected_account_ids:
-                if self.repository.is_workbench_account_failed(module_key, account_id):
+                if module_key == "kakao" and self.repository.is_workbench_account_failed(
+                    module_key, account_id
+                ):
                     continue
-                if module_key == "upi" and self.repository.is_upi_account_banned(account_id):
-                    raise ValueError(f"账号已因 HTTP 401 标记封禁，不能继续提链: {account_id}")
+                if module_key == "upi":
+                    pool_state = self.repository.get_upi_account_pool_state(account_id)
+                    if not pool_state.get("selectable"):
+                        reason = str(
+                            pool_state.get("reason")
+                            or pool_state.get("status")
+                            or "unavailable"
+                        )
+                        if reason == "account_banned_401":
+                            raise ValueError(
+                                f"账号已因 HTTP 401 标记封禁，不能继续提链: {account_id}"
+                            )
+                        raise ValueError(
+                            f"账号当前不能进入 UPI 任务: {account_id} "
+                            f"({pool_state.get('status')}: {reason})"
+                        )
                 model = session.get(AccountModel, account_id)
                 if not model:
                     raise ValueError(f"账号不存在: {account_id}")
@@ -2299,7 +2370,9 @@ class WorkbenchesService:
                         "credential": {
                             "access_token": str(item.get("access_token") or ""),
                             "email": str(item.get("email") or ""),
-                            "inventory_source": "not_run",
+                            "inventory_source": str(
+                                item.get("inventory_source") or "not_run"
+                            ),
                             "needs_registration": False,
                         },
                     }
