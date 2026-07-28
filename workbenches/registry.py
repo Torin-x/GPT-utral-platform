@@ -27,9 +27,9 @@ _MANIFESTS = (
         key="register",
         title="注册",
         route="/workbench/register",
-        description="省流无头注册与账号入库",
+        description="省流无头注册与 AT/Session 导入",
         order=10,
-        entry_modes=("auto_register",),
+        entry_modes=("auto_register", "manual_token"),
     ),
     WorkbenchManifest(
         key="pix",

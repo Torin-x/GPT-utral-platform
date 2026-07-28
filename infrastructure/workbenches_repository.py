@@ -215,15 +215,13 @@ def _link_workbench_failure(
 def _is_claimable_upi_overview(
     overview: AccountOverviewModel | None,
     module_key: str = "",
-    *,
-    allow_module_failure: bool = False,
 ) -> bool:
     if overview is None:
         return True
     normalized_module = str(module_key or "").strip().lower()
     summary = overview.get_summary()
     module_failure = _link_workbench_failure(overview, normalized_module)
-    if module_failure.get("failed") is True and not allow_module_failure:
+    if module_failure.get("failed") is True:
         return False
     validity = str(overview.validity_status or "").strip().lower()
     lifecycle = str(overview.lifecycle_status or "").strip().lower()
@@ -242,83 +240,6 @@ def _is_claimable_upi_overview(
     if plan_state in {"expired", "subscribed", "trial", "plus", "team"}:
         return False
     return plan_name not in {"plus", "team"}
-
-
-def _is_current_upi_free(overview: AccountOverviewModel | None) -> bool:
-    """Return whether the last known account plan is Free.
-
-    UPI inventory treats the persisted plan as the source of truth for an
-    account that has already produced a link.  A transient validity-check API
-    failure must not hide an otherwise Free account from the retry pool.
-    """
-
-    if overview is None:
-        return False
-    return str(overview.plan_state or "").strip().lower() == "free"
-
-
-_UPI_RETRYABLE_EXPIRY_CODES = frozenset(
-    {
-        "api_link_expired",
-        "api_payment_expired",
-        "api_task_expired",
-        "upi_link_expired",
-    }
-)
-
-
-def _is_retryable_upi_expiry(item: WorkbenchRunItemModel) -> bool:
-    error_code = str(item.error_code or "").strip().lower()
-    if error_code in _UPI_RETRYABLE_EXPIRY_CODES or "link_expired" in error_code:
-        return True
-    if error_code in {"account_banned_401", "api_checkout_extraction_failed"} or (
-        "checkout" in error_code and "extraction" in error_code and "failed" in error_code
-    ):
-        return False
-
-    result = item.get_result()
-    upi_state = result.get("upi_state") if isinstance(result.get("upi_state"), dict) else {}
-    bridge = upi_state.get("bridge_evidence") if isinstance(upi_state.get("bridge_evidence"), dict) else {}
-    latest_payment = bridge.get("latest_payment_update") if isinstance(bridge.get("latest_payment_update"), dict) else {}
-    terminal_payment = bridge.get("terminal_payment_callback") if isinstance(bridge.get("terminal_payment_callback"), dict) else {}
-    remote_statuses = {
-        str(result.get("remote_status") or "").strip().lower(),
-        str(upi_state.get("remote_status") or "").strip().lower(),
-        str(latest_payment.get("status") or "").strip().lower(),
-        str(latest_payment.get("remote_status") or "").strip().lower(),
-        str(terminal_payment.get("status") or "").strip().lower(),
-        str(terminal_payment.get("remote_status") or "").strip().lower(),
-    }
-    if "expired" in remote_statuses:
-        return True
-
-    terminal = str(upi_state.get("terminal") or "").strip().lower()
-    if terminal == "timed_out" and "link" in error_code:
-        return True
-
-    if str(item.status or "").strip().lower() != "succeeded":
-        return False
-    postflight_plan = str(
-        result.get("postflight_plan") or upi_state.get("postflight_plan") or ""
-    ).strip().lower()
-    if postflight_plan == "plus":
-        return False
-    expiry_values = [
-        result.get("link_expires_at"),
-        result.get("deadline_at"),
-        upi_state.get("link_expires_at"),
-        (upi_state.get("link_window") or {}).get("link_expires_at")
-        if isinstance(upi_state.get("link_window"), dict)
-        else None,
-        (upi_state.get("link_window") or {}).get("deadline_at")
-        if isinstance(upi_state.get("link_window"), dict)
-        else None,
-    ]
-    now = _utcnow()
-    return any(
-        parsed is not None and parsed <= now
-        for parsed in (_parse_stage_timestamp(value) for value in expiry_values)
-    )
 
 
 def _persist_cleared_link_failure(
@@ -1665,189 +1586,6 @@ class WorkbenchesRepository:
                 session.expunge(item)
             return total, list(items)
 
-    @staticmethod
-    def _platform_token_map(
-        session: Session,
-        account_ids: list[int],
-    ) -> dict[int, str]:
-        if not account_ids:
-            return {}
-        token_keys = [
-            "access_token",
-            "accessToken",
-            "legacy_token",
-            "session_token",
-            "sessionToken",
-        ]
-        credentials = session.exec(
-            select(AccountCredentialModel)
-            .where(AccountCredentialModel.account_id.in_(account_ids))
-            .where(AccountCredentialModel.scope == "platform")
-            .where(AccountCredentialModel.key.in_(token_keys))
-        ).all()
-        priority = {key: index for index, key in enumerate(token_keys)}
-        ranked: dict[int, tuple[int, str]] = {}
-        for credential in credentials:
-            value = str(credential.value or "").strip()
-            if not value:
-                continue
-            account_id = int(credential.account_id)
-            rank = priority.get(str(credential.key or ""), len(priority))
-            current = ranked.get(account_id)
-            if current is None or rank < current[0]:
-                ranked[account_id] = (rank, value)
-        return {account_id: value for account_id, (_rank, value) in ranked.items()}
-
-    def _load_upi_inventory_window(
-        self,
-        *,
-        exclude_account_ids: list[int] | None = None,
-        scan_limit: int = 200,
-    ) -> dict:
-        excluded = {
-            int(account_id)
-            for account_id in (exclude_account_ids or [])
-            if int(account_id or 0) > 0
-        }
-        normalized_scan_limit = max(1, min(int(scan_limit or 200), 1_000_000))
-        with Session(engine) as session:
-            window_rows = session.exec(
-                select(AccountModel, AccountOverviewModel)
-                .join(
-                    AccountOverviewModel,
-                    AccountOverviewModel.account_id == AccountModel.id,
-                    isouter=True,
-                )
-                .where(AccountModel.platform == "chatgpt")
-                .order_by(AccountModel.created_at.desc(), AccountModel.id.desc())
-                .limit(normalized_scan_limit)
-            ).all()
-            account_ids = [
-                int(account.id or 0)
-                for account, _overview in window_rows
-                if int(account.id or 0) > 0
-            ]
-            token_by_account = self._platform_token_map(session, account_ids)
-            history = (
-                session.exec(
-                    select(WorkbenchRunItemModel)
-                    .join(
-                        WorkbenchRunModel,
-                        WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
-                    )
-                    .where(WorkbenchRunModel.module_key == "upi")
-                    .where(WorkbenchRunItemModel.account_id.in_(account_ids))
-                    .order_by(
-                        WorkbenchRunItemModel.updated_at.desc(),
-                        WorkbenchRunItemModel.id.desc(),
-                    )
-                ).all()
-                if account_ids
-                else []
-            )
-            extracted_links = (
-                session.exec(
-                    select(ExtractedLinkModel)
-                    .where(ExtractedLinkModel.module_key == "upi")
-                    .where(ExtractedLinkModel.account_id.in_(account_ids))
-                    .where(ExtractedLinkModel.url != "")
-                    .order_by(
-                        ExtractedLinkModel.updated_at.desc(),
-                        ExtractedLinkModel.id.desc(),
-                    )
-                ).all()
-                if account_ids
-                else []
-            )
-
-        history_by_account: dict[int, list[WorkbenchRunItemModel]] = {}
-        for item in history:
-            account_id = int(item.account_id or 0)
-            if account_id > 0:
-                history_by_account.setdefault(account_id, []).append(item)
-
-        latest_link_by_account: dict[int, ExtractedLinkModel] = {}
-        for link in extracted_links:
-            account_id = int(link.account_id or 0)
-            if account_id > 0 and account_id not in latest_link_by_account:
-                latest_link_by_account[account_id] = link
-
-        banned_ids = self.get_upi_banned_account_ids()
-        never_run: list[dict] = []
-        linked_free: list[dict] = []
-        hard_failed_ids: set[int] = set()
-        unavailable_ids: set[int] = set()
-
-        # The boundary is newest-first, but dispatch starts at the oldest edge
-        # of that fixed window so the range is drained from back to front.
-        for account, overview in reversed(window_rows):
-            account_id = int(account.id or 0)
-            if account_id <= 0 or account_id in excluded:
-                continue
-            token = token_by_account.get(account_id, "")
-            if not token or account_id in banned_ids:
-                unavailable_ids.add(account_id)
-                continue
-            items = history_by_account.get(account_id, [])
-            previous_link = latest_link_by_account.get(account_id)
-            expiry_link_item = next(
-                (item for item in items if _is_retryable_upi_expiry(item)),
-                None,
-            )
-            if previous_link is not None or expiry_link_item is not None:
-                if not _is_current_upi_free(overview):
-                    unavailable_ids.add(account_id)
-                    continue
-                latest = items[0] if items else None
-                linked_free.append(
-                    {
-                        "account_id": account_id,
-                        "email": account.email,
-                        "access_token": token,
-                        "inventory_source": "linked_free",
-                        "previous_run_item_id": int(
-                            previous_link.run_item_id
-                            if previous_link is not None
-                            else expiry_link_item.id or 0
-                        ),
-                        "latest_link_expired": bool(
-                            latest is not None and _is_retryable_upi_expiry(latest)
-                        ),
-                    }
-                )
-                continue
-
-            failed_without_link = any(
-                str(item.status or "").strip().lower() == "failed" for item in items
-            )
-            if failed_without_link:
-                hard_failed_ids.add(account_id)
-                continue
-
-            if not (
-                _is_claimable_upi_overview(overview, "upi")
-                or _is_current_upi_free(overview)
-            ):
-                unavailable_ids.add(account_id)
-                continue
-            never_run.append(
-                {
-                    "account_id": account_id,
-                    "email": account.email,
-                    "access_token": token,
-                    "inventory_source": "not_run",
-                }
-            )
-
-        return {
-            "scan_limit": normalized_scan_limit,
-            "window_rows": list(window_rows),
-            "never_run": never_run,
-            "linked_free": linked_free,
-            "hard_failed_ids": hard_failed_ids,
-            "unavailable_ids": unavailable_ids,
-        }
-
     def list_never_run_workbench_accounts(
         self,
         module_key: str,
@@ -1856,13 +1594,13 @@ class WorkbenchesRepository:
         scan_limit: int = 200,
         limit: int = 100,
     ) -> list[dict]:
-        """Return accounts eligible for automatic inventory dispatch.
+        """Return eligible accounts from a module's newest never-run inventory window.
 
-        UPI uses a fixed newest-account window, drains never-run accounts from
-        its oldest edge, then reuses current-Free accounts that have produced a
-        link before. Banned accounts and failed attempts that never produced a
-        link remain excluded. Kakao retains the original newest-never-run
-        behavior.
+        A queued or failed item still counts as having run. This keeps the
+        automatic inventory path from silently retrying accounts whose remote
+        state may already have changed. The newest window is cut before known
+        Plus/invalid accounts are filtered, so the caller's scan limit is a
+        real upper bound instead of silently walking farther back in history.
         """
 
         normalized_module = str(module_key or "").strip().lower()
@@ -1878,17 +1616,6 @@ class WorkbenchesRepository:
         )
         normalized_limit = max(1, min(int(limit or 1), 1000))
         normalized_scan_limit = max(1, min(int(scan_limit or 200), 1_000_000))
-        if normalized_module == "upi":
-            inventory = self._load_upi_inventory_window(
-                exclude_account_ids=excluded,
-                scan_limit=normalized_scan_limit,
-            )
-            return list(
-                (inventory["never_run"] + inventory["linked_free"])[
-                    :normalized_limit
-                ]
-            )
-
         workbench_item_exists = (
             select(WorkbenchRunItemModel.id)
             .join(
@@ -2082,45 +1809,8 @@ class WorkbenchesRepository:
             overview = session.get(AccountOverviewModel, normalized_account_id)
             if overview is None:
                 return False
-            if normalized_module == "upi" and _is_current_upi_free(overview):
-                previous_link = session.exec(
-                    select(ExtractedLinkModel.id)
-                    .where(ExtractedLinkModel.module_key == "upi")
-                    .where(ExtractedLinkModel.account_id == normalized_account_id)
-                    .where(ExtractedLinkModel.url != "")
-                    .limit(1)
-                ).first()
-                if previous_link is not None:
-                    return False
         failure = _link_workbench_failure(overview, normalized_module)
         return failure.get("failed") is True
-
-    def is_upi_account_permanently_failed(self, account_id: int) -> bool:
-        normalized_account_id = int(account_id or 0)
-        if normalized_account_id <= 0:
-            return False
-        with Session(engine) as session:
-            previous_link = session.exec(
-                select(ExtractedLinkModel.id)
-                .where(ExtractedLinkModel.module_key == "upi")
-                .where(ExtractedLinkModel.account_id == normalized_account_id)
-                .where(ExtractedLinkModel.url != "")
-                .limit(1)
-            ).first()
-            if previous_link is not None:
-                return False
-            items = session.exec(
-                select(WorkbenchRunItemModel)
-                .join(
-                    WorkbenchRunModel,
-                    WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
-                )
-                .where(WorkbenchRunModel.module_key == "upi")
-                .where(WorkbenchRunItemModel.account_id == normalized_account_id)
-            ).all()
-        if any(_is_retryable_upi_expiry(item) for item in items):
-            return False
-        return any(str(item.status or "").strip().lower() == "failed" for item in items)
 
     def get_workbench_inventory_summary(
         self,
@@ -2133,101 +1823,6 @@ class WorkbenchesRepository:
         normalized_module = str(module_key or "").strip().lower()
         if normalized_module not in {"upi", "kakao"}:
             raise ValueError(f"unsupported inventory workbench: {normalized_module}")
-
-        if normalized_module == "upi":
-            inventory = self._load_upi_inventory_window(scan_limit=scan_limit)
-            window_rows = inventory["window_rows"]
-            eligible_entries = inventory["never_run"] + inventory["linked_free"]
-            eligible_ids = {
-                int(item["account_id"])
-                for item in eligible_entries
-            }
-            overview_by_account = {
-                int(account.id or 0): overview
-                for account, overview in window_rows
-            }
-            unused_free = sum(
-                1
-                for item in eligible_entries
-                if str(
-                    getattr(
-                        overview_by_account.get(int(item["account_id"])),
-                        "plan_state",
-                        "",
-                    )
-                    or "unknown"
-                ).lower()
-                == "free"
-            )
-            invalid_in_window = sum(
-                1
-                for account, overview in window_rows
-                if int(account.id or 0) not in eligible_ids
-                and overview is not None
-                and (
-                    str(overview.validity_status or "").strip().lower() == "invalid"
-                    or str(overview.lifecycle_status or "").strip().lower()
-                    in {"invalid", "expired"}
-                    or str(overview.plan_state or "").strip().lower() == "expired"
-                )
-            )
-            subscribed_in_window = sum(
-                1
-                for _account, overview in window_rows
-                if overview is not None
-                and (
-                    str(overview.lifecycle_status or "").strip().lower()
-                    in {"subscribed", "trial"}
-                    or str(overview.plan_state or "").strip().lower()
-                    in {"subscribed", "trial", "plus", "team"}
-                    or str(overview.plan_name or "").strip().lower()
-                    in {"plus", "team"}
-                )
-            )
-            invalid_free_in_window = sum(
-                1
-                for account, overview in window_rows
-                if int(account.id or 0) not in eligible_ids
-                and overview is not None
-                and str(overview.validity_status or "").strip().lower() == "invalid"
-                and str(overview.plan_state or "").strip().lower() == "free"
-            )
-            newest = window_rows[0][0] if window_rows else None
-            oldest = window_rows[-1][0] if window_rows else None
-            banned_items = self.list_upi_banned_accounts(limit=200)
-            return {
-                "unused_total": len(inventory["never_run"]),
-                "reusable_total": len(eligible_entries),
-                "scan_limit": inventory["scan_limit"],
-                "scanned_total": len(window_rows),
-                "eligible_in_window": len(eligible_entries),
-                "never_run_in_window": len(inventory["never_run"]),
-                "linked_free_in_window": len(inventory["linked_free"]),
-                "expired_in_window": sum(
-                    1
-                    for item in inventory["linked_free"]
-                    if item.get("latest_link_expired") is True
-                ),
-                "skipped_in_window": len(window_rows) - len(eligible_entries),
-                "invalid_in_window": invalid_in_window,
-                "subscribed_in_window": subscribed_in_window,
-                "invalid_free_in_window": invalid_free_in_window,
-                "failed_in_window": len(inventory["hard_failed_ids"]),
-                "unused_free": unused_free,
-                "unused_unknown": len(eligible_entries) - unused_free,
-                "banned_total": len(self.get_upi_banned_account_ids()),
-                "banned_items": banned_items,
-                "newest_account_id": int(newest.id or 0) if newest else 0,
-                "newest_registered_at": newest.created_at if newest else None,
-                "oldest_scanned_account_id": int(oldest.id or 0) if oldest else 0,
-                "oldest_scanned_registered_at": oldest.created_at if oldest else None,
-                "selection_order": "created_at_asc_within_newest_window",
-                "selection_priority": [
-                    "not_run",
-                    "linked_free",
-                    "dynamic_register",
-                ],
-            }
 
         workbench_item_exists = (
             select(WorkbenchRunItemModel.id)

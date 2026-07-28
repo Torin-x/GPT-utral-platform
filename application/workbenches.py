@@ -240,9 +240,6 @@ def _workflow_message(
         latest = history[-1] if isinstance(history[-1], dict) else {}
         if str(latest.get("message") or "").strip():
             return str(latest["message"]).strip()[:500]
-    current_stage = str((state or {}).get("current_stage") or "").strip().lower()
-    if status == "queued" and current_stage == "upi_create_task":
-        return "Foarge 任务已创建，等待支付空位，尚未开始提链"
     if remote_status:
         if status == "link_expired" and remote_status == "expired":
             return "已提交支付但链接过期"
@@ -379,13 +376,7 @@ def _serialize_latest_upi_workflow(item: WorkbenchRunItemModel | None) -> dict[s
         "waiting_payment",
     }:
         status = "waiting_payment"
-    elif item_status in {"queued", "pending", "claimed"} or stage in {
-        "created",
-        "queued",
-        "upi_create_task",
-        "create_payment_task",
-        "payment_task_queued",
-    }:
+    elif item_status in {"queued", "pending", "claimed"} or stage in {"created", "queued"}:
         status = "queued"
     elif stage in {"registering", "credential_ready"}:
         status = "registering"
@@ -572,11 +563,7 @@ class WorkbenchesService:
         return {
             "accounts": accounts,
             "mailboxes": mailboxes,
-            "selection_policy": (
-                "oldest_never_run_then_linked_free_within_newest_window_then_dynamic_refill"
-                if key == "upi"
-                else "newest_never_run_after_skip_then_dynamic_refill"
-            ),
+            "selection_policy": "newest_never_run_after_skip_then_dynamic_refill",
             "dynamic_refill": True,
         }
 
@@ -2282,53 +2269,8 @@ class WorkbenchesService:
             return profile
         return self.repository.get_profile(module_key)
 
-    def _prepare_manual_upi_account_inputs(self, raw_account_ids: list[Any]) -> list[dict]:
-        account_ids: list[int] = []
-        seen: set[int] = set()
-        for raw in raw_account_ids:
-            account_id = int(raw or 0)
-            if account_id > 0 and account_id not in seen:
-                seen.add(account_id)
-                account_ids.append(account_id)
-        if not account_ids:
-            raise ValueError("请选择至少一个账号，或粘贴有效的 Access Token")
-
-        prepared: list[dict] = []
-        with Session(engine) as session:
-            for account_id in account_ids:
-                if self.repository.is_upi_account_banned(account_id):
-                    raise ValueError(f"账号已因 HTTP 401 标记封禁，不能继续提链: {account_id}")
-                if self.repository.is_upi_account_permanently_failed(account_id):
-                    raise ValueError(f"账号存在非过期类提链失败记录，不能再次提链: {account_id}")
-                model = session.get(AccountModel, account_id)
-                if not model:
-                    raise ValueError(f"账号不存在: {account_id}")
-                if model.platform != "chatgpt":
-                    raise ValueError(f"UPI 仅支持 ChatGPT 账号: {model.email}")
-                account = build_platform_account(session, model)
-                token = str(account.token or "").strip()
-                if not token:
-                    raise ValueError(f"账号缺少 Access Token: {model.email}")
-                prepared.append(
-                    {
-                        "account_id": account_id,
-                        "email": model.email,
-                        "credential": {
-                            "access_token": token,
-                            "email": model.email,
-                            "inventory_source": "manual_account",
-                            "needs_registration": False,
-                        },
-                    }
-                )
-        return prepared
-
     def _prepare_inputs(self, module_key: str, entry_mode: str, payload: dict) -> list[dict]:
         if entry_mode == ENTRY_MANUAL_TOKEN:
-            if module_key == "upi" and payload.get("account_ids"):
-                return self._prepare_manual_upi_account_inputs(
-                    list(payload.get("account_ids") or [])
-                )
             parsed = parse_credentials(
                 str(payload.get("credential_text") or payload.get("value") or ""),
                 now=int(time.time()),
@@ -2479,7 +2421,6 @@ class WorkbenchesService:
                 limit=inventory_needed,
             )
             for item in inventory:
-                inventory_source = str(item.get("inventory_source") or "not_run")
                 prepared.append(
                     {
                         "account_id": int(item["account_id"]),
@@ -2487,7 +2428,7 @@ class WorkbenchesService:
                         "credential": {
                             "access_token": str(item.get("access_token") or ""),
                             "email": str(item.get("email") or ""),
-                            "inventory_source": inventory_source,
+                            "inventory_source": "not_run",
                             "needs_registration": False,
                         },
                     }

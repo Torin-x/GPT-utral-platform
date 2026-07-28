@@ -74,8 +74,7 @@ def _record_workbench_attempt(
     module_key: str,
     suffix: str,
     result: dict | None = None,
-    error_code: str = "test_failure",
-) -> int:
+) -> None:
     with Session(engine) as session:
         run = WorkbenchRunModel(
             id=f"run_{module_key}_inventory_{suffix}",
@@ -93,46 +92,16 @@ def _record_workbench_attempt(
             email=str(account["email"]),
             status="failed",
             stage="completed",
-            error_code=error_code,
+            error_code="test_failure",
         )
         item.set_result(result or {})
         session.add(run)
         session.add(item)
         session.commit()
-        session.refresh(item)
-        return int(item.id or 0)
 
 
 def _record_upi_attempt(account: dict, *, suffix: str) -> None:
     _record_workbench_attempt(account, module_key="upi", suffix=suffix)
-
-
-def _set_account_plan(
-    account: dict,
-    *,
-    plan_state: str,
-    validity_status: str = "valid",
-) -> None:
-    with Session(engine) as session:
-        overview = session.get(AccountOverviewModel, int(account["id"]))
-        assert overview is not None
-        overview.plan_state = plan_state
-        overview.plan_name = plan_state.title()
-        overview.validity_status = validity_status
-        overview.display_status = "invalid" if validity_status == "invalid" else "registered"
-        session.add(overview)
-        session.commit()
-
-
-def _save_upi_link(account: dict, *, run_item_id: int, suffix: str) -> None:
-    WorkbenchesRepository().save_link(
-        module_key="upi",
-        run_id=f"run_upi_inventory_{suffix}",
-        run_item_id=run_item_id,
-        account_id=int(account["id"]),
-        url=f"https://pay.example/{suffix}",
-        details={},
-    )
 
 
 def test_repository_creates_run_parent_before_items_with_foreign_keys(monkeypatch, tmp_path):
@@ -281,158 +250,11 @@ def test_upi_inventory_allows_empty_selection_and_stops_at_existing_stock_when_r
         },
     )
 
-    assert [item["account_id"] for item in prepared] == [first["id"], second["id"]]
+    assert [item["account_id"] for item in prepared] == [second["id"], first["id"]]
     assert all(
         item["credential"]["inventory_source"] == "not_run" for item in prepared
     )
     assert all(not item["credential"]["needs_registration"] for item in prepared)
-
-
-def test_upi_inventory_uses_never_run_then_expired_then_registration_oldest_first():
-    service = WorkbenchesService()
-    oldest_expired = _save_chatgpt_account("oldest-expired@example.com")
-    oldest_never_run = _save_chatgpt_account("oldest-never-run@example.com")
-    newest_expired = _save_chatgpt_account("newest-expired@example.com")
-    newest_never_run = _save_chatgpt_account("newest-never-run@example.com")
-    hard_failed = _save_chatgpt_account("hard-failed@example.com")
-    oldest_expired_item_id = _record_workbench_attempt(
-        oldest_expired,
-        module_key="upi",
-        suffix="oldest-expired",
-        error_code="api_link_expired",
-        result={"remote_status": "expired"},
-    )
-    newest_expired_item_id = _record_workbench_attempt(
-        newest_expired,
-        module_key="upi",
-        suffix="newest-expired",
-        error_code="api_payment_expired",
-        result={"remote_status": "expired"},
-    )
-    _record_workbench_attempt(
-        hard_failed,
-        module_key="upi",
-        suffix="hard-failed",
-        error_code="api_checkout_extraction_failed",
-        result={"remote_status": "expired"},
-    )
-    _set_account_plan(oldest_expired, plan_state="free")
-    _set_account_plan(newest_expired, plan_state="free")
-    _save_upi_link(
-        oldest_expired,
-        run_item_id=oldest_expired_item_id,
-        suffix="oldest-expired",
-    )
-    _save_upi_link(
-        newest_expired,
-        run_item_id=newest_expired_item_id,
-        suffix="newest-expired",
-    )
-
-    prepared = service._prepare_inputs(
-        "upi",
-        "existing_accounts",
-        {
-            "account_ids": [],
-            "options": {
-                "account_batch_target": 6,
-                "account_scan_limit": 5,
-                "smart_account_refill": True,
-            },
-        },
-    )
-
-    assert [item["account_id"] for item in prepared] == [
-        oldest_never_run["id"],
-        newest_never_run["id"],
-        oldest_expired["id"],
-        newest_expired["id"],
-        None,
-        None,
-    ]
-    assert [item["credential"]["inventory_source"] for item in prepared] == [
-        "not_run",
-        "not_run",
-        "linked_free",
-        "linked_free",
-        "registration",
-        "registration",
-    ]
-    assert hard_failed["id"] not in {item["account_id"] for item in prepared}
-    summary = WorkbenchesRepository().get_upi_inventory_summary(scan_limit=5)
-    assert summary["never_run_in_window"] == 2
-    assert summary["linked_free_in_window"] == 2
-    assert summary["expired_in_window"] == 2
-    assert summary["failed_in_window"] == 1
-    assert summary["selection_priority"] == [
-        "not_run",
-        "linked_free",
-        "dynamic_register",
-    ]
-
-
-def test_upi_inventory_keeps_previously_linked_free_account_after_later_failure():
-    service = WorkbenchesService()
-    linked_free = _save_chatgpt_account("linked-free-after-failure@example.com")
-    first_item_id = _record_workbench_attempt(
-        linked_free,
-        module_key="upi",
-        suffix="linked-free-first-link",
-        error_code="api_link_expired",
-        result={"remote_status": "expired"},
-    )
-    _save_upi_link(
-        linked_free,
-        run_item_id=first_item_id,
-        suffix="linked-free-first-link",
-    )
-    _record_workbench_attempt(
-        linked_free,
-        module_key="upi",
-        suffix="linked-free-later-failure",
-        error_code="api_checkout_extraction_failed",
-    )
-    _set_account_plan(linked_free, plan_state="free", validity_status="invalid")
-
-    prepared = service._prepare_inputs(
-        "upi",
-        "existing_accounts",
-        {
-            "account_ids": [],
-            "options": {
-                "account_batch_target": 1,
-                "account_scan_limit": 1,
-                "smart_account_refill": False,
-            },
-        },
-    )
-
-    assert [item["account_id"] for item in prepared] == [linked_free["id"]]
-    assert prepared[0]["credential"]["inventory_source"] == "linked_free"
-    assert WorkbenchesRepository().is_upi_account_permanently_failed(linked_free["id"]) is False
-
-
-def test_upi_manual_token_mode_can_use_one_stored_expired_account_without_refill():
-    service = WorkbenchesService()
-    expired = _save_chatgpt_account("manual-expired@example.com")
-    _record_workbench_attempt(
-        expired,
-        module_key="upi",
-        suffix="manual-expired",
-        error_code="api_link_expired",
-        result={"remote_status": "expired"},
-    )
-
-    prepared = service._prepare_inputs(
-        "upi",
-        "manual_token",
-        {"account_ids": [expired["id"]], "smart_account_refill": True},
-    )
-
-    assert len(prepared) == 1
-    assert prepared[0]["account_id"] == expired["id"]
-    assert prepared[0]["credential"]["inventory_source"] == "manual_account"
-    assert prepared[0]["credential"]["needs_registration"] is False
 
 
 def test_upi_inventory_limits_newest_window_before_filtering_plus_accounts():
@@ -587,13 +409,13 @@ def test_upi_inventory_summary_counts_only_confirmed_free_as_free_stock():
     assert summary["unused_free"] == 1
     assert summary["unused_unknown"] == 1
     assert summary["scan_limit"] == 200
-    assert summary["scanned_total"] == 3
+    assert summary["scanned_total"] == 2
     assert summary["eligible_in_window"] == 2
     assert summary["invalid_in_window"] == 0
     assert summary["subscribed_in_window"] == 0
     assert summary["invalid_free_in_window"] == 0
-    assert summary["newest_account_id"] == used["id"]
-    assert summary["selection_order"] == "created_at_asc_within_newest_window"
+    assert summary["newest_account_id"] == newest["id"]
+    assert summary["selection_order"] == "created_at_desc"
 
 
 def test_upi_inventory_rejects_selection_larger_than_fixed_batch_target():
@@ -1795,31 +1617,6 @@ def test_latest_workflow_maps_submitted_remote_expiry_to_link_expired():
     workflow = _serialize_latest_upi_workflow(item)
     assert workflow["status"] == "link_expired"
     assert workflow["message"] == "已提交支付但链接过期"
-
-
-def test_latest_workflow_keeps_foarge_task_queue_before_link_out_of_paying():
-    item = WorkbenchRunItemModel(
-        run_id="run_queued_before_link",
-        sequence=1,
-        account_id=1,
-        email="queued-before-link@example.com",
-        status="running",
-        stage="upi_create_task",
-    )
-    item.set_result(
-        {
-            "payment_task_id": "job-queued",
-            "remote_status": "assigned",
-            "upi_state": {
-                "current_stage": "upi_create_task",
-            },
-        }
-    )
-
-    workflow = _serialize_latest_upi_workflow(item)
-
-    assert workflow["status"] == "queued"
-    assert workflow["message"] == "Foarge 任务已创建，等待支付空位，尚未开始提链"
 
 
 def test_register_recent_successes_only_returns_successful_items_newest_first(client):

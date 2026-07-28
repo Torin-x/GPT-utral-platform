@@ -57,7 +57,7 @@ type BadgeVariant = 'default' | 'success' | 'warning' | 'danger' | 'secondary'
 type StageTone = 'success' | 'active' | 'error' | 'warning' | 'neutral' | 'skipped'
 
 type StageDetail = {
-  key: 'preflight' | 'task' | 'link' | 'payment' | 'plus' | 'codex' | 'complete'
+  key: 'preflight' | 'link' | 'payment' | 'plus' | 'codex' | 'complete'
   zh: string
   en: string
   value: string
@@ -89,7 +89,6 @@ const STATUS_LABELS: Record<WorkflowStatus, [string, string]> = {
   queued: ['排队中', 'Queued'],
   registering: ['注册中', 'Registering'],
   free_preflight: ['Free 预检', 'Free preflight'],
-  creating_task: ['创建任务/排队', 'Creating task / queueing'],
   extracting_link: ['提链中', 'Extracting link'],
   waiting_payment: ['等待支付', 'Waiting payment'],
   paying: ['支付处理中', 'Payment processing'],
@@ -113,7 +112,7 @@ const FILTER_GROUPS: Array<{
   {
     zh: '进行中',
     en: 'In progress',
-    options: ['queued', 'registering', 'free_preflight', 'creating_task', 'extracting_link', 'waiting_payment', 'paying', 'plus_rechecking'],
+    options: ['queued', 'registering', 'free_preflight', 'extracting_link', 'waiting_payment', 'paying', 'plus_rechecking'],
   },
   {
     zh: '最终状态',
@@ -126,7 +125,6 @@ const RUNNING_STATUSES = new Set<WorkflowStatus>([
   'queued',
   'registering',
   'free_preflight',
-  'creating_task',
   'extracting_link',
   'waiting_payment',
   'paying',
@@ -194,19 +192,8 @@ function planLabel(item: any) {
   return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : '—'
 }
 
-function paymentLabel(meta: Pick<AccountMeta, 'status' | 'paymentStatus' | 'paymentTaskId' | 'url'>, language: string) {
+function paymentLabel(meta: Pick<AccountMeta, 'status' | 'paymentStatus' | 'paymentTaskId'>, language: string) {
   const remote = normalized(meta.paymentStatus)
-  if (!meta.url) {
-    const queueLabels: Record<string, [string, string]> = {
-      queued: ['任务排队中', 'Task queued'],
-      awaiting_checkout: ['已获支付空位，准备提链', 'Slot ready; preparing extraction'],
-      pending: ['等待提链', 'Awaiting extraction'],
-      assigned: ['已分配任务，准备提链', 'Assigned; preparing extraction'],
-      processing: ['任务处理中，尚未提链', 'Task processing; link not extracted'],
-    }
-    if (queueLabels[remote]) return t(language, ...queueLabels[remote])
-    if (meta.status === 'creating_task' || meta.paymentTaskId) return t(language, '任务已创建，等待提链', 'Task created; awaiting extraction')
-  }
   const remoteLabels: Record<string, [string, string]> = {
     queued: ['排队中', 'Queued'],
     pending: ['等待接单', 'Pending'],
@@ -290,7 +277,6 @@ function planVariant(plan: string): BadgeVariant {
 
 const UPI_STAGE_DEFINITIONS: Array<Pick<StageDetail, 'key' | 'zh' | 'en'>> = [
   { key: 'preflight', zh: 'Free 预检', en: 'Free preflight' },
-  { key: 'task', zh: '创建任务/排队', en: 'Create task / queue' },
   { key: 'link', zh: '生成链接', en: 'Generate link' },
   { key: 'payment', zh: 'API 支付', en: 'API payment' },
   { key: 'plus', zh: 'Plus 复检', en: 'Plus recheck' },
@@ -320,9 +306,8 @@ function stageBoundaries(meta: AccountMeta) {
   return [
     firstMatching((stage) => stage.includes('preflight')),
     firstMatching((stage) => stage === 'preflight_free') || firstMatching((stage) => upiStageIndexFromRaw(stage) === 1),
-    firstMatching((stage) => upiStageIndexFromRaw(stage) === 2),
-    firstMatching((stage) => stage === 'link_ready') || firstMatching((stage) => upiStageIndexFromRaw(stage) === 3),
-    firstMatching((stage) => ['paid_remote', 'payment_uncertain'].includes(stage) || stage.includes('postflight')) || firstMatching((stage) => upiStageIndexFromRaw(stage) === 4),
+    firstMatching((stage) => stage === 'link_ready') || firstMatching((stage) => upiStageIndexFromRaw(stage) === 2),
+    firstMatching((stage) => ['paid_remote', 'payment_uncertain'].includes(stage) || stage.includes('postflight')) || firstMatching((stage) => upiStageIndexFromRaw(stage) === 3),
     codexStartedAt,
     codexFinishedAt || (entries.length > 0 && meta.status === 'completed' ? parseDateMs(meta.finishedAt) : 0),
   ]
@@ -353,10 +338,6 @@ function stageValue(meta: AccountMeta, key: StageDetail['key'], tone: StageTone,
     if (preflightPlan === 'free') return t(language, 'Free · 已通过', 'Free · passed')
     if (preflightPlan === 'plus') return t(language, 'Plus · 不符合条件', 'Plus · not eligible')
     return meta.plan
-  }
-  if (key === 'task') {
-    if (tone === 'active') return paymentLabel(meta, language)
-    return meta.paymentTaskId ? t(language, '任务已就绪', 'Task ready') : t(language, '已完成', 'Completed')
   }
   if (key === 'link') {
     if (tone === 'active') return t(language, '正在生成链接', 'Generating link')
@@ -1305,7 +1286,7 @@ export function UpiAccountResults({
                           </div>
                           <Badge variant={statusVariant(meta.status)}>{statusLabel}</Badge>
                         </div>
-                        <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6" aria-label={t(language, 'UPI 处理阶段', 'UPI processing stages')}>
+                        <div className="mt-3 grid grid-cols-6 gap-2" aria-label={t(language, 'UPI 处理阶段', 'UPI processing stages')}>
                           {stages.map((stage) => {
                             const StageIcon = stage.tone === 'success'
                               ? CheckCircle2

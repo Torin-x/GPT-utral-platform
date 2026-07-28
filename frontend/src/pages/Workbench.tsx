@@ -175,6 +175,7 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     static_cache: true,
     headless: true,
     registration_proxy_pool: '',
+    max_retries: 2,
   },
   pix: {
     count: 1,
@@ -371,19 +372,6 @@ function paymentStatusLabel(status: unknown, language: string) {
   return pair ? text(language, pair[0], pair[1]) : normalized || '-'
 }
 
-function paymentTaskQueueStatusLabel(status: unknown, language: string) {
-  const normalized = String(status || '').trim().toLowerCase()
-  const labels: Record<string, [string, string]> = {
-    queued: ['排队中', 'Queued'],
-    awaiting_checkout: ['已获支付空位，准备提链', 'Slot ready; preparing extraction'],
-    pending: ['等待提链', 'Awaiting extraction'],
-    assigned: ['已分配任务，准备提链', 'Assigned; preparing extraction'],
-    processing: ['任务处理中，尚未提链', 'Task processing; link not extracted'],
-  }
-  const pair = labels[normalized]
-  return pair ? text(language, pair[0], pair[1]) : normalized || '-'
-}
-
 function upiItemProgressMeta(
   item: any,
   language: string,
@@ -416,27 +404,14 @@ function upiItemProgressMeta(
       : 0
   const paymentTaskId = String(result.payment_task_id || item?.payment_task_id || '-')
   const remoteStatus = String(result.remote_status || item?.remote_status || '-')
-  const hasLink = Boolean(String(result.url || result.link || result.long_link || '').trim())
-  const taskStatus = remoteStatus !== '-'
-    ? paymentTaskQueueStatusLabel(remoteStatus, language)
-    : paymentTaskId !== '-'
-      ? text(language, '任务已创建', 'Task created')
-      : ''
   const stageResults: Record<string, any> = {
     upi_free_preflight: result.preflight_plan || item?.preflight_plan,
-    upi_create_task: !paymentEnabled
-      ? { state: 'skipped', message: text(language, '本次未启用 API 支付', 'API payment disabled for this run') }
-      : !hasLink
-        ? `${taskStatus}${paymentTaskId !== '-' ? ` · ${shortId(paymentTaskId)}` : ''}`
-        : paymentTaskId !== '-'
-          ? `${text(language, '任务已就绪', 'Task ready')} · ${shortId(paymentTaskId)}`
-          : '',
     upi_generate_link: result.url || result.link || result.long_link
       ? text(language, '链接已生成', 'Link generated')
       : result.generate_link,
     upi_api_payment: !model.paymentEnabled
       ? { state: 'skipped', message: text(language, '本次未启用 API 支付', 'API payment disabled for this run') }
-      : hasLink && remoteStatus !== '-'
+      : remoteStatus !== '-'
         ? `${paymentStatusLabel(remoteStatus, language)}${paymentTaskId !== '-' ? ` · ${shortId(paymentTaskId)}` : ''}`
         : result.payment_status,
     upi_plus_recheck: !model.paymentEnabled
@@ -571,7 +546,6 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   saving: ['保存结果', 'Save'],
   save_account: ['账号入库', 'Save account'],
   upi_free_preflight: ['Free 预检', 'Free preflight'],
-  upi_create_task: ['创建任务/排队', 'Create task / queue'],
   upi_generate_link: ['生成链接', 'Generate link'],
   upi_api_payment: ['API 支付', 'API payment'],
   upi_plus_recheck: ['Plus 复检', 'Plus recheck'],
@@ -618,10 +592,6 @@ function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
     free_check: 'upi_free_preflight',
     preflight_checking: 'upi_free_preflight',
     preflight_free: 'upi_free_preflight',
-    upi_create_task: 'upi_create_task',
-    create_payment_task: 'upi_create_task',
-    payment_task_queued: 'upi_create_task',
-    task_queued: 'upi_create_task',
     extracting: 'upi_generate_link',
     checkout: 'upi_generate_link',
     promotion: 'upi_generate_link',
@@ -665,17 +635,10 @@ function resolveItemStage(item: any, moduleKey: WorkbenchKey, stages: string[]) 
   const status = String(item?.status || '')
   const persistedFailureStage = ['failed', 'cancelled', 'interrupted'].includes(status) ? result.failed_stage || result.last_stage : ''
   const stage = normalizeWorkbenchStage(persistedFailureStage || item?.stage || stages[0], moduleKey)
-  if (
-    moduleKey === 'upi'
-    && stage === 'upi_api_payment'
-    && (result.payment_task_id || result.remote_status)
-    && !(result.url || result.link || result.long_link)
-  ) return 'upi_create_task'
   if (stages.includes(stage)) return stage
   if (moduleKey === 'upi') {
     if (status === 'succeeded') return 'upi_complete'
     if (result.postflight_plan) return 'upi_plus_recheck'
-    if ((result.payment_task_id || result.remote_status) && !(result.url || result.link || result.long_link)) return 'upi_create_task'
     if (result.payment_task_id || result.remote_status) return 'upi_api_payment'
     if (result.link_expires_at || result.upi_state?.link_window) return 'upi_api_payment'
     if (result.url || result.link || result.long_link) return 'upi_generate_link'
@@ -771,7 +734,7 @@ function ModeSwitch({ mode, modes, onChange, disabled, language, moduleKey, upiL
           className={cn('flex items-center gap-3 rounded-lg px-4 py-3 text-left transition-colors', mode === 'manual_token' ? 'bg-[var(--accent)] text-white shadow-sm' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]')}
         >
           <FileKey2 className="h-4 w-4 shrink-0" />
-          <span><span className="block text-sm font-semibold">{text(language, moduleKey === 'upi' ? '手动账号 / AT' : '手动多 AT', moduleKey === 'upi' ? 'Manual account / token' : 'Manual tokens')}</span><span className={cn('mt-0.5 hidden text-xs xl:block', mode === 'manual_token' ? 'text-white/75' : 'text-[var(--text-muted)]')}>{text(language, moduleKey === 'upi' ? '选择账号或粘贴 AT' : '粘贴并解析多条凭证', moduleKey === 'upi' ? 'Choose account or paste token' : 'Paste and parse credentials')}</span></span>
+          <span><span className="block text-sm font-semibold">{text(language, '手动多 AT', 'Manual tokens')}</span><span className={cn('mt-0.5 hidden text-xs xl:block', mode === 'manual_token' ? 'text-white/75' : 'text-[var(--text-muted)]')}>{text(language, '粘贴并解析多条凭证', 'Paste and parse credentials')}</span></span>
         </button>
       </div>
     )
@@ -1347,7 +1310,7 @@ function getUpiWorkflowFallbackMessage(status: string, language: string) {
   return ''
 }
 
-function AccountSelector({ selected, onSelectedChange, disabled, language, enhanced = false, showUpiWorkflow = false, allowCodexFollowup = false, allowSubscriptionCancel = false, selectable = true, maxSelected, showSort = false, defaultSortBy = 'created_at', activityModule, codexFollowup = {} }: {
+function AccountSelector({ selected, onSelectedChange, disabled, language, enhanced = false, showUpiWorkflow = false, allowCodexFollowup = false, allowSubscriptionCancel = false, selectable = true, showSort = false, defaultSortBy = 'created_at', activityModule, codexFollowup = {} }: {
   selected: Set<string>
   onSelectedChange: (next: Set<string>) => void
   disabled: boolean
@@ -1357,7 +1320,6 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   allowCodexFollowup?: boolean
   allowSubscriptionCancel?: boolean
   selectable?: boolean
-  maxSelected?: number
   showSort?: boolean
   defaultSortBy?: 'created_at' | 'recent_activity'
   activityModule?: WorkbenchKey
@@ -1427,7 +1389,6 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id))
   const visibleSelectedCount = visibleIds.filter((id) => selected.has(id)).length
   const hiddenSelectedCount = Math.max(0, selected.size - visibleSelectedCount)
-  const bulkSelectionEnabled = !maxSelected || maxSelected > 1
   const selectedFailedIds = Array.from(selected)
     .filter((id) => ['failed', 'cancelled', 'interrupted'].includes(codexStatusCacheRef.current.get(id) || ''))
     .map(Number)
@@ -1437,10 +1398,6 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
     .length
 
   const toggle = (id: string) => {
-    if (maxSelected === 1) {
-      onSelectedChange(selected.has(id) ? new Set() : new Set([id]))
-      return
-    }
     const next = new Set(selected)
     if (next.has(id)) next.delete(id)
     else next.add(id)
@@ -1450,7 +1407,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   const toggleAll = () => {
     const next = new Set(selected)
     if (allVisibleSelected) visibleIds.forEach((id) => next.delete(id))
-    else visibleIds.slice(0, maxSelected || visibleIds.length).forEach((id) => next.add(id))
+    else visibleIds.forEach((id) => next.add(id))
     onSelectedChange(next)
   }
 
@@ -1664,9 +1621,9 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       ) : null}
       {actionMessage ? <div className="text-[11px] text-[var(--text-secondary)]">{actionMessage}</div> : null}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
-        {selectable && bulkSelectionEnabled ? <button type="button" onClick={toggleAll} disabled={disabled || items.length === 0} className="hover:text-[var(--accent)]">
+        {selectable ? <button type="button" onClick={toggleAll} disabled={disabled || items.length === 0} className="hover:text-[var(--accent)]">
           {allVisibleSelected ? text(language, '取消当前页', 'Clear visible') : text(language, '选择当前页', 'Select visible')}
-        </button> : <span>{selectable ? text(language, '单选账号', 'Select one account') : text(language, '账号目录只读', 'Read-only account directory')}</span>}
+        </button> : <span>{text(language, '账号目录只读', 'Read-only account directory')}</span>}
         <div className="flex flex-wrap items-center justify-end gap-2">
           {enhanced && selectable ? (
             <span className="text-right">{text(language, `已选总数 ${selected.size} · 当前可见已选 ${visibleSelectedCount}/${items.length} · 隐藏已选 ${hiddenSelectedCount}`, `${selected.size} selected · ${visibleSelectedCount}/${items.length} visible selected · ${hiddenSelectedCount} selected hidden`)}</span>
@@ -1687,7 +1644,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
               <tr className="border-b border-[var(--border)]">
                 <th className="w-9 px-3 py-2 text-left">
-                  {selectable && bulkSelectionEnabled ? <input type="checkbox" checked={allVisibleSelected} disabled={disabled || items.length === 0} onChange={toggleAll} className="checkbox-accent" aria-label={allVisibleSelected ? text(language, '取消选择当前页账号', 'Clear visible accounts') : text(language, '选择当前页账号', 'Select visible accounts')} /> : null}
+                  {selectable ? <input type="checkbox" checked={allVisibleSelected} disabled={disabled || items.length === 0} onChange={toggleAll} className="checkbox-accent" aria-label={allVisibleSelected ? text(language, '取消选择当前页账号', 'Clear visible accounts') : text(language, '选择当前页账号', 'Select visible accounts')} /> : null}
                 </th>
                 <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '账号', 'Account')}</th>
                 {enhanced ? <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '套餐', 'Plan')}</th> : null}
@@ -1714,7 +1671,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const subscriptionCancelled = cancellation.status === 'cancelled' || cancellation.will_renew === false
                 const workbenchFailures = item.link_workbench_failures && typeof item.link_workbench_failures === 'object' ? item.link_workbench_failures : {}
                 const moduleFailure = activityModule ? workbenchFailures[activityModule] : null
-                const linkSelectionFailed = Boolean(moduleFailure?.failed) && workflowStatus.value !== 'link_expired'
+                const linkSelectionFailed = Boolean(moduleFailure?.failed)
                 return (
                   <tr key={id} className={cn('border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]', linkSelectionFailed && 'bg-red-500/[0.035]')}>
                     <td className="px-3 py-2.5">
@@ -2771,47 +2728,38 @@ function UpiRunReviewPanel({ items, historicalBanned = [], language }: { items: 
 // Kept temporarily for history-data compatibility; the visible Codex review now lives in each UPI account row.
 void UpiRunReviewPanel
 
-function RegistrationAccountResults({ items, loading, language, selectedItemId, onSelectItem }: {
-  items: any[]
-  loading: boolean
-  language: string
-  selectedItemId: string
-  onSelectItem: (item: any | null) => void
-}) {
-  const running = items.filter((item) => ['pending', 'claimed', 'running'].includes(String(item?.status || ''))).length
-  const succeeded = items.filter((item) => String(item?.status || '') === 'succeeded').length
-  const failed = items.filter((item) => String(item?.status || '') === 'failed').length
+function RecentRegistrationSuccesses({ language, refreshKey }: { language: string; refreshKey: string }) {
+  const [items, setItems] = useState<any[]>([])
+  const [loading, setLoading] = useState(false)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const response = await apiFetch('/workbenches/register/recent-successes?limit=20')
+      setItems(normalizeList(response))
+    } catch {
+      setItems([])
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { void load() }, [load, refreshKey])
 
   return (
     <Card className="overflow-hidden p-0">
-      <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] px-4 py-3">
-        <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-500/10 text-sky-500"><Users className="h-4 w-4" /></span>
-        <div className="min-w-0 flex-1">
-          <h3 className="text-sm font-semibold text-[var(--text-primary)]">{text(language, '本次注册账号', 'Registration accounts')}</h3>
-          <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '运行中、成功和失败账号统一显示；选中账号后日志切换到该账号。', 'Running, successful, and failed accounts stay visible; select one to view its logs.')}</p>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-4 py-3">
+        <div>
+          <h3 className="text-sm font-semibold text-[var(--text-primary)]">{text(language, '最近注册成功', 'Recent registrations')}</h3>
+          <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '只显示注册工作台成功完成的账号，最新在前。', 'Only successful registration workbench results are shown, newest first.')}</p>
         </div>
-        <Badge variant={running ? 'default' : 'secondary'}>{text(language, `运行中 ${running}`, `Running ${running}`)}</Badge>
-        <Badge variant="success">{text(language, `成功 ${succeeded}`, `Succeeded ${succeeded}`)}</Badge>
-        <Badge variant={failed ? 'danger' : 'secondary'}>{text(language, `失败 ${failed}`, `Failed ${failed}`)}</Badge>
+        <Button type="button" variant="outline" size="sm" onClick={load} disabled={loading}><RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', loading && 'animate-spin')} />{text(language, '刷新', 'Refresh')}</Button>
       </div>
-      <div className="max-h-[440px] overflow-auto">
-        {items.length === 0 ? <div className="flex min-h-28 items-center justify-center text-sm text-[var(--text-muted)]">{loading ? text(language, '正在读取…', 'Loading…') : text(language, '任务启动后显示每个注册账号', 'Accounts appear after the run starts')}</div> : (
-          <table className="w-full min-w-[940px] text-xs">
-            <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]"><tr className="border-b border-[var(--border)] text-left"><th className="px-4 py-2.5">{text(language, '账号', 'Account')}</th><th className="px-4 py-2.5">{text(language, '状态', 'Status')}</th><th className="px-4 py-2.5">{text(language, '当前阶段', 'Stage')}</th><th className="px-4 py-2.5">{text(language, '错误', 'Error')}</th><th className="px-4 py-2.5">{text(language, '耗时', 'Elapsed')}</th><th className="px-4 py-2.5 text-right">{text(language, '日志', 'Logs')}</th></tr></thead>
-            <tbody>{items.map((item, index) => {
-              const id = String(item?.id || item?.run_item_id || index + 1)
-              const status = String(item?.status || 'pending')
-              const stage = normalizeStage(item?.stage || (status === 'succeeded' ? 'completed' : 'preparing'))
-              const selected = id === selectedItemId
-              return <tr key={id} onClick={() => onSelectItem(item)} className={cn('cursor-pointer border-b border-[var(--border)]/60 hover:bg-[var(--bg-hover)]', selected && 'bg-sky-500/[0.07] ring-1 ring-inset ring-sky-500/25')}>
-                <td className="px-4 py-3"><div className="max-w-[260px] truncate font-medium text-[var(--text-primary)]" title={String(item?.email || '')}>{item?.email || text(language, `账号 #${item?.sequence || index + 1}`, `Account #${item?.sequence || index + 1}`)}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">Item {shortId(id)}</div></td>
-                <td className="px-4 py-3"><Badge variant={statusVariant(status)}>{statusLabel(status, language)}</Badge></td>
-                <td className="px-4 py-3"><div className="flex items-center gap-2 text-[var(--text-secondary)]">{['pending', 'claimed', 'running'].includes(status) ? <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-500" /> : status === 'failed' ? <XCircle className="h-3.5 w-3.5 text-red-500" /> : <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />}<span>{STAGE_LABELS[stage]?.[language === 'zh-CN' ? 0 : 1] || stage || '-'}</span></div></td>
-                <td className="max-w-[340px] px-4 py-3"><div className={cn('truncate', item?.error_message ? 'text-red-500' : 'text-[var(--text-muted)]')} title={String(item?.error_message || '')}>{item?.error_message || '-'}</div></td>
-                <td className="px-4 py-3 text-[var(--text-muted)]">{formatDuration(item?.started_at, effectiveFinishedAt(status, item?.finished_at, item?.updated_at))}</td>
-                <td className="px-4 py-3 text-right"><button type="button" className={cn('table-action-btn', selected && 'border-sky-500/30 text-sky-500')} onClick={(event) => { event.stopPropagation(); onSelectItem(item) }} title={text(language, '查看该账号日志', 'View account logs')}><TerminalSquare className="h-3.5 w-3.5" /></button></td>
-              </tr>
-            })}</tbody>
+      <div className="max-h-[360px] overflow-auto">
+        {items.length === 0 ? <div className="flex min-h-28 items-center justify-center text-sm text-[var(--text-muted)]">{loading ? text(language, '正在读取…', 'Loading…') : text(language, '暂无成功记录', 'No successful registrations yet')}</div> : (
+          <table className="w-full min-w-[760px] text-xs">
+            <thead className="sticky top-0 bg-[var(--bg-pane)]"><tr className="border-b border-[var(--border)] text-left"><th className="px-4 py-2.5">{text(language, '邮箱', 'Email')}</th><th className="px-4 py-2.5">{text(language, '状态', 'Status')}</th><th className="px-4 py-2.5">{text(language, '完成时间', 'Completed')}</th><th className="px-4 py-2.5">{text(language, '耗时', 'Elapsed')}</th><th className="px-4 py-2.5">Run</th></tr></thead>
+            <tbody>{items.map((item) => <tr key={item.id} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-hover)]"><td className="px-4 py-3 font-medium text-[var(--text-primary)]">{item.email || '-'}</td><td className="px-4 py-3"><Badge variant="success">{text(language, '注册完成', 'Registered')}</Badge></td><td className="px-4 py-3 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(item.finished_at || item.updated_at)}</td><td className="px-4 py-3 text-[var(--text-muted)]">{formatDuration(item.started_at, effectiveFinishedAt(item.status || 'succeeded', item.finished_at, item.updated_at))}</td><td className="px-4 py-3 font-mono text-[11px] text-[var(--text-muted)]">{shortId(item.run_id)}</td></tr>)}</tbody>
           </table>
         )}
       </div>
@@ -2824,7 +2772,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const meta = MODULE_META[moduleKey]
   const manifest = FALLBACK_WORKBENCHES.find((item) => item.key === moduleKey)!
   const availableModes: WorkbenchEntryMode[] = moduleKey === 'register'
-    ? ['auto_register']
+    ? ['auto_register', 'manual_token']
     : moduleKey === 'upi' || moduleKey === 'kakao'
       ? ['existing_accounts', 'manual_token']
       : ['auto_register', 'existing_accounts', 'manual_token']
@@ -2842,7 +2790,6 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const [parsedCredentials, setParsedCredentials] = useState<ParsedCredential[]>([])
   const [selectedCredentials, setSelectedCredentials] = useState<Set<string>>(new Set())
   const [selectedAccounts, setSelectedAccounts] = useState<Set<string>>(new Set())
-  const [manualUpiSource, setManualUpiSource] = useState<'account' | 'token'>('account')
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [run, setRun] = useState<any>(null)
   const [task, setTask] = useState<any>(null)
@@ -2870,6 +2817,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const isInventoryWorkbench = ['upi', 'kakao'].includes(moduleKey)
   const smartAccountRefill = Boolean(config.smart_account_refill ?? true)
   const accountScanLimit = Math.max(1, Number(config.account_scan_limit || 200))
+  const scannedAccountTotal = Number(workbenchInventory?.accounts?.scanned_total || 0)
   const eligibleAccountTotal = Number(workbenchInventory?.accounts?.eligible_in_window || 0)
   const upiReadiness = useMemo(() => {
     const errors: string[] = []
@@ -2884,9 +2832,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     }
 
     if (mode === 'manual_token') {
-      if (moduleKey === 'upi' && manualUpiSource === 'account' && selectedAccounts.size === 0) {
-        errors.push(text(language, '尚未选择需要手动提链的账号', 'No account is selected for manual extraction'))
-      } else if ((moduleKey !== 'upi' || manualUpiSource === 'token') && selectedCredentials.size === 0) {
+      if (selectedCredentials.size === 0) {
         errors.push(text(language, '尚未选择有效的手动凭证', 'No valid manual credential is selected'))
       }
     } else {
@@ -2919,7 +2865,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       warnings.push(text(language, 'Codex 自动补跑未启用，确认 Plus 后需要手动提交', 'Automatic Codex follow-up is disabled'))
     }
     return { ready: errors.length === 0, errors, warnings }
-  }, [config, eligibleAccountTotal, foargePool.available, foargePool.cooldown, foargePool.usable, language, manualUpiSource, mode, moduleKey, selectedAccounts.size, selectedCredentials.size, smartAccountRefill, workbenchInventory?.mailboxes?.available])
+  }, [config, eligibleAccountTotal, foargePool.available, foargePool.cooldown, foargePool.usable, language, mode, moduleKey, selectedCredentials.size, smartAccountRefill, workbenchInventory?.mailboxes?.available])
   const startDisabled = starting || saveState === 'loading' || (moduleKey === 'upi' && !upiReadiness.ready)
 
   const loadEmailInventory = useCallback(async () => {
@@ -3154,11 +3100,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       setPageError(text(language, '请至少选择一个已有账号。', 'Select at least one account.'))
       return
     }
-    if (mode === 'manual_token' && moduleKey === 'upi' && manualUpiSource === 'account' && selectedAccounts.size === 0) {
-      setPageError(text(language, '请先选择一个账号。', 'Select an account first.'))
-      return
-    }
-    if (mode === 'manual_token' && (moduleKey !== 'upi' || manualUpiSource === 'token') && selectedCredentials.size === 0) {
+    if (mode === 'manual_token' && selectedCredentials.size === 0) {
       setPageError(text(language, '请先解析凭证并选择至少一条有效凭证。', 'Parse and select at least one valid credential.'))
       return
     }
@@ -3174,16 +3116,12 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
           client_request_id: crypto.randomUUID(),
           concurrency: Number(config.concurrency || 1),
           count: Number(isInventoryWorkbench && mode === 'existing_accounts' ? config.account_batch_target || 10 : config.count || 1),
-          account_ids: mode === 'existing_accounts'
-            ? isInventoryWorkbench ? [] : Array.from(selectedAccounts)
-            : mode === 'manual_token' && moduleKey === 'upi' && manualUpiSource === 'account'
-              ? Array.from(selectedAccounts)
-              : undefined,
+          account_ids: mode === 'existing_accounts' ? isInventoryWorkbench ? [] : Array.from(selectedAccounts) : undefined,
           account_batch_target: isInventoryWorkbench && mode === 'existing_accounts' ? Number(config.account_batch_target || 10) : undefined,
           account_scan_limit: isInventoryWorkbench ? accountScanLimit : undefined,
           smart_account_refill: isInventoryWorkbench ? smartAccountRefill : undefined,
-          credential_text: mode === 'manual_token' && (moduleKey !== 'upi' || manualUpiSource === 'token') ? selectedParsed.map((item) => item.raw).join('\n') : undefined,
-          inputs: mode === 'manual_token' && (moduleKey !== 'upi' || manualUpiSource === 'token')
+          credential_text: mode === 'manual_token' ? selectedParsed.map((item) => item.raw).join('\n') : undefined,
+          inputs: mode === 'manual_token'
             ? selectedParsed.map((item) => ({ credential_input_id: item.credentialInputId, fingerprint: item.fingerprint, value: item.raw }))
             : undefined,
           options: config,
@@ -3289,7 +3227,6 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   if (moduleKey === 'upi' && !stages.includes(currentStage)) {
     if (activeItemStatus === 'succeeded') currentStage = 'upi_complete'
     else if (itemResult.postflight_plan) currentStage = 'upi_plus_recheck'
-    else if ((itemResult.payment_task_id || itemResult.remote_status) && !(itemResult.url || itemResult.link || itemResult.long_link)) currentStage = 'upi_create_task'
     else if (itemResult.payment_task_id || itemResult.remote_status) currentStage = 'upi_api_payment'
     else if (itemResult.link_expires_at) currentStage = 'upi_api_payment'
     else if (itemResult.url || itemResult.link || itemResult.long_link) currentStage = 'upi_generate_link'
@@ -3419,50 +3356,23 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
           <Card>
             <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] pb-3">
               <div className="min-w-0 flex-1">
-                <h2 className="text-base font-semibold text-[var(--text-primary)]">{mode === 'manual_token' ? text(language, moduleKey === 'upi' ? '手动指定账号 / AT' : '手动多 AT 输入', moduleKey === 'upi' ? 'Manual account / token' : 'Manual token input') : text(language, '账号调度与运行配置', 'Account scheduling and run configuration')}</h2>
-                <p className="mt-0.5 text-xs text-[var(--text-muted)]">{mode === 'manual_token' ? text(language, moduleKey === 'upi' ? '可以从账号库精确选择一个账号，也可以粘贴 AT 后直接提链。' : '解析并选择凭证后直接进入韩国提链流程。', moduleKey === 'upi' ? 'Choose one stored account or paste an access token for extraction.' : 'Parse and select credentials before starting the Kakao flow.') : text(language, '范围固定为最新账号，但从范围末尾开始：未提链优先，其次历史出过链且当前为 Free 的账号，最后才动态补号。', 'Use a fixed newest-account window, drain it oldest-first: never-run, then current-Free accounts that produced a link before, then dynamic registration.')}</p>
+                <h2 className="text-base font-semibold text-[var(--text-primary)]">{mode === 'manual_token' ? text(language, '手动多 AT 输入', 'Manual token input') : text(language, '账号调度与运行配置', 'Account scheduling and run configuration')}</h2>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)]">{mode === 'manual_token' ? text(language, `解析并选择凭证后直接进入${moduleKey === 'upi' ? ' UPI' : '韩国提链'}流程。`, `Parse and select credentials before starting the ${moduleKey === 'upi' ? 'UPI' : 'Kakao'} flow.`) : text(language, '只检查最新账号范围，从新到旧挑选 Free；Plus/失效账号跳过，范围内不足时动态补号。', 'Inspect only the newest account window, select Free accounts newest-first, skip Plus/invalid accounts, and refill shortages dynamically.')}</p>
               </div>
               {runActive ? <Badge variant="warning">{text(language, '当前使用配置快照', 'Using run snapshot')}</Badge> : null}
             </div>
 
             {mode === 'manual_token' ? (
               <div className="mt-4">
-                {moduleKey === 'upi' ? (
-                  <div className="mb-3 grid gap-2 sm:grid-cols-2">
-                    <button type="button" disabled={runActive} onClick={() => setManualUpiSource('account')} className={cn('rounded-lg border px-3 py-3 text-left transition-colors', manualUpiSource === 'account' ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)] hover:bg-[var(--bg-hover)]')}>
-                      <span className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]"><Users className="h-4 w-4" />{text(language, '从账号库选择', 'Choose stored account')}</span>
-                      <span className="mt-1 block text-xs text-[var(--text-muted)]">{text(language, '精确选择一个账号，不自动补号。', 'Select exactly one account without automatic refill.')}</span>
-                    </button>
-                    <button type="button" disabled={runActive} onClick={() => setManualUpiSource('token')} className={cn('rounded-lg border px-3 py-3 text-left transition-colors', manualUpiSource === 'token' ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)] hover:bg-[var(--bg-hover)]')}>
-                      <span className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]"><FileKey2 className="h-4 w-4" />{text(language, '粘贴 AT', 'Paste token')}</span>
-                      <span className="mt-1 block text-xs text-[var(--text-muted)]">{text(language, '粘贴并解析一条或多条 Access Token。', 'Paste and parse one or more access tokens.')}</span>
-                    </button>
-                  </div>
-                ) : null}
-                {moduleKey === 'upi' && manualUpiSource === 'account' ? (
-                  <AccountSelector
-                    selected={selectedAccounts}
-                    onSelectedChange={setSelectedAccounts}
-                    disabled={runActive}
-                    language={language}
-                    enhanced
-                    selectable
-                    maxSelected={1}
-                    showUpiWorkflow
-                    showSort
-                    activityModule="upi"
-                  />
-                ) : (
-                  <ManualCredentialPanel value={manualValue} onChange={setManualValue} parsed={parsedCredentials} selected={selectedCredentials} onParsed={setParsedCredentials} onSelectedChange={setSelectedCredentials} disabled={runActive} language={language} />
-                )}
+                <ManualCredentialPanel value={manualValue} onChange={setManualValue} parsed={parsedCredentials} selected={selectedCredentials} onParsed={setParsedCredentials} onSelectedChange={setSelectedCredentials} disabled={runActive} language={language} />
                 <div className="mt-3 flex justify-end">{runActive ? <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading} className="w-full sm:w-auto">{runActionLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}{text(language, '停止当前任务', 'Stop current run')}</Button> : <Button size="sm" onClick={startRun} disabled={startDisabled} className="w-full sm:w-auto">{starting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Play className="mr-1.5 h-3.5 w-3.5" />}{text(language, meta.actionZh, meta.actionEn)}</Button>}</div>
               </div>
             ) : (
               <>
                 <div className="mt-4 grid items-end gap-3 lg:grid-cols-[minmax(260px,1.4fr)_110px_130px_150px_minmax(190px,1fr)_auto]">
                   <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5">
-                    <div className="flex flex-wrap items-center gap-1.5"><Badge variant="success">{text(language, '范围末尾优先', 'Oldest in window first')}</Badge><Badge variant="secondary">{text(language, `最新 ${accountScanLimit} 个范围`, `Newest ${accountScanLimit} window`)}</Badge><Badge variant={Number(workbenchInventory?.accounts?.never_run_in_window || 0) > 0 ? 'default' : 'secondary'}>{text(language, `未提链 ${Number(workbenchInventory?.accounts?.never_run_in_window || 0)}`, `${Number(workbenchInventory?.accounts?.never_run_in_window || 0)} never run`)}</Badge><Badge variant={Number(workbenchInventory?.accounts?.linked_free_in_window || 0) > 0 ? 'warning' : 'secondary'}>{text(language, `出过链且 Free ${Number(workbenchInventory?.accounts?.linked_free_in_window || 0)}`, `${Number(workbenchInventory?.accounts?.linked_free_in_window || 0)} linked and Free`)}</Badge><Badge variant={smartAccountRefill ? 'default' : 'secondary'}>{smartAccountRefill ? text(language, '前两类用完才补号', 'Refill after both groups') : text(language, '不补号', 'No refill')}</Badge></div>
-                    <div className="mt-1 text-[11px] text-[var(--text-muted)]">{text(language, `范围内可调度 ${eligibleAccountTotal}：未提链优先；历史出过链且当前为 Free 的账号继续进入候选池。仅封禁账号和从未成功出链的失败账号跳过（${Number(workbenchInventory?.accounts?.failed_in_window || 0)} 个）。`, `${eligibleAccountTotal} dispatchable in range: never-run first; current-Free accounts that produced a link before remain candidates. Only banned accounts and failed accounts that never produced a link are skipped (${Number(workbenchInventory?.accounts?.failed_in_window || 0)}).`)}</div>
+                    <div className="flex flex-wrap items-center gap-1.5"><Badge variant="success">{text(language, '最新优先', 'Newest first')}</Badge><Badge variant="secondary">{text(language, `最多检查 ${accountScanLimit}`, `Scan at most ${accountScanLimit}`)}</Badge><Badge variant={eligibleAccountTotal > 0 ? 'default' : 'warning'}>{text(language, `范围内候选 ${eligibleAccountTotal}`, `${eligibleAccountTotal} in window`)}</Badge><Badge variant={smartAccountRefill ? 'default' : 'secondary'}>{smartAccountRefill ? text(language, '不足时动态补号', 'Refill shortages') : text(language, '不补号', 'No refill')}</Badge></div>
+                    <div className="mt-1 text-[11px] text-[var(--text-muted)]">{text(language, `已查看最新 ${scannedAccountTotal} 个：可用 ${eligibleAccountTotal}；失效标记 ${Number(workbenchInventory?.accounts?.invalid_in_window || 0)}（其中 Free ${Number(workbenchInventory?.accounts?.invalid_free_in_window || 0)}）；Plus/订阅标记 ${Number(workbenchInventory?.accounts?.subscribed_in_window || 0)}`, `Newest ${scannedAccountTotal}: ${eligibleAccountTotal} eligible; ${Number(workbenchInventory?.accounts?.invalid_in_window || 0)} marked invalid (${Number(workbenchInventory?.accounts?.invalid_free_in_window || 0)} Free); ${Number(workbenchInventory?.accounts?.subscribed_in_window || 0)} marked Plus/subscribed`)}</div>
                   </div>
                   <div><FieldLabel>{text(language, '并发', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={config.concurrency || 1} disabled={runActive} onChange={(event) => updateInventoryConcurrency(Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '本次 Free 目标', 'Free target')}</FieldLabel><input type="number" min="1" max="1000" value={config.account_batch_target || 10} disabled={runActive} onChange={(event) => updateConfig('account_batch_target', Number(event.target.value))} className="control-surface" /></div>
@@ -3473,7 +3383,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">
                   <Route className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                   <span className="font-semibold text-[var(--text-primary)]">{text(language, '调度规则', 'Scheduling rule')}</span>
-                  <span>{text(language, `固定最新 ${accountScanLimit} 个账号范围 → 从范围末尾开始未提链账号 → 历史出过链且当前为 Free 的账号 → ${smartAccountRefill ? '范围内可用账号耗尽后自动注册' : '耗尽后停止'}；封禁或从未成功出链的失败账号不重试；目标 ${Number(config.account_batch_target || 10)}，并发 ${Number(config.concurrency || 1)}`, `Fix the newest ${accountScanLimit} account window → drain never-run accounts from the oldest edge → retry current-Free accounts that produced a link before → ${smartAccountRefill ? 'register only after reusable accounts are exhausted' : 'stop when exhausted'}; banned accounts and failed accounts that never produced a link are not retried; target ${Number(config.account_batch_target || 10)}, concurrency ${Number(config.concurrency || 1)}`)}</span>
+                  <span>{text(language, `检查最新 ${accountScanLimit} 个账号 → 按新到旧预检 → Plus/失效跳过 → 收集 ${Number(config.account_batch_target || 10)} 个 Free → ${smartAccountRefill ? '缺口动态注册补齐' : '不足即停止'}；并发 ${Number(config.concurrency || 1)}`, `Inspect newest ${accountScanLimit} → preflight newest-first → skip Plus/invalid → collect ${Number(config.account_batch_target || 10)} Free → ${smartAccountRefill ? 'register to fill shortages' : 'stop when short'}; concurrency ${Number(config.concurrency || 1)}`)}</span>
                 </div>
               </>
             )}
@@ -3659,6 +3569,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             </button>
             {advancedOpen ? (
               <div className="grid gap-3 border-t border-[var(--border)] px-4 py-4 sm:grid-cols-2">
+                {moduleKey === 'register' ? <div><FieldLabel>{text(language, '最大重试次数', 'Max retries')}</FieldLabel><input type="number" min="0" max="10" value={config.max_retries || 0} disabled={runActive} onChange={(event) => updateConfig('max_retries', Number(event.target.value))} className="control-surface" /></div> : null}
                 {moduleKey === 'pix' ? <div><FieldLabel>{text(language, '单账号代理尝试次数', 'Proxy attempts per account')}</FieldLabel><input type="number" min="1" max="10" value={config.pix_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('pix_max_attempts', Number(event.target.value))} className="control-surface" /></div> : null}
                 {moduleKey === 'kakao' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="100" value={config.kakao_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('kakao_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '候选预检并发', 'Preflight workers')}</FieldLabel><input type="number" min="1" max="8" value={config.kakao_preflight_workers || 3} disabled={runActive} onChange={(event) => updateConfig('kakao_preflight_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 并发出口', 'Approve workers')}</FieldLabel><input type="number" min="1" max="12" value={config.kakao_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('kakao_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Nicepay 轮询秒数', 'Nicepay poll seconds')}</FieldLabel><input type="number" min="15" max="300" value={config.kakao_poll_timeout || 45} disabled={runActive} onChange={(event) => updateConfig('kakao_poll_timeout', Number(event.target.value))} className="control-surface" /></div></> : null}
                 <div className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
@@ -3747,7 +3658,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       </div>
 
       {moduleKey === 'register'
-        ? <RegistrationAccountResults items={currentRunItems} loading={resultsLoading} language={language} selectedItemId={selectedProgressItemId} onSelectItem={(item) => { const nextId = String(item?.id || item?.run_item_id || ''); setSelectedProgressItemId(nextId); setLogAccountScope(nextId ? 'selected' : 'all') }} />
+        ? <RecentRegistrationSuccesses language={language} refreshKey={`${runStatus}-${success}-${run?.updated_at || ''}`} />
         : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={moduleKey === 'upi' ? paymentEnabledForRun : undefined} codexEnabled={moduleKey === 'upi' ? codexEnabledForRun : undefined} onSelectItem={(item, itemId) => { const nextId = String(itemId || item?.id || item?.run_item_id || ''); if (nextId) { setSelectedProgressItemId(nextId); if (moduleKey === 'upi') setSelectedExternalProgressItem(item); setLogAccountScope('selected') } else if (moduleKey !== 'upi') { setSelectedProgressItemId(''); setLogAccountScope('all') } }} onCodexStatusesChange={moduleKey === 'upi' ? setUpiCodexByAccount : undefined} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : moduleKey === 'upi' && runId ? () => loadResults(runId) : undefined} onRunCreated={moduleKey === 'upi' ? adoptCreatedRun : undefined} />}
 
       {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' ? null : (

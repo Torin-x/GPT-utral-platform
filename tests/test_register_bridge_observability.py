@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 import os
 import sys
 from types import SimpleNamespace
@@ -135,33 +134,3 @@ def test_runtime_env_is_applied_for_legacy_config_modules(monkeypatch):
 
     assert os.environ["CODEX_OAUTH_DRIVER"] == "cloak"
     assert os.environ["CODEX_AUTH_URL_SOURCE"] == "local"
-
-
-def test_source_registration_logs_are_forwarded_without_patching_source(monkeypatch):
-    original_path = list(sys.path)
-    try:
-        from vendor.turb_gpt_free_register import bridge_runner
-    finally:
-        sys.path[:] = original_path
-
-    events: list[dict] = []
-    monkeypatch.setattr(
-        bridge_runner,
-        "emit",
-        lambda event_type, **payload: events.append({"type": event_type, **payload}),
-    )
-
-    with bridge_runner.forward_source_registration_logs():
-        logging.getLogger("core.headless_registration").info(
-            "[Headless注册] 填写邮箱，url=https://auth.openai.com"
-        )
-        logging.getLogger("core.headless_registration").error(
-            "[Headless注册] 失败：验证码过期"
-        )
-        logging.getLogger("unrelated.logger").info("must not be forwarded")
-
-    assert [(event["level"], event["stage"]) for event in events] == [
-        ("info", "email_submitted"),
-        ("error", "otp_waiting"),
-    ]
-    assert "填写邮箱" in events[0]["message"]

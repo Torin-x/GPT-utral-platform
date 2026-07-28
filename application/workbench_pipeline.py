@@ -2092,11 +2092,9 @@ def _handle_bridge_event(
     event_type = str(event.get("type") or "")
     stage = str(event.get("stage") or "").strip()
     if event_type == "payment":
-        has_link = bool(str((final_result or {}).get("link") or "").strip())
-        stage = "api_payment" if has_link else "upi_create_task"
+        stage = "api_payment"
     if event_type == "foarge_credential":
-        has_link = bool(str((final_result or {}).get("link") or "").strip())
-        stage = "api_payment" if has_link else "upi_create_task"
+        stage = "api_payment"
         credential_id = str(event.get("credential_id") or "").strip()
         if credential_id and credential_id != "legacy_single":
             repository.mark_foarge_credential(
@@ -2149,11 +2147,6 @@ def _handle_bridge_event(
 
     if event_type == "payment":
         update = event.get("update") if isinstance(event.get("update"), dict) else {}
-        payment_stage = (
-            "paid_remote"
-            if str(update.get("status") or "").lower() == "paid"
-            else stage
-        )
         if final_result is not None:
             final_result.update(
                 {
@@ -2167,7 +2160,7 @@ def _handle_bridge_event(
             upi_recorder.set_evidence(
                 "bridge_evidence",
                 upi_evidence.serialize(),
-                stage=payment_stage,
+                stage="paid_remote" if str(update.get("status") or "").lower() == "paid" else "api_payment",
                 message=str(update.get("message") or update.get("status") or "Foarge 支付状态更新"),
             )
 
