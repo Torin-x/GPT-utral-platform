@@ -241,9 +241,11 @@ export default function PlusManager() {
         method: "POST",
         body: JSON.stringify({ ids }),
       });
-      const updated = res?.updated ?? res?.success ?? 0;
+      const updated = res?.success ?? res?.updated ?? 0;
+      const failed = res?.failed ?? Math.max(0, ids.length - Number(updated));
+      const unauthorized = res?.unauthorized ?? 0;
       const timedOut = res?.timed_out ?? 0;
-      setRefreshMsg(`已刷新 ${updated}/${ids.length}${timedOut ? `，${timedOut} 超时` : ""}`);
+      setRefreshMsg(`套餐刷新完成：成功 ${updated}/${ids.length}${failed ? `，失败 ${failed}` : ""}${unauthorized ? `，Token 失效 ${unauthorized}` : ""}${timedOut ? `，${timedOut} 超时` : ""}`);
       await load();
     } catch (err: any) {
       setRefreshMsg(`刷新失败: ${err?.message || err}`);

@@ -77,6 +77,34 @@ CODEX_STATUS_ALIASES = {
 _WORKBENCH_INVENTORY_CREATE_LOCK = threading.Lock()
 
 
+class SubscriptionVerificationError(ValueError):
+    def __init__(self, message: str, *, error_code: str, attempts: int = 0):
+        super().__init__(message)
+        self.error_code = str(error_code or "subscription_verify_failed")
+        self.attempts = max(0, int(attempts or 0))
+
+
+def _subscription_verification_error_code(error: Exception) -> str:
+    text = str(error or "").strip().lower()
+    if "401" in text or "unauthorized" in text or "access token" in text and "失效" in text:
+        return "unauthorized"
+    if "429" in text or "rate_limited" in text or "频繁" in text:
+        return "rate_limited"
+    if "403" in text or "http_403" in text:
+        return "http_403"
+    if "timeout" in text or "超时" in text:
+        return "timeout"
+    if "proxy" in text or "代理" in text:
+        return "proxy_unavailable"
+    if any(token in text for token in ("network", "curl", "connection", "dns", "tls")):
+        return "network_error"
+    if "account_id" in text or "account id" in text:
+        return "account_id_missing"
+    if "unknown_plan" in text or "明确" in text:
+        return "unknown_plan"
+    return "subscription_verify_failed"
+
+
 def reconcile_workbench_runs_after_restart() -> None:
     """Project terminal Task recovery into workbench run/item state."""
     active = {"pending", "claimed", "running", "cancel_requested"}
@@ -714,23 +742,39 @@ class WorkbenchesService:
     def verify_account_subscription(self, account_id: int) -> dict[str, Any]:
         normalized_account_id = int(account_id or 0)
         if normalized_account_id <= 0:
-            raise ValueError("账号 ID 无效")
+            raise SubscriptionVerificationError(
+                "账号 ID 无效",
+                error_code="account_id_invalid",
+            )
         with Session(engine) as session:
             model = session.get(AccountModel, normalized_account_id)
             if not model:
-                raise ValueError("账号不存在")
+                raise SubscriptionVerificationError(
+                    "账号不存在",
+                    error_code="account_missing",
+                )
             if str(model.platform or "").strip().lower() != "chatgpt":
-                raise ValueError("仅支持验证 ChatGPT 账号订阅")
+                raise SubscriptionVerificationError(
+                    "仅支持验证 ChatGPT 账号订阅",
+                    error_code="unsupported_platform",
+                )
             account = build_platform_account(session, model)
             token = str(account.token or "").strip()
             email = str(model.email or "").strip()
+            overview = session.get(AccountOverviewModel, normalized_account_id)
+            overview_summary = overview.get_summary() if overview else {}
+            legacy_extra = (
+                dict(overview_summary.get("legacy_extra") or {})
+                if isinstance(overview_summary.get("legacy_extra"), dict)
+                else {}
+            )
         action_id = f"verify_subscription_{uuid.uuid4().hex[:12]}"
         self._record_account_action(
             normalized_account_id,
             action_id=action_id,
             action="subscription_verify",
             status="started",
-            message="已手动提交订阅验证，正在通过注册代理检查 Free / Plus",
+            message="已提交订阅验证，正在通过账号代理和注册代理池检查 Free / Plus",
         )
         if not token:
             self._record_account_action(
@@ -740,62 +784,133 @@ class WorkbenchesService:
                 status="failed",
                 message=f"订阅验证失败：账号缺少 Access Token: {email}",
             )
-            raise ValueError(f"账号缺少 Access Token: {email}")
+            raise SubscriptionVerificationError(
+                f"账号缺少 Access Token: {email}",
+                error_code="missing_access_token",
+            )
 
         profile = self.repository.get_profile("kakao")
         config = canonical_kakao_config(dict((profile or {}).get("config") or {}))
         from application.workbench_pipeline import _mark_account_subscription, _resolve_local_proxy
 
-        registration_proxies = normalize_proxy_lines(
-            str(account.extra.get("proxy_used") or config.get("registration_proxy_pool") or "")
-        )
-        if not registration_proxies:
-            self._record_account_action(
-                normalized_account_id,
-                action_id=action_id,
-                action="subscription_verify",
-                status="failed",
-                message="订阅验证失败：注册代理池为空，已禁止本地 IP 直连",
-            )
-            raise ValueError("订阅验证需要注册代理池，禁止使用本地 IP 直连")
-        config["local_proxy"] = _resolve_local_proxy(config)
-        config["upi_inout_proxy_pool"] = registration_proxies[0]
-        try:
-            result = legacy_engine_bridge.run(
-                "upi.subscription",
-                run_item_id=0,
-                input_data={"access_token": token},
-                config=config,
-                timeout=max(
-                    35.0,
-                    float(config.get("subscription_check_timeout") or 25.0) + 10.0,
-                ),
-            )
-        except LegacyBridgeError as exc:
-            self._record_account_action(
-                normalized_account_id,
-                action_id=action_id,
-                action="subscription_verify",
-                status="failed",
-                message=f"订阅验证失败：{exc}",
-            )
-            raise ValueError(f"订阅验证失败：{exc}") from exc
-
-        subscription = (
-            dict(result.get("subscription") or {})
-            if isinstance(result.get("subscription"), dict)
+        account_overview = (
+            dict(account.extra.get("account_overview") or {})
+            if isinstance(account.extra.get("account_overview"), dict)
             else {}
         )
-        plan = str(subscription.get("status") or "unknown").strip().lower()
-        if plan not in {"free", "plus", "team"}:
+        nested_legacy_extra = (
+            dict(account_overview.get("legacy_extra") or {})
+            if isinstance(account_overview.get("legacy_extra"), dict)
+            else {}
+        )
+        proxy_used = str(
+            account.extra.get("proxy_used")
+            or nested_legacy_extra.get("proxy_used")
+            or legacy_extra.get("proxy_used")
+            or ""
+        ).strip()
+        proxy_candidates = normalize_proxy_lines(proxy_used)
+        for candidate in normalize_proxy_lines(str(config.get("registration_proxy_pool") or "")):
+            if candidate not in proxy_candidates:
+                proxy_candidates.append(candidate)
+        if not proxy_candidates:
             self._record_account_action(
                 normalized_account_id,
                 action_id=action_id,
                 action="subscription_verify",
                 status="failed",
-                message="订阅验证失败：没有返回明确的 Free / Plus / Team 状态",
+                message="订阅验证失败：账号代理和注册代理池均为空，已禁止本地 IP 直连",
             )
-            raise ValueError("订阅验证未返回明确的 Free / Plus / Team 状态")
+            raise SubscriptionVerificationError(
+                "订阅验证需要账号代理或注册代理池，禁止使用本地 IP 直连",
+                error_code="proxy_pool_empty",
+            )
+        config["local_proxy"] = _resolve_local_proxy(config)
+        configured_attempts = config.get("subscription_proxy_attempts") or 3
+        try:
+            max_attempts = max(1, min(int(configured_attempts), 10))
+        except (TypeError, ValueError):
+            max_attempts = 3
+        proxy_candidates = proxy_candidates[:max_attempts]
+        attempts: list[dict[str, Any]] = []
+        successful_proxy = ""
+        result: dict[str, Any] = {}
+        subscription: dict[str, Any] = {}
+        plan = "unknown"
+        terminal_error: Exception | None = None
+        terminal_error_code = "subscription_verify_failed"
+
+        for attempt_index, candidate in enumerate(proxy_candidates, start=1):
+            attempt_config = dict(config)
+            attempt_config["registration_proxy_pool"] = candidate
+            attempt_config["upi_inout_proxy_pool"] = candidate
+            try:
+                result = legacy_engine_bridge.run(
+                    "upi.subscription",
+                    run_item_id=0,
+                    input_data={"access_token": token},
+                    config=attempt_config,
+                    timeout=max(
+                        35.0,
+                        float(attempt_config.get("subscription_check_timeout") or 25.0) + 10.0,
+                    ),
+                )
+                subscription = (
+                    dict(result.get("subscription") or {})
+                    if isinstance(result.get("subscription"), dict)
+                    else {}
+                )
+                plan = str(subscription.get("status") or "unknown").strip().lower()
+                if plan not in {"free", "plus", "team"}:
+                    raise SubscriptionVerificationError(
+                        "订阅验证未返回明确的 Free / Plus / Team 状态",
+                        error_code="unknown_plan",
+                        attempts=attempt_index,
+                    )
+                successful_proxy = candidate
+                attempts.append({"attempt": attempt_index, "status": "succeeded"})
+                break
+            except (LegacyBridgeError, SubscriptionVerificationError) as exc:
+                error_code = (
+                    exc.error_code
+                    if isinstance(exc, SubscriptionVerificationError)
+                    else _subscription_verification_error_code(exc)
+                )
+                terminal_error = exc
+                terminal_error_code = error_code
+                attempts.append(
+                    {
+                        "attempt": attempt_index,
+                        "status": "failed",
+                        "error_code": error_code,
+                    }
+                )
+                if error_code in {
+                    "unauthorized",
+                    "missing_access_token",
+                    "account_id_missing",
+                }:
+                    break
+
+        if not successful_proxy:
+            error_text = str(terminal_error or "所有订阅验证代理均不可用")
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_verify",
+                status="failed",
+                message=f"订阅验证失败：{error_text}",
+                details={
+                    "error_code": terminal_error_code,
+                    "attempts": attempts,
+                },
+            )
+            raise SubscriptionVerificationError(
+                error_text,
+                error_code=terminal_error_code,
+                attempts=len(attempts),
+            ) from terminal_error
+
         checked_at = _utcnow().isoformat().replace("+00:00", "Z")
         checked = {
             "plan": plan,
@@ -806,13 +921,38 @@ class WorkbenchesService:
             "checked_at": checked_at,
         }
         _mark_account_subscription(normalized_account_id, checked)
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if model:
+                overview = session.get(AccountOverviewModel, normalized_account_id)
+                summary = overview.get_summary() if overview else {}
+                refreshed_legacy_extra = (
+                    dict(summary.get("legacy_extra") or {})
+                    if isinstance(summary.get("legacy_extra"), dict)
+                    else {}
+                )
+                refreshed_legacy_extra["proxy_used"] = successful_proxy
+                from core.account_graph import patch_account_graph
+
+                patch_account_graph(
+                    session,
+                    model,
+                    summary_updates={"legacy_extra": refreshed_legacy_extra},
+                )
+                session.commit()
         self._record_account_action(
             normalized_account_id,
             action_id=action_id,
             action="subscription_verify",
             status="succeeded",
             message=f"订阅验证完成：{plan.title()}",
-            details={"plan": plan, "source": checked["source"], "route": checked["route"]},
+            details={
+                "plan": plan,
+                "source": checked["source"],
+                "route": checked["route"],
+                "attempt_count": len(attempts),
+                "proxy_source": "account" if proxy_used and successful_proxy == proxy_used else "pool",
+            },
         )
         return {
             "ok": True,
@@ -823,6 +963,8 @@ class WorkbenchesService:
             "checked_at": checked_at,
             "source": checked["source"],
             "route": checked["route"],
+            "attempt_count": len(attempts),
+            "proxy_source": "account" if proxy_used and successful_proxy == proxy_used else "pool",
         }
 
     def get_account_export_line(self, account_id: int) -> dict[str, Any]:
