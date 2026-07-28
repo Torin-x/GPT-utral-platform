@@ -44,6 +44,8 @@ export type UpiProgressModel = {
   paymentTaskId: string
   remoteStatus: string
   paymentEnabled: boolean
+  paymentReached: boolean
+  plusRecheckReached: boolean
   linkOnlyComplete: boolean
   codexStatus: UpiCodexStatus
   codexEnabled: boolean
@@ -144,45 +146,11 @@ function linkExpiryMs(item: any, result: any, state: any, url: string) {
   return extractedAt + windowMs
 }
 
-function workflowStatus(item: any, result: any, state: any, url: string, expiryMs: number, now: number): UpiWorkflowStatus {
-  const itemStatus = normalized(item?.status)
-  const stage = normalized(state.current_stage || item?.stage)
-  const terminal = normalized(state.terminal)
-  const errorCode = normalized(item?.error_code || state.error?.code || result.bridge_error?.error_code)
-  const errorStage = normalized(state.error?.stage || result.failed_stage)
-  const errorMessage = normalized(item?.error_message || state.error?.message || result.bridge_error?.message)
-  const remoteStatus = normalized(result.remote_status || state.remote_status || item?.remote_status)
-  const postflightPlan = normalized(result.postflight_plan || state.postflight_plan || state.postcheck?.plan)
-
-  if (
-    result.account_banned?.banned
-    || Number(result.account_banned?.status_code || result.bridge_error?.status_code || 0) === 401
-    || ['account_banned_401', 'unauthorized'].includes(errorCode)
-    || errorMessage.includes('http 401')
-  ) return 'banned'
-  if (itemStatus === 'cancelled' || itemStatus === 'interrupted' || terminal === 'cancelled') return 'cancelled'
-  if (terminal === 'plus_confirmed' || postflightPlan === 'plus') return 'completed'
-  if (expiryMs > 0 && expiryMs <= now && url) return 'link_expired'
-  if (errorCode.includes('not_eligible') || errorCode.includes('not_free') || terminal === 'not_eligible') return 'not_eligible'
-  if (errorCode.includes('plus_not_confirmed') || errorCode.includes('plus_verification') || errorStage.includes('postcheck')) return 'plus_recheck_failed'
-  if (
-    errorCode.includes('api_payment')
-    || errorCode.includes('api_task')
-    || ['failed', 'rejected', 'cancelled', 'canceled'].includes(remoteStatus)
-  ) return 'payment_failed'
-  if (itemStatus === 'failed' && (url || errorStage.includes('payment'))) return 'payment_failed'
-  if (itemStatus === 'failed') return 'link_failed'
-  if (terminal === 'uncertain' || errorCode.includes('uncertain')) return 'uncertain'
-  if (stage.includes('plus') || stage.includes('postcheck')) return 'plus_rechecking'
-  if (stage.includes('payment') || stage.includes('api_task')) return 'paying'
-  if (url || terminal === 'link_ready' || stage.includes('waiting_payment') || stage.includes('countdown')) return 'waiting_payment'
-  if (stage.includes('extract') || stage.includes('generate') || stage.includes('promotion') || stage.includes('checkout')) return 'extracting_link'
-  if (stage.includes('preflight') || stage.includes('free_check')) return 'free_preflight'
-  if (stage.includes('register')) return 'registering'
-  if (['pending', 'claimed', 'queued'].includes(itemStatus)) return 'queued'
-  if (itemStatus === 'running') return 'free_preflight'
-  if (itemStatus === 'succeeded') return url ? 'waiting_payment' : 'completed'
-  return 'not_run'
+function workflowStatus(item: any, result: any): UpiWorkflowStatus {
+  const status = normalized(item?.workflow_status || result.workflow_status)
+  return Object.prototype.hasOwnProperty.call(PROGRESS_BY_STATUS, status)
+    ? status as UpiWorkflowStatus
+    : 'not_run'
 }
 
 export function upiStageIndexFromRaw(value: unknown) {
@@ -198,8 +166,8 @@ export function upiStageIndexFromRaw(value: unknown) {
 }
 
 function currentStageIndex(status: UpiWorkflowStatus, item: any, result: any, state: any) {
-  const errorIndex = upiStageIndexFromRaw(state.error?.stage || result.failed_stage)
-  if (errorIndex >= 0 && ['link_expired', 'link_failed', 'payment_failed', 'plus_recheck_failed', 'banned', 'not_eligible', 'uncertain', 'cancelled'].includes(status)) return errorIndex
+  const errorIndex = upiStageIndexFromRaw(result.failed_stage || state.error?.stage)
+  if (errorIndex >= 0 && ['link_failed', 'banned', 'not_eligible', 'uncertain', 'cancelled'].includes(status)) return errorIndex
   const indexes: Record<UpiWorkflowStatus, number> = {
     not_run: 0,
     queued: 0,
@@ -254,17 +222,49 @@ export function buildUpiProgress(item: any, options: { now?: number; paymentEnab
   const state = stateOf(result)
   const url = linkUrl(item, result, state)
   const expiryMs = linkExpiryMs(item, result, state, url)
-  const status = workflowStatus(item, result, state, url, expiryMs, now)
+  const status = workflowStatus(item, result)
   const paymentTaskId = String(result.payment_task_id || state.payment_task_id || item?.payment_task_id || '')
   const remoteStatus = String(result.remote_status || state.remote_status || item?.remote_status || '')
+  const bridgeEvidence = state.bridge_evidence && typeof state.bridge_evidence === 'object'
+    ? state.bridge_evidence
+    : {}
+  const errorStageIndex = upiStageIndexFromRaw(result.failed_stage || state.error?.stage)
+  const checkoutReceived = Boolean(
+    url
+    || bridgeEvidence.checkout_received === true
+    || result.checkout_received === true
+    || state.checkout_received === true,
+  )
   const paymentEvidence = Boolean(paymentTaskId || normalized(remoteStatus))
-  const paymentEnabled = Boolean(options.paymentEnabled || paymentEvidence)
+  const paymentConfigured = Boolean(options.paymentEnabled || paymentEvidence)
+  const paymentReached = paymentConfigured && (checkoutReceived || [
+    'waiting_payment',
+    'paying',
+    'link_expired',
+    'payment_failed',
+    'plus_rechecking',
+    'plus_recheck_failed',
+    'completed',
+  ].includes(status) || (status === 'uncertain' && errorStageIndex >= 2))
+  const stoppedBeforePayment = !paymentReached && (
+    ['link_failed', 'banned', 'not_eligible'].includes(status)
+    || (status === 'cancelled' && errorStageIndex < 2)
+    || (status === 'uncertain' && errorStageIndex >= 0 && errorStageIndex < 2)
+  )
+  const paymentEnabled = paymentConfigured && !stoppedBeforePayment
+  const rawStageIndex = upiStageIndexFromRaw(state.current_stage || item?.stage)
+  const plusRecheckReached = paymentConfigured && !stoppedBeforePayment && (
+    ['plus_rechecking', 'plus_recheck_failed', 'completed'].includes(status)
+    || rawStageIndex === 3
+    || errorStageIndex === 3
+  )
   const terminal = normalized(state.terminal)
   const itemStatus = normalized(item?.status)
   const linkOnlyComplete = !paymentEnabled && Boolean(url) && (terminal === 'link_ready' || itemStatus === 'succeeded')
   const primaryCurrentIndex = linkOnlyComplete ? 5 : currentStageIndex(status, item, result, state)
   const attention = ['link_expired', 'link_failed', 'payment_failed', 'plus_recheck_failed', 'banned', 'not_eligible', 'uncertain', 'cancelled'].includes(status)
   const warning = ['waiting_payment', 'link_expired', 'uncertain', 'not_eligible', 'cancelled'].includes(status)
+  const terminalAttention = attention && ['failed', 'cancelled', 'interrupted'].includes(itemStatus)
   const stageStates = {} as Record<UpiProgressStage, UpiStageState>
   const followup = result.codex_followup && typeof result.codex_followup === 'object' ? result.codex_followup : {}
   const codexStatus = codexStatusOf(result, options.codex)
@@ -275,7 +275,9 @@ export function buildUpiProgress(item: any, options: { now?: number; paymentEnab
     || Boolean(followup.queued || followup.task_id || normalized(followup.reason) === 'source_completed')
 
   UPI_PROGRESS_STAGES.forEach((stage, index) => {
-    if (!paymentEnabled && (stage === 'upi_api_payment' || stage === 'upi_plus_recheck')) {
+    if (terminalAttention && index > primaryCurrentIndex) {
+      stageStates[stage] = 'skipped'
+    } else if (!paymentEnabled && (stage === 'upi_api_payment' || stage === 'upi_plus_recheck')) {
       stageStates[stage] = 'skipped'
     } else if (linkOnlyComplete || status === 'completed' || index < primaryCurrentIndex) {
       stageStates[stage] = 'success'
@@ -290,7 +292,8 @@ export function buildUpiProgress(item: any, options: { now?: number; paymentEnab
 
   const primaryCompleted = linkOnlyComplete || status === 'completed'
   let codexState: UpiStageState = 'waiting'
-  if ((linkOnlyComplete || !codexEnabled) && !codexHasActivity) codexState = 'skipped'
+  if (terminalAttention && !codexHasActivity) codexState = 'skipped'
+  else if ((linkOnlyComplete || !codexEnabled) && !codexHasActivity) codexState = 'skipped'
   else if (!primaryCompleted && !codexHasActivity) codexState = 'waiting'
   else if (['queued', 'running'].includes(codexStatus)) codexState = 'active'
   else if (codexStatus === 'succeeded') codexState = 'success'
@@ -318,6 +321,8 @@ export function buildUpiProgress(item: any, options: { now?: number; paymentEnab
     paymentTaskId,
     remoteStatus,
     paymentEnabled,
+    paymentReached,
+    plusRecheckReached,
     linkOnlyComplete,
     codexStatus,
     codexEnabled,

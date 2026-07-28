@@ -809,6 +809,7 @@ def run_upi(request: dict[str, Any]) -> dict[str, Any]:
                             base_url=str(payment.get("base_url") or "https://foarge.com/api/publisher/v1"),
                             timeout=5.0,
                             max_retries=0,
+                            local_proxy=local_proxy,
                         )
                         try:
                             task = client.create_task(**kwargs)
@@ -1313,6 +1314,7 @@ def run_upi_proxy_test(request: dict[str, Any]) -> dict[str, Any]:
 
 def run_upi_foarge_test(request: dict[str, Any]) -> dict[str, Any]:
     data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
     credential = str(data.get("credential") or "").strip()
     if not credential:
         raise ValueError("Foarge credential is empty")
@@ -1323,6 +1325,7 @@ def run_upi_foarge_test(request: dict[str, Any]) -> dict[str, Any]:
         base_url=str(data.get("base_url") or "https://foarge.com/api/publisher/v1"),
         timeout=5.0,
         max_retries=0,
+        local_proxy=str(data.get("local_proxy") or config.get("local_proxy") or "").strip(),
     )
     publisher = _public_foarge_payload(client.get_me())
     capacity = _public_foarge_payload(client.get_capacity())
@@ -1353,6 +1356,7 @@ def run_upi_payment_status(request: dict[str, Any]) -> dict[str, Any]:
         credential,
         base_url=str(payment.get("base_url") or "https://foarge.com/api/publisher/v1"),
         timeout=float(payment.get("status_timeout") or 15.0),
+        local_proxy=str(config.get("local_proxy") or "").strip(),
     )
     task = client.get_task(task_id)
     remote_status = str(task.get("status") or "unknown").strip().lower()

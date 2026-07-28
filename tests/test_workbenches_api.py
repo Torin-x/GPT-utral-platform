@@ -1213,6 +1213,8 @@ def test_upi_test_services_map_requests_to_the_isolated_bridge(monkeypatch):
     assert calls[3]["input"]["local_proxy"] == "http://127.0.0.1:7899"
     assert calls[4]["operation"] == "upi.foarge_test"
     assert calls[4]["input"]["credential"] == "publisher-token"
+    assert calls[4]["input"]["local_proxy"] == "http://127.0.0.1:7899"
+    assert calls[4]["config"]["local_proxy"] == "http://127.0.0.1:7899"
 
 
 def test_upi_test_services_reject_empty_required_values():

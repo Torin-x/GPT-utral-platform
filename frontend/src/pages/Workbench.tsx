@@ -409,13 +409,23 @@ function upiItemProgressMeta(
     upi_generate_link: result.url || result.link || result.long_link
       ? text(language, '链接已生成', 'Link generated')
       : result.generate_link,
-    upi_api_payment: !model.paymentEnabled
-      ? { state: 'skipped', message: text(language, '本次未启用 API 支付', 'API payment disabled for this run') }
+    upi_api_payment: !model.paymentReached
+      ? {
+          state: model.stageStates.upi_api_payment,
+          message: model.stageStates.upi_api_payment === 'skipped'
+            ? text(language, '提链未成功，未进入 API 支付', 'Link extraction did not succeed; API payment was not entered')
+            : text(language, '等待 UPI 链接生成', 'Waiting for the UPI link'),
+        }
       : remoteStatus !== '-'
         ? `${paymentStatusLabel(remoteStatus, language)}${paymentTaskId !== '-' ? ` · ${shortId(paymentTaskId)}` : ''}`
         : result.payment_status,
-    upi_plus_recheck: !model.paymentEnabled
-      ? { state: 'skipped', message: text(language, '等待手动支付后再校验', 'Pending manual payment') }
+    upi_plus_recheck: !model.plusRecheckReached
+      ? {
+          state: model.stageStates.upi_plus_recheck,
+          message: model.stageStates.upi_plus_recheck === 'skipped'
+            ? text(language, '前序流程未完成，未执行 Plus 复检', 'The previous step did not complete; Plus recheck was not run')
+            : text(language, '等待支付结果', 'Waiting for the payment result'),
+        }
       : result.postflight_plan || item?.postflight_plan,
     upi_codex_followup: codex?.error
       || codex?.message
@@ -449,6 +459,7 @@ function upiItemProgressMeta(
     remainingSeconds,
     paymentTaskId,
     remoteStatus,
+    paymentReached: model.paymentReached,
   }
 }
 
@@ -3619,7 +3630,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     { label: 'Worker', value: worker, icon: Cpu, tone: 'text-violet-500' },
                     { label: text(language, '账号耗时', 'Account elapsed'), value: formatDuration(item?.started_at, effectiveFinishedAt(itemStatus, item?.finished_at, item?.updated_at)), icon: Clock3, tone: 'text-sky-500' },
                     { label: text(language, '链接剩余', 'Link remaining'), value: meta.rawExpiry || meta.explicitRemaining >= 0 ? formatCountdown(meta.remainingSeconds) : '-', icon: Timer, tone: meta.remainingSeconds > 0 && meta.remainingSeconds <= 60 ? 'text-red-500' : 'text-amber-500' },
-                    { label: text(language, '支付/回调', 'Payment/callback'), value: meta.remoteStatus !== '-' ? paymentStatusLabel(meta.remoteStatus, language) : meta.paymentTaskId !== '-' ? shortId(meta.paymentTaskId) : '-', icon: CreditCard, tone: 'text-emerald-500' },
+                    { label: text(language, '支付/回调', 'Payment/callback'), value: meta.paymentReached ? (meta.remoteStatus !== '-' ? paymentStatusLabel(meta.remoteStatus, language) : meta.paymentTaskId !== '-' ? shortId(meta.paymentTaskId) : '-') : '-', icon: CreditCard, tone: 'text-emerald-500' },
                   ]
                   return (
                     <div key={String(item?.id || item?.run_item_id || index)} className="min-w-0 rounded-xl border border-[var(--border)] bg-[var(--bg-input)]/45 p-3">

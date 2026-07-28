@@ -22,6 +22,12 @@ from workbenches.credential_parser import ParsedCredential, parse_credentials
 from workbenches.kakao_config import canonical_kakao_config
 from workbenches.proxy_config import canonical_upi_config, normalize_proxy_lines
 from workbenches.registry import get_workbench, list_workbenches
+from workbenches.upi_workflow_status import (
+    UPI_WORKFLOW_ALIASES,
+    UPI_WORKFLOW_LABELS,
+    UPI_WORKFLOW_STATUSES,
+    classify_upi_workflow_status,
+)
 
 
 ENTRY_AUTO_REGISTER = "auto_register"
@@ -33,52 +39,6 @@ TERMINAL_RUN_STATUSES = {
     "failed",
     "cancelled",
     "interrupted",
-}
-UPI_WORKFLOW_STATUSES = {
-    "not_run",
-    "queued",
-    "registering",
-    "free_preflight",
-    "extracting_link",
-    "waiting_payment",
-    "paying",
-    "link_expired",
-    "link_failed",
-    "payment_failed",
-    "plus_rechecking",
-    "plus_recheck_failed",
-    "banned",
-    "not_eligible",
-    "uncertain",
-    "completed",
-    "cancelled",
-}
-UPI_WORKFLOW_LABELS = {
-    "not_run": "未运行",
-    "queued": "排队中",
-    "registering": "注册中",
-    "free_preflight": "Free 预检",
-    "extracting_link": "提链中",
-    "waiting_payment": "等待支付",
-    "paying": "支付处理中",
-    "link_expired": "链接已过期",
-    "link_failed": "提链失败",
-    "payment_failed": "支付失败",
-    "plus_rechecking": "Plus 复检中",
-    "plus_recheck_failed": "Plus 复检失败",
-    "banned": "账号已封禁",
-    "not_eligible": "不符合条件",
-    "uncertain": "状态待确认",
-    "completed": "已完成",
-    "cancelled": "已取消",
-}
-UPI_WORKFLOW_ALIASES = {
-    "never_run": "not_run",
-    "free_precheck": "free_preflight",
-    "extracting": "extracting_link",
-    "awaiting_payment": "waiting_payment",
-    "extraction_failed": "link_failed",
-    "plus_verify_failed": "plus_recheck_failed",
 }
 CODEX_STATUSES = {
     "not_run",
@@ -138,6 +98,17 @@ def reconcile_workbench_runs_after_restart() -> None:
                     item.stage = "completed"
                     item.error_code = "service_restart"
                     item.error_message = task.error or "服务重启结束了该运行"
+                    if str(run.module_key or "").strip().lower() == "upi":
+                        result = item.get_result()
+                        result["workflow_status"] = classify_upi_workflow_status(
+                            item_status=item.status,
+                            item_stage=item.stage,
+                            result=result,
+                            error_code=item.error_code,
+                            error_message=item.error_message,
+                            now=now,
+                        )
+                        item.set_result(result)
                     item.finished_at = item.finished_at or now
                     item.updated_at = now
                     session.add(item)
@@ -279,127 +250,20 @@ def _serialize_latest_upi_workflow(item: WorkbenchRunItemModel | None) -> dict[s
 
     result = item.get_result()
     state = dict(result.get("upi_state") or {}) if isinstance(result.get("upi_state"), dict) else {}
-    stage = str(state.get("current_stage") or item.stage or "").strip().lower()
-    terminal = str(state.get("terminal") or "").strip().lower()
     error_code = str(item.error_code or (state.get("error") or {}).get("code") or "").strip().lower()
     remote_status = str(result.get("remote_status") or state.get("remote_status") or "").strip().lower()
-    item_status = str(item.status or "").strip().lower()
     banned = is_upi_unauthorized_failure(
         error_code=error_code,
         error_message=item.error_message,
         result=result,
     )
-    postflight_plan = str(
-        result.get("postflight_plan")
-        or state.get("postflight_plan")
-        or (state.get("postcheck") or {}).get("plan")
-        or ""
-    ).strip().lower()
-    state_error = dict(state.get("error") or {})
-    error_stage = str(state_error.get("stage") or "").strip().lower()
-    link_expires_at = str(
-        result.get("link_expires_at")
-        or state.get("link_expires_at")
-        or (state.get("link_window") or {}).get("link_expires_at")
-        or ""
-    ).strip()
-
-    def link_is_expired() -> bool:
-        if not link_expires_at:
-            return False
-        try:
-            numeric = float(link_expires_at)
-        except (TypeError, ValueError):
-            numeric = 0.0
-        if numeric > 0:
-            timestamp = numeric / 1000 if numeric >= 1e12 else numeric
-            return timestamp <= _utcnow().timestamp()
-        try:
-            parsed = datetime.fromisoformat(link_expires_at.replace("Z", "+00:00"))
-        except ValueError:
-            return False
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc) <= _utcnow()
-
-    plus_failed = error_code in {"plus_not_confirmed", "plus_verification_unknown"} or (
-        error_stage == "postcheck_plus" and terminal != "plus_confirmed"
+    status = classify_upi_workflow_status(
+        item_status=item.status,
+        item_stage=item.stage,
+        result=result,
+        error_code=error_code,
+        error_message=item.error_message,
     )
-    payment_failed = (
-        error_code.startswith("api_task_")
-        and any(value in error_code for value in ("failed", "rejected", "cancelled", "canceled"))
-    ) or error_code in {
-        "api_payment_failed",
-        "api_payment_rejected",
-        "api_payment_cancelled",
-        "api_payment_canceled",
-    }
-    uncertain = (
-        terminal == "unknown"
-        or stage in {"payment_uncertain", "bridge_uncertain", "terminal_unknown"}
-        or error_code in {
-            "api_network_error",
-            "api_payment_timeout",
-            "api_queue_timeout",
-            "api_payment_callback_missing",
-            "api_payment_callback_mismatch",
-            "api_payment_terminal_unknown",
-            "at_plan_unknown",
-            "preflight_uncertain",
-        }
-    )
-
-    if banned:
-        status = "banned"
-    elif terminal == "plus_confirmed" or (
-        item_status == "succeeded" and postflight_plan == "plus"
-    ):
-        status = "completed"
-    elif plus_failed:
-        status = "plus_recheck_failed"
-    elif payment_failed:
-        status = "payment_failed"
-    elif error_code in {"api_payment_expired", "api_task_expired"} or "link_expired" in error_code or (
-        terminal == "timed_out" and "link" in error_code
-    ) or (remote_status == "expired" and terminal != "plus_confirmed") or link_is_expired():
-        status = "link_expired"
-    elif uncertain:
-        status = "uncertain"
-    elif item_status == "cancelled" or terminal == "cancelled":
-        status = "cancelled"
-    elif error_code == "at_not_free":
-        status = "not_eligible"
-    elif terminal == "link_ready" or stage in {
-        "link_ready",
-        "terminal_link_ready",
-        "countdown",
-        "waiting_payment",
-    }:
-        status = "waiting_payment"
-    elif item_status in {"queued", "pending", "claimed"} or stage in {"created", "queued"}:
-        status = "queued"
-    elif stage in {"registering", "credential_ready"}:
-        status = "registering"
-    elif stage.startswith("preflight") or stage in {"free_precheck", "precheck_free"}:
-        status = "free_preflight"
-    elif stage in {"extracting", "checkout", "promotion", "provider", "generate_link"}:
-        status = "extracting_link"
-    elif stage in {"postflight_checking", "plus_confirmed"}:
-        status = "plus_rechecking"
-    elif stage in {
-        "api_payment",
-        "paid_remote",
-        "payment_uncertain",
-        "bridge_terminal",
-        "bridge_uncertain",
-    } or remote_status in {"queued", "awaiting_checkout", "pending", "assigned", "processing"}:
-        status = "paying"
-    elif item_status == "succeeded":
-        status = "completed"
-    elif item_status in {"failed", "interrupted"}:
-        status = "link_failed"
-    else:
-        status = "queued"
     return {
         "status": status,
         "label": UPI_WORKFLOW_LABELS[status],
@@ -1264,6 +1128,11 @@ class WorkbenchesService:
 
     def test_foarge(self, payload: dict[str, Any]) -> dict:
         data = dict(payload or {})
+        local_proxy = str(data.get("local_proxy") or "").strip()
+        if not local_proxy:
+            from application.workbench_pipeline import _resolve_local_proxy
+
+            local_proxy = _resolve_local_proxy({})
         credential = str(data.get("credential") or "").strip()
         if not credential:
             raise ValueError("Foarge API 凭证不能为空")
@@ -1276,8 +1145,9 @@ class WorkbenchesService:
                     "base_url": str(
                         data.get("base_url") or "https://foarge.com/api/publisher/v1"
                     ).strip(),
+                    "local_proxy": local_proxy,
                 },
-                config={},
+                config={"local_proxy": local_proxy},
                 timeout=20.0,
             )
         except LegacyBridgeError as exc:

@@ -19,6 +19,10 @@ from core.db import (
     engine,
 )
 from core.datetime_utils import serialize_datetime
+from workbenches.upi_workflow_status import (
+    classify_upi_workflow_status,
+    is_upi_unauthorized_failure,
+)
 
 
 def _utcnow():
@@ -285,44 +289,6 @@ def _persist_cleared_link_failure(
     session.add(overview)
 
 
-def is_upi_unauthorized_failure(
-    *,
-    error_code: str = "",
-    error_message: str = "",
-    result: dict | None = None,
-) -> bool:
-    payload = dict(result or {})
-    state = payload.get("upi_state") if isinstance(payload.get("upi_state"), dict) else {}
-    evidence = state.get("bridge_evidence") if isinstance(state.get("bridge_evidence"), dict) else {}
-    containers = [
-        payload.get("bridge_error"),
-        evidence.get("bridge_error"),
-        state.get("error"),
-    ]
-    codes = {str(error_code or "").strip().lower()}
-    status_codes: set[int] = set()
-    messages = [str(error_message or "")]
-    for container in containers:
-        if not isinstance(container, dict):
-            continue
-        codes.add(str(container.get("error_code") or container.get("code") or "").strip().lower())
-        raw_status = container.get("status_code")
-        try:
-            if raw_status not in (None, ""):
-                status_codes.add(int(raw_status))
-        except (TypeError, ValueError):
-            pass
-        messages.append(str(container.get("message") or container.get("error") or ""))
-    normalized_text = " ".join(messages).lower()
-    return (
-        401 in status_codes
-        or "unauthorized" in codes
-        or "http_401" in codes
-        or "http 401" in normalized_text
-        or "status_code=401" in normalized_text
-    )
-
-
 def _profile_dict(item: WorkbenchProfileModel) -> dict:
     return {
         "id": item.id,
@@ -422,8 +388,24 @@ def _public_json(value):
     return value
 
 
-def _item_dict(item: WorkbenchRunItemModel, *, include_secret: bool = False) -> dict:
+def _item_dict(
+    item: WorkbenchRunItemModel,
+    *,
+    include_secret: bool = False,
+    module_key: str = "",
+) -> dict:
     credential = item.get_credential()
+    result = item.get_result()
+    workflow_status = ""
+    if str(module_key or "").strip().lower() == "upi":
+        workflow_status = classify_upi_workflow_status(
+            item_status=item.status,
+            item_stage=item.stage,
+            result=result,
+            error_code=item.error_code,
+            error_message=item.error_message,
+        )
+        result = {**result, "workflow_status": workflow_status}
     public_credential = {
         key: value
         for key, value in credential.items()
@@ -440,7 +422,8 @@ def _item_dict(item: WorkbenchRunItemModel, *, include_secret: bool = False) -> 
         "credential": public_credential,
         "status": item.status,
         "stage": item.stage,
-        "result": item.get_result() if include_secret else _public_json(item.get_result()),
+        "workflow_status": workflow_status,
+        "result": result if include_secret else _public_json(result),
         "error_code": item.error_code,
         "error_message": item.error_message,
         "started_at": item.started_at,
@@ -908,6 +891,16 @@ class WorkbenchesRepository:
             # SQLAlchemy cannot infer that the parent must be inserted first.
             session.flush()
             for item in items:
+                if str(run.module_key or "").strip().lower() == "upi":
+                    result = item.get_result()
+                    result["workflow_status"] = classify_upi_workflow_status(
+                        item_status=item.status,
+                        item_stage=item.stage,
+                        result=result,
+                        error_code=item.error_code,
+                        error_message=item.error_message,
+                    )
+                    item.set_result(result)
                 session.add(item)
             session.commit()
             session.refresh(run)
@@ -961,22 +954,32 @@ class WorkbenchesRepository:
 
     def list_items(self, run_id: str, *, include_secret: bool = False) -> list[dict]:
         with Session(engine) as session:
+            run = session.get(WorkbenchRunModel, run_id)
             items = session.exec(
                 select(WorkbenchRunItemModel)
                 .where(WorkbenchRunItemModel.run_id == run_id)
                 .order_by(WorkbenchRunItemModel.sequence, WorkbenchRunItemModel.attempt_no)
             ).all()
-            return [_item_dict(item, include_secret=include_secret) for item in items]
+            module_key = str(run.module_key or "") if run else ""
+            return [
+                _item_dict(item, include_secret=include_secret, module_key=module_key)
+                for item in items
+            ]
 
     def list_failed_items(self, run_id: str, *, include_secret: bool = False) -> list[dict]:
         with Session(engine) as session:
+            run = session.get(WorkbenchRunModel, run_id)
             items = session.exec(
                 select(WorkbenchRunItemModel)
                 .where(WorkbenchRunItemModel.run_id == run_id)
                 .where(WorkbenchRunItemModel.status.in_(["failed", "interrupted"]))
                 .order_by(WorkbenchRunItemModel.sequence, WorkbenchRunItemModel.attempt_no)
             ).all()
-            return [_item_dict(item, include_secret=include_secret) for item in items]
+            module_key = str(run.module_key or "") if run else ""
+            return [
+                _item_dict(item, include_secret=include_secret, module_key=module_key)
+                for item in items
+            ]
 
     def list_recent_successful_items(
         self,
@@ -1000,7 +1003,7 @@ class WorkbenchesRepository:
                 )
                 .limit(safe_limit)
             ).all()
-            return [_item_dict(item) for item in items]
+            return [_item_dict(item, module_key=module_key) for item in items]
 
     def get_item_model(self, item_id: int) -> WorkbenchRunItemModel | None:
         with Session(engine) as session:
@@ -1045,6 +1048,17 @@ class WorkbenchesRepository:
             for key, value in changes.items():
                 if hasattr(item, key):
                     setattr(item, key, value)
+            if run is not None and str(run.module_key or "").strip().lower() == "upi":
+                upi_result = dict(merged_result) if isinstance(merged_result, dict) else item.get_result()
+                upi_result["workflow_status"] = classify_upi_workflow_status(
+                    item_status=item.status,
+                    item_stage=item.stage,
+                    result=upi_result,
+                    error_code=item.error_code,
+                    error_message=item.error_message,
+                    now=now,
+                )
+                merged_result = upi_result
             if merged_result is not None:
                 item.set_result(merged_result)
             if credential is not None:
@@ -1055,7 +1069,7 @@ class WorkbenchesRepository:
             session.add(item)
             session.commit()
             session.refresh(item)
-            return _item_dict(item)
+            return _item_dict(item, module_key=str(run.module_key or "") if run else "")
 
     def summarize_run(self, run_id: str) -> dict | None:
         with Session(engine) as session:
@@ -1127,7 +1141,7 @@ class WorkbenchesRepository:
                 link_by_item.setdefault(int(link.run_item_id), link)
             results: list[dict] = []
             for item in items:
-                serialized = _item_dict(item)
+                serialized = _item_dict(item, module_key=run.module_key)
                 link = link_by_item.get(int(item.id or 0))
                 serialized.update(
                     {
@@ -1215,7 +1229,7 @@ class WorkbenchesRepository:
             }
             results: list[dict] = []
             for item, run in rows:
-                serialized = _item_dict(item)
+                serialized = _item_dict(item, module_key=run.module_key)
                 link = link_by_item.get(int(item.id or 0))
                 overview = overview_by_account.get(int(item.account_id or 0))
                 overview_summary = overview.get_summary() if overview else {}

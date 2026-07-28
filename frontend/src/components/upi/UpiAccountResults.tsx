@@ -192,13 +192,23 @@ function planLabel(item: any) {
   return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : '—'
 }
 
-function paymentLabel(meta: Pick<AccountMeta, 'status' | 'paymentStatus' | 'paymentTaskId'>, language: string) {
+function paymentLabel(meta: Pick<AccountMeta, 'status' | 'paymentStatus' | 'paymentTaskId' | 'progressModel'>, language: string) {
   const remote = normalized(meta.paymentStatus)
+  if (!meta.progressModel.paymentReached) {
+    return ATTENTION_STATUSES.has(meta.status)
+      ? t(language, '未进入支付', 'Payment not entered')
+      : t(language, '等待提链完成', 'Waiting for link extraction')
+  }
+  if (meta.status === 'link_expired') return t(language, '支付链接已过期', 'Payment link expired')
+  if (meta.status === 'payment_failed') return t(language, '支付失败', 'Payment failed')
+  if (meta.status === 'plus_rechecking' || meta.status === 'completed') return t(language, '支付已完成', 'Payment completed')
   const remoteLabels: Record<string, [string, string]> = {
     queued: ['排队中', 'Queued'],
     pending: ['等待接单', 'Pending'],
     assigned: ['支付中', 'Assigned'],
     processing: ['支付中', 'Processing'],
+    awaiting_publisher: ['等待支付处理', 'Awaiting payment processing'],
+    awaiting_refresh: ['等待链接释放', 'Awaiting link release'],
     refresh_required: ['需要刷新链接', 'Refresh required'],
     refreshing: ['刷新链接中', 'Refreshing link'],
     completed: ['支付完成', 'Paid'],
@@ -213,8 +223,6 @@ function paymentLabel(meta: Pick<AccountMeta, 'status' | 'paymentStatus' | 'paym
   if (remoteLabels[remote]) return t(language, ...remoteLabels[remote])
   if (meta.status === 'waiting_payment') return t(language, '等待支付', 'Waiting payment')
   if (meta.status === 'paying') return t(language, '支付处理中', 'Payment processing')
-  if (meta.status === 'plus_rechecking' || meta.status === 'completed') return t(language, '支付已完成', 'Payment completed')
-  if (meta.status === 'payment_failed') return t(language, '支付失败', 'Payment failed')
   if (meta.paymentTaskId) return t(language, '已提交', 'Submitted')
   return t(language, '未提交', 'Not submitted')
 }
@@ -226,17 +234,20 @@ function statusVariant(status: WorkflowStatus): BadgeVariant {
   return 'secondary'
 }
 
-function paymentVariant(status: WorkflowStatus, paymentStatus: string): BadgeVariant {
+function paymentVariant(meta: Pick<AccountMeta, 'status' | 'paymentStatus' | 'progressModel'>): BadgeVariant {
+  const { status, paymentStatus } = meta
+  if (!meta.progressModel.paymentReached) return 'secondary'
   const remote = normalized(paymentStatus)
   if (['completed', 'succeeded', 'paid'].includes(remote) || ['plus_rechecking', 'completed'].includes(status)) return 'success'
-  if (['failed', 'rejected', 'cancelled', 'canceled', 'expired'].includes(remote) || status === 'payment_failed') return 'danger'
+  if (['failed', 'rejected', 'cancelled', 'canceled', 'expired'].includes(remote) || ['link_expired', 'payment_failed'].includes(status)) return 'danger'
   if (remote || ['waiting_payment', 'paying'].includes(status)) return 'warning'
   return 'secondary'
 }
 
-function paymentSucceeded(status: WorkflowStatus, paymentStatus: string) {
-  const remote = normalized(paymentStatus)
-  return ['completed', 'succeeded', 'paid'].includes(remote) || ['plus_rechecking', 'completed'].includes(status)
+function paymentSucceeded(meta: Pick<AccountMeta, 'status' | 'paymentStatus' | 'progressModel'>) {
+  if (!meta.progressModel.paymentReached) return false
+  const remote = normalized(meta.paymentStatus)
+  return ['completed', 'succeeded', 'paid'].includes(remote) || ['plus_rechecking', 'completed'].includes(meta.status)
 }
 
 function codexStatus(meta: AccountMeta) {
@@ -306,8 +317,8 @@ function stageBoundaries(meta: AccountMeta) {
   return [
     firstMatching((stage) => stage.includes('preflight')),
     firstMatching((stage) => stage === 'preflight_free') || firstMatching((stage) => upiStageIndexFromRaw(stage) === 1),
-    firstMatching((stage) => stage === 'link_ready') || firstMatching((stage) => upiStageIndexFromRaw(stage) === 2),
-    firstMatching((stage) => ['paid_remote', 'payment_uncertain'].includes(stage) || stage.includes('postflight')) || firstMatching((stage) => upiStageIndexFromRaw(stage) === 3),
+    firstMatching((stage) => stage === 'link_ready'),
+    firstMatching((stage) => ['paid_remote', 'payment_uncertain'].includes(stage) || stage.includes('postflight')),
     codexStartedAt,
     codexFinishedAt || (entries.length > 0 && meta.status === 'completed' ? parseDateMs(meta.finishedAt) : 0),
   ]
@@ -318,9 +329,9 @@ function stageValue(meta: AccountMeta, key: StageDetail['key'], tone: StageTone,
   const state = stateOf(meta.item)
   if (tone === 'skipped') {
     return key === 'payment'
-      ? t(language, '本次未启用 API 支付', 'API payment disabled for this run')
+      ? t(language, '未进入 API 支付', 'API payment was not entered')
       : key === 'plus'
-        ? t(language, '等待手动支付后再校验', 'Pending manual payment')
+        ? t(language, '未执行 Plus 复检', 'Plus recheck was not run')
         : key === 'codex'
           ? codexLabel(meta, language)
           : t(language, '已跳过', 'Skipped')
@@ -366,7 +377,7 @@ function buildStageDetails(meta: AccountMeta, now: number, language: string): St
       ...definition,
       tone,
       value: stageValue(meta, definition.key, tone, language),
-      elapsed: tone !== 'neutral' && start > 0 && end >= start ? formatStageElapsed(end - start) : '—',
+      elapsed: !['neutral', 'skipped'].includes(tone) && start > 0 && end >= start ? formatStageElapsed(end - start) : '—',
     }
   })
 }
@@ -466,6 +477,7 @@ function buildDemoItems(runId: string) {
       email: 'extracting.demo@example.com',
       status: 'running',
       stage: 'extracting_link',
+      workflow_status: 'extracting_link',
       started_at: timestamp(-49_000),
       result: {
         preflight_plan: 'free',
@@ -486,6 +498,7 @@ function buildDemoItems(runId: string) {
       email: 'waiting.payment@example.com',
       status: 'running',
       stage: 'waiting_payment',
+      workflow_status: 'waiting_payment',
       started_at: timestamp(-132_000),
       result: {
         preflight_plan: 'free',
@@ -509,6 +522,7 @@ function buildDemoItems(runId: string) {
       email: 'payment.processing@example.com',
       status: 'running',
       stage: 'api_payment',
+      workflow_status: 'paying',
       started_at: timestamp(-205_000),
       result: {
         preflight_plan: 'free',
@@ -534,6 +548,7 @@ function buildDemoItems(runId: string) {
       email: 'plus.rechecking@example.com',
       status: 'running',
       stage: 'plus_rechecking',
+      workflow_status: 'plus_rechecking',
       started_at: timestamp(-281_000),
       result: {
         preflight_plan: 'free',
@@ -561,6 +576,7 @@ function buildDemoItems(runId: string) {
       plan_name: 'Plus',
       status: 'succeeded',
       stage: 'completed',
+      workflow_status: 'completed',
       started_at: timestamp(-418_000),
       finished_at: timestamp(-72_000),
       result: {
@@ -599,6 +615,7 @@ function buildDemoItems(runId: string) {
       email: 'expired.link@example.com',
       status: 'failed',
       stage: 'api_payment',
+      workflow_status: 'link_expired',
       error_code: 'link_expired',
       error_message: '支付链接在接单前已过期',
       started_at: timestamp(-611_000),
@@ -628,6 +645,7 @@ function buildDemoItems(runId: string) {
       email: 'plus.check.failed@example.com',
       status: 'failed',
       stage: 'plus_rechecking',
+      workflow_status: 'plus_recheck_failed',
       error_code: 'plus_not_confirmed',
       error_message: '支付完成，但复检仍未确认 Plus',
       started_at: timestamp(-512_000),
@@ -660,6 +678,7 @@ function buildDemoItems(runId: string) {
       plan_name: 'Plus',
       status: 'failed',
       stage: 'free_preflight',
+      workflow_status: 'not_eligible',
       error_code: 'account_not_eligible',
       error_message: '账号当前套餐不是 Free，已跳过提链',
       started_at: timestamp(-42_000),
@@ -683,6 +702,7 @@ function buildDemoItems(runId: string) {
       email: 'banned.account@example.com',
       status: 'failed',
       stage: 'free_preflight',
+      workflow_status: 'banned',
       error_code: 'account_banned_401',
       error_message: 'ChatGPT 返回 HTTP 401，账号已标记封禁',
       started_at: timestamp(-36_000),
@@ -1148,7 +1168,7 @@ export function UpiAccountResults({
             ) : visibleMetas.map((meta) => {
               const statusLabel = t(language, ...STATUS_LABELS[meta.status])
               const linkExpired = Boolean(meta.expiryMs && meta.expiryMs <= now)
-              const hideLinkValidity = paymentSucceeded(meta.status, meta.paymentStatus)
+              const hideLinkValidity = paymentSucceeded(meta)
               const expanded = expandedId === meta.id
               const stages = buildStageDetails(meta, now, language)
               const rawItemStatus = normalized(meta.item?.status)
@@ -1187,8 +1207,8 @@ export function UpiAccountResults({
                     {meta.errorMessage ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-400" title={meta.errorMessage}>{meta.errorMessage}</div> : null}
                   </td>
                   <td className="px-4 py-3">
-                    <Badge variant={paymentVariant(meta.status, meta.paymentStatus)}>{paymentLabel(meta, language)}</Badge>
-                    {meta.paymentTaskId ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]" title={meta.paymentTaskId}>#{shortId(meta.paymentTaskId)}</div> : null}
+                    <Badge variant={paymentVariant(meta)}>{paymentLabel(meta, language)}</Badge>
+                    {meta.progressModel.paymentReached && meta.paymentTaskId ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]" title={meta.paymentTaskId}>#{shortId(meta.paymentTaskId)}</div> : null}
                   </td>
                   <td className="px-4 py-3">
                     <Badge variant={codexVariant(meta)}>{codexLabel(meta, language)}</Badge>

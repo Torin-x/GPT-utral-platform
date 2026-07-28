@@ -53,6 +53,7 @@ class ProxyPoolTestRequest(BaseModel):
 class FoargeTestRequest(BaseModel):
     credential: str
     base_url: str = "https://foarge.com/api/publisher/v1"
+    local_proxy: str = ""
 
 
 class FoargeCredentialPoolRequest(BaseModel):

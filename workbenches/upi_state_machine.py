@@ -237,6 +237,46 @@ class UpiBridgeEvidence:
         }
 
 
+_AMBIGUOUS_POST_CHECK_CODES = {
+    "network_error",
+    "payment_timeout",
+    "api_payment_callback_missing",
+    "api_payment_callback_mismatch",
+    "api_payment_result_invalid",
+    "api_payment_result_missing",
+    "api_payment_terminal_unknown",
+}
+
+
+def should_poll_plus_subscription(
+    payment: Any,
+    evidence: UpiBridgeEvidence,
+    *,
+    bridge_error: Exception | None = None,
+) -> bool:
+    """Only poll AT Plus when payment succeeded or may have been submitted."""
+    terminal = dict(evidence.terminal_payment_callback or {})
+    terminal_status = _normalized_status(terminal.get("status"))
+    terminal_remote = _normalized_status(terminal.get("remote_status"))
+    if terminal_status in FOARGE_LOCAL_FAILURE or terminal_remote in FOARGE_REMOTE_FAILURE:
+        return False
+    if terminal_status in FOARGE_LOCAL_SUCCESS or terminal_remote in FOARGE_REMOTE_SUCCESS:
+        return True
+
+    payment_data = dict(payment or {}) if isinstance(payment, dict) else {}
+    payment_status = _normalized_status(payment_data.get("status"))
+    payment_remote = _normalized_status(payment_data.get("remote_status"))
+    if payment_status in FOARGE_LOCAL_FAILURE or payment_remote in FOARGE_REMOTE_FAILURE:
+        return False
+    if payment_status in FOARGE_LOCAL_SUCCESS or payment_remote in FOARGE_REMOTE_SUCCESS:
+        return True
+
+    if bridge_error is None or not evidence.checkout_event:
+        return False
+    error_code = _normalized_status((evidence.error_event or {}).get("error_code"))
+    return error_code in _AMBIGUOUS_POST_CHECK_CODES
+
+
 def validate_foarge_terminal(
     payment: Any,
     evidence: UpiBridgeEvidence,

@@ -917,6 +917,117 @@ def test_upi_registration_failure_is_terminal_and_not_resubmitted(monkeypatch):
     assert logger.finished == "failed"
 
 
+def test_upi_checkout_extraction_failure_skips_plus_recheck(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import workbench_backup
+    from services import legacy_engine_bridge as bridge_module
+    from workbenches import proxy_allocator
+
+    repository, run, stored = _seed_run("upi", "manual_token", 1)
+    item = stored[0]
+    subscription_checks = 0
+
+    def verify_subscription(**_kwargs):
+        nonlocal subscription_checks
+        subscription_checks += 1
+        return {"plan": "free", "source": "test", "verified": False}
+
+    def fail_after_reservation(operation, *, on_event=None, **_kwargs):
+        assert operation == "upi.extract"
+        assert on_event is not None
+        on_event(
+            {
+                "type": "payment",
+                "stage": "api_payment",
+                "update": {
+                    "job_id": "job-cancelled",
+                    "status": "cancelled",
+                    "remote_status": "cancelled",
+                    "provider": "foarge",
+                    "message": "UPI extraction failed; Foarge task cancelled",
+                },
+            }
+        )
+        on_event(
+            {
+                "type": "error",
+                "stage": "api_payment",
+                "error_type": "FoargeError",
+                "error_code": "checkout_extraction_failed",
+                "task_id": "job-cancelled",
+                "task": {"task_id": "job-cancelled", "status": "cancelled"},
+                "message": "UPI extraction failed",
+            }
+        )
+        raise RuntimeError("UPI extraction failed")
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fail_after_reservation)
+    monkeypatch.setattr(
+        "application.workbench_pipeline._verify_upi_subscription",
+        verify_subscription,
+    )
+    monkeypatch.setattr(
+        proxy_allocator,
+        "reserve_upi_proxy_assignments",
+        lambda _profile_id, _config, count: (
+            [{} for _ in range(count)],
+            {
+                "channel": {"start": 0, "nodes_per_account": 0},
+                "promotion": {"start": 0, "nodes_per_account": 0},
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        WorkbenchesRepository,
+        "list_foarge_credentials",
+        lambda _self, _profile_id, **_kwargs: {
+            "items": [
+                {
+                    "id": "test-credential",
+                    "credential": "PBK-TEST",
+                    "status": "ready",
+                    "retry_after_epoch": 0.0,
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(workbench_backup.workbench_backup, "request_snapshot", lambda *_a, **_k: None)
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "upi",
+            "entry_mode": "manual_token",
+            "concurrency": 1,
+            "config_snapshot": {
+                "api_payment": {
+                    "enabled": True,
+                    "credential": "PBK-TEST",
+                    "plus_verify_timeout": 0,
+                }
+            },
+            "items": [
+                {
+                    "run_item_id": item["id"],
+                    "sequence": item["sequence"],
+                    "email": item["email"],
+                    "access_token": item["credential"]["access_token"],
+                }
+            ],
+        },
+        logger,
+    )
+
+    failed = repository.list_items(run.id, include_secret=True)[0]
+    assert subscription_checks == 1
+    assert failed["status"] == "failed"
+    assert failed["error_code"] == "upi_link_extraction_failed"
+    assert failed["result"]["upi_state"]["current_stage"] == "terminal_failed"
+    assert failed["result"]["upi_state"].get("postcheck") in (None, {})
+    assert logger.finished == "failed"
+
+
 def test_upi_subscription_preflight_writes_back_free_and_plus_states():
     from application.workbench_pipeline import _mark_account_subscription
 
