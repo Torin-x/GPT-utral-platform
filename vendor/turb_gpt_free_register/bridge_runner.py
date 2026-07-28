@@ -63,6 +63,73 @@ def log(message: str, *, stage: str = "engine", level: str = "info") -> None:
     emit("log", level=level, stage=stage, message=safe_message(message))
 
 
+def _registration_log_stage(message: str) -> str:
+    """Map source log lines to UI stages without changing the source flow."""
+
+    text = str(message or "")
+    if "[Headless注册][OTP]" in text or "验证码" in text:
+        return "otp_waiting"
+    if "填写邮箱" in text:
+        return "email_submitted"
+    if "资料页" in text or "昵称和生日" in text:
+        return "profile_submitting"
+    if "代理" in text:
+        return "registration_proxy"
+    if "流量" in text or "省流拦截" in text:
+        return "registration_traffic"
+    if "失败" in text or "异常" in text:
+        return "registration_failed"
+    if "完成" in text or "成功" in text:
+        return "registration_completed"
+    return "registration_running"
+
+
+class _RegistrationLogForwarder(logging.Handler):
+    """Forward the old project's per-registration log lines to the task stream."""
+
+    _SOURCE_LOGGERS = (
+        "main",
+        "core.headless_registration",
+        "core.browser_use_registration",
+        "core.browser_traffic",
+        "core.email_provider",
+        "core.outlook_client",
+        "core.proxy_chain",
+        "config.proxy",
+    )
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if not record.name.startswith(self._SOURCE_LOGGERS):
+            return
+        try:
+            message = record.getMessage()
+            log(
+                message,
+                stage=_registration_log_stage(message),
+                level=record.levelname.lower(),
+            )
+        except Exception:
+            # A diagnostic sink must never affect the source registration flow.
+            pass
+
+
+@contextmanager
+def forward_source_registration_logs():
+    """Expose source-project logs while preserving its registration decisions."""
+
+    root_logger = logging.getLogger()
+    previous_level = root_logger.level
+    handler = _RegistrationLogForwarder(level=logging.INFO)
+    root_logger.addHandler(handler)
+    if previous_level > logging.INFO:
+        root_logger.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        root_logger.removeHandler(handler)
+        root_logger.setLevel(previous_level)
+
+
 class _RegistrationProgress:
     def __init__(self, *, attempt: int, attempts: int, heartbeat_seconds: float) -> None:
         self.attempt = int(attempt)
@@ -1417,23 +1484,27 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     runtime = configure_legacy_runtime(config)
     from core import headless_registration
     from config import email as email_config
+    from config import roxybrowser as roxy_config
+    from main import run_registration
 
     captured: dict[str, Any] = {}
-    active_reporter: _RegistrationProgress | None = None
 
     def capture_account(**kwargs):
         captured.update(kwargs)
-        if active_reporter is not None:
-            active_reporter.transition("account_persisting", "正在整理注册凭证")
         return int(data.get("sequence") or 1)
 
     headless_registration.save_account_data = capture_account
-    headless_registration._cfg.HEADLESS_BROWSER_HEADLESS = bool(config.get("headless", True))
-    headless_registration._cfg.HEADLESS_BROWSER_LOW_TRAFFIC = bool(config.get("low_traffic", True))
-    headless_registration._cfg.HEADLESS_BROWSER_STATIC_CACHE = bool(config.get("static_cache", True))
-    headless_registration._cfg.HEADLESS_BROWSER_PROXY_CHAIN_CLASH_URL = str(
-        config.get("local_proxy") or ""
-    )
+    if "headless" in config:
+        headless_registration._cfg.HEADLESS_BROWSER_HEADLESS = bool(config["headless"])
+    if "low_traffic" in config:
+        headless_registration._cfg.HEADLESS_BROWSER_LOW_TRAFFIC = bool(config["low_traffic"])
+    if "static_cache" in config:
+        headless_registration._cfg.HEADLESS_BROWSER_STATIC_CACHE = bool(config["static_cache"])
+    # Keep the source .env Clash chain when this workbench has no explicit
+    # override. Clearing it made migrated registrations take a different path.
+    local_proxy = str(config.get("local_proxy") or "").strip()
+    if local_proxy:
+        headless_registration._cfg.HEADLESS_BROWSER_PROXY_CHAIN_CLASH_URL = local_proxy
     page_timeout = max(
         30,
         min(
@@ -1509,60 +1580,29 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         name = name or acquired_name
         birthday = birthday or acquired_birthday
         emit("progress", stage="registration_material_ready", message="注册邮箱材料已就绪")
-    explicit_registration_proxy = str(data.get("proxy") or "").strip()
-    from config.proxy import pick_proxy
-
-    retry_value = config.get("max_retries")
-    retry_count = 2 if retry_value in (None, "") else max(0, int(retry_value))
-    attempts = 1 if explicit_registration_proxy else retry_count + 1
-    result: dict[str, Any] = {}
-    for attempt in range(1, attempts + 1):
-        emit(
-            "progress",
-            stage="registration_proxy_selecting",
-            message="正在选择注册代理",
-            data={"attempt": attempt, "attempts": attempts},
+    # This is the original source entrypoint. It owns proxy selection and only
+    # retries its recognized proxy-tunnel failures, exactly as the old project.
+    roxy_config.REGISTRATION_DRIVER = "headless"
+    explicit_registration_proxy = str(data.get("proxy") or "").strip() or None
+    emit("progress", stage="registration_running", message="已进入旧项目无头注册流程")
+    with forward_source_registration_logs():
+        result = run_registration(
+            email=email,
+            name=name or "User",
+            birthday=birthday or "1995-05-15",
+            proxy=explicit_registration_proxy,
         )
-        resolved_registration_proxy = explicit_registration_proxy or pick_proxy()
-        reporter = _RegistrationProgress(
-            attempt=attempt,
-            attempts=attempts,
-            heartbeat_seconds=float(config.get("registration_heartbeat_seconds") or 15),
-        )
-        active_reporter = reporter
-        reporter.start(
-            auth_timeout=auth_timeout,
-            page_timeout=page_timeout,
-            otp_timeout=otp_timeout,
-        )
-        reporter.transition(
-            "registration_proxy_selected",
-            "注册代理已选择" if resolved_registration_proxy else "注册流程使用直连",
-            proxy_configured=bool(resolved_registration_proxy),
-        )
-        try:
-            with _instrument_headless_registration(headless_registration, reporter):
-                result = headless_registration.run_headless_registration(
-                    email=email,
-                    name=name or "User",
-                    birthday=birthday or "1995-05-15",
-                    proxy=resolved_registration_proxy or None,
-                )
-        finally:
-            reporter.close()
-            active_reporter = None
-        if result.get("success"):
-            reporter.transition("registration_completed", "注册流程已完成")
-            break
-        reporter.transition(
-            "registration_attempt_failed",
-            "注册尝试失败，正在按重试策略处理",
-            failed_stage=reporter.current_stage,
-        )
-        if attempt < attempts:
-            log(str(result.get("error") or "registration failed"), stage="registering", level="warning")
     if not result.get("success"):
+        # The original registration service marks a failed mailbox out of the
+        # automatic queue. Preserve that lifecycle when the bridge owns it.
+        try:
+            from core.registration_service import _release_failed_email
+
+            _release_failed_email(email, result.get("error"))
+        except Exception:
+            pass
         raise RuntimeError(str(result.get("error") or "registration failed"))
+    emit("progress", stage="registration_completed", message="旧项目无头注册已完成")
     return {"ok": True, "registration": {**captured, **result}}
 
 

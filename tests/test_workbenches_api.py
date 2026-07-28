@@ -74,6 +74,7 @@ def _record_workbench_attempt(
     module_key: str,
     suffix: str,
     result: dict | None = None,
+    error_code: str = "test_failure",
 ) -> None:
     with Session(engine) as session:
         run = WorkbenchRunModel(
@@ -92,7 +93,7 @@ def _record_workbench_attempt(
             email=str(account["email"]),
             status="failed",
             stage="completed",
-            error_code="test_failure",
+            error_code=error_code,
         )
         item.set_result(result or {})
         session.add(run)
@@ -250,11 +251,104 @@ def test_upi_inventory_allows_empty_selection_and_stops_at_existing_stock_when_r
         },
     )
 
-    assert [item["account_id"] for item in prepared] == [second["id"], first["id"]]
+    assert [item["account_id"] for item in prepared] == [first["id"], second["id"]]
     assert all(
         item["credential"]["inventory_source"] == "not_run" for item in prepared
     )
     assert all(not item["credential"]["needs_registration"] for item in prepared)
+
+
+def test_upi_inventory_uses_never_run_then_expired_then_registration_oldest_first():
+    service = WorkbenchesService()
+    oldest_expired = _save_chatgpt_account("oldest-expired@example.com")
+    oldest_never_run = _save_chatgpt_account("oldest-never-run@example.com")
+    newest_expired = _save_chatgpt_account("newest-expired@example.com")
+    newest_never_run = _save_chatgpt_account("newest-never-run@example.com")
+    hard_failed = _save_chatgpt_account("hard-failed@example.com")
+    _record_workbench_attempt(
+        oldest_expired,
+        module_key="upi",
+        suffix="oldest-expired",
+        error_code="api_link_expired",
+        result={"remote_status": "expired"},
+    )
+    _record_workbench_attempt(
+        newest_expired,
+        module_key="upi",
+        suffix="newest-expired",
+        error_code="api_payment_expired",
+        result={"remote_status": "expired"},
+    )
+    _record_workbench_attempt(
+        hard_failed,
+        module_key="upi",
+        suffix="hard-failed",
+        error_code="api_checkout_extraction_failed",
+        result={"remote_status": "expired"},
+    )
+
+    prepared = service._prepare_inputs(
+        "upi",
+        "existing_accounts",
+        {
+            "account_ids": [],
+            "options": {
+                "account_batch_target": 6,
+                "account_scan_limit": 5,
+                "smart_account_refill": True,
+            },
+        },
+    )
+
+    assert [item["account_id"] for item in prepared] == [
+        oldest_never_run["id"],
+        newest_never_run["id"],
+        oldest_expired["id"],
+        newest_expired["id"],
+        None,
+        None,
+    ]
+    assert [item["credential"]["inventory_source"] for item in prepared] == [
+        "not_run",
+        "not_run",
+        "link_expired",
+        "link_expired",
+        "registration",
+        "registration",
+    ]
+    assert hard_failed["id"] not in {item["account_id"] for item in prepared}
+    summary = WorkbenchesRepository().get_upi_inventory_summary(scan_limit=5)
+    assert summary["never_run_in_window"] == 2
+    assert summary["expired_in_window"] == 2
+    assert summary["failed_in_window"] == 1
+    assert summary["selection_priority"] == [
+        "not_run",
+        "link_expired",
+        "dynamic_register",
+    ]
+
+
+def test_upi_manual_token_mode_can_use_one_stored_expired_account_without_refill():
+    service = WorkbenchesService()
+    expired = _save_chatgpt_account("manual-expired@example.com")
+    _record_workbench_attempt(
+        expired,
+        module_key="upi",
+        suffix="manual-expired",
+        error_code="api_link_expired",
+        result={"remote_status": "expired"},
+    )
+
+    prepared = service._prepare_inputs(
+        "upi",
+        "manual_token",
+        {"account_ids": [expired["id"]], "smart_account_refill": True},
+    )
+
+    assert len(prepared) == 1
+    assert prepared[0]["account_id"] == expired["id"]
+    assert prepared[0]["credential"]["inventory_source"] == "manual_account"
+    assert prepared[0]["credential"]["needs_registration"] is False
 
 
 def test_upi_inventory_limits_newest_window_before_filtering_plus_accounts():
@@ -409,13 +503,13 @@ def test_upi_inventory_summary_counts_only_confirmed_free_as_free_stock():
     assert summary["unused_free"] == 1
     assert summary["unused_unknown"] == 1
     assert summary["scan_limit"] == 200
-    assert summary["scanned_total"] == 2
+    assert summary["scanned_total"] == 3
     assert summary["eligible_in_window"] == 2
     assert summary["invalid_in_window"] == 0
     assert summary["subscribed_in_window"] == 0
     assert summary["invalid_free_in_window"] == 0
-    assert summary["newest_account_id"] == newest["id"]
-    assert summary["selection_order"] == "created_at_desc"
+    assert summary["newest_account_id"] == used["id"]
+    assert summary["selection_order"] == "created_at_asc_within_newest_window"
 
 
 def test_upi_inventory_rejects_selection_larger_than_fixed_batch_target():
