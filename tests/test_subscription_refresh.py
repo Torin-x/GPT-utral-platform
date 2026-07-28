@@ -1,0 +1,266 @@
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+from sqlmodel import Session, select
+
+from application.account_checks import AccountChecksService
+from application.workbenches import (
+    SubscriptionVerificationError,
+    WorkbenchesService,
+)
+from core import db as db_module
+from core.db import AccountCredentialModel, AccountModel, AccountOverviewModel
+from infrastructure.workbenches_repository import WorkbenchesRepository
+from services.legacy_engine_bridge import LegacyBridgeError
+
+
+def _create_account(
+    email: str,
+    *,
+    plan: str = "free",
+    validity: str = "valid",
+    proxy_used: str = "",
+) -> int:
+    with Session(db_module.engine) as session:
+        account = AccountModel(platform="chatgpt", email=email, password="password")
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        account_id = int(account.id or 0)
+        session.add(
+            AccountCredentialModel(
+                account_id=account_id,
+                scope="platform",
+                provider_name="chatgpt",
+                credential_type="token",
+                key="access_token",
+                value=f"token-{account_id}",
+                is_primary=True,
+            )
+        )
+        overview = AccountOverviewModel(
+            account_id=account_id,
+            lifecycle_status="registered",
+            validity_status=validity,
+            plan_state=plan,
+            plan_name=plan.title(),
+            display_status="registered",
+        )
+        overview.set_summary(
+            {
+                "lifecycle_status": "registered",
+                "valid": validity == "valid",
+                "plan_state": plan,
+                "plan_name": plan.title(),
+                "legacy_extra": {"proxy_used": proxy_used} if proxy_used else {},
+            }
+        )
+        session.add(overview)
+        session.commit()
+        return account_id
+
+
+def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
+    stale_proxy = "http://stale.example:8080"
+    pool_proxy = "http://pool.example:8080"
+    WorkbenchesRepository().save_profile(
+        "kakao",
+        {
+            "registration_proxy_pool": f"{pool_proxy}\nhttp://pool-two.example:8080",
+            "subscription_proxy_attempts": 3,
+        },
+    )
+    account_id = _create_account(
+        "proxy-fallback@example.com",
+        proxy_used=stale_proxy,
+    )
+    calls: list[dict] = []
+
+    def fake_bridge(operation, **kwargs):
+        assert operation == "upi.subscription"
+        calls.append(kwargs)
+        proxy = kwargs["config"]["upi_inout_proxy_pool"]
+        if proxy == stale_proxy:
+            raise LegacyBridgeError("network_error: proxy connection failed")
+        return {
+            "ok": True,
+            "subscription": {
+                "status": "free",
+                "source": "chatgpt_accounts_check",
+                "route": "channel_via_local",
+            },
+        }
+
+    monkeypatch.setattr("application.workbenches.legacy_engine_bridge.run", fake_bridge)
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "http://127.0.0.1:7890",
+    )
+
+    result = WorkbenchesService().verify_account_subscription(account_id)
+
+    assert [call["config"]["upi_inout_proxy_pool"] for call in calls] == [
+        stale_proxy,
+        pool_proxy,
+    ]
+    assert all(call["config"]["local_proxy"] == "http://127.0.0.1:7890" for call in calls)
+    assert result["plan"] == "free"
+    assert result["attempt_count"] == 2
+    assert result["proxy_source"] == "pool"
+    with Session(db_module.engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        assert overview.validity_status == "valid"
+        assert overview.get_summary()["legacy_extra"]["proxy_used"] == pool_proxy
+
+
+def test_subscription_route_failures_preserve_last_known_state(monkeypatch):
+    WorkbenchesRepository().save_profile(
+        "kakao",
+        {"registration_proxy_pool": "http://pool.example:8080"},
+    )
+    account_id = _create_account("preserve@example.com", plan="plus", validity="valid")
+
+    monkeypatch.setattr(
+        "application.workbenches.legacy_engine_bridge.run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            LegacyBridgeError("network_error: proxy connection failed")
+        ),
+    )
+
+    with pytest.raises(SubscriptionVerificationError) as caught:
+        WorkbenchesService().verify_account_subscription(account_id)
+
+    assert caught.value.error_code == "proxy_unavailable"
+    with Session(db_module.engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        assert overview.plan_state == "subscribed"
+        assert overview.plan_name == "Plus"
+        assert overview.validity_status == "valid"
+
+
+def test_bulk_subscription_refresh_caps_concurrency_at_ten(monkeypatch):
+    account_ids = [_create_account(f"bulk-{index}@example.com") for index in range(25)]
+    guard = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def fake_verify(_service, account_id):
+        nonlocal active, max_active
+        with guard:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.03)
+        with guard:
+            active -= 1
+        return {
+            "ok": True,
+            "account_id": account_id,
+            "email": f"bulk-{account_id}@example.com",
+            "plan": "free",
+            "checked_at": "2026-07-29T00:00:00Z",
+            "source": "chatgpt_accounts_check",
+            "route": "channel_via_local",
+            "attempt_count": 1,
+            "proxy_source": "pool",
+        }
+
+    monkeypatch.setattr(WorkbenchesService, "verify_account_subscription", fake_verify)
+
+    result = AccountChecksService().refresh_plan_sync(
+        "chatgpt",
+        account_ids=account_ids,
+        max_workers=100,
+    )
+
+    assert result["total"] == 25
+    assert result["success"] == 25
+    assert result["failed"] == 0
+    assert result["max_workers"] == 10
+    assert max_active == 10
+
+
+def test_bulk_subscription_refresh_streams_cumulative_progress(monkeypatch):
+    account_ids = [_create_account(f"progress-{index}@example.com") for index in range(3)]
+
+    def fake_verify(_service, account_id):
+        if account_id == account_ids[1]:
+            raise SubscriptionVerificationError(
+                "temporary network failure",
+                error_code="proxy_unavailable",
+                attempts=2,
+            )
+        return {
+            "account_id": account_id,
+            "email": f"progress-{account_id}@example.com",
+            "plan": "free",
+            "checked_at": "2026-07-29T00:00:00Z",
+            "attempt_count": 1,
+        }
+
+    monkeypatch.setattr(WorkbenchesService, "verify_account_subscription", fake_verify)
+
+    events = list(
+        AccountChecksService().refresh_plan_events(
+            "chatgpt",
+            account_ids=account_ids,
+            max_workers=2,
+        )
+    )
+
+    assert events[0] == {"type": "started", "total": 3, "max_workers": 2}
+    progress = [event for event in events if event["type"] == "progress"]
+    assert [event["completed"] for event in progress] == [1, 2, 3]
+    assert progress[-1]["success"] == 2
+    assert progress[-1]["failed"] == 1
+    assert events[-1]["type"] == "completed"
+    assert events[-1]["result"]["success"] == 2
+    assert events[-1]["result"]["failed"] == 1
+
+
+def test_streaming_refresh_with_empty_selection_does_not_refresh_all(monkeypatch):
+    _create_account("not-selected@example.com")
+    verify_calls = []
+    monkeypatch.setattr(
+        WorkbenchesService,
+        "verify_account_subscription",
+        lambda _service, account_id: verify_calls.append(account_id),
+    )
+
+    events = list(AccountChecksService().refresh_plan_events("chatgpt", account_ids=[]))
+
+    assert verify_calls == []
+    assert events[0]["total"] == 0
+    assert events[-1]["result"]["total"] == 0
+
+
+def test_bulk_unauthorized_is_the_only_failure_that_invalidates(monkeypatch):
+    account_id = _create_account("unauthorized@example.com")
+
+    def fake_verify(_service, _account_id):
+        raise SubscriptionVerificationError(
+            "Access Token unauthorized",
+            error_code="unauthorized",
+            attempts=1,
+        )
+
+    monkeypatch.setattr(WorkbenchesService, "verify_account_subscription", fake_verify)
+
+    result = AccountChecksService().refresh_plan_sync(
+        "chatgpt",
+        account_ids=[account_id],
+    )
+
+    assert result["success"] == 0
+    assert result["failed"] == 1
+    assert result["unauthorized"] == 1
+    with Session(db_module.engine) as session:
+        overview = session.exec(
+            select(AccountOverviewModel).where(AccountOverviewModel.account_id == account_id)
+        ).one()
+        assert overview.validity_status == "invalid"
+        assert overview.plan_state == "free"

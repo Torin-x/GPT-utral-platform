@@ -35,7 +35,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { useI18n } from '@/lib/i18n-context'
-import { apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
+import { API_BASE, apiDownload, apiFetch, cn, getAuthToken, triggerBrowserDownload } from '@/lib/utils'
 
 export type AccountToolMode = 'filter' | 'import' | 'codex'
 
@@ -381,12 +381,23 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   }, [mode])
 
   const addActivity = useCallback((message: string, level: BadgeVariant = 'default') => {
+    const id = Date.now() + Math.random()
     setActivity((current) => [{
-      id: Date.now() + Math.random(),
+      id,
       level,
       message,
       time: new Date().toLocaleTimeString(undefined, { hour12: false }),
     }, ...current].slice(0, 20))
+    return id
+  }, [])
+
+  const updateActivity = useCallback((id: number, message: string, level: BadgeVariant = 'default') => {
+    setActivity((current) => current.map((item) => item.id === id ? {
+      ...item,
+      level,
+      message,
+      time: new Date().toLocaleTimeString(undefined, { hour12: false }),
+    } : item))
   }, [])
 
   const loadAccounts = useCallback(async (options?: { quiet?: boolean }) => {
@@ -563,16 +574,67 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       addActivity(text(language, '当前没有可刷新的账号。', 'No accounts are available to refresh.'), 'warning')
       return
     }
+    const activityId = addActivity(text(
+      language,
+      `套餐刷新中：0/${ids.length}`,
+      `Plan refresh in progress: 0/${ids.length}`,
+    ), 'default')
     setBusyAction('refresh-plan')
     try {
-      const response = await apiFetch('/accounts/refresh-plan?platform=chatgpt', {
+      const response = await fetch(`${API_BASE}/accounts/refresh-plan/stream?platform=chatgpt`, {
         method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
+        },
         body: JSON.stringify({ ids }),
       })
-      addActivity(text(language, `套餐刷新完成：${countValue(response?.updated ?? response?.success)}/${ids.length}`, `Plan refresh finished: ${countValue(response?.updated ?? response?.success)}/${ids.length}`), 'success')
+      if (!response.ok) throw new Error(await response.text())
+      if (!response.body) throw new Error('The refresh progress stream is unavailable.')
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      const finalResultRef: { value: Record<string, any> | null } = { value: null }
+      const consume = (line: string) => {
+        if (!line.trim()) return
+        const event = JSON.parse(line) as Record<string, any>
+        if (event.type === 'progress') {
+          const completed = countValue(event.completed)
+          const total = countValue(event.total) || ids.length
+          const success = countValue(event.success)
+          const failed = countValue(event.failed)
+          const unauthorized = countValue(event.unauthorized)
+          updateActivity(activityId, text(
+            language,
+            `套餐刷新中：${completed}/${total}，成功 ${success}，失败 ${failed}${unauthorized ? `，Token 失效 ${unauthorized}` : ''}`,
+            `Plan refresh in progress: ${completed}/${total}, ${success} succeeded, ${failed} failed${unauthorized ? `, ${unauthorized} unauthorized` : ''}`,
+          ), 'default')
+        } else if (event.type === 'completed') {
+          finalResultRef.value = event.result && typeof event.result === 'object' ? event.result : null
+        }
+      }
+      while (true) {
+        const { value, done } = await reader.read()
+        buffer += decoder.decode(value || new Uint8Array(), { stream: !done })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() || ''
+        lines.forEach(consume)
+        if (done) break
+      }
+      if (buffer.trim()) consume(buffer)
+      const finalResult = finalResultRef.value
+      if (!finalResult) throw new Error('The refresh progress stream ended before completion.')
+      const success = countValue(finalResult.success ?? finalResult.updated)
+      const failed = countValue(finalResult.failed ?? Math.max(0, ids.length - success))
+      const unauthorized = countValue(finalResult.unauthorized)
+      updateActivity(activityId, text(
+        language,
+        `套餐刷新完成：成功 ${success}/${ids.length}${failed ? `，失败 ${failed}` : ''}${unauthorized ? `，Token 失效 ${unauthorized}` : ''}`,
+        `Plan refresh finished: ${success}/${ids.length} succeeded${failed ? `, ${failed} failed` : ''}${unauthorized ? `, ${unauthorized} unauthorized` : ''}`,
+      ), failed ? 'warning' : 'success')
       await loadAccounts({ quiet: true })
     } catch (error) {
-      addActivity(errorMessage(error), 'danger')
+      updateActivity(activityId, errorMessage(error), 'danger')
     } finally {
       setBusyAction('')
     }

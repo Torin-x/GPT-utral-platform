@@ -1435,7 +1435,14 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
         method: 'POST',
         body: JSON.stringify({ ids }),
       })
-      setActionMessage(text(language, `套餐已刷新 ${Number(response?.updated ?? response?.success ?? 0)}/${ids.length}`, `Refreshed ${Number(response?.updated ?? response?.success ?? 0)}/${ids.length}`))
+      const success = Number(response?.success ?? response?.updated ?? 0)
+      const failed = Number(response?.failed ?? Math.max(0, ids.length - success))
+      const unauthorized = Number(response?.unauthorized ?? 0)
+      setActionMessage(text(
+        language,
+        `套餐刷新完成：成功 ${success}/${ids.length}${failed ? `，失败 ${failed}` : ''}${unauthorized ? `，Token 失效 ${unauthorized}` : ''}`,
+        `Plan refresh finished: ${success}/${ids.length} succeeded${failed ? `, ${failed} failed` : ''}${unauthorized ? `, ${unauthorized} unauthorized` : ''}`,
+      ))
       await load()
     } catch (caught) {
       setActionMessage(caught instanceof Error ? caught.message : String(caught))

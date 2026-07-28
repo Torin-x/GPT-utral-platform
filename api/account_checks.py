@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from application.account_checks import AccountChecksService
@@ -40,6 +43,24 @@ def refresh_plan(
     """
     ids = body.ids if body else []
     return service.refresh_plan_sync(platform, account_ids=ids or None)
+
+
+@router.post("/refresh-plan/stream")
+def refresh_plan_stream(
+    platform: str = "",
+    body: _RefreshPlanBody | None = None,
+):
+    ids = body.ids if body else []
+
+    def events():
+        for event in service.refresh_plan_events(platform, account_ids=ids):
+            yield json.dumps(event, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(
+        events(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/{account_id}/check")
