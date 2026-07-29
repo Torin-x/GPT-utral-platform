@@ -3356,6 +3356,21 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     ? runItems.filter((item) => String(item?.run_id || '') === runId)
     : runItems
   const progressItems = currentRunItems.length > 0 ? currentRunItems : runItems
+  const runningItems = progressItems.filter((item) => {
+    const status = String(item?.status || '')
+    return !TERMINAL_RUN_STATUSES.has(status) && Boolean(item?.started_at || ['running', 'claimed'].includes(status))
+  })
+  const activeProgressItems = (
+    runningItems.length > 0
+      ? runningItems
+      : runActive
+        ? progressItems.filter((item) => !TERMINAL_RUN_STATUSES.has(String(item?.status || '')))
+        : []
+  ).slice(0, Math.max(1, Number(run?.concurrency || config.concurrency || 1)))
+  const kakaoRunningProgressItems = runningItems.slice(
+    0,
+    Math.max(1, Number(run?.concurrency || config.concurrency || 1)),
+  )
   const selectedProgressItem = progressItems.find(
     (item) => String(item?.id || item?.run_item_id || '') === selectedProgressItemId,
   ) || (
@@ -3368,7 +3383,9 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     || (run?.current_item && typeof run.current_item === 'object' ? run.current_item : null)
     || progressItems[0]
     || null
-  const activeItem = moduleKey === 'kakao' ? selectedProgressItem || null : fallbackActiveItem
+  const activeItem = moduleKey === 'kakao'
+    ? kakaoRunningProgressItems[0] || null
+    : fallbackActiveItem
   const activeUpiProgress = moduleKey === 'upi' && activeItem
     ? buildUpiProgress(activeItem, {
         now,
@@ -3426,24 +3443,15 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     || activeItem?.subject
     || '',
   )
-  const runningItems = runItems.filter((item) => {
-    const status = String(item?.status || '')
-    return !TERMINAL_RUN_STATUSES.has(status) && Boolean(item?.started_at || ['running', 'claimed'].includes(status))
-  })
-  const activeProgressItems = (
-    runningItems.length > 0
-      ? runningItems
-      : runActive
-        ? runItems.filter((item) => !TERMINAL_RUN_STATUSES.has(String(item?.status || '')))
-        : []
-  ).slice(0, Math.max(1, Number(run?.concurrency || config.concurrency || 1)))
-  const displayedAccountProgressItems = selectedProgressItem
-    ? [selectedProgressItem]
-    : activeProgressItems.length > 0
-      ? activeProgressItems
-      : activeItem
-        ? [activeItem]
-        : []
+  const displayedAccountProgressItems = moduleKey === 'kakao'
+    ? kakaoRunningProgressItems
+    : selectedProgressItem
+      ? [selectedProgressItem]
+      : activeProgressItems.length > 0
+        ? activeProgressItems
+        : activeItem
+          ? [activeItem]
+          : []
   const runningCount = runningItems.length
   const waitingCount = runActive ? Math.max(0, total - completed - runningCount) : 0
   useEffect(() => {
