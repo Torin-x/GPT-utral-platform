@@ -1,0 +1,67 @@
+from __future__ import annotations
+
+from workbenches.kakao_account_pool import classify_kakao_account_pool_state
+
+
+def _classify(**changes):
+    values = {
+        "item_status": "failed",
+        "item_stage": "completed",
+        "result": {},
+        "error_code": "test_failure",
+    }
+    values.update(changes)
+    return classify_kakao_account_pool_state(**values)
+
+
+def test_kakao_pre_link_failure_returns_to_inventory() -> None:
+    state = _classify(result={"failed_stage": "extracting"})
+
+    assert state["status"] == "available"
+    assert state["selectable"] is True
+    assert state["payment_risk"] == "none"
+
+
+def test_kakao_generated_link_is_never_returned_automatically() -> None:
+    state = _classify(result={"link": "https://pay.example/kakao-held"})
+
+    assert state["status"] == "holding_link"
+    assert state["selectable"] is False
+    assert state["payment_risk"] == "link_only"
+
+
+def test_kakao_payment_submission_requires_reconciliation() -> None:
+    state = _classify(
+        result={
+            "link": "https://pay.example/kakao-payment",
+            "payment": {
+                "provider": "kakao_open_api",
+                "status": "refreshing",
+                "cancel_job_id": "cancel-job-2",
+                "cdk_pool": {"removed": 1},
+            },
+        }
+    )
+
+    assert state["status"] == "reconciling"
+    assert state["selectable"] is False
+    assert state["payment_risk"] == "payment_started"
+
+
+def test_kakao_plus_and_unauthorized_are_never_selectable() -> None:
+    completed = _classify(
+        item_status="succeeded",
+        error_code="",
+        result={"payment": {"plus_confirmed": True}},
+    )
+    banned = _classify(error_code="account_banned_401")
+
+    assert completed["status"] == "completed"
+    assert banned["status"] == "blocked"
+
+
+def test_active_kakao_item_remains_in_use() -> None:
+    state = _classify(item_status="running", item_stage="extracting")
+
+    assert state["status"] == "in_use"
+    assert state["selectable"] is False

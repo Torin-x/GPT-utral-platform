@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+from sqlmodel import Session
+
+from core.db import WorkbenchRunItemModel, WorkbenchRunModel, engine
+from infrastructure.workbenches_repository import WorkbenchesRepository
+from workbenches.kakao_workflow_status import classify_kakao_workflow_status
+
+
+def test_running_kakao_stages_have_canonical_statuses() -> None:
+    assert classify_kakao_workflow_status(
+        item_status="running",
+        item_stage="extracting",
+    ) == "extracting_link"
+    assert classify_kakao_workflow_status(
+        item_status="running",
+        item_stage="api_payment",
+        result={"link": "https://pay.example/kakao"},
+    ) == "paying"
+    assert classify_kakao_workflow_status(
+        item_status="running",
+        item_stage="plus_recheck",
+        result={"payment": {"status": "refreshing", "payment_callback_received": True}},
+    ) == "plus_rechecking"
+
+
+def test_kakao_link_only_success_is_link_ready() -> None:
+    assert classify_kakao_workflow_status(
+        item_status="succeeded",
+        item_stage="completed",
+        result={"link": "https://pay.example/kakao-link-only"},
+    ) == "link_ready"
+
+
+def test_kakao_payment_side_effect_failure_is_uncertain() -> None:
+    assert classify_kakao_workflow_status(
+        item_status="failed",
+        item_stage="completed",
+        result={
+            "link": "https://pay.example/kakao-uncertain",
+            "payment": {
+                "provider": "kakao_open_api",
+                "status": "refreshing",
+                "cancel_job_id": "cancel-job-1",
+            },
+        },
+        error_code="service_restart",
+    ) == "uncertain"
+
+
+def test_kakao_completed_requires_confirmed_post_processing() -> None:
+    assert classify_kakao_workflow_status(
+        item_status="succeeded",
+        item_stage="completed",
+        result={
+            "link": "https://pay.example/kakao-complete",
+            "payment": {
+                "status": "done",
+                "plus_confirmed": True,
+                "cancellation_confirmed": True,
+            },
+        },
+    ) == "completed"
+
+
+def test_repository_persists_and_exposes_canonical_kakao_status() -> None:
+    repository = WorkbenchesRepository()
+    run = WorkbenchRunModel(
+        id="run_kakao_status_source",
+        task_id="task_kakao_status_source",
+        module_key="kakao",
+        entry_mode="existing_accounts",
+        total=1,
+    )
+    item = WorkbenchRunItemModel(
+        run_id=run.id,
+        sequence=1,
+        email="kakao-status-source@example.com",
+    )
+    repository.create_run(run, [item])
+    stored = repository.list_items(run.id)[0]
+
+    assert stored["workflow_status"] == "queued"
+    assert stored["result"]["workflow_status"] == "queued"
+
+    updated = repository.update_item(
+        int(stored["id"]),
+        status="running",
+        stage="api_payment",
+        result={
+            "link": "https://pay.example/kakao-status",
+            "payment": {"status": "refreshing", "cancel_job_id": "job-status"},
+        },
+    )
+
+    assert updated is not None
+    assert updated["workflow_status"] == "paying"
+    assert updated["result"]["workflow_status"] == "paying"
+    with Session(engine) as session:
+        persisted = session.get(WorkbenchRunItemModel, int(stored["id"]))
+        assert persisted is not None
+        assert persisted.get_result()["workflow_status"] == "paying"

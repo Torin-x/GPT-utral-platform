@@ -637,7 +637,7 @@ def test_kakao_concurrency_runs_full_isolated_flow_with_unique_cdks(monkeypatch)
     assert set(updated_profile["config"]["api_payment"]["used_cdk_pool"].splitlines()) == set(codes)
 
 
-def test_failed_kakao_account_stays_excluded_after_failed_history_is_cleared(
+def test_failed_kakao_account_returns_after_safe_failed_history_is_cleared(
     monkeypatch,
 ):
     from application.workbench_pipeline import execute_workbench_pipeline
@@ -737,7 +737,9 @@ def test_failed_kakao_account_stays_excluded_after_failed_history_is_cleared(
         scan_limit=200,
         limit=100,
     )
-    assert account_id not in {int(entry["account_id"]) for entry in selectable}
+    returned = {int(entry["account_id"]): entry for entry in selectable}
+    assert account_id in returned
+    assert returned[account_id]["inventory_source"] == "not_run"
 
 
 def test_upi_registration_pool_prepares_and_persists_before_main_flow(monkeypatch):

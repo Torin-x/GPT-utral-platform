@@ -564,20 +564,20 @@ def test_kakao_inventory_uses_the_same_account_library_dispatch_as_upi(client):
     assert [item["account_id"] for item in prepared] == [
         selected["id"],
         unused["id"],
-        None,
+        attempted["id"],
         None,
     ]
     assert [item["credential"]["inventory_source"] for item in prepared] == [
         "selected",
         "not_run",
-        "registration",
+        "returned",
         "registration",
     ]
 
     response = client.get("/api/workbenches/kakao/inventory?scan_limit=200")
     assert response.status_code == 200
     body = response.json()
-    assert body["selection_policy"] == "newest_never_run_after_skip_then_dynamic_refill"
+    assert body["selection_policy"] == "newest_available_after_skip_then_dynamic_refill"
     assert body["accounts"]["banned_total"] == 0
     assert body["dynamic_refill"] is True
 
@@ -719,7 +719,7 @@ def test_kakao_run_item_records_stage_timings_for_account_timeline():
     assert timings["extracting"]["elapsed_seconds"] >= 0
 
 
-def test_clear_kakao_failed_results_keeps_successful_rows_and_links(client):
+def test_clear_kakao_failed_results_retains_any_row_with_a_generated_link(client):
     repository = WorkbenchesRepository()
     run_id = "run_kakao_clear_mixed"
     with Session(engine) as session:
@@ -777,23 +777,31 @@ def test_clear_kakao_failed_results_keeps_successful_rows_and_links(client):
     response = client.post("/api/workbenches/kakao/results/clear-failed")
 
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "deleted_items": 1, "deleted_runs": 0}
+    assert response.json() == {
+        "ok": True,
+        "deleted_items": 0,
+        "deleted_runs": 0,
+        "retained_items": 1,
+    }
     with Session(engine) as session:
         stored_run = session.get(WorkbenchRunModel, run_id)
         assert stored_run is not None
-        assert stored_run.status == "succeeded"
-        assert stored_run.total == 1
+        assert stored_run.status == "partially_succeeded"
+        assert stored_run.total == 2
         assert stored_run.success_count == 1
-        assert stored_run.error_count == 0
+        assert stored_run.error_count == 1
         remaining_items = session.exec(
             select(WorkbenchRunItemModel).where(WorkbenchRunItemModel.run_id == run_id)
         ).all()
-        assert [item.id for item in remaining_items] == [succeeded_id]
+        assert {item.id for item in remaining_items} == {succeeded_id, failed_id}
         remaining_links = session.exec(
             select(ExtractedLinkModel).where(ExtractedLinkModel.run_id == run_id)
         ).all()
-        assert [link.run_item_id for link in remaining_links] == [succeeded_id]
-        assert remaining_links[0].url == "https://pay.example/success"
+        assert {link.run_item_id for link in remaining_links} == {succeeded_id, failed_id}
+        assert {link.url for link in remaining_links} == {
+            "https://pay.example/success",
+            "https://pay.example/failed",
+        }
 
 
 def test_clear_kakao_failed_results_removes_an_empty_failed_run(client):
@@ -804,7 +812,12 @@ def test_clear_kakao_failed_results_removes_an_empty_failed_run(client):
     response = client.post("/api/workbenches/kakao/results/clear-failed")
 
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "deleted_items": 1, "deleted_runs": 1}
+    assert response.json() == {
+        "ok": True,
+        "deleted_items": 1,
+        "deleted_runs": 1,
+        "retained_items": 0,
+    }
     with Session(engine) as session:
         assert session.get(WorkbenchRunModel, run_id) is None
         remaining = session.exec(
@@ -821,9 +834,9 @@ def test_clear_kakao_failed_results_removes_an_empty_failed_run(client):
         scan_limit=200,
         limit=100,
     )
-    assert int(account["id"]) not in {
-        int(item["account_id"]) for item in selectable
-    }
+    returned = {int(item["account_id"]): item for item in selectable}
+    assert int(account["id"]) in returned
+    assert returned[int(account["id"])]["inventory_source"] == "not_run"
 
 
 def test_manifest_profile_and_credential_parse_api(client):
@@ -1137,6 +1150,51 @@ def test_retry_single_upi_item_creates_a_new_run():
     retry_items = service.repository.list_items(retried["run"]["id"], include_secret=True)
     assert len(retry_items) == 1
     assert retry_items[0]["credential"]["access_token"] == _token("retry-one@example.com")
+
+
+def test_retry_single_kakao_item_creates_a_new_run_when_safe(client):
+    service = WorkbenchesService()
+    created = service.create_run(
+        "kakao",
+        {
+            "entry_mode": "manual_token",
+            "credential_text": _token("retry-one-kakao@example.com"),
+        },
+    )
+    source_run_id = created["run"]["id"]
+    item = service.repository.list_items(source_run_id, include_secret=True)[0]
+    service.repository.update_item(
+        int(item["id"]),
+        status="interrupted",
+        stage="completed",
+        error_code="service_restart",
+        error_message="restart",
+        result={"failed_stage": "extracting"},
+    )
+
+    response = client.post(f"/api/workbenches/kakao/items/{int(item['id'])}/retry")
+
+    assert response.status_code == 202
+    retried = response.json()
+    assert retried["source_run_id"] == source_run_id
+    assert retried["source_item_id"] == int(item["id"])
+    assert retried["run"]["id"] != source_run_id
+    retry_items = service.repository.list_items(retried["run"]["id"], include_secret=True)
+    assert len(retry_items) == 1
+    assert retry_items[0]["credential"]["access_token"] == _token("retry-one-kakao@example.com")
+
+
+def test_retry_single_kakao_item_rejects_generated_link():
+    account = _save_chatgpt_account("retry-held-kakao@example.com")
+    item_id = _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix="retry-held-link",
+        result={"link": "https://pay.example/kakao-held-retry"},
+    )
+
+    with pytest.raises(ValueError, match="generated link or payment side effect"):
+        WorkbenchesService().retry_kakao_item(item_id)
 
 
 def test_reconcile_upi_item_refreshes_foarge_and_confirms_plus(monkeypatch):

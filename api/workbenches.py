@@ -324,6 +324,14 @@ def retry_upi_item(item_id: int):
         _raise_validation(exc)
 
 
+@router.post("/kakao/items/{item_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+def retry_kakao_item(item_id: int):
+    try:
+        return service.retry_kakao_item(item_id)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
 @router.put("/{module_key}/profile")
 def save_workbench_profile(module_key: str, body: WorkbenchProfileSaveRequest):
     try:

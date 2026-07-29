@@ -19,7 +19,9 @@ from infrastructure.workbenches_repository import (
 )
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 from workbenches.credential_parser import ParsedCredential, parse_credentials
+from workbenches.kakao_account_pool import classify_kakao_account_pool_state
 from workbenches.kakao_config import canonical_kakao_config
+from workbenches.kakao_workflow_status import classify_kakao_workflow_status
 from workbenches.proxy_config import canonical_upi_config, normalize_proxy_lines
 from workbenches.registry import get_workbench, list_workbenches
 from workbenches.upi_account_pool import classify_upi_account_pool_state
@@ -127,7 +129,8 @@ def reconcile_workbench_runs_after_restart() -> None:
                     item.stage = "completed"
                     item.error_code = "service_restart"
                     item.error_message = task.error or "服务重启结束了该运行"
-                    if str(run.module_key or "").strip().lower() == "upi":
+                    normalized_module = str(run.module_key or "").strip().lower()
+                    if normalized_module == "upi":
                         result = item.get_result()
                         result["workflow_status"] = classify_upi_workflow_status(
                             item_status=item.status,
@@ -136,6 +139,16 @@ def reconcile_workbench_runs_after_restart() -> None:
                             error_code=item.error_code,
                             error_message=item.error_message,
                             now=now,
+                        )
+                        item.set_result(result)
+                    elif normalized_module == "kakao":
+                        result = item.get_result()
+                        result["workflow_status"] = classify_kakao_workflow_status(
+                            item_status=item.status,
+                            item_stage=item.stage,
+                            result=result,
+                            error_code=item.error_code,
+                            error_message=item.error_message,
                         )
                         item.set_result(result)
                     item.finished_at = item.finished_at or now
@@ -459,7 +472,7 @@ class WorkbenchesService:
             "mailboxes": mailboxes,
             "selection_policy": (
                 "newest_available_after_skip_then_dynamic_refill"
-                if key == "upi"
+                if key in {"upi", "kakao"}
                 else "newest_never_run_after_skip_then_dynamic_refill"
             ),
             "dynamic_refill": True,
@@ -2223,6 +2236,63 @@ class WorkbenchesService:
         response["source_item_id"] = normalized_item_id
         return response
 
+    def retry_kakao_item(self, item_id: int) -> dict[str, Any]:
+        normalized_item_id = int(item_id or 0)
+        item = self.repository.get_item_model(normalized_item_id)
+        if not item:
+            raise ValueError("Kakao run item does not exist")
+        source = self.repository.get_run(str(item.run_id or ""), include_secret=True)
+        if not source or str(source.get("module_key") or "") != "kakao":
+            raise ValueError("The run item does not belong to the Kakao workbench")
+        if str(item.status or "").strip().lower() not in {"failed", "interrupted", "cancelled"}:
+            raise ValueError("Only failed, interrupted, or cancelled accounts can be retried")
+        if item.account_id:
+            pool_state = self.repository.get_kakao_account_pool_state(int(item.account_id))
+        else:
+            item_result = item.get_result()
+            persisted_link = self.repository.get_item_link_url(normalized_item_id)
+            if persisted_link and not any(item_result.get(key) for key in ("link", "url", "long_link")):
+                item_result = {**item_result, "link": persisted_link}
+            pool_state = classify_kakao_account_pool_state(
+                item_status=item.status,
+                item_stage=item.stage,
+                result=item_result,
+                error_code=item.error_code,
+                error_message=item.error_message,
+                updated_at=item.updated_at,
+            )
+        if not pool_state.get("selectable"):
+            raise ValueError(
+                "The account has a generated link or payment side effect and cannot be retried: "
+                f"{pool_state.get('status')} ({pool_state.get('reason')})"
+            )
+        credential = dict(item.get_credential() or {})
+        if not credential:
+            raise ValueError("The original run credential is missing")
+        profile = (
+            self.repository.get_profile_by_id(int(source["profile_id"]))
+            if source.get("profile_id")
+            else None
+        )
+        response = self._create_prepared_run(
+            module_key="kakao",
+            entry_mode=str(source.get("entry_mode") or ENTRY_EXISTING_ACCOUNTS),
+            profile=profile,
+            config_snapshot=dict(source.get("config_snapshot") or {}),
+            prepared=[
+                {
+                    "account_id": item.account_id,
+                    "email": str(item.email or ""),
+                    "credential": credential,
+                }
+            ],
+            concurrency=1,
+            client_request_id=None,
+        )
+        response["source_run_id"] = str(item.run_id or "")
+        response["source_item_id"] = normalized_item_id
+        return response
+
     def cancel_run(self, run_id: str) -> dict | None:
         run = self.repository.get_run(str(run_id or ""))
         if not run:
@@ -2271,22 +2341,40 @@ class WorkbenchesService:
         if not failed:
             raise ValueError("该运行没有可重试的失败项")
         skipped_items: list[dict[str, Any]] = []
-        if str(source.get("module_key") or "").strip().lower() == "upi":
+        source_module = str(source.get("module_key") or "").strip().lower()
+        if source_module in {"upi", "kakao"}:
             retryable: list[dict[str, Any]] = []
             for item in failed:
                 account_id = int(item.get("account_id") or 0)
-                pool_state = (
-                    self.repository.get_upi_account_pool_state(account_id)
-                    if account_id > 0
-                    else classify_upi_account_pool_state(
+                if account_id > 0:
+                    pool_state = (
+                        self.repository.get_upi_account_pool_state(account_id)
+                        if source_module == "upi"
+                        else self.repository.get_kakao_account_pool_state(account_id)
+                    )
+                else:
+                    classifier = (
+                        classify_upi_account_pool_state
+                        if source_module == "upi"
+                        else classify_kakao_account_pool_state
+                    )
+                    item_result = dict(item.get("result") or {})
+                    if source_module == "kakao":
+                        persisted_link = self.repository.get_item_link_url(
+                            int(item.get("id") or 0)
+                        )
+                        if persisted_link and not any(
+                            item_result.get(key) for key in ("link", "url", "long_link")
+                        ):
+                            item_result = {**item_result, "link": persisted_link}
+                    pool_state = classifier(
                         item_status=str(item.get("status") or ""),
                         item_stage=str(item.get("stage") or ""),
-                        result=dict(item.get("result") or {}),
+                        result=item_result,
                         error_code=str(item.get("error_code") or ""),
                         error_message=str(item.get("error_message") or ""),
                         updated_at=item.get("updated_at"),
                     )
-                )
                 if pool_state.get("selectable"):
                     retryable.append(item)
                 else:
@@ -2454,12 +2542,12 @@ class WorkbenchesService:
         prepared: list[dict] = []
         with Session(engine) as session:
             for account_id in selected_account_ids:
-                if module_key == "kakao" and self.repository.is_workbench_account_failed(
-                    module_key, account_id
-                ):
-                    continue
-                if module_key == "upi":
-                    pool_state = self.repository.get_upi_account_pool_state(account_id)
+                if module_key in {"upi", "kakao"}:
+                    pool_state = (
+                        self.repository.get_upi_account_pool_state(account_id)
+                        if module_key == "upi"
+                        else self.repository.get_kakao_account_pool_state(account_id)
+                    )
                     if not pool_state.get("selectable"):
                         reason = str(
                             pool_state.get("reason")
@@ -2471,7 +2559,7 @@ class WorkbenchesService:
                                 f"账号已因 HTTP 401 标记封禁，不能继续提链: {account_id}"
                             )
                         raise ValueError(
-                            f"账号当前不能进入 UPI 任务: {account_id} "
+                            f"账号当前不能进入 {module_key.upper()} 任务: {account_id} "
                             f"({pool_state.get('status')}: {reason})"
                         )
                 model = session.get(AccountModel, account_id)

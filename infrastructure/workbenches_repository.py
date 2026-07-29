@@ -19,6 +19,14 @@ from core.db import (
     engine,
 )
 from core.datetime_utils import serialize_datetime
+from workbenches.kakao_account_pool import (
+    KAKAO_POOL_AVAILABLE,
+    KAKAO_POOL_BLOCKED,
+    KAKAO_POOL_COMPLETED,
+    aggregate_kakao_account_pool_states,
+    classify_kakao_account_pool_state,
+)
+from workbenches.kakao_workflow_status import classify_kakao_workflow_status
 from workbenches.upi_workflow_status import (
     classify_upi_workflow_status,
     is_upi_unauthorized_failure,
@@ -231,11 +239,8 @@ def _is_claimable_upi_overview(
         return True
     normalized_module = str(module_key or "").strip().lower()
     summary = overview.get_summary()
-    module_failure = _link_workbench_failure(overview, normalized_module)
-    # UPI failures are audit history. Reusability is decided from run evidence
-    # below; Kakao keeps its existing permanent-failure behavior.
-    if normalized_module != "upi" and module_failure.get("failed") is True:
-        return False
+    # Link-workbench failures are audit history. Reusability is decided from
+    # the module-specific side-effect evidence for every previous attempt.
     validity = str(overview.validity_status or "").strip().lower()
     lifecycle = str(overview.lifecycle_status or "").strip().lower()
     plan_state = str(overview.plan_state or "").strip().lower()
@@ -306,6 +311,80 @@ def _upi_pool_states_for_accounts(
         )
     return {
         account_id: aggregate_upi_account_pool_states(attempts)
+        for account_id, attempts in attempts_by_account.items()
+    }
+
+
+def _kakao_pool_states_for_accounts(
+    session: Session,
+    account_ids: list[int],
+) -> dict[int, dict]:
+    normalized_ids = sorted({int(value) for value in account_ids if int(value or 0) > 0})
+    if not normalized_ids:
+        return {}
+    rows: list[tuple[WorkbenchRunItemModel, str]] = []
+    for offset in range(0, len(normalized_ids), 500):
+        chunk = normalized_ids[offset : offset + 500]
+        rows.extend(
+            session.exec(
+                select(WorkbenchRunItemModel, WorkbenchRunModel.status)
+                .join(WorkbenchRunModel, WorkbenchRunItemModel.run_id == WorkbenchRunModel.id)
+                .where(WorkbenchRunModel.module_key == "kakao")
+                .where(WorkbenchRunItemModel.account_id.in_(chunk))
+                .order_by(
+                    WorkbenchRunItemModel.updated_at.desc(),
+                    WorkbenchRunItemModel.id.desc(),
+                )
+            ).all()
+        )
+    item_ids = [int(item.id or 0) for item, _run_status in rows if int(item.id or 0) > 0]
+    linked_item_ids = {
+        int(value)
+        for value in (
+            session.exec(
+                select(ExtractedLinkModel.run_item_id).where(
+                    ExtractedLinkModel.run_item_id.in_(item_ids)
+                )
+            ).all()
+            if item_ids
+            else []
+        )
+        if int(value or 0) > 0
+    }
+    attempts_by_account: dict[int, list[dict]] = {account_id: [] for account_id in normalized_ids}
+    for item, run_status in rows:
+        account_id = int(item.account_id or 0)
+        if account_id not in attempts_by_account:
+            continue
+        effective_status = str(item.status or "").strip().lower()
+        normalized_run_status = str(run_status or "").strip().lower()
+        if effective_status in {"pending", "queued", "claimed", "running", "cancel_requested"}:
+            if normalized_run_status == "cancelled":
+                effective_status = "cancelled"
+            elif normalized_run_status in {
+                "failed",
+                "interrupted",
+                "succeeded",
+                "partially_succeeded",
+            }:
+                effective_status = "interrupted"
+        result = item.get_result()
+        if int(item.id or 0) in linked_item_ids and not any(
+            result.get(key) for key in ("link", "url", "long_link")
+        ):
+            result = {**result, "link": "persisted://extracted-link"}
+        attempts_by_account[account_id].append(
+            classify_kakao_account_pool_state(
+                item_status=effective_status,
+                item_stage=item.stage,
+                result=result,
+                error_code=item.error_code,
+                error_message=item.error_message,
+                updated_at=item.updated_at,
+            )
+        )
+    return {
+        account_id: aggregate_kakao_account_pool_states(attempts)
         for account_id, attempts in attempts_by_account.items()
     }
 
@@ -457,12 +536,25 @@ def _item_dict(
     *,
     include_secret: bool = False,
     module_key: str = "",
+    link_url: str = "",
 ) -> dict:
     credential = item.get_credential()
     result = item.get_result()
+    if link_url and not any(result.get(key) for key in ("link", "url", "long_link")):
+        result = {**result, "link": link_url}
+    normalized_module = str(module_key or "").strip().lower()
     workflow_status = ""
-    if str(module_key or "").strip().lower() == "upi":
+    if normalized_module == "upi":
         workflow_status = classify_upi_workflow_status(
+            item_status=item.status,
+            item_stage=item.stage,
+            result=result,
+            error_code=item.error_code,
+            error_message=item.error_message,
+        )
+        result = {**result, "workflow_status": workflow_status}
+    elif normalized_module == "kakao":
+        workflow_status = classify_kakao_workflow_status(
             item_status=item.status,
             item_stage=item.stage,
             result=result,
@@ -954,10 +1046,21 @@ class WorkbenchesRepository:
             # The models use scalar foreign keys without ORM relationships, so
             # SQLAlchemy cannot infer that the parent must be inserted first.
             session.flush()
+            normalized_module = str(run.module_key or "").strip().lower()
             for item in items:
-                if str(run.module_key or "").strip().lower() == "upi":
+                if normalized_module == "upi":
                     result = item.get_result()
                     result["workflow_status"] = classify_upi_workflow_status(
+                        item_status=item.status,
+                        item_stage=item.stage,
+                        result=result,
+                        error_code=item.error_code,
+                        error_message=item.error_message,
+                    )
+                    item.set_result(result)
+                elif normalized_module == "kakao":
+                    result = item.get_result()
+                    result["workflow_status"] = classify_kakao_workflow_status(
                         item_status=item.status,
                         item_stage=item.stage,
                         result=result,
@@ -1077,6 +1180,18 @@ class WorkbenchesRepository:
             session.expunge(item)
             return item
 
+    def get_item_link_url(self, item_id: int) -> str:
+        normalized_item_id = int(item_id or 0)
+        if normalized_item_id <= 0:
+            return ""
+        with Session(engine) as session:
+            link = session.exec(
+                select(ExtractedLinkModel)
+                .where(ExtractedLinkModel.run_item_id == normalized_item_id)
+                .order_by(ExtractedLinkModel.created_at.desc())
+            ).first()
+            return str(link.url or "") if link else ""
+
     def update_run(self, run_id: str, **changes) -> dict | None:
         with Session(engine) as session:
             item = session.get(WorkbenchRunModel, run_id)
@@ -1112,7 +1227,8 @@ class WorkbenchesRepository:
             for key, value in changes.items():
                 if hasattr(item, key):
                     setattr(item, key, value)
-            if run is not None and str(run.module_key or "").strip().lower() == "upi":
+            normalized_module = str(run.module_key or "").strip().lower() if run is not None else ""
+            if normalized_module == "upi":
                 upi_result = dict(merged_result) if isinstance(merged_result, dict) else item.get_result()
                 upi_result["workflow_status"] = classify_upi_workflow_status(
                     item_status=item.status,
@@ -1123,6 +1239,16 @@ class WorkbenchesRepository:
                     now=now,
                 )
                 merged_result = upi_result
+            elif normalized_module == "kakao":
+                kakao_result = dict(merged_result) if isinstance(merged_result, dict) else item.get_result()
+                kakao_result["workflow_status"] = classify_kakao_workflow_status(
+                    item_status=item.status,
+                    item_stage=item.stage,
+                    result=kakao_result,
+                    error_code=item.error_code,
+                    error_message=item.error_message,
+                )
+                merged_result = kakao_result
             if merged_result is not None:
                 item.set_result(merged_result)
             if credential is not None:
@@ -1205,8 +1331,12 @@ class WorkbenchesRepository:
                 link_by_item.setdefault(int(link.run_item_id), link)
             results: list[dict] = []
             for item in items:
-                serialized = _item_dict(item, module_key=run.module_key)
                 link = link_by_item.get(int(item.id or 0))
+                serialized = _item_dict(
+                    item,
+                    module_key=run.module_key,
+                    link_url=link.url if link else "",
+                )
                 serialized.update(
                     {
                         "run_item_id": item.id,
@@ -1293,8 +1423,12 @@ class WorkbenchesRepository:
             }
             results: list[dict] = []
             for item, run in rows:
-                serialized = _item_dict(item, module_key=run.module_key)
                 link = link_by_item.get(int(item.id or 0))
+                serialized = _item_dict(
+                    item,
+                    module_key=run.module_key,
+                    link_url=link.url if link else "",
+                )
                 overview = overview_by_account.get(int(item.account_id or 0))
                 overview_summary = overview.get_summary() if overview else {}
                 cancellation = overview_summary.get("subscription_cancellation")
@@ -1354,7 +1488,23 @@ class WorkbenchesRepository:
                 )
             ]
             retained_items = 0
-            if normalized_module == "upi":
+            if normalized_module in {"upi", "kakao"}:
+                failed_item_ids = [
+                    int(item.id or 0) for item, _run in failed_rows if int(item.id or 0) > 0
+                ]
+                linked_item_ids = (
+                    {
+                        int(value)
+                        for value in session.exec(
+                            select(ExtractedLinkModel.run_item_id).where(
+                                ExtractedLinkModel.run_item_id.in_(failed_item_ids)
+                            )
+                        ).all()
+                        if int(value or 0) > 0
+                    }
+                    if normalized_module == "kakao" and failed_item_ids
+                    else set()
+                )
                 deletable_rows: list[tuple[WorkbenchRunItemModel, WorkbenchRunModel]] = []
                 for item, run in failed_rows:
                     effective_status = str(item.status or "").strip().lower()
@@ -1369,15 +1519,30 @@ class WorkbenchesRepository:
                         effective_status = (
                             "cancelled" if run_status == "cancelled" else "interrupted"
                         )
-                    pool_state = classify_upi_account_pool_state(
+                    classifier = (
+                        classify_upi_account_pool_state
+                        if normalized_module == "upi"
+                        else classify_kakao_account_pool_state
+                    )
+                    item_result = item.get_result()
+                    if int(item.id or 0) in linked_item_ids and not any(
+                        item_result.get(key) for key in ("link", "url", "long_link")
+                    ):
+                        item_result = {**item_result, "link": "persisted://extracted-link"}
+                    pool_state = classifier(
                         item_status=effective_status,
                         item_stage=item.stage,
-                        result=item.get_result(),
+                        result=item_result,
                         error_code=item.error_code,
                         error_message=item.error_message,
                         updated_at=item.updated_at,
                     )
-                    if pool_state.get("status") == UPI_POOL_AVAILABLE:
+                    available_status = (
+                        UPI_POOL_AVAILABLE
+                        if normalized_module == "upi"
+                        else KAKAO_POOL_AVAILABLE
+                    )
+                    if pool_state.get("status") == available_status:
                         deletable_rows.append((item, run))
                     else:
                         retained_items += 1
@@ -1389,7 +1554,7 @@ class WorkbenchesRepository:
             affected_run_ids = {str(item.run_id) for item in failed_items}
             if not failed_ids:
                 result = {"deleted_items": 0, "deleted_runs": 0}
-                if normalized_module == "upi":
+                if normalized_module in {"upi", "kakao"}:
                     result["retained_items"] = retained_items
                 return result
 
@@ -1463,7 +1628,7 @@ class WorkbenchesRepository:
                 "deleted_items": len(failed_ids),
                 "deleted_runs": deleted_runs,
             }
-            if normalized_module == "upi":
+            if normalized_module in {"upi", "kakao"}:
                 result["retained_items"] = retained_items
             return result
 
@@ -1709,10 +1874,9 @@ class WorkbenchesRepository:
     ) -> list[dict]:
         """Return eligible accounts from a module's newest inventory window.
 
-        UPI accounts with conclusively no payment side effect can return to
-        inventory. Kakao retains the historical never-run-only policy. The
-        newest window is still cut before eligibility filtering, preserving
-        the existing account ordering and scan-limit behavior.
+        Accounts with conclusively no irreversible link or payment side effect
+        can return to inventory. The newest window is still cut before
+        eligibility filtering, preserving account ordering and scan limits.
         """
 
         normalized_module = str(module_key or "").strip().lower()
@@ -1728,16 +1892,6 @@ class WorkbenchesRepository:
         )
         normalized_limit = max(1, min(int(limit or 1), 1000))
         normalized_scan_limit = max(1, min(int(scan_limit or 200), 1_000_000))
-        workbench_item_exists = (
-            select(WorkbenchRunItemModel.id)
-            .join(
-                WorkbenchRunModel,
-                WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
-            )
-            .where(WorkbenchRunItemModel.account_id == AccountModel.id)
-            .where(WorkbenchRunModel.module_key == normalized_module)
-            .exists()
-        )
         token_exists = (
             select(AccountCredentialModel.id)
             .where(AccountCredentialModel.account_id == AccountModel.id)
@@ -1767,8 +1921,6 @@ class WorkbenchesRepository:
                 .where(AccountModel.platform == "chatgpt")
                 .where(token_exists)
             )
-            if normalized_module != "upi":
-                query = query.where(~workbench_item_exists)
             if excluded:
                 query = query.where(~AccountModel.id.in_(excluded))
             window_rows = session.exec(
@@ -1780,20 +1932,20 @@ class WorkbenchesRepository:
                 for account, _overview in window_rows
                 if int(account.id or 0) > 0
             ]
-            upi_pool_states = (
+            pool_states = (
                 _upi_pool_states_for_accounts(session, account_ids_in_window)
                 if normalized_module == "upi"
-                else {}
+                else _kakao_pool_states_for_accounts(session, account_ids_in_window)
+            )
+            available_status = (
+                UPI_POOL_AVAILABLE if normalized_module == "upi" else KAKAO_POOL_AVAILABLE
             )
             items = [
                 account
                 for account, overview in window_rows
                 if _is_claimable_upi_overview(overview, normalized_module)
-                and (
-                    normalized_module != "upi"
-                    or upi_pool_states.get(int(account.id or 0), {}).get("status")
-                    == UPI_POOL_AVAILABLE
-                )
+                and pool_states.get(int(account.id or 0), {}).get("status")
+                == available_status
             ][:normalized_limit]
             account_ids = [int(item.id or 0) for item in items if int(item.id or 0) > 0]
             credentials = (
@@ -1845,16 +1997,11 @@ class WorkbenchesRepository:
                     "access_token": token_by_account[int(item.id or 0)][1],
                     "inventory_source": (
                         "returned"
-                        if normalized_module == "upi"
-                        and upi_pool_states.get(int(item.id or 0), {}).get("workflow_status")
+                        if pool_states.get(int(item.id or 0), {}).get("workflow_status")
                         != "not_run"
                         else "not_run"
                     ),
-                    "pool_state": (
-                        upi_pool_states.get(int(item.id or 0), {})
-                        if normalized_module == "upi"
-                        else {}
-                    ),
+                    "pool_state": pool_states.get(int(item.id or 0), {}),
                 }
                 for item in items
                 if int(item.id or 0) in token_by_account
@@ -1974,6 +2121,106 @@ class WorkbenchesRepository:
             },
         )
 
+    def get_kakao_account_pool_states(self, account_ids: list[int]) -> dict[int, dict]:
+        normalized_ids = sorted(
+            {int(value) for value in account_ids if int(value or 0) > 0}
+        )
+        if not normalized_ids:
+            return {}
+        token_exists = (
+            select(AccountCredentialModel.account_id)
+            .where(AccountCredentialModel.account_id.in_(normalized_ids))
+            .where(AccountCredentialModel.scope == "platform")
+            .where(
+                AccountCredentialModel.key.in_(
+                    [
+                        "access_token",
+                        "accessToken",
+                        "legacy_token",
+                        "session_token",
+                        "sessionToken",
+                    ]
+                )
+            )
+            .where(AccountCredentialModel.value != "")
+        )
+        with Session(engine) as session:
+            accounts = {
+                int(account.id or 0): (account, overview)
+                for account, overview in session.exec(
+                    select(AccountModel, AccountOverviewModel)
+                    .join(
+                        AccountOverviewModel,
+                        AccountOverviewModel.account_id == AccountModel.id,
+                        isouter=True,
+                    )
+                    .where(AccountModel.id.in_(normalized_ids))
+                ).all()
+            }
+            token_account_ids = {
+                int(value) for value in session.exec(token_exists).all() if int(value or 0) > 0
+            }
+            states = _kakao_pool_states_for_accounts(session, normalized_ids)
+
+        for account_id in normalized_ids:
+            account_row = accounts.get(account_id)
+            if account_row is None:
+                states[account_id] = {
+                    "status": KAKAO_POOL_BLOCKED,
+                    "selectable": False,
+                    "workflow_status": "not_run",
+                    "reason": "account_missing",
+                    "payment_risk": "none",
+                }
+                continue
+            account, overview = account_row
+            if account.platform != "chatgpt":
+                states[account_id] = {
+                    "status": KAKAO_POOL_BLOCKED,
+                    "selectable": False,
+                    "workflow_status": states.get(account_id, {}).get("workflow_status", "not_run"),
+                    "reason": "unsupported_platform",
+                    "payment_risk": "none",
+                }
+                continue
+            if account_id not in token_account_ids:
+                states[account_id] = {
+                    "status": KAKAO_POOL_BLOCKED,
+                    "selectable": False,
+                    "workflow_status": states.get(account_id, {}).get("workflow_status", "not_run"),
+                    "reason": "missing_access_token",
+                    "payment_risk": "none",
+                }
+                continue
+            if not _is_claimable_upi_overview(overview, "kakao"):
+                plan = str(getattr(overview, "plan_state", "") or "").strip().lower()
+                plan_name = str(getattr(overview, "plan_name", "") or "").strip().lower()
+                completed = plan in {"subscribed", "trial", "plus", "team"} or plan_name in {
+                    "plus",
+                    "team",
+                }
+                states[account_id] = {
+                    "status": KAKAO_POOL_COMPLETED if completed else KAKAO_POOL_BLOCKED,
+                    "selectable": False,
+                    "workflow_status": states.get(account_id, {}).get("workflow_status", "not_run"),
+                    "reason": "account_subscribed" if completed else "account_ineligible",
+                    "payment_risk": "none",
+                }
+        return states
+
+    def get_kakao_account_pool_state(self, account_id: int) -> dict:
+        normalized = int(account_id or 0)
+        return self.get_kakao_account_pool_states([normalized]).get(
+            normalized,
+            {
+                "status": KAKAO_POOL_BLOCKED,
+                "selectable": False,
+                "workflow_status": "not_run",
+                "reason": "account_missing",
+                "payment_risk": "none",
+            },
+        )
+
     def get_upi_banned_account_ids(self) -> set[int]:
         with Session(engine) as session:
             items = session.exec(
@@ -2064,16 +2311,6 @@ class WorkbenchesRepository:
         if normalized_module not in {"upi", "kakao"}:
             raise ValueError(f"unsupported inventory workbench: {normalized_module}")
 
-        workbench_item_exists = (
-            select(WorkbenchRunItemModel.id)
-            .join(
-                WorkbenchRunModel,
-                WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
-            )
-            .where(WorkbenchRunItemModel.account_id == AccountModel.id)
-            .where(WorkbenchRunModel.module_key == normalized_module)
-            .exists()
-        )
         token_exists = (
             select(AccountCredentialModel.id)
             .where(AccountCredentialModel.account_id == AccountModel.id)
@@ -2104,58 +2341,51 @@ class WorkbenchesRepository:
                 .where(token_exists)
                 .order_by(AccountModel.created_at.desc(), AccountModel.id.desc())
             )
-            if normalized_module != "upi":
-                query = query.where(~workbench_item_exists)
             rows = session.exec(query).all()
-            upi_pool_states = (
+            account_ids = [int(account.id or 0) for account, _overview in rows]
+            pool_states = (
                 _upi_pool_states_for_accounts(
                     session,
-                    [int(account.id or 0) for account, _overview in rows],
+                    account_ids,
                 )
                 if normalized_module == "upi"
-                else {}
+                else _kakao_pool_states_for_accounts(session, account_ids)
             )
-        if normalized_module == "upi":
-            for account, overview in rows:
-                if _is_claimable_upi_overview(overview, "upi"):
-                    continue
-                account_id = int(account.id or 0)
-                plan = str(getattr(overview, "plan_state", "") or "").strip().lower()
-                plan_name = str(getattr(overview, "plan_name", "") or "").strip().lower()
-                completed = plan in {"subscribed", "trial", "plus", "team"} or plan_name in {
-                    "plus",
-                    "team",
-                }
-                upi_pool_states[account_id] = {
-                    "status": UPI_POOL_COMPLETED if completed else UPI_POOL_BLOCKED,
-                    "selectable": False,
-                    "workflow_status": upi_pool_states.get(account_id, {}).get(
-                        "workflow_status", "not_run"
-                    ),
-                    "reason": "account_subscribed" if completed else "account_ineligible",
-                    "payment_risk": "none",
-                }
+        available_status = UPI_POOL_AVAILABLE if normalized_module == "upi" else KAKAO_POOL_AVAILABLE
+        completed_status = UPI_POOL_COMPLETED if normalized_module == "upi" else KAKAO_POOL_COMPLETED
+        blocked_status = UPI_POOL_BLOCKED if normalized_module == "upi" else KAKAO_POOL_BLOCKED
+        for account, overview in rows:
+            if _is_claimable_upi_overview(overview, normalized_module):
+                continue
+            account_id = int(account.id or 0)
+            plan = str(getattr(overview, "plan_state", "") or "").strip().lower()
+            plan_name = str(getattr(overview, "plan_name", "") or "").strip().lower()
+            completed = plan in {"subscribed", "trial", "plus", "team"} or plan_name in {
+                "plus",
+                "team",
+            }
+            pool_states[account_id] = {
+                "status": completed_status if completed else blocked_status,
+                "selectable": False,
+                "workflow_status": pool_states.get(account_id, {}).get(
+                    "workflow_status", "not_run"
+                ),
+                "reason": "account_subscribed" if completed else "account_ineligible",
+                "payment_risk": "none",
+            }
         normalized_scan_limit = max(1, min(int(scan_limit or 200), 1_000_000))
         window_rows = rows[:normalized_scan_limit]
         eligible_rows = [
             (account, overview)
             for account, overview in window_rows
             if _is_claimable_upi_overview(overview, normalized_module)
-            and (
-                normalized_module != "upi"
-                or upi_pool_states.get(int(account.id or 0), {}).get("status")
-                == UPI_POOL_AVAILABLE
-            )
+            and pool_states.get(int(account.id or 0), {}).get("status") == available_status
         ]
         all_eligible_rows = [
             (account, overview)
             for account, overview in rows
             if _is_claimable_upi_overview(overview, normalized_module)
-            and (
-                normalized_module != "upi"
-                or upi_pool_states.get(int(account.id or 0), {}).get("status")
-                == UPI_POOL_AVAILABLE
-            )
+            and pool_states.get(int(account.id or 0), {}).get("status") == available_status
         ]
         unused_free = sum(
             1
@@ -2202,14 +2432,18 @@ class WorkbenchesRepository:
         newest = window_rows[0][0] if window_rows else None
         oldest = window_rows[-1][0] if window_rows else None
         pool_status_counts: dict[str, int] = {}
-        if normalized_module == "upi":
-            for account, _overview in window_rows:
-                status = str(
-                    upi_pool_states.get(int(account.id or 0), {}).get("status")
-                    or UPI_POOL_AVAILABLE
-                )
-                pool_status_counts[status] = pool_status_counts.get(status, 0) + 1
+        for account, _overview in window_rows:
+            status = str(
+                pool_states.get(int(account.id or 0), {}).get("status")
+                or available_status
+            )
+            pool_status_counts[status] = pool_status_counts.get(status, 0) + 1
         banned_items = self.list_upi_banned_accounts(limit=200) if normalized_module == "upi" else []
+        banned_total = sum(
+            1
+            for state in pool_states.values()
+            if state.get("reason") == "account_banned_401"
+        )
         return {
             "unused_total": len(all_eligible_rows),
             "scan_limit": normalized_scan_limit,
@@ -2223,7 +2457,7 @@ class WorkbenchesRepository:
             "pool_status_counts": pool_status_counts,
             "unused_free": unused_free,
             "unused_unknown": len(eligible_rows) - unused_free,
-            "banned_total": len(self.get_upi_banned_account_ids()) if normalized_module == "upi" else 0,
+            "banned_total": banned_total,
             "banned_items": banned_items,
             "newest_account_id": int(newest.id or 0) if newest else 0,
             "newest_registered_at": newest.created_at if newest else None,
