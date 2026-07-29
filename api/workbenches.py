@@ -154,14 +154,6 @@ def get_codex_account_statuses(body: CodexAccountStatusRequest):
     return service.get_codex_account_statuses(body.ids)
 
 
-@router.post("/accounts/{account_id}/subscription/cancel")
-def cancel_account_subscription(account_id: int):
-    try:
-        return service.cancel_account_subscription(account_id)
-    except ValueError as exc:
-        _raise_validation(exc)
-
-
 @router.get("/accounts/{account_id}/activity")
 def get_account_activity(
     account_id: int,
