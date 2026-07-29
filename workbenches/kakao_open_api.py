@@ -42,13 +42,9 @@ def _error(body: dict[str, Any], fallback: str) -> tuple[str, str, dict[str, Any
 
 
 def _normalized_base(value: str) -> str:
-    base = str(value or DEFAULT_API_BASE).strip().rstrip("/")
-    if not base.startswith(("http://", "https://")):
-        raise KakaoOpenApiError(
-            "invalid_api_base",
-            "韩国支付 API 地址必须以 http:// 或 https:// 开头",
-        )
-    return base
+    # Korea payments are pinned to the current Customer API. Ignore legacy
+    # profile values so an old deployment URL cannot silently take over.
+    return DEFAULT_API_BASE
 
 
 def submit_order(
@@ -79,6 +75,7 @@ def submit_order(
                 "mode": "READY_LINK",
                 "access_token": token,
                 "payment_url": link,
+                "payment_method": "kakao_pay",
             },
             headers={
                 "Accept": "application/json",

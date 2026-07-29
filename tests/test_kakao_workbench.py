@@ -53,6 +53,7 @@ def test_kakao_config_uses_customer_api_and_preserves_proxy_allocation():
                 "enabled": True,
                 "code": "AAAA-BBBB-CCCC-DDDD",
                 "api_key": "obsolete-key",
+                "base_url": "http://kakao.sunny1023.tech",
             },
         }
     )
@@ -91,6 +92,89 @@ def test_kakao_cdk_claims_are_unique_across_concurrent_callers():
         repository.release_kakao_cdk(profile_id, str(code or ""))
 
 
+def test_kakao_cdk_can_be_reused_after_remote_order_finishes():
+    repository = WorkbenchesRepository()
+    code = "REUSABLE-CDK"
+    profile = repository.save_profile(
+        "kakao",
+        {"api_payment": {"enabled": True, "cdk_pool": code}},
+    )
+    profile_id = int(profile["id"])
+
+    assert repository.claim_kakao_cdk(profile_id) == code
+    assert repository.claim_kakao_cdk(profile_id) is None
+    repository.release_kakao_cdk(profile_id, code)
+    assert repository.claim_kakao_cdk(profile_id) == code
+    repository.release_kakao_cdk(profile_id, code)
+
+
+def test_service_routes_kr_pool_to_full_me_preflight(monkeypatch):
+    WorkbenchesRepository().save_profile(
+        "kakao",
+        {"kakao_outer_proxy": "http://127.0.0.1:7890"},
+    )
+    with Session(db_module.engine) as session:
+        account = AccountModel(
+            platform="chatgpt",
+            email="preflight@example.com",
+            password="password",
+        )
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        session.add(
+            AccountCredentialModel(
+                account_id=int(account.id),
+                scope="platform",
+                provider_name="chatgpt",
+                credential_type="token",
+                key="access_token",
+                value="preflight-at",
+                is_primary=True,
+            )
+        )
+        session.commit()
+
+    captured = {}
+
+    def fake_preflight(pool, **kwargs):
+        captured["pool"] = pool
+        captured.update(kwargs)
+        return {
+            "ok": True,
+            "total_pool": 2,
+            "total": 2,
+            "success_count": 2,
+            "failure_count": 0,
+            "removed_count": 0,
+            "cleaned_proxy_pool": pool,
+            "results": [],
+        }
+
+    monkeypatch.setattr(
+        "workbenches.kakao_proxy_preflight.preflight_kakao_proxy_pool",
+        fake_preflight,
+    )
+
+    result = WorkbenchesService().test_proxy_pool(
+        {
+            "proxy_pool": "kr-1\nkr-2",
+            "kind": "kakao_kr",
+            "full_scan": True,
+            "concurrency": 32,
+        }
+    )
+
+    assert captured["role"] == "checkout"
+    assert captured["access_token"] == "preflight-at"
+    assert captured["access_tokens"] == [("preflight-at", "preflight@example.com")]
+    assert captured["outer_proxy"] == "http://127.0.0.1:7890"
+    assert captured["sample_size"] is None
+    assert captured["concurrency"] == 3
+    assert result["token_account"] == "preflight@example.com"
+    assert result["full_scan"] is True
+
+
 def test_customer_api_submits_local_link_in_ready_link_mode():
     from workbenches.kakao_open_api import submit_order
 
@@ -122,6 +206,7 @@ def test_customer_api_submits_local_link_in_ready_link_mode():
         "secret-access-token",
         "https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
         cdk_key="AAAA-BBBB-CCCC-DDDD",
+        api_base="http://kakao.sunny1023.tech",
         session=Client(),
     )
 
@@ -131,7 +216,9 @@ def test_customer_api_submits_local_link_in_ready_link_mode():
         "mode": "READY_LINK",
         "access_token": "secret-access-token",
         "payment_url": "https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
+        "payment_method": "kakao_pay",
     }
+    assert "productType" not in captured["json"]
     assert captured["headers"]["X-CDK-Key"] == "AAAA-BBBB-CCCC-DDDD"
     assert result["order_id"] == "order-123"
     assert "secret-access-token" not in json.dumps(result)
@@ -172,7 +259,7 @@ def test_customer_api_polls_with_customer_token():
     assert result["subscription"]["status"] == "PLUS"
 
 
-def test_local_link_is_paid_by_customer_api_and_cdk_moves_after_plus(monkeypatch):
+def test_local_link_is_paid_by_customer_api_and_cdk_is_released_after_plus(monkeypatch):
     from application import workbench_pipeline as pipeline
     from workbenches import kakao_open_api
 
@@ -187,8 +274,7 @@ def test_local_link_is_paid_by_customer_api_and_cdk_moves_after_plus(monkeypatch
             calls.append(("record", kwargs["outcome"]))
 
         def consume_kakao_cdks(self, _profile_id, codes):
-            calls.append(("consume", list(codes)))
-            return {"removed": 1, "remaining": 0, "used": 1, "revision": 2}
+            raise AssertionError("Plus success consumes one server-side use, not the whole CDK")
 
     class Logger:
         def log(self, *_args, **_kwargs):
@@ -221,6 +307,7 @@ def test_local_link_is_paid_by_customer_api_and_cdk_moves_after_plus(monkeypatch
     monkeypatch.setattr(pipeline, "_mark_account_plus", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(pipeline.time, "sleep", lambda _seconds: None)
 
+    released = []
     result = pipeline._run_kakao_customer_api_flow(
         profile_id=1,
         run_id="run-1",
@@ -240,6 +327,7 @@ def test_local_link_is_paid_by_customer_api_and_cdk_moves_after_plus(monkeypatch
         repository=Repository(),
         logger=Logger(),
         claim_cdk=lambda: "AAAA-BBBB-CCCC-DDDD",
+        release_cdk=released.append,
     )
 
     assert calls[0] == (
@@ -248,7 +336,7 @@ def test_local_link_is_paid_by_customer_api_and_cdk_moves_after_plus(monkeypatch
         "https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
         "AAAA-BBBB-CCCC-DDDD",
     )
-    assert ("consume", ["AAAA-BBBB-CCCC-DDDD"]) in calls
+    assert released == ["AAAA-BBBB-CCCC-DDDD"]
     assert result["mode"] == "READY_LINK"
     assert result["plus_confirmed"] is True
     assert all(update.get("stage") != "subscription_cancel" for update in updates)
@@ -313,6 +401,60 @@ def test_failed_customer_order_releases_cdk_without_consuming(monkeypatch):
         )
 
     assert released == ["AAAA-BBBB-CCCC-DDDD"]
+
+
+def test_customer_api_401_retires_rejected_cdk(monkeypatch):
+    from application import workbench_pipeline as pipeline
+    from workbenches import kakao_open_api
+
+    calls = []
+
+    class Repository:
+        def update_item(self, *_args, **_kwargs):
+            return None
+
+        def record_kakao_cdk_usage(self, *_args, **kwargs):
+            calls.append(("record", kwargs["outcome"]))
+
+        def consume_kakao_cdks(self, _profile_id, codes):
+            calls.append(("retire", list(codes)))
+            return {"removed": 1, "remaining": 0, "used": 1, "revision": 2}
+
+    class Logger:
+        def log(self, *_args, **_kwargs):
+            return None
+
+        def is_cancel_requested(self):
+            return False
+
+    monkeypatch.setattr(
+        kakao_open_api,
+        "submit_order",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            kakao_open_api.KakaoOpenApiError(
+                "unauthorized",
+                "CDK rejected",
+                status_code=401,
+            )
+        ),
+    )
+
+    with pytest.raises(kakao_open_api.KakaoOpenApiError, match="CDK rejected"):
+        pipeline._run_kakao_customer_api_flow(
+            profile_id=1,
+            run_item_id=10,
+            account_id=None,
+            token="AT",
+            link="https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
+            config={"api_payment": {"cdk_pool": "AAAA-BBBB-CCCC-DDDD"}},
+            final_result={},
+            repository=Repository(),
+            logger=Logger(),
+            claim_cdk=lambda: "AAAA-BBBB-CCCC-DDDD",
+        )
+
+    assert ("retire", ["AAAA-BBBB-CCCC-DDDD"]) in calls
+    assert ("record", "cdk_rejected") in calls
 
 
 def test_manual_subscription_verification_persists_plan(monkeypatch):

@@ -470,6 +470,11 @@ def _run_kakao_customer_api_flow(
 
     payment = dict(config.get("api_payment") or {})
     cdk = claim_cdk() if claim_cdk is not None else next(iter(_kakao_cdk_codes(config)), None)
+    while not cdk and claim_cdk is not None and not logger.is_cancel_requested():
+        # Another locally extracted link may already be using the same reusable
+        # CDK. Wait for that remote order to finish instead of failing the item.
+        time.sleep(0.25)
+        cdk = claim_cdk()
     if not cdk:
         raise RuntimeError("韩国支付 CDK 池中没有可用 CDK")
 
@@ -508,9 +513,18 @@ def _run_kakao_customer_api_flow(
             timeout=float(payment.get("submit_timeout") or 75.0),
         )
     except KakaoOpenApiError as exc:
-        if not exc.uncertain:
-            release()
-        record("submit_uncertain" if exc.uncertain else "submit_failed", message=str(exc))
+        if exc.status_code == 401:
+            retired = repository.consume_kakao_cdks(profile_id, [cdk])
+            record("cdk_rejected", message=str(exc))
+            logger.log(
+                "Customer API 已拒绝该 CDK，已移入不可用池",
+                level="warning",
+                detail={"stage": "api_payment", "run_item_id": run_item_id, "cdk_pool": retired},
+            )
+        else:
+            if not exc.uncertain:
+                release()
+            record("submit_uncertain" if exc.uncertain else "submit_failed", message=str(exc))
         raise
 
     order_id = str(submitted.get("order_id") or "")
@@ -590,8 +604,10 @@ def _run_kakao_customer_api_flow(
                 account_id,
                 {"plan": "plus", "source": "i7wap_customer_api", "checked_at": checked_at},
             )
-            consumed = repository.consume_kakao_cdks(profile_id, [cdk])
-            state["cdk_pool"] = consumed
+            # Plus confirmation consumes one server-side use, not the whole
+            # CDK. Release the local in-flight reservation so the same key can
+            # submit another already-extracted NicePay link.
+            release()
             record("plus_confirmed", message="Customer API confirmed Plus", order_id=order_id)
             final_result["payment"] = state
             repository.update_item(run_item_id, result=final_result, stage="plus_confirmed")
@@ -826,6 +842,30 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         detail={"run_id": run_id, "module_key": module_key, "entry_mode": entry_mode, "concurrency": concurrency},
     )
 
+    def fail_before_dispatch(error: str) -> None:
+        """Finish both task state and workbench state on pre-dispatch validation errors."""
+        now = _utcnow()
+        for raw_item in raw_items:
+            item_id = int(raw_item.get("run_item_id") or raw_item.get("id") or 0)
+            if item_id <= 0:
+                continue
+            repository.update_item(
+                item_id,
+                status="failed",
+                stage="completed",
+                error_code="pre_dispatch_validation",
+                error_message=error,
+                finished_at=now,
+            )
+        repository.update_run(
+            run_id,
+            status="failed",
+            stage="completed",
+            error_count=len(raw_items),
+            finished_at=now,
+        )
+        logger.finish("failed", error=error)
+
     proxy_assignments: list[dict[str, Any]] = [dict(config) for _ in raw_items]
     proxy_usage: dict[str, Any] = {}
     if module_key == "upi":
@@ -858,7 +898,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     "retry_after_epoch": 0.0,
                 }]
             if not credentials:
-                logger.finish("failed", error="Foarge CDK pool has no usable credential")
+                fail_before_dispatch("Foarge CDK pool has no usable credential")
                 return
             for index, assignment in enumerate(proxy_assignments):
                 offset = index % len(credentials)
@@ -872,14 +912,6 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         from workbenches.kakao_proxy_allocator import reserve_kakao_proxy_assignments
 
         canonical = canonical_kakao_config(config)
-        if dict(canonical.get("api_payment") or {}).get("enabled"):
-            cdk_count = len(_kakao_cdk_codes(canonical))
-            if cdk_count < len(raw_items):
-                logger.finish(
-                    "failed",
-                    error=f"Kakao CDK 数量不足：需要 {len(raw_items)} 个，当前 {cdk_count} 个",
-                )
-                return
         profile_id = int(payload.get("profile_id") or 1)
         proxy_assignments, proxy_usage = reserve_kakao_proxy_assignments(
             profile_id,

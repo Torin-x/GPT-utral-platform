@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from workbenches.kakao_proxy_preflight import preflight_kakao_proxy_pool
+from vendor.turb_gpt_free_register.core import kakao_extract, kakao_proxy_bridge
+
+
+class FakeKakaoExtract:
+    def __init__(self) -> None:
+        self.active = 0
+        self.max_active = 0
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def normalize_proxy_url(value: str) -> str:
+        return value.strip()
+
+    @staticmethod
+    def proxy_chain_key(value: str) -> str:
+        return value.strip().lower()
+
+    @staticmethod
+    def proxy_label(value: str) -> str:
+        return value.rsplit("-", 1)[-1]
+
+    def preflight_checkout_access(self, token, proxy, *, outer_proxy):
+        assert token == "AT"
+        assert outer_proxy == "http://127.0.0.1:7890"
+        with self.lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        time.sleep(0.02)
+        with self.lock:
+            self.active -= 1
+        index = int(proxy.rsplit("-", 1)[-1])
+        return (True, "KR") if index % 2 == 0 else (False, "ChatGPT /me failed 403: edge block")
+
+    def preflight_proxy(self, proxy, role, *, outer_proxy):
+        assert role == "promotion"
+        assert outer_proxy == ""
+        index = int(proxy.rsplit("-", 1)[-1])
+        return (True, "VN") if index < 3 else (False, "出口国家 US，要求 VN")
+
+
+def test_kr_full_preflight_is_concurrent_and_keeps_original_order():
+    fake = FakeKakaoExtract()
+    pool = "\n".join(f"proxy-{index}" for index in range(10))
+
+    result = preflight_kakao_proxy_pool(
+        pool,
+        role="checkout",
+        access_token="AT",
+        outer_proxy="http://127.0.0.1:7890",
+        concurrency=5,
+        kakao_extract=fake,
+    )
+
+    assert fake.max_active > 1
+    assert result["concurrency"] == 5
+    assert result["success_count"] == 5
+    assert result["failure_count"] == 5
+    assert result["cleaned_proxy_pool"].splitlines() == [
+        "proxy-0",
+        "proxy-2",
+        "proxy-4",
+        "proxy-6",
+        "proxy-8",
+    ]
+    assert [item["status_code"] for item in result["results"] if not item["ok"]] == [403] * 5
+    assert {item["country"] for item in result["results"]} == {"KR"}
+
+
+def test_vn_preflight_uses_country_check_and_prunes_failures():
+    result = preflight_kakao_proxy_pool(
+        "proxy-0\nproxy-1\nproxy-2\nproxy-3",
+        role="promotion",
+        concurrency=4,
+        kakao_extract=FakeKakaoExtract(),
+    )
+
+    assert result["expected_country"] == "VN"
+    assert result["cleaned_proxy_pool"].splitlines() == ["proxy-0", "proxy-1", "proxy-2"]
+
+
+def test_kr_preflight_requires_access_token():
+    with pytest.raises(ValueError, match="Access Token"):
+        preflight_kakao_proxy_pool(
+            "proxy-0",
+            role="checkout",
+            kakao_extract=FakeKakaoExtract(),
+        )
+
+
+def test_sample_preflight_keeps_unchecked_nodes():
+    result = preflight_kakao_proxy_pool(
+        "proxy-0\nproxy-1\nproxy-2\nproxy-3\nproxy-4",
+        role="promotion",
+        concurrency=2,
+        sample_size=2,
+        kakao_extract=FakeKakaoExtract(),
+    )
+
+    assert result["total"] == 2
+    assert result["cleaned_proxy_pool"].splitlines() == [
+        "proxy-0",
+        "proxy-1",
+        "proxy-2",
+        "proxy-3",
+    ]
+
+
+def test_all_401_is_treated_as_bad_token_instead_of_emptying_pool():
+    fake = FakeKakaoExtract()
+    fake.preflight_checkout_access = lambda *_args, **_kwargs: (
+        False,
+        "ChatGPT /me failed 401: unauthorized",
+    )
+
+    with pytest.raises(ValueError, match="代理池未修改"):
+        preflight_kakao_proxy_pool(
+            "proxy-0\nproxy-1",
+            role="checkout",
+            access_token="AT",
+            concurrency=2,
+            kakao_extract=fake,
+        )
+
+
+def test_vendored_extract_loads_its_package_local_proxy_bridge(monkeypatch):
+    class FakeServer:
+        server_address = ("127.0.0.1", 43210)
+
+        def __init__(self, address, handler):
+            assert address == ("127.0.0.1", 0)
+            self.handler = handler
+
+        def serve_forever(self):
+            return None
+
+    class FakeThread:
+        def __init__(self, *, target, daemon):
+            assert daemon is True
+            self.target = target
+
+        def start(self):
+            return None
+
+    monkeypatch.setattr(
+        kakao_proxy_bridge.UpstreamProxy,
+        "parse",
+        lambda _proxy: SimpleNamespace(
+            username="user",
+            password="pass",
+            host="proxy.example",
+            port=1080,
+        ),
+    )
+    monkeypatch.setattr(kakao_proxy_bridge, "ThreadingTCPServer", FakeServer)
+    monkeypatch.setattr(kakao_extract.threading, "Thread", FakeThread)
+
+    server, local_proxy = kakao_extract.start_chained_proxy_bridge(
+        "socks5://user:pass@proxy.example:1080",
+        "http://127.0.0.1:7890",
+    )
+
+    assert isinstance(server, FakeServer)
+    assert local_proxy == "http://user:pass@127.0.0.1:43210"
+
+
+@pytest.mark.parametrize("error_type", [ModuleNotFoundError, ImportError])
+def test_import_error_aborts_cleaning_and_preserves_pool(error_type):
+    fake = FakeKakaoExtract()
+
+    def fail_import(*_args, **_kwargs):
+        raise error_type("missing local bridge")
+
+    fake.preflight_proxy = fail_import
+
+    with pytest.raises(RuntimeError, match="代理池未修改"):
+        preflight_kakao_proxy_pool(
+            "proxy-0\nproxy-1\nproxy-2",
+            role="promotion",
+            concurrency=3,
+            kakao_extract=fake,
+        )
+
+
+def test_identical_worker_exceptions_abort_cleaning():
+    fake = FakeKakaoExtract()
+
+    def fail_locally(*_args, **_kwargs):
+        raise RuntimeError("local setup failed")
+
+    fake.preflight_proxy = fail_locally
+
+    with pytest.raises(RuntimeError, match="代理池未修改"):
+        preflight_kakao_proxy_pool(
+            "proxy-0\nproxy-1",
+            role="promotion",
+            concurrency=2,
+            kakao_extract=fake,
+        )
+
+
+def test_kr_preflight_rotates_to_next_token_after_401():
+    fake = FakeKakaoExtract()
+    attempted_tokens = []
+
+    def check_token(token, _proxy, *, outer_proxy):
+        assert outer_proxy == ""
+        attempted_tokens.append(token)
+        if token == "expired-at":
+            return False, "ChatGPT /me failed 401: unauthorized"
+        return True, "KR"
+
+    fake.preflight_checkout_access = check_token
+
+    result = preflight_kakao_proxy_pool(
+        "proxy-0",
+        role="checkout",
+        access_tokens=[
+            ("expired-at", "expired@example.com"),
+            ("valid-at", "valid@example.com"),
+        ],
+        concurrency=1,
+        kakao_extract=fake,
+    )
+
+    assert attempted_tokens == ["expired-at", "valid-at"]
+    assert result["success_count"] == 1
+    assert result["token_account"] == "valid@example.com"
+    assert result["token_candidate_count"] == 2
+    assert result["results"][0]["tokens_tried"] == 2
+
+
+def test_kr_preflight_distributes_proxies_across_account_tokens():
+    fake = FakeKakaoExtract()
+    attempted = []
+
+    def check_token(token, proxy, *, outer_proxy):
+        assert outer_proxy == ""
+        attempted.append((proxy, token))
+        return True, "KR"
+
+    fake.preflight_checkout_access = check_token
+
+    result = preflight_kakao_proxy_pool(
+        "proxy-0\nproxy-1\nproxy-2",
+        role="checkout",
+        access_tokens=[
+            ("at-0", "zero@example.com"),
+            ("at-1", "one@example.com"),
+            ("at-2", "two@example.com"),
+        ],
+        concurrency=1,
+        kakao_extract=fake,
+    )
+
+    assert attempted == [
+        ("proxy-0", "at-0"),
+        ("proxy-1", "at-1"),
+        ("proxy-2", "at-2"),
+    ]
+    assert result["success_count"] == 3
+    assert result["token_accounts"] == [
+        "zero@example.com",
+        "one@example.com",
+        "two@example.com",
+    ]
