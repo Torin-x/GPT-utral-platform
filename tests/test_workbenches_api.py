@@ -719,6 +719,85 @@ def test_kakao_run_item_records_stage_timings_for_account_timeline():
     assert timings["extracting"]["elapsed_seconds"] >= 0
 
 
+def test_kakao_run_item_stage_does_not_regress_from_bridge_events():
+    repository = WorkbenchesRepository()
+    run_id = "run_kakao_monotonic_stage"
+    repository.create_run(
+        WorkbenchRunModel(
+            id=run_id,
+            task_id="task_kakao_monotonic_stage",
+            module_key="kakao",
+            entry_mode="existing_accounts",
+            status="running",
+            stage="running",
+            total=1,
+        ),
+        [
+            WorkbenchRunItemModel(
+                run_id=run_id,
+                sequence=1,
+                email="monotonic-stage@example.com",
+                status="pending",
+                stage="pending",
+            )
+        ],
+    )
+    item_id = int(repository.list_items(run_id)[0]["id"])
+
+    repository.update_item(
+        item_id,
+        status="running",
+        stage="preflight",
+        started_at=datetime.now(timezone.utc),
+    )
+    extracting = repository.update_item(item_id, stage="extracting")
+    assert extracting["stage"] == "extracting"
+    assert extracting["result"]["workflow_status"] == "extracting_link"
+
+    delayed_preflight = repository.update_item(item_id, stage="preflight")
+    assert delayed_preflight["stage"] == "extracting"
+    assert delayed_preflight["result"]["workflow_status"] == "extracting_link"
+
+    for bridge_stage in ("checkout", "promotion", "provider", "approval", "redirect"):
+        bridge_update = repository.update_item(item_id, stage=bridge_stage)
+        assert bridge_update["stage"] == "extracting"
+        assert bridge_update["result"]["workflow_status"] == "extracting_link"
+
+    repository.update_item(item_id, stage="saving")
+    paying = repository.update_item(item_id, stage="api_payment")
+    assert paying["result"]["workflow_status"] == "paying"
+
+    delayed_approval = repository.update_item(item_id, stage="approval")
+    assert delayed_approval["stage"] == "api_payment"
+    assert delayed_approval["result"]["workflow_status"] == "paying"
+
+    unknown_bridge_stage = repository.update_item(item_id, stage="engine")
+    assert unknown_bridge_stage["stage"] == "api_payment"
+    assert unknown_bridge_stage["result"]["workflow_status"] == "paying"
+
+    expected_later_stages = (
+        ("plus_recheck", "preflight"),
+        ("subscription_cancel", "provider"),
+        ("codex_followup", "saving"),
+        ("completed", "checkout"),
+    )
+    latest = unknown_bridge_stage
+    for main_stage, delayed_bridge_stage in expected_later_stages:
+        latest = repository.update_item(item_id, stage=main_stage)
+        delayed_update = repository.update_item(item_id, stage=delayed_bridge_stage)
+        assert delayed_update["stage"] == main_stage
+        latest = delayed_update
+
+    timings = latest["result"]["stage_timings"]
+    assert timings["preflight"]["attempts"] == 1
+    assert timings["extracting"]["attempts"] == 1
+    assert timings["saving"]["attempts"] == 1
+    assert timings["api_payment"]["attempts"] == 1
+    assert timings["plus_recheck"]["attempts"] == 1
+    assert timings["subscription_cancel"]["attempts"] == 1
+    assert timings["codex_followup"]["attempts"] == 1
+
+
 def test_clear_kakao_failed_results_retains_any_row_with_a_generated_link(client):
     repository = WorkbenchesRepository()
     run_id = "run_kakao_clear_mixed"
