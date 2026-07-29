@@ -62,6 +62,38 @@ _KAKAO_TIMED_STAGES = frozenset(
         "codex_followup",
     }
 )
+_KAKAO_STAGE_ALIASES = {
+    "registration_preparing": "registering",
+    "registration_material": "registering",
+    "registration_material_ready": "registering",
+    "checkout": "extracting",
+    "promotion": "extracting",
+    "provider": "extracting",
+    "approval": "extracting",
+    "redirect": "extracting",
+    "codex_oauth": "codex_followup",
+}
+_KAKAO_STAGE_ORDER = {
+    **{stage: 0 for stage in ("pending", "queued", "created")},
+    **{
+        stage: 1
+        for stage in (
+            "preparing",
+            "registering",
+            "credential_ready",
+            "parse_credentials",
+            "select_accounts",
+        )
+    },
+    "preflight": 2,
+    "extracting": 3,
+    "saving": 4,
+    "api_payment": 5,
+    "plus_recheck": 6,
+    "subscription_cancel": 7,
+    "codex_followup": 8,
+    "completed": 9,
+}
 _KAKAO_CDK_LOCK = Lock()
 _KAKAO_CDK_RESERVATIONS: dict[int, set[str]] = {}
 _FOARGE_CREDENTIAL_LOCK = Lock()
@@ -137,6 +169,36 @@ def _stage_timestamp(value: datetime) -> str:
     return normalized.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _canonical_kakao_stage(value) -> str:
+    stage = str(value or "").strip().lower()
+    return _KAKAO_STAGE_ALIASES.get(stage, stage)
+
+
+def _normalize_kakao_stage_change(
+    item: WorkbenchRunItemModel,
+    run: WorkbenchRunModel | None,
+    changes: dict,
+) -> None:
+    if (
+        run is None
+        or str(run.module_key or "").strip().lower() != "kakao"
+        or "stage" not in changes
+    ):
+        return
+
+    previous_stage = _canonical_kakao_stage(item.stage)
+    next_stage = _canonical_kakao_stage(changes.get("stage"))
+    previous_order = _KAKAO_STAGE_ORDER.get(previous_stage)
+    next_order = _KAKAO_STAGE_ORDER.get(next_stage)
+
+    if previous_order is not None and (
+        next_order is None or next_order < previous_order
+    ):
+        changes["stage"] = previous_stage
+        return
+    changes["stage"] = next_stage
+
+
 def _merge_kakao_stage_timings(
     item: WorkbenchRunItemModel,
     run: WorkbenchRunModel | None,
@@ -164,8 +226,8 @@ def _merge_kakao_stage_timings(
             stage = str(raw_stage or "").strip().lower()
             timings[stage] = {**timings.get(stage, {}), **dict(raw_entry)}
 
-    previous_stage = str(item.stage or "").strip().lower()
-    next_stage = str(changes.get("stage", previous_stage) or "").strip().lower()
+    previous_stage = _canonical_kakao_stage(item.stage)
+    next_stage = _canonical_kakao_stage(changes.get("stage", previous_stage))
     next_status = str(changes.get("status", item.status) or "").strip().lower()
     transition_at = changes.get("started_at")
     transition_time = transition_at if isinstance(transition_at, datetime) else now
@@ -1223,6 +1285,7 @@ class WorkbenchesRepository:
                 return None
             now = _utcnow()
             run = session.get(WorkbenchRunModel, item.run_id)
+            _normalize_kakao_stage_change(item, run, changes)
             merged_result = _merge_kakao_stage_timings(item, run, result, changes, now)
             for key, value in changes.items():
                 if hasattr(item, key):
