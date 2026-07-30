@@ -172,7 +172,21 @@ def test_email_import_outlook_pool_supports_both_delimiters_and_hides_secrets(
     assert legacy_state["pool_summary"]["available"] >= 1
 
 
-def test_email_import_generic_api_as_registered_builds_registered_account_graph(client):
+def test_email_import_generic_api_as_registered_builds_registered_account_graph(
+    client,
+    monkeypatch,
+):
+    queued_ids: list[int] = []
+
+    def fake_create(account_ids, *, concurrency):
+        assert concurrency == 10
+        queued_ids.extend(account_ids)
+        return {"task_id": "task_subscription_test"}
+
+    monkeypatch.setattr(
+        "application.tasks.create_subscription_verify_task",
+        fake_create,
+    )
     line = "registered@example.com====https://mail.example.test/code====CHATGPT_AT====TOTP_VALUE"
     response = client.post(
         "/api/account-tools/email-import",
@@ -181,6 +195,12 @@ def test_email_import_generic_api_as_registered_builds_registered_account_graph(
 
     assert response.status_code == 200
     assert response.json()["inserted"] == 1
+    assert response.json()["verification"] == {
+        "status": "queued",
+        "task_id": "task_subscription_test",
+        "total": 1,
+        "max_workers": 10,
+    }
     for secret in ("https://mail.example.test/code", "CHATGPT_AT", "TOTP_VALUE"):
         assert secret not in response.text
 
@@ -196,6 +216,7 @@ def test_email_import_generic_api_as_registered_builds_registered_account_graph(
     assert overview is not None
     assert overview.codex_status == "not_run"
     assert overview.get_summary()["imported_registered"] is True
+    assert queued_ids == [int(model.id or 0)]
     credentials = {item["key"]: item["value"] for item in graph["credentials"]}
     assert credentials["access_token"] == "CHATGPT_AT"
     assert credentials["totp_secret"] == "TOTP_VALUE"

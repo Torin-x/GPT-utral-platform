@@ -30,6 +30,7 @@ from application.phone_binding import PhoneBindingService
 TASK_TYPE_REGISTER = "register"
 TASK_TYPE_ACCOUNT_CHECK = "account_check"
 TASK_TYPE_ACCOUNT_CHECK_ALL = "account_check_all"
+TASK_TYPE_SUBSCRIPTION_VERIFY = "subscription_verify"
 TASK_TYPE_PLATFORM_ACTION = "platform_action"
 TASK_TYPE_PHONE_BIND = "phone_bind"
 TASK_TYPE_CODEX_OAUTH = "codex_oauth"
@@ -139,7 +140,11 @@ def _task_account_keys(task_type: str, payload: dict[str, Any]) -> list[str]:
         account_id = int(payload.get("account_id", 0) or 0)
         if account_id > 0:
             return [f"account:{account_id}"]
-    if task_type in {TASK_TYPE_PHONE_BIND, TASK_TYPE_CODEX_OAUTH}:
+    if task_type in {
+        TASK_TYPE_PHONE_BIND,
+        TASK_TYPE_CODEX_OAUTH,
+        TASK_TYPE_SUBSCRIPTION_VERIFY,
+    }:
         ids = [int(item) for item in payload.get("ids") or [] if int(item or 0) > 0]
         if not ids and int(payload.get("account_id") or 0) > 0:
             ids = [int(payload.get("account_id") or 0)]
@@ -321,6 +326,27 @@ def create_account_check_all_task(platform: str = "", limit: int = 50) -> dict[s
         platform=platform,
         payload={"platform": platform, "limit": int(limit or 50)},
         progress_total=max(int(limit or 50), 1),
+    )
+
+
+def create_subscription_verify_task(
+    account_ids: list[int],
+    *,
+    concurrency: int = 10,
+) -> dict[str, Any]:
+    ids = list(
+        dict.fromkeys(
+            int(account_id)
+            for account_id in account_ids
+            if int(account_id or 0) > 0
+        )
+    )
+    worker_count = max(1, min(int(concurrency or 10), 10))
+    return create_task(
+        task_type=TASK_TYPE_SUBSCRIPTION_VERIFY,
+        platform="chatgpt",
+        payload={"ids": ids, "concurrency": worker_count},
+        progress_total=len(ids),
     )
 
 
@@ -890,6 +916,7 @@ def execute_task(task_id: str) -> None:
         TASK_TYPE_REGISTER: _execute_register_task,
         TASK_TYPE_ACCOUNT_CHECK: _execute_account_check_task,
         TASK_TYPE_ACCOUNT_CHECK_ALL: _execute_account_check_all_task,
+        TASK_TYPE_SUBSCRIPTION_VERIFY: _execute_subscription_verify_task,
         TASK_TYPE_PLATFORM_ACTION: _execute_platform_action_task,
         TASK_TYPE_PHONE_BIND: _execute_phone_bind_task,
         TASK_TYPE_CODEX_OAUTH: _execute_codex_oauth_task,
@@ -2228,4 +2255,52 @@ def _execute_account_check_all_task(payload: dict[str, Any], logger: TaskLogger)
         completed += 1
         logger.set_progress(completed, total)
     logger.set_result_data(results)
+    logger.finish(TASK_STATUS_SUCCEEDED)
+
+
+def _execute_subscription_verify_task(payload: dict[str, Any], logger: TaskLogger) -> None:
+    account_ids = list(
+        dict.fromkeys(
+            int(account_id)
+            for account_id in payload.get("ids") or []
+            if int(account_id or 0) > 0
+        )
+    )
+    if not account_ids:
+        logger.finish(TASK_STATUS_FAILED, error="缺少待验证账号")
+        return
+    worker_count = max(1, min(int(payload.get("concurrency") or 10), 10))
+    logger.set_progress(0, len(account_ids))
+
+    from application.account_checks import AccountChecksService
+
+    final_result: dict[str, Any] | None = None
+    for event in AccountChecksService().refresh_plan_events(
+        "chatgpt",
+        account_ids=account_ids,
+        max_workers=worker_count,
+    ):
+        if event.get("type") == "progress":
+            item = dict(event.get("item") or {})
+            if item.get("ok"):
+                logger.record_success()
+                logger.log(
+                    f"账号 {item.get('account_id')} 订阅验证完成: {item.get('plan') or 'unknown'}",
+                    level="success",
+                )
+            else:
+                error_code = str(item.get("error_code") or "subscription_verify_failed")
+                logger.record_error(f"账号 {item.get('account_id')}: {error_code}")
+                logger.log(
+                    f"账号 {item.get('account_id')} 订阅验证失败: {error_code}",
+                    level="error",
+                )
+            logger.set_progress(
+                int(event.get("completed") or 0),
+                int(event.get("total") or len(account_ids)),
+            )
+        elif event.get("type") == "completed":
+            final_result = dict(event.get("result") or {})
+
+    logger.set_result_data(final_result or {})
     logger.finish(TASK_STATUS_SUCCEEDED)

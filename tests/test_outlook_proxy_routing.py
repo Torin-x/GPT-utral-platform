@@ -13,6 +13,8 @@ LEGACY_ROOT = ROOT / "vendor" / "turb_gpt_free_register"
 
 def _legacy_env(**updates: str) -> dict[str, str]:
     env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     env.update(updates)
     return env
 
@@ -23,6 +25,7 @@ def _run_legacy(script: str, **env_updates: str) -> subprocess.CompletedProcess[
         cwd=LEGACY_ROOT,
         env=_legacy_env(**env_updates),
         text=True,
+        encoding="utf-8",
         capture_output=True,
         check=False,
         timeout=30,
@@ -111,6 +114,7 @@ print(proxy.pick_proxy())
             cwd=LEGACY_ROOT,
             env=_legacy_env(PROXY_STATE_PATH=str(state_path)),
             text=True,
+            encoding="utf-8",
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
