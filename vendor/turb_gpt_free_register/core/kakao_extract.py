@@ -337,6 +337,8 @@ def start_chained_proxy_bridge(proxy: str, outer_proxy: str) -> tuple[Any, str]:
     Handler.upstream = upstream
     Handler.outer_proxy = outer_proxy
     Handler.passthrough_client_auth = True
+    # Keep the callback unbound: BridgeHandler reads it through an instance.
+    Handler.bridge_log = staticmethod(lambda message: log(message, "[WARN] "))
     server = ThreadingTCPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

@@ -183,6 +183,8 @@ def test_vendored_extract_loads_its_package_local_proxy_bridge(monkeypatch):
         def start(self):
             return None
 
+    messages = []
+    monkeypatch.setattr(kakao_extract, "log", lambda message, *_args: messages.append(message))
     monkeypatch.setattr(
         kakao_proxy_bridge.UpstreamProxy,
         "parse",
@@ -203,6 +205,10 @@ def test_vendored_extract_loads_its_package_local_proxy_bridge(monkeypatch):
 
     assert isinstance(server, FakeServer)
     assert local_proxy == "http://user:pass@127.0.0.1:43210"
+    assert callable(server.handler.bridge_log)
+    server.handler.bridge_log("bridge diagnostic")
+    assert messages[-1] == "bridge diagnostic"
+    assert "127.0.0.1:7890 -> proxy.example:1080" in messages[0]
 
 
 @pytest.mark.parametrize("error_type", [ModuleNotFoundError, ImportError])

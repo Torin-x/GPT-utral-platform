@@ -26,6 +26,7 @@ import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 from urllib.parse import unquote, urlsplit
 
 
@@ -175,6 +176,16 @@ def autodetect_proxy_file(prefix: str) -> Path:
 class BridgeHandler(socketserver.BaseRequestHandler):
     upstream: UpstreamProxy
     outer_proxy: str | None = None
+    bridge_log: Callable[[str], None] | None = None
+
+    def _report(self, message: str) -> None:
+        reporter = getattr(self, "bridge_log", None)
+        if callable(reporter):
+            try:
+                reporter(message)
+            except Exception:
+                # Diagnostics must never interrupt the CONNECT response path.
+                pass
 
     @staticmethod
     def _read_response_headers(sock: socket.socket, limit: int = 4096) -> bytes:
@@ -214,6 +225,11 @@ class BridgeHandler(socketserver.BaseRequestHandler):
             status = response.split(b"\r\n", 1)[0]
             if b" 200 " not in status and not status.endswith(b" 200"):
                 detail = status.decode("iso-8859-1", errors="replace") or "empty response"
+                self._report(
+                    "代理桥外层 CONNECT 失败："
+                    f"outer={parsed.hostname}:{parsed.port or 80} "
+                    f"upstream={target} status={detail[:160]}"
+                )
                 raise OSError(f"outer proxy CONNECT failed: {detail}")
             return outer_sock
         except Exception:
@@ -233,6 +249,7 @@ class BridgeHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         client = self.request
         upstream_sock = None
+        stage = "read_client_connect"
         try:
             data = self._read_headers()
             if not data:
@@ -247,7 +264,9 @@ class BridgeHandler(socketserver.BaseRequestHandler):
             if ":" not in target:
                 target += ":443"
 
+            stage = "outer_to_upstream"
             upstream_sock = self._connect_upstream()
+            stage = "upstream_to_target"
             token = base64.b64encode(f"{self.upstream.username}:{self.upstream.password}".encode()).decode()
             connect = (
                 f"CONNECT {target} HTTP/1.0\r\n"
@@ -259,12 +278,22 @@ class BridgeHandler(socketserver.BaseRequestHandler):
             response = self._read_response_headers(upstream_sock)
             status = response.split(b"\r\n", 1)[0]
             if b" 200 " not in status and not status.endswith(b" 200"):
+                detail = status.decode("iso-8859-1", errors="replace") or "empty response"
+                self._report(
+                    "代理桥上游 CONNECT 失败："
+                    f"upstream={self.upstream.host}:{self.upstream.port} "
+                    f"target={target} status={detail[:160]}"
+                )
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n" + status)
                 return
 
             client.sendall(b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: proxy10-bridge\r\n\r\n")
-            self._relay(client, upstream_sock)
+            self._relay(client, upstream_sock, target=target)
         except Exception as exc:
+            self._report(
+                "代理桥连接异常："
+                f"stage={stage} type={type(exc).__name__}"
+            )
             try:
                 client.sendall(f"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n{type(exc).__name__}: {exc}".encode())
             except Exception:
@@ -276,14 +305,17 @@ class BridgeHandler(socketserver.BaseRequestHandler):
                 except Exception:
                     pass
 
-    @staticmethod
-    def _relay(a: socket.socket, b: socket.socket) -> None:
+    def _relay(self, a: socket.socket, b: socket.socket, *, target: str) -> None:
         a.setblocking(False)
         b.setblocking(False)
         sockets = [a, b]
         while True:
             readable, _, exceptional = select.select(sockets, [], sockets, 120)
-            if exceptional or not readable:
+            if exceptional:
+                self._report(f"代理桥隧道异常断开：stage=relay target={target} reason=socket_exception")
+                break
+            if not readable:
+                self._report(f"代理桥隧道超时断开：stage=relay target={target} timeout=120s")
                 break
             for src in readable:
                 dst = b if src is a else a
@@ -294,7 +326,13 @@ class BridgeHandler(socketserver.BaseRequestHandler):
                     dst.sendall(data)
                 except BlockingIOError:
                     continue
-                except OSError:
+                except OSError as exc:
+                    direction = "client_to_upstream" if src is a else "upstream_to_client"
+                    self._report(
+                        "代理桥隧道转发异常："
+                        f"stage=relay target={target} direction={direction} "
+                        f"type={type(exc).__name__}"
+                    )
                     return
 
 
