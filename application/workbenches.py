@@ -4,7 +4,8 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from queue import Queue
+from typing import Any, Callable, Iterator
 
 from sqlmodel import Session, func, select
 
@@ -1253,7 +1254,12 @@ class WorkbenchesService:
             "cancelled_at": cancelled_at,
         }
 
-    def test_proxy_pool(self, payload: dict[str, Any]) -> dict:
+    def test_proxy_pool(
+        self,
+        payload: dict[str, Any],
+        *,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict:
         data = dict(payload or {})
         proxy_pool = str(data.get("proxy_pool") or "").strip()
         if not proxy_pool:
@@ -1324,12 +1330,8 @@ class WorkbenchesService:
                         "KR /me 预检需要账号库中至少有一个 ChatGPT Access Token"
                     )
             try:
-                requested_concurrency = int(data.get("concurrency") or 3)
-                runtime_concurrency = max(
-                    1,
-                    min(int(config.get("kakao_preflight_workers") or 3), 8),
-                )
-                concurrency = max(1, min(requested_concurrency, runtime_concurrency))
+                requested_concurrency = int(data.get("concurrency") or 20)
+                concurrency = max(1, min(requested_concurrency, 20))
                 sample_size = max(1, min(int(data.get("sample_size") or 10), 100))
             except (TypeError, ValueError) as exc:
                 raise ValueError("代理预检并发数或抽样数必须是数字") from exc
@@ -1341,6 +1343,7 @@ class WorkbenchesService:
                 outer_proxy=outer_proxy,
                 concurrency=concurrency,
                 sample_size=None if bool(data.get("full_scan")) else sample_size,
+                on_progress=progress_callback,
             )
             result["token_account"] = str(result.get("token_account") or token_account)
             result["full_scan"] = bool(data.get("full_scan"))
@@ -1365,6 +1368,45 @@ class WorkbenchesService:
         except LegacyBridgeError as exc:
             raise ValueError(f"代理测试未能完成：{exc}") from exc
         return dict(result or {})
+
+    def test_proxy_pool_events(
+        self,
+        payload: dict[str, Any],
+    ) -> Iterator[dict[str, Any]]:
+        events: Queue[dict[str, Any] | object] = Queue()
+        finished = object()
+
+        def progress(detail: dict[str, Any]) -> None:
+            events.put({"type": "progress", **dict(detail or {})})
+
+        def run() -> None:
+            try:
+                result = self.test_proxy_pool(
+                    payload,
+                    progress_callback=progress,
+                )
+                events.put({"type": "completed", "result": result})
+            except Exception as exc:
+                events.put(
+                    {
+                        "type": "error",
+                        "error": str(exc),
+                        "error_type": type(exc).__name__,
+                    }
+                )
+            finally:
+                events.put(finished)
+
+        threading.Thread(
+            target=run,
+            name="kakao-proxy-preflight-stream",
+            daemon=True,
+        ).start()
+        while True:
+            event = events.get()
+            if event is finished:
+                break
+            yield event
 
     def test_foarge(self, payload: dict[str, Any]) -> dict:
         data = dict(payload or {})

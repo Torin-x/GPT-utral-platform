@@ -4,7 +4,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any
+from typing import Any, Callable
 
 
 _STATUS_RE = re.compile(r"\b(?:failed|http)\s+(\d{3})\b", re.IGNORECASE)
@@ -42,6 +42,7 @@ def preflight_kakao_proxy_pool(
     concurrency: int = 32,
     sample_size: int | None = None,
     kakao_extract=None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     module = kakao_extract or _load_kakao_extract()
     normalized_role = str(role or "").strip().lower()
@@ -78,7 +79,7 @@ def preflight_kakao_proxy_pool(
             )
             selected = [all_items[index] for index in indexes]
 
-    workers = max(1, min(int(concurrency or 1), 64, len(selected)))
+    workers = max(1, min(int(concurrency or 1), 20, len(selected)))
     expected_country = "KR" if normalized_role == "checkout" else "VN"
     started_at = time.monotonic()
     token_lock = threading.Lock()
@@ -145,6 +146,24 @@ def preflight_kakao_proxy_pool(
         }
 
     results: list[dict[str, Any]] = []
+
+    def report_progress() -> None:
+        if on_progress is None:
+            return
+        completed = len(results)
+        success_count = sum(1 for item in results if item.get("ok") is True)
+        on_progress(
+            {
+                "completed": completed,
+                "total": len(selected),
+                "success_count": success_count,
+                "failure_count": completed - success_count,
+                "concurrency": workers,
+                "elapsed_ms": int((time.monotonic() - started_at) * 1000),
+            }
+        )
+
+    report_progress()
     with ThreadPoolExecutor(
         max_workers=workers,
         thread_name_prefix="kakao-pool-preflight",
@@ -172,6 +191,7 @@ def preflight_kakao_proxy_pool(
                         "_exception_type": type(exc).__name__,
                     }
                 )
+            report_progress()
     results.sort(key=lambda item: int(item["source_index"]))
     exception_results = [item for item in results if item.get("_exception_type")]
     import_errors = [

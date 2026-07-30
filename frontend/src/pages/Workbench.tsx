@@ -50,7 +50,7 @@ import { UpiAccountResults } from '@/components/upi/UpiAccountResults'
 import { useI18n } from '@/lib/i18n-context'
 import { KAKAO_PROGRESS_STAGES, buildKakaoProgress } from '@/lib/kakao-progress'
 import { UPI_PROGRESS_STAGES, buildUpiProgress } from '@/lib/upi-progress'
-import { API_BASE, apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
+import { API_BASE, apiDownload, apiFetch, cn, getAuthToken, triggerBrowserDownload } from '@/lib/utils'
 import {
   FALLBACK_WORKBENCHES,
   normalizeList,
@@ -743,6 +743,67 @@ function proxyLineStats(value: string) {
   return { total: lines.length, unique: unique.size, duplicates: lines.length - unique.size, invalid: invalid.length }
 }
 
+type ProxyPreflightProgress = {
+  completed: number
+  total: number
+  success_count: number
+  failure_count: number
+  concurrency: number
+  elapsed_ms: number
+}
+
+async function streamProxyPoolTest(
+  payload: Record<string, any>,
+  onProgress: (progress: ProxyPreflightProgress) => void,
+) {
+  const response = await fetch(`${API_BASE}/workbenches/upi/proxy-test/stream`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
+    },
+    body: JSON.stringify(payload),
+  })
+  if (!response.ok) throw new Error(await response.text())
+  if (!response.body) throw new Error('The proxy preflight progress stream is unavailable.')
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  const finalResultRef: { value: Record<string, any> | null } = { value: null }
+  const consume = (line: string) => {
+    if (!line.trim()) return
+    const event = JSON.parse(line) as Record<string, any>
+    if (event.type === 'progress') {
+      onProgress({
+        completed: Number(event.completed || 0),
+        total: Number(event.total || 0),
+        success_count: Number(event.success_count || 0),
+        failure_count: Number(event.failure_count || 0),
+        concurrency: Number(event.concurrency || 1),
+        elapsed_ms: Number(event.elapsed_ms || 0),
+      })
+    } else if (event.type === 'completed') {
+      finalResultRef.value = event.result && typeof event.result === 'object' ? event.result : null
+    } else if (event.type === 'error') {
+      throw new Error(String(event.error || 'Proxy preflight failed.'))
+    }
+  }
+
+  while (true) {
+    const { value, done } = await reader.read()
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done })
+    const lines = buffer.split('\n')
+    buffer = lines.pop() || ''
+    lines.forEach(consume)
+    if (done) break
+  }
+  if (buffer.trim()) consume(buffer)
+  const finalResult = finalResultRef.value
+  if (!finalResult) throw new Error('The proxy preflight stream ended before completion.')
+  return finalResult
+}
+
 function Checkbox({ checked, onChange, label, description, disabled = false }: { checked: boolean; onChange: (checked: boolean) => void; label: string; description?: string; disabled?: boolean }) {
   return (
     <label className="flex min-h-16 cursor-pointer items-start gap-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-sm text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]">
@@ -926,13 +987,15 @@ function CompactProxyPoolRow({
   const [cleaning, setCleaning] = useState(false)
   const [testState, setTestState] = useState<'idle' | 'success' | 'failed'>('idle')
   const [testResult, setTestResult] = useState<any>(null)
+  const [preflightProgress, setPreflightProgress] = useState<ProxyPreflightProgress | null>(null)
   const stats = proxyLineStats(value)
   const draftStats = proxyLineStats(draft)
   const configured = stats.unique > 0
   const needsAttention = stats.invalid > 0
+  const supportsBulkPreflight = testKind === 'kakao_kr' || testKind === 'kakao_vn'
 
   const handleOpenChange = (next: boolean) => {
-    if (saving || cleaning) return
+    if (saving || testing || cleaning) return
     setOpen(next)
     if (next) {
       setDraft(value)
@@ -957,13 +1020,28 @@ function CompactProxyPoolRow({
   const testPool = async () => {
     if (!value.trim()) return
     setTesting(true)
+    setError('')
     setTestState('idle')
     setTestResult(null)
+    setPreflightProgress(supportsBulkPreflight ? {
+      completed: 0,
+      total: Math.min(10, stats.unique),
+      success_count: 0,
+      failure_count: 0,
+      concurrency: 20,
+      elapsed_ms: 0,
+    } : null)
+    if (supportsBulkPreflight) setOpen(true)
     try {
-      const response = await apiFetch('/workbenches/upi/proxy-test', {
-        method: 'POST',
-        body: JSON.stringify({ proxy_pool: value, kind: testKind, sample_size: 10 }),
-      })
+      const response = supportsBulkPreflight
+        ? await streamProxyPoolTest(
+            { proxy_pool: value, kind: testKind, sample_size: 10, concurrency: 20 },
+            setPreflightProgress,
+          )
+        : await apiFetch('/workbenches/upi/proxy-test', {
+            method: 'POST',
+            body: JSON.stringify({ proxy_pool: value, kind: testKind, sample_size: 10 }),
+          })
       setTestState(response?.ok === false ? 'failed' : 'success')
       setTestResult(response)
       setOpen(true)
@@ -979,26 +1057,34 @@ function CompactProxyPoolRow({
       setOpen(true)
     } finally {
       setTesting(false)
+      setPreflightProgress(null)
     }
   }
 
-  const supportsBulkPreflight = testKind === 'kakao_kr' || testKind === 'kakao_vn'
   const cleanPool = async () => {
     if (!supportsBulkPreflight || !draft.trim()) return
     setCleaning(true)
     setError('')
     setTestState('idle')
     setTestResult(null)
+    setPreflightProgress({
+      completed: 0,
+      total: draftStats.unique,
+      success_count: 0,
+      failure_count: 0,
+      concurrency: 20,
+      elapsed_ms: 0,
+    })
     try {
-      const response = await apiFetch('/workbenches/upi/proxy-test', {
-        method: 'POST',
-        body: JSON.stringify({
+      const response = await streamProxyPoolTest(
+        {
           proxy_pool: draft,
           kind: testKind,
           full_scan: true,
-          concurrency: 8,
-        }),
-      })
+          concurrency: 20,
+        },
+        setPreflightProgress,
+      )
       if (typeof response?.cleaned_proxy_pool === 'string') setDraft(response.cleaned_proxy_pool)
       setTestState(Number(response?.failure_count || 0) > 0 ? 'failed' : 'success')
       setTestResult(response)
@@ -1009,6 +1095,7 @@ function CompactProxyPoolRow({
       setTestResult({ total: 0, success_count: 0, failure_count: 0, error: message, results: [] })
     } finally {
       setCleaning(false)
+      setPreflightProgress(null)
     }
   }
 
@@ -1067,7 +1154,7 @@ function CompactProxyPoolRow({
         </Dialog.Trigger>
         <button
           type="button"
-          disabled={disabled || !configured || testing}
+          disabled={disabled || !configured || testing || cleaning}
           onClick={testPool}
           className={cn('m-2 ml-0 inline-flex shrink-0 items-center justify-center gap-1 rounded-md border px-2 text-[10px] transition-colors disabled:opacity-45', compact ? 'min-w-9' : 'min-w-14 sm:min-w-32', testState === 'success' ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500' : testState === 'failed' ? 'border-red-500/30 bg-red-500/10 text-red-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}
           title={text(language, '测试此代理池', 'Test this proxy pool')}
@@ -1089,7 +1176,7 @@ function CompactProxyPoolRow({
               <Dialog.Description className="mt-0.5 text-[11px] text-[var(--text-muted)]">{description}</Dialog.Description>
             </span>
             <Dialog.Close asChild>
-              <button type="button" className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]" title={text(language, '关闭', 'Close')}>
+              <button type="button" disabled={saving || testing || cleaning} className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-45" title={text(language, '关闭', 'Close')}>
                 <X className="h-4 w-4" />
               </button>
             </Dialog.Close>
@@ -1104,7 +1191,7 @@ function CompactProxyPoolRow({
               label={text(language, '代理池内容', 'Proxy pool')}
               value={draft}
               onChange={setDraft}
-              disabled={saving}
+              disabled={saving || testing || cleaning}
               placeholder={placeholder}
               helper={text(language, '支持 http://、socks5://、socks5h:// 或 user:pass@host:port。', 'Supports http://, socks5://, socks5h://, or user:pass@host:port.')}
               language={language}
@@ -1122,6 +1209,37 @@ function CompactProxyPoolRow({
                 </div>
               ))}
             </div>
+            {supportsBulkPreflight && (testing || cleaning) && preflightProgress ? (
+              <div className="mt-4 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 px-3 py-3">
+                <div className="flex items-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    {cleaning ? text(language, '代理池预检中', 'Proxy pool preflight') : text(language, '代理池抽测中', 'Testing proxy pool')}
+                  </span>
+                  <span className="ml-auto font-mono text-xs font-semibold text-[var(--text-primary)]">
+                    {preflightProgress.completed}/{preflightProgress.total}
+                  </span>
+                  <Badge variant="default">{preflightProgress.concurrency}×</Badge>
+                </div>
+                <div
+                  className="mt-2 h-2 overflow-hidden rounded-full bg-[var(--border)]"
+                  role="progressbar"
+                  aria-valuemin={0}
+                  aria-valuemax={Math.max(1, preflightProgress.total)}
+                  aria-valuenow={preflightProgress.completed}
+                >
+                  <div
+                    className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-200"
+                    style={{ width: `${preflightProgress.total > 0 ? Math.min(100, (preflightProgress.completed / preflightProgress.total) * 100) : 0}%` }}
+                  />
+                </div>
+                <div className="mt-2 flex items-center gap-4 text-[10px] text-[var(--text-muted)]">
+                  <span>{text(language, '通过', 'Passed')} <strong className="text-emerald-500">{preflightProgress.success_count}</strong></span>
+                  <span>{text(language, '失败', 'Failed')} <strong className="text-red-500">{preflightProgress.failure_count}</strong></span>
+                  <span className="ml-auto font-mono">{Math.max(0, preflightProgress.elapsed_ms / 1000).toFixed(1)}s</span>
+                </div>
+              </div>
+            ) : null}
             {testResult ? (
               <div className="mt-4 overflow-hidden rounded-lg border border-[var(--border)]">
                 <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--bg-input)] px-3 py-2">
@@ -1148,9 +1266,9 @@ function CompactProxyPoolRow({
               {savedAt ? `${text(language, '上次保存', 'Last saved')} ${formatTime(savedAt)}` : text(language, '首次保存后将跨模式复用', 'The saved pool is shared across modes')}
             </span>
             <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-              {supportsBulkPreflight ? <Button type="button" variant="outline" size="sm" onClick={cleanPool} disabled={saving || cleaning || !draft.trim()}>{cleaning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}{text(language, '并发预检并清理', 'Preflight and clean')}</Button> : null}
-              <Dialog.Close asChild><Button type="button" variant="outline" size="sm" disabled={saving || cleaning}>{text(language, '取消', 'Cancel')}</Button></Dialog.Close>
-              <Button type="button" size="sm" onClick={save} disabled={saving || cleaning}>
+              {supportsBulkPreflight ? <Button type="button" variant="outline" size="sm" onClick={cleanPool} disabled={saving || testing || cleaning || !draft.trim()}>{cleaning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}{text(language, '并发预检并清理', 'Preflight and clean')}</Button> : null}
+              <Dialog.Close asChild><Button type="button" variant="outline" size="sm" disabled={saving || testing || cleaning}>{text(language, '取消', 'Cancel')}</Button></Dialog.Close>
+              <Button type="button" size="sm" onClick={save} disabled={saving || testing || cleaning}>
                 {saving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1.5 h-3.5 w-3.5" />}
                 {text(language, '保存代理池', 'Save pool')}
               </Button>

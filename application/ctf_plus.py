@@ -143,8 +143,6 @@ class CtfPlusAccountsService:
         account = self.repository.get(int(account_id))
         if not account:
             raise ValueError("account not found")
-        if not account.password:
-            raise ValueError("account password is empty")
         log = log_fn or (lambda _message: None)
         normalized_browser_mode = str(browser_mode or "legacy_cloak").strip().lower()
         if normalized_browser_mode in {"legacy", "legacy_cloak", "old_project", "source_project"}:
@@ -173,6 +171,9 @@ class CtfPlusAccountsService:
             self._persist_codex_tokens(account_id=int(account_id), payload=credentials)
             log(f"旧项目 Codex OAuth 成功，已保存 token: {account.email}")
             return {"ok": True, "account_id": int(account_id), "email": account.email}
+
+        if not account.password:
+            raise ValueError("account password is empty")
 
         acquired_profile_id = ""
         phone_cleanup: Callable[[], Any] | None = None

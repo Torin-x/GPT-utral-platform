@@ -80,6 +80,30 @@ def test_kr_full_preflight_is_concurrent_and_keeps_original_order():
     assert {item["country"] for item in result["results"]} == {"KR"}
 
 
+def test_proxy_preflight_caps_workers_at_twenty_and_reports_progress():
+    fake = FakeKakaoExtract()
+    progress = []
+    pool = "\n".join(f"proxy-{index}" for index in range(25))
+
+    result = preflight_kakao_proxy_pool(
+        pool,
+        role="checkout",
+        access_token="AT",
+        outer_proxy="http://127.0.0.1:7890",
+        concurrency=50,
+        kakao_extract=fake,
+        on_progress=progress.append,
+    )
+
+    assert result["concurrency"] == 20
+    assert fake.max_active == 20
+    assert progress[0]["completed"] == 0
+    assert progress[0]["total"] == 25
+    assert progress[-1]["completed"] == 25
+    assert progress[-1]["success_count"] == result["success_count"]
+    assert progress[-1]["failure_count"] == result["failure_count"]
+
+
 def test_vn_preflight_uses_country_check_and_prunes_failures():
     result = preflight_kakao_proxy_pool(
         "proxy-0\nproxy-1\nproxy-2\nproxy-3",
