@@ -796,6 +796,9 @@ def _run_foarge_after_extraction(
             base_url=str(settings.get("foarge_api_base") or ""),
             timeout=5.0,
             max_retries=0,
+            local_proxy=str(
+                settings.get("local_proxy") or settings.get("upi_local_proxy") or ""
+            ).strip(),
         )
         payment = foarge_payment.run_upi_payment(
             client,
@@ -2278,6 +2281,9 @@ def cancel_queued_batch(batch_id: str) -> dict[str, Any]:
                     base_url=str(runtime.get("foarge_api_base") or ""),
                     timeout=5.0,
                     max_retries=0,
+                    local_proxy=str(
+                        runtime.get("local_proxy") or runtime.get("upi_local_proxy") or ""
+                    ).strip(),
                 )
                 client.cancel_task(task_id)
                 return account_id, task_id, ""

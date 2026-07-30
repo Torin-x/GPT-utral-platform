@@ -55,6 +55,7 @@ class ProxyPoolTestRequest(BaseModel):
 class FoargeTestRequest(BaseModel):
     credential: str
     base_url: str = "https://foarge.com/api/publisher/v1"
+    local_proxy: str = ""
 
 
 class FoargeCredentialPoolRequest(BaseModel):
@@ -313,6 +314,14 @@ def reconcile_upi_item(item_id: int):
 def retry_upi_item(item_id: int):
     try:
         return service.retry_upi_item(item_id)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.post("/kakao/items/{item_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+def retry_kakao_item(item_id: int):
+    try:
+        return service.retry_kakao_item(item_id)
     except ValueError as exc:
         _raise_validation(exc)
 

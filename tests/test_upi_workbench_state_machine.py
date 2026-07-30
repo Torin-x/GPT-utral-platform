@@ -12,6 +12,7 @@ from workbenches.upi_state_machine import (
     poll_plus_subscription,
     reconcile_payment_and_subscription,
     require_free_subscription,
+    should_poll_plus_subscription,
     validate_foarge_terminal,
 )
 
@@ -141,6 +142,52 @@ def test_at_plus_reconciles_an_api_error_as_success():
     assert result["terminal"] == "plus_confirmed"
     assert result["api_terminal_valid"] is False
     assert result["reconciliation"] == "at_plus_authoritative_api_inconsistent"
+
+
+def test_plus_poll_is_blocked_when_checkout_extraction_failed_before_checkout():
+    evidence = UpiBridgeEvidence()
+    evidence.record(
+        {
+            "type": "payment",
+            "update": {
+                "job_id": "job-cancelled",
+                "status": "cancelled",
+                "remote_status": "cancelled",
+                "provider": "foarge",
+            },
+        }
+    )
+    evidence.record(
+        {
+            "type": "error",
+            "error_code": "checkout_extraction_failed",
+            "task_id": "job-cancelled",
+        }
+    )
+
+    assert should_poll_plus_subscription(
+        None,
+        evidence,
+        bridge_error=RuntimeError("UPI extraction failed"),
+    ) is False
+
+
+def test_plus_poll_is_allowed_for_ambiguous_error_after_checkout():
+    evidence = UpiBridgeEvidence()
+    evidence.record({"type": "checkout", "link": "https://pay.example/upi"})
+    evidence.record(
+        {
+            "type": "error",
+            "error_code": "network_error",
+            "task_id": "job-uncertain",
+        }
+    )
+
+    assert should_poll_plus_subscription(
+        None,
+        evidence,
+        bridge_error=RuntimeError("submit response lost"),
+    ) is True
 
 
 def test_remote_paid_but_at_free_is_not_success():
@@ -329,3 +376,46 @@ def test_checkout_and_payment_events_incrementally_persist_structured_fields():
     assert persisted[-1]["payment_task_id"] == "job-1"
     assert persisted[0]["link_window"]["source_link_expires_at"] == "2099-07-25T12:05:00Z"
     assert repository.updates[-1][1]["result"]["remote_status"] == "completed"
+
+
+def test_precheckout_foarge_updates_do_not_advance_to_api_payment():
+    from application.workbench_pipeline import _handle_bridge_event
+
+    class Repository:
+        def __init__(self):
+            self.updates = []
+
+        def update_item(self, item_id, **changes):
+            self.updates.append((item_id, changes))
+
+    class Logger:
+        def log(self, *_args, **_kwargs):
+            pass
+
+    repository = Repository()
+    result: dict = {}
+    evidence = UpiBridgeEvidence()
+    recorder = UpiStateRecorder()
+
+    _handle_bridge_event(
+        repository,
+        18,
+        Logger(),
+        {
+            "type": "payment",
+            "stage": "api_payment",
+            "update": {
+                "job_id": "job-queued",
+                "status": "awaiting_checkout",
+                "remote_status": "awaiting_checkout",
+                "provider": "foarge",
+            },
+        },
+        final_result=result,
+        upi_evidence=evidence,
+        upi_recorder=recorder,
+    )
+
+    assert recorder.state["current_stage"] == "extracting"
+    assert recorder.state["bridge_evidence"]["checkout_received"] is False
+    assert repository.updates[-1][1]["stage"] == "extracting"

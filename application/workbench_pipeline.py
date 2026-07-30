@@ -32,6 +32,7 @@ from workbenches.upi_state_machine import (
     poll_plus_subscription,
     reconcile_payment_and_subscription,
     require_free_subscription,
+    should_poll_plus_subscription,
     validate_foarge_terminal,
 )
 
@@ -1362,6 +1363,44 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     payment_config = dict(item_config.get("api_payment") or {})
                     if payment_config.get("enabled"):
                         payment_result = extraction_result.get("payment")
+                        if not should_poll_plus_subscription(
+                            payment_result,
+                            upi_evidence,
+                            bridge_error=bridge_error,
+                        ):
+                            if bridge_error is None:
+                                validate_foarge_terminal(payment_result, upi_evidence)
+                                raise UpiWorkflowError(
+                                    "Foarge payment did not produce a verifiable terminal result",
+                                    code="api_payment_terminal_unknown",
+                                    stage="api_payment",
+                                    terminal="unknown",
+                                )
+                            bridge_detail = dict(upi_evidence.error_event or {})
+                            bridge_code = str(bridge_detail.get("error_code") or "").strip().lower()
+                            if bridge_code in {
+                                "checkout_extraction_failed",
+                                "checkout_expired",
+                                "missing_pay_link",
+                            }:
+                                raise UpiWorkflowError(
+                                    str(bridge_error),
+                                    code=(
+                                        "upi_link_expired"
+                                        if bridge_code == "checkout_expired"
+                                        else "upi_link_extraction_failed"
+                                    ),
+                                    stage="extracting_link",
+                                    terminal="timed_out" if bridge_code == "checkout_expired" else "failed",
+                                    details={"bridge_error": bridge_detail},
+                                ) from bridge_error
+                            raise UpiWorkflowError(
+                                str(bridge_error),
+                                code=f"api_{bridge_code or 'payment_bridge_failed'}",
+                                stage="api_payment",
+                                terminal="failed",
+                                details={"bridge_error": bridge_detail},
+                            ) from bridge_error
                         try:
                             payment_validation = validate_foarge_terminal(payment_result, upi_evidence)
                             payment_state = "paid_remote"
@@ -1680,9 +1719,18 @@ def _handle_bridge_event(
     event_type = str(event.get("type") or "")
     stage = str(event.get("stage") or "").strip()
     if event_type == "payment":
-        stage = "api_payment"
+        update = event.get("update") if isinstance(event.get("update"), dict) else {}
+        checkout_received = bool(upi_evidence and upi_evidence.checkout_event)
+        payment_status = str(update.get("status") or "").strip().lower()
+        stage = (
+            "paid_remote"
+            if payment_status == "paid"
+            else "api_payment"
+            if checkout_received
+            else "extracting"
+        )
     if event_type == "foarge_credential":
-        stage = "api_payment"
+        stage = "extracting"
         credential_id = str(event.get("credential_id") or "").strip()
         if credential_id and credential_id != "legacy_single":
             repository.mark_foarge_credential(
@@ -1745,10 +1793,17 @@ def _handle_bridge_event(
                 }
             )
         if upi_recorder is not None and upi_evidence is not None:
+            checkout_received = bool(upi_evidence.checkout_event)
             upi_recorder.set_evidence(
                 "bridge_evidence",
                 upi_evidence.serialize(),
-                stage="paid_remote" if str(update.get("status") or "").lower() == "paid" else "api_payment",
+                stage=(
+                    "paid_remote"
+                    if str(update.get("status") or "").lower() == "paid"
+                    else "api_payment"
+                    if checkout_received
+                    else "extracting"
+                ),
                 message=str(update.get("message") or update.get("status") or "Foarge 支付状态更新"),
             )
 

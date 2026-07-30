@@ -1,18 +1,18 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+from collections.abc import Iterator
 from typing import Any
 
 from sqlmodel import Session, select
 
-from application.tasks import (
-    _run_single_account_check,
-    create_account_check_all_task,
-    create_account_check_task,
-)
+from application.tasks import create_account_check_all_task, create_account_check_task
+from application.workbenches import WorkbenchesService
+from core.account_graph import patch_account_graph
 from core.db import AccountModel, engine
-from services.task_runtime import task_runtime
 from infrastructure.accounts_repository import AccountsRepository
+from services.task_runtime import task_runtime
 
 
 class AccountChecksService:
@@ -36,120 +36,186 @@ class AccountChecksService:
         platform: str = "",
         *,
         account_ids: list[int] | None = None,
-        max_workers: int = 20,
-        timeout_seconds: int = 120,
+        max_workers: int = 10,
+        timeout_seconds: int | None = None,
     ) -> dict[str, Any]:
-        """**同步**并发批量刷新账号订阅状态（plus / free / expired）。
+        """Refresh all requested subscriptions with the authoritative verifier."""
+        del timeout_seconds  # Per-route bridge timeouts are authoritative.
+        final_result: dict[str, Any] | None = None
+        for event in self.refresh_plan_events(
+            platform,
+            account_ids=account_ids,
+            max_workers=max_workers,
+        ):
+            if event.get("type") == "completed":
+                final_result = event.get("result")
+        return final_result or self._empty_refresh_result()
 
-        参考 router-for-me/CLIProxyAPI 的 ``/v0/management/api-call`` 思路：
-        直接用账号 access_token 打 ``chatgpt.com/backend-api/me`` +
-        ``/wham/usage`` 拿 ``plan_type``，每个账号一次 HTTP（毫秒级），
-        线程池并发，整体几秒内完成 N 个账号的状态刷新。
+    def refresh_plan_events(
+        self,
+        platform: str = "",
+        *,
+        account_ids: list[int] | None = None,
+        max_workers: int = 10,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield one start/progress/completion event for a bulk refresh.
 
-        跟 ``check_all_async`` 的区别：
-            - check_all_async 创建一个长任务后台串行跑，前端要轮询 SSE
-              事件等任务完成；UX 卡顿明显。
-            - refresh_plan_sync 同步并发，直接返回所有账号最新状态，前端
-              立刻看到结果。适合中等规模（< 500 个账号）的"刷新配额"按钮。
-
-        **超时容错**：用 ``try/except TimeoutError`` 包住 ``as_completed``，
-        超时时把未完成的 future 标 ``timeout`` 占位返回。
-
-        Args:
-            platform: 只刷新指定平台的账号；空串 = 全部。
-            account_ids: **白名单**——只刷新这些 ID 对应的账号。空列表 /
-                None 视为"不过滤跑全部"。前端"刷新配额"按钮按勾选传 ids，
-                让用户精确控制刷哪些（避免大批量号一次 refresh 跑几分钟还
-                烧 ChatGPT 限流）。
-            max_workers: 并发数。chatgpt 后端对单 IP 限流较严，20 个并发
-                跑得稳；高于这数容易被 429。
-            timeout_seconds: 整体超时；超时未完成的账号在 items 里标 ok=False。
-
-        Returns:
-            {"updated": <int>, "items": [{account_id, email, valid, ok,
-            error}, ...], "timed_out": <int>}
+        The generator owns the worker pool so a streaming HTTP response can
+        forward each completed account without creating a second refresh job.
         """
         with Session(engine) as session:
             query = select(AccountModel)
             if platform:
                 query = query.where(AccountModel.platform == platform)
-            if account_ids:
-                wanted = {int(x) for x in account_ids if x}
+            if account_ids is not None:
+                wanted = {int(value) for value in account_ids if int(value or 0) > 0}
                 if wanted:
                     query = query.where(AccountModel.id.in_(wanted))  # type: ignore[attr-defined]
-            query = query.order_by(AccountModel.id.desc())
-            resolved_ids = [int(m.id or 0) for m in session.exec(query).all() if m.id]
+                    query = query.order_by(AccountModel.id.desc())
+                    resolved_ids = [int(model.id or 0) for model in session.exec(query).all() if model.id]
+                else:
+                    resolved_ids = []
+            else:
+                query = query.order_by(AccountModel.id.desc())
+                resolved_ids = [int(model.id or 0) for model in session.exec(query).all() if model.id]
 
         if not resolved_ids:
-            return {"updated": 0, "items": [], "timed_out": 0}
+            yield {"type": "started", "total": 0, "max_workers": 1}
+            yield {"type": "completed", "result": self._empty_refresh_result()}
+            return
 
-        results: list[dict[str, Any]] = []
-        updated = 0
-        timed_out = 0
-
-        def _refresh(account_id: int) -> dict[str, Any]:
+        def refresh_one(account_id: int) -> dict[str, Any]:
             try:
-                valid, payload = _run_single_account_check(account_id)
+                payload = WorkbenchesService().verify_account_subscription(account_id)
                 return {
                     "account_id": account_id,
                     "email": payload.get("email", ""),
-                    "platform": payload.get("platform", ""),
-                    "valid": bool(valid),
                     "ok": True,
+                    "plan": payload.get("plan", "unknown"),
+                    "checked_at": payload.get("checked_at"),
+                    "source": payload.get("source", ""),
+                    "route": payload.get("route", ""),
+                    "attempt_count": int(payload.get("attempt_count") or 1),
+                    "proxy_source": payload.get("proxy_source", ""),
                 }
             except Exception as exc:
+                error_code = str(
+                    getattr(exc, "error_code", "") or "subscription_verify_failed"
+                )
+                if error_code == "unauthorized":
+                    self._mark_account_unauthorized(account_id, str(exc))
                 return {
                     "account_id": account_id,
                     "ok": False,
-                    "error": str(exc),
+                    "error_code": error_code,
+                    "error": str(exc)[:1000],
+                    "attempt_count": int(getattr(exc, "attempts", 0) or 0),
                 }
 
-        with ThreadPoolExecutor(max_workers=max(int(max_workers), 1)) as pool:
-            futures = {pool.submit(_refresh, aid): aid for aid in resolved_ids}
-            try:
-                for future in as_completed(futures, timeout=timeout_seconds):
-                    try:
-                        item = future.result()
-                    except Exception as exc:
-                        item = {
+        worker_count = max(1, min(int(max_workers or 10), 10))
+        results: list[dict[str, Any]] = []
+        completed = 0
+        success = 0
+        failed = 0
+        unauthorized = 0
+        timed_out = 0
+        yield {"type": "started", "total": len(resolved_ids), "max_workers": worker_count}
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futures = {pool.submit(refresh_one, account_id): account_id for account_id in resolved_ids}
+            for future in as_completed(futures):
+                try:
+                    results.append(future.result())
+                except Exception as exc:
+                    results.append(
+                        {
                             "account_id": futures[future],
                             "ok": False,
-                            "error": str(exc),
+                            "error_code": "subscription_verify_failed",
+                            "error": str(exc)[:1000],
+                            "attempt_count": 0,
                         }
-                    if item.get("ok"):
-                        updated += 1
-                    results.append(item)
-            except TimeoutError:
-                # 整体超时：把未完成的 future 标占位返回。pool 退出时已完成
-                # 的会被自然 join；未完成的虽然 cancel 不掉（线程已起跑），
-                # 但 HTTP 请求至少不再 500。前端拿到 ``timed_out > 0``
-                # 可提示用户"号太多没刷新完，再点一次"。
-                completed_ids = {item.get("account_id") for item in results}
-                for fut, aid in futures.items():
-                    if aid in completed_ids:
-                        continue
-                    if fut.done():
-                        try:
-                            item = fut.result(timeout=0)
-                            if item.get("ok"):
-                                updated += 1
-                            results.append(item)
-                        except Exception as exc:
-                            results.append({
-                                "account_id": aid,
-                                "ok": False,
-                                "error": str(exc),
-                            })
-                    else:
-                        timed_out += 1
-                        results.append({
-                            "account_id": aid,
-                            "ok": False,
-                            "error": "timeout",
-                        })
+                    )
+                item = results[-1]
+                completed += 1
+                if item.get("ok"):
+                    success += 1
+                else:
+                    failed += 1
+                if item.get("error_code") == "unauthorized":
+                    unauthorized += 1
+                if item.get("error_code") == "timeout":
+                    timed_out += 1
+                yield {
+                    "type": "progress",
+                    "completed": completed,
+                    "total": len(resolved_ids),
+                    "success": success,
+                    "failed": failed,
+                    "unauthorized": unauthorized,
+                    "timed_out": timed_out,
+                    "item": item,
+                }
 
-        return {
-            "updated": updated,
-            "items": results,
-            "timed_out": timed_out,
+        position = {account_id: index for index, account_id in enumerate(resolved_ids)}
+        results.sort(
+            key=lambda item: position.get(int(item.get("account_id") or 0), len(position))
+        )
+        updated = sum(bool(item.get("ok")) for item in results)
+        failed = len(results) - updated
+        unauthorized = sum(item.get("error_code") == "unauthorized" for item in results)
+        timed_out = sum(item.get("error_code") == "timeout" for item in results)
+        plans = {
+            plan: sum(bool(item.get("ok")) and item.get("plan") == plan for item in results)
+            for plan in ("free", "plus", "team")
         }
+        yield {
+            "type": "completed",
+            "result": {
+                "total": len(results),
+                "updated": updated,
+                "success": updated,
+                "failed": failed,
+                "unauthorized": unauthorized,
+                "timed_out": timed_out,
+                "plans": plans,
+                "max_workers": worker_count,
+                "items": results,
+            },
+        }
+
+    @staticmethod
+    def _empty_refresh_result() -> dict[str, Any]:
+        return {
+            "total": 0,
+            "updated": 0,
+            "success": 0,
+            "failed": 0,
+            "unauthorized": 0,
+            "timed_out": 0,
+            "plans": {"free": 0, "plus": 0, "team": 0},
+            "max_workers": 10,
+            "items": [],
+        }
+
+    @staticmethod
+    def _mark_account_unauthorized(account_id: int, error: str) -> None:
+        checked_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        with Session(engine) as session:
+            model = session.get(AccountModel, int(account_id or 0))
+            if not model:
+                return
+            patch_account_graph(
+                session,
+                model,
+                summary_updates={
+                    "valid": False,
+                    "checked_at": checked_at,
+                    "subscription_check": {
+                        "status": "failed",
+                        "error_code": "unauthorized",
+                        "error": str(error or "")[:1000],
+                        "checked_at": checked_at,
+                    },
+                },
+            )
+            session.commit()

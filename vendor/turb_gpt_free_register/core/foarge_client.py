@@ -50,6 +50,20 @@ def _validate_base_url(value: str) -> str:
     return base_url
 
 
+def _normalize_proxy_url(value: str) -> str:
+    proxy_url = str(value or "").strip()
+    if proxy_url.lower() in {"", "0", "false", "none", "off", "direct"}:
+        return ""
+    if "://" not in proxy_url:
+        proxy_url = f"http://{proxy_url}"
+    parsed = urlparse(proxy_url)
+    if parsed.scheme.lower() not in {"http", "https", "socks5", "socks5h"}:
+        raise ValueError("Foarge local_proxy must use http, https, socks5, or socks5h")
+    if not parsed.hostname or parsed.port is None:
+        raise ValueError("Foarge local_proxy must include a host and port")
+    return proxy_url
+
+
 def _message(payload: dict[str, Any], fallback: str) -> str:
     for key in ("message", "detail", "hint"):
         value = payload.get(key)
@@ -127,6 +141,7 @@ class FoargeClient:
         session: Any | None = None,
         max_retries: int = 3,
         retry_backoff: float = 0.75,
+        local_proxy: str = "",
     ) -> None:
         self.credential = str(credential or "").strip()
         if not self.credential:
@@ -136,6 +151,7 @@ class FoargeClient:
         self.session = session or requests.Session()
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff = max(0.0, float(retry_backoff))
+        self.local_proxy = _normalize_proxy_url(local_proxy)
 
     def _retry_delay(self, retry_index: int, response: Any | None = None) -> float:
         headers = getattr(response, "headers", None)
@@ -166,6 +182,11 @@ class FoargeClient:
             },
             "timeout": self.timeout,
         }
+        if self.local_proxy:
+            kwargs["proxies"] = {
+                "http": self.local_proxy,
+                "https": self.local_proxy,
+            }
         if json_body is not None:
             kwargs["json"] = json_body
         if params is not None:

@@ -413,15 +413,26 @@ def run_upi_payment(
     except Exception as exc:
         cancel_error = ""
         try:
-            client.cancel_task(task_id)
-            write_log("UPI 提链失败，Foarge 任务已取消并释放占用")
+            task = client.cancel_task(task_id)
+            cancelled_status = _task_status(task)
+            if cancelled_status not in _TERMINAL_FAILURE:
+                task = client.get_task(task_id)
+                cancelled_status = _task_status(task)
+            if cancelled_status not in _TERMINAL_FAILURE:
+                cancel_error = f"; Foarge cancellation not confirmed: {cancelled_status}"
+                write_log(f"UPI 提链失败，Foarge 取消后状态仍为 {cancelled_status}")
+            else:
+                write_log("UPI 提链失败，Foarge 任务已确认取消并释放占用")
         except Exception as cancel_exc:
             cancel_error = f"；Foarge 取消失败：{type(cancel_exc).__name__}: {cancel_exc}"
             write_log(f"UPI 提链失败，Foarge 取消调用返回异常：{type(cancel_exc).__name__}: {cancel_exc}")
         emit(_public_update(
             task,
-            status="cancelled",
-            message="UPI 提链失败，Foarge 任务已请求取消",
+            message=(
+                "UPI 提链失败，Foarge 任务已确认取消"
+                if _task_status(task) in _TERMINAL_FAILURE
+                else "UPI 提链失败，Foarge 任务取消状态待确认"
+            ),
         ))
         raise FoargeError(
             f"UPI 提链失败：{type(exc).__name__}: {exc}{cancel_error}",

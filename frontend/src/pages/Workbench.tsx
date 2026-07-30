@@ -48,6 +48,7 @@ import { Card } from '@/components/ui/card'
 import { KakaoAccountResults } from '@/components/kakao/KakaoAccountResults'
 import { UpiAccountResults } from '@/components/upi/UpiAccountResults'
 import { useI18n } from '@/lib/i18n-context'
+import { KAKAO_PROGRESS_STAGES, buildKakaoProgress } from '@/lib/kakao-progress'
 import { UPI_PROGRESS_STAGES, buildUpiProgress } from '@/lib/upi-progress'
 import { API_BASE, apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
 import {
@@ -409,13 +410,23 @@ function upiItemProgressMeta(
     upi_generate_link: result.url || result.link || result.long_link
       ? text(language, '链接已生成', 'Link generated')
       : result.generate_link,
-    upi_api_payment: !model.paymentEnabled
-      ? { state: 'skipped', message: text(language, '本次未启用 API 支付', 'API payment disabled for this run') }
+    upi_api_payment: !model.paymentReached
+      ? {
+          state: model.stageStates.upi_api_payment,
+          message: model.stageStates.upi_api_payment === 'skipped'
+            ? text(language, '提链未成功，未进入 API 支付', 'Link extraction did not succeed; API payment was not entered')
+            : text(language, '等待 UPI 链接生成', 'Waiting for the UPI link'),
+        }
       : remoteStatus !== '-'
         ? `${paymentStatusLabel(remoteStatus, language)}${paymentTaskId !== '-' ? ` · ${shortId(paymentTaskId)}` : ''}`
         : result.payment_status,
-    upi_plus_recheck: !model.paymentEnabled
-      ? { state: 'skipped', message: text(language, '等待手动支付后再校验', 'Pending manual payment') }
+    upi_plus_recheck: !model.plusRecheckReached
+      ? {
+          state: model.stageStates.upi_plus_recheck,
+          message: model.stageStates.upi_plus_recheck === 'skipped'
+            ? text(language, '前序流程未完成，未执行 Plus 复检', 'The previous step did not complete; Plus recheck was not run')
+            : text(language, '等待支付结果', 'Waiting for the payment result'),
+        }
       : result.postflight_plan || item?.postflight_plan,
     upi_codex_followup: codex?.error
       || codex?.message
@@ -449,6 +460,60 @@ function upiItemProgressMeta(
     remainingSeconds,
     paymentTaskId,
     remoteStatus,
+    paymentReached: model.paymentReached,
+  }
+}
+
+function kakaoItemProgressMeta(
+  item: any,
+  language: string,
+  paymentEnabled: boolean,
+  codexEnabled: boolean,
+  codex: any,
+) {
+  const model = buildKakaoProgress(item, { paymentEnabled, codexEnabled, codex })
+  const result = runItemResult(item)
+  const payment = result.payment && typeof result.payment === 'object' ? result.payment : {}
+  const cancellation = payment.cancellation && typeof payment.cancellation === 'object' ? payment.cancellation : {}
+  const stageResults: Record<string, any> = {
+    kakao_account_setup: result.account_id || item?.account_id,
+    kakao_preflight: result.preflight_plan || item?.plan_state,
+    kakao_generate_link: model.url ? text(language, '链接已生成', 'Link generated') : '',
+    kakao_api_payment: payment.status || payment.message,
+    kakao_plus_recheck: payment.plus_confirmed
+      ? text(language, 'Plus 已确认', 'Plus confirmed')
+      : payment.at_verification?.plan || payment.remote_plan,
+    kakao_subscription_cancel: payment.cancellation_confirmed || cancellation.will_renew === false
+      ? text(language, '自动续订已取消', 'Auto-renewal cancelled')
+      : cancellation.status,
+    kakao_codex_followup: codex?.error
+      || codex?.message
+      || text(language, getCodexFollowupStatus(model.codexStatus).zh, getCodexFollowupStatus(model.codexStatus).en),
+    kakao_complete: model.currentStage === 'kakao_codex_followup'
+      ? text(language, '等待 Codex 补跑结束', 'Waiting for Codex follow-up')
+      : model.linkOnlyComplete
+        ? text(language, '链接已就绪', 'Link ready')
+        : model.status === 'completed'
+          ? text(language, '账号全流程完成', 'Account workflow completed')
+          : '',
+  }
+  KAKAO_PROGRESS_STAGES.forEach((stageId) => {
+    const existing = stageResults[stageId]
+    stageResults[stageId] = {
+      state: model.stageStates[stageId] === 'success' ? 'completed' : model.stageStates[stageId],
+      message: typeof existing === 'string'
+        ? existing
+        : existing?.message || existing?.result || existing?.status || '',
+    }
+  })
+  return {
+    model,
+    stage: model.currentStage,
+    progress: model.progress,
+    codexStatus: model.codexStatus,
+    stageResults,
+    paymentStatus: String(payment.status || '-'),
+    paymentTaskId: String(payment.cancel_job_id || payment.job_id || '-'),
   }
 }
 
@@ -504,20 +569,7 @@ function getStages(moduleKey: WorkbenchKey, mode: WorkbenchEntryMode) {
     return [...UPI_PROGRESS_STAGES]
   }
   if (moduleKey === 'kakao') {
-    const entryStages = mode === 'auto_register'
-      ? ['preparing', 'registering', 'credential_ready']
-      : mode === 'existing_accounts'
-        ? ['select_accounts', 'preflight']
-        : ['parse_credentials', 'preflight']
-    return [
-      ...entryStages,
-      'extracting',
-      'api_payment',
-      'plus_recheck',
-      'subscription_cancel',
-      'codex_followup',
-      'completed',
-    ]
+    return [...KAKAO_PROGRESS_STAGES]
   }
   if (mode === 'manual_token') {
     return moduleKey === 'register'
@@ -551,6 +603,14 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   upi_plus_recheck: ['Plus 复检', 'Plus recheck'],
   upi_codex_followup: ['Codex 补跑', 'Codex follow-up'],
   upi_complete: ['完成', 'Complete'],
+  kakao_account_setup: ['账号准备', 'Account setup'],
+  kakao_preflight: ['运行预检', 'Preflight'],
+  kakao_generate_link: ['韩国提链', 'Kakao link'],
+  kakao_api_payment: ['支付 API', 'Payment API'],
+  kakao_plus_recheck: ['Plus 复检', 'Plus recheck'],
+  kakao_subscription_cancel: ['取消续订', 'Cancel renewal'],
+  kakao_codex_followup: ['Codex 补跑', 'Codex follow-up'],
+  kakao_complete: ['完成', 'Complete'],
   api_payment: ['提交支付 API', 'Submit payment API'],
   plus_recheck: ['Plus 双源复检', 'Dual Plus verification'],
   codex_followup: ['Codex 补跑', 'Codex follow-up'],
@@ -578,6 +638,26 @@ function normalizeStage(value: unknown) {
 
 function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
   const stage = normalizeStage(value)
+  if (moduleKey === 'kakao') {
+    const aliases: Record<string, string> = {
+      pending: 'kakao_account_setup',
+      queued: 'kakao_account_setup',
+      preparing: 'kakao_account_setup',
+      registering: 'kakao_account_setup',
+      credential_ready: 'kakao_account_setup',
+      parse_credentials: 'kakao_account_setup',
+      select_accounts: 'kakao_account_setup',
+      preflight: 'kakao_preflight',
+      extracting: 'kakao_generate_link',
+      saving: 'kakao_generate_link',
+      api_payment: 'kakao_api_payment',
+      plus_recheck: 'kakao_plus_recheck',
+      subscription_cancel: 'kakao_subscription_cancel',
+      codex_followup: 'kakao_codex_followup',
+      completed: 'kakao_complete',
+    }
+    return aliases[stage] || stage
+  }
   if (moduleKey !== 'upi') return stage
   const aliases: Record<string, string> = {
     preparing: 'upi_free_preflight',
@@ -1305,6 +1385,7 @@ const UPI_WORKFLOW_STATUS_OPTIONS = [
   { value: 'registering', zh: '注册中', en: 'Registering', variant: 'default' },
   { value: 'free_preflight', zh: 'Free 预检', en: 'Free preflight', variant: 'default' },
   { value: 'extracting_link', zh: '提链中', en: 'Extracting link', variant: 'default' },
+  { value: 'link_ready', zh: '链接已生成', en: 'Link ready', variant: 'success' },
   { value: 'waiting_payment', zh: '等待支付', en: 'Waiting payment', variant: 'warning' },
   { value: 'paying', zh: '支付中', en: 'Paying', variant: 'warning' },
   { value: 'plus_rechecking', zh: 'Plus 复检中', en: 'Plus rechecking', variant: 'default' },
@@ -1474,7 +1555,14 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
         method: 'POST',
         body: JSON.stringify({ ids }),
       })
-      setActionMessage(text(language, `套餐已刷新 ${Number(response?.updated ?? response?.success ?? 0)}/${ids.length}`, `Refreshed ${Number(response?.updated ?? response?.success ?? 0)}/${ids.length}`))
+      const success = Number(response?.success ?? response?.updated ?? 0)
+      const failed = Number(response?.failed ?? Math.max(0, ids.length - success))
+      const unauthorized = Number(response?.unauthorized ?? 0)
+      setActionMessage(text(
+        language,
+        `套餐刷新完成：成功 ${success}/${ids.length}${failed ? `，失败 ${failed}` : ''}${unauthorized ? `，Token 失效 ${unauthorized}` : ''}`,
+        `Plan refresh finished: ${success}/${ids.length} succeeded${failed ? `, ${failed} failed` : ''}${unauthorized ? `, ${unauthorized} unauthorized` : ''}`,
+      ))
       await load()
     } catch (caught) {
       setActionMessage(caught instanceof Error ? caught.message : String(caught))
@@ -1692,14 +1780,42 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const codexUpdatedAt = latestCodex.finished_at || latestCodex.updated_at || latestCodex.started_at || latestCodex.queued_at
                 const workbenchFailures = item.link_workbench_failures && typeof item.link_workbench_failures === 'object' ? item.link_workbench_failures : {}
                 const moduleFailure = activityModule ? workbenchFailures[activityModule] : null
-                const linkSelectionFailed = Boolean(moduleFailure?.failed)
+                const upiPool = item.upi_pool && typeof item.upi_pool === 'object' ? item.upi_pool : {}
+                const upiPoolUnavailable = activityModule === 'upi' && upiPool.selectable === false
+                const selectionBlocked = activityModule === 'upi' ? upiPoolUnavailable : Boolean(moduleFailure?.failed)
+                const upiPoolLabel = ({
+                  in_use: text(language, '运行中', 'In use'),
+                  holding_link: text(language, '链接有效', 'Link active'),
+                  reconciling: text(language, '支付核对中', 'Reconciling'),
+                  completed: text(language, '已完成', 'Completed'),
+                  blocked: text(language, '不可用', 'Blocked'),
+                } as Record<string, string>)[String(upiPool.status || '')]
+                const upiPoolReason = ({
+                  active_run_item: text(language, '账号正在其他 UPI 任务中', 'Account is active in another UPI run'),
+                  link_still_active: text(language, '当前支付链接仍在有效期内', 'The current payment link is still active'),
+                  payment_closed_link_still_active: text(language, '支付任务已关闭，等待当前链接失效', 'Payment closed; waiting for the current link to expire'),
+                  payment_task_active: text(language, '远端支付任务仍在处理', 'The remote payment task is still active'),
+                  payment_result_unknown: text(language, '支付结果待核对', 'Payment result requires reconciliation'),
+                  payment_failure_not_terminal: text(language, '支付失败尚未得到远端终态确认', 'Payment failure is not terminal yet'),
+                  payment_succeeded_plus_unconfirmed: text(language, '支付已完成，等待确认 Plus', 'Payment completed; Plus confirmation is pending'),
+                  plus_confirmation_required: text(language, '需要继续核对 Plus 状态', 'Plus status requires reconciliation'),
+                  plus_confirmed: text(language, '账号已确认升级', 'Account upgrade is confirmed'),
+                  workflow_completed: text(language, 'UPI 流程已经完成', 'UPI workflow is completed'),
+                  account_banned_401: text(language, '账号返回 HTTP 401', 'Account returned HTTP 401'),
+                  account_subscribed: text(language, '账号已经订阅', 'Account is already subscribed'),
+                  account_ineligible: text(language, '账号当前不可用于 UPI', 'Account is not eligible for UPI'),
+                  missing_access_token: text(language, '账号缺少 Access Token', 'Account is missing an access token'),
+                } as Record<string, string>)[String(upiPool.reason || '')]
+                const selectionReason = activityModule === 'upi'
+                  ? upiPoolReason || String(upiPool.reason || upiPool.status || '')
+                  : String(moduleFailure?.error || '')
                 return (
-                  <tr key={id} className={cn('border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]', linkSelectionFailed && 'bg-red-500/[0.035]')}>
+                  <tr key={id} className={cn('border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]', selectionBlocked && 'bg-red-500/[0.035]')}>
                     <td className="px-3 py-2.5">
                       <input
                         type="checkbox"
                         checked={selected.has(id)}
-                        disabled={disabled || !selectable || linkSelectionFailed}
+                        disabled={disabled || !selectable || selectionBlocked}
                         onChange={() => toggle(id)}
                         className="checkbox-accent"
                         aria-label={text(language, `选择账号 ${item.email || id}`, `Select account ${item.email || id}`)}
@@ -1711,7 +1827,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                     </td>
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'success' : 'secondary'}>{String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'Plus' : String(item.plan_state || 'Unknown')}</Badge></td> : null}
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge></td> : null}
-                    <td className="px-3 py-2.5"><Badge variant={linkSelectionFailed ? 'danger' : 'secondary'}>{linkSelectionFailed ? text(language, '提链失败', 'Link failed') : item.display_status || item.plan_state || '-'}</Badge>{linkSelectionFailed ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(moduleFailure?.error || '')}>{String(moduleFailure?.error || text(language, '已禁止再次选择', 'Selection disabled'))}</div> : null}</td>
+                    <td className="px-3 py-2.5"><Badge variant={selectionBlocked ? 'danger' : 'secondary'}>{selectionBlocked ? upiPoolLabel || text(language, '提链失败', 'Link failed') : item.display_status || item.plan_state || '-'}</Badge>{selectionBlocked ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={selectionReason}>{selectionReason || text(language, '当前不可选择', 'Selection disabled')}</div> : null}</td>
                     {allowCodexFollowup ? (
                       <td className="px-3 py-2.5 align-top">
                         <Badge variant={codexStatus.variant}>{text(language, codexStatus.zh, codexStatus.en)}</Badge>
@@ -2025,8 +2141,12 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
     if (!taskId) return
     let closed = false
     let source: EventSource | null = null
+    let sseConnected = false
+    let polling = false
 
     const poll = async () => {
+      if (closed || document.hidden || polling || sseConnected) return
+      polling = true
       try {
         const response = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/events?since=${cursorRef.current}`)
         normalizeList(response).forEach(append)
@@ -2034,6 +2154,8 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
         else if (!source || source.readyState !== EventSource.OPEN) setConnection('polling')
       } catch {
         if (!closed) setConnection(terminal ? 'closed' : 'polling')
+      } finally {
+        polling = false
       }
     }
 
@@ -2044,7 +2166,11 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
       }
     }
     source = new EventSource(`${API_BASE}/tasks/${encodeURIComponent(taskId)}/logs/stream`)
-    source.onopen = () => !closed && setConnection('connected')
+    source.onopen = () => {
+      if (closed) return
+      sseConnected = true
+      setConnection('connected')
+    }
     source.onmessage = (event) => {
       try {
         append(JSON.parse(event.data))
@@ -2052,12 +2178,21 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
         append({ line: event.data })
       }
     }
-    source.onerror = () => !closed && setConnection('polling')
+    source.onerror = () => {
+      if (closed) return
+      sseConnected = false
+      setConnection('polling')
+    }
     const timer = window.setInterval(poll, 1800)
+    const onVisibilityChange = () => {
+      if (!document.hidden && !sseConnected) void poll()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       closed = true
       source?.close()
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [append, taskId, runId, terminal])
 
@@ -2220,7 +2355,7 @@ type ResultsTableProps = { items: any[]; loading: boolean; language: string; mod
 
 function ResultsTable(props: ResultsTableProps) {
   if (props.moduleKey === 'kakao') {
-    return <KakaoAccountResults items={props.items} loading={props.loading} language={props.language} currentRunId={props.currentRunId} selectedItemId={props.selectedItemId} onSelectItem={props.onSelectItem} onHistoryChanged={props.onHistoryChanged} />
+    return <KakaoAccountResults items={props.items} loading={props.loading} language={props.language} currentRunId={props.currentRunId} selectedItemId={props.selectedItemId} paymentEnabled={props.paymentEnabled} codexEnabled={props.codexEnabled} onSelectItem={props.onSelectItem} onCodexStatusesChange={props.onCodexStatusesChange} onHistoryChanged={props.onHistoryChanged} onRunCreated={props.onRunCreated} />
   }
   if (props.moduleKey === 'upi') {
     return <UpiAccountResults items={props.items} loading={props.loading} language={props.language} currentRunId={props.currentRunId} selectedItemId={props.selectedItemId} paymentEnabled={props.paymentEnabled} codexEnabled={props.codexEnabled} onSelectItem={props.onSelectItem} onCodexStatusesChange={props.onCodexStatusesChange} onHistoryChanged={props.onHistoryChanged} onRunCreated={props.onRunCreated} />
@@ -2390,12 +2525,20 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
     }
   }
   const clearFailedHistory = async () => {
-    if (!window.confirm(text(language, `确认清空 ${failedOrCancelledCount} 条失败、取消或中断记录？成功提链不会删除。`, `Clear ${failedOrCancelledCount} failed, cancelled, or interrupted records? Successful links will be kept.`))) return
+    const clearPrompt = moduleKey === 'upi'
+      ? text(language, `确认清理 ${failedOrCancelledCount} 条失败、取消或中断记录？存在有效链接或未决支付的记录会保留。`, `Review ${failedOrCancelledCount} failed, cancelled, or interrupted records? Entries with an active link or unresolved payment will be kept.`)
+      : text(language, `确认清空 ${failedOrCancelledCount} 条失败、取消或中断记录？成功提链不会删除。`, `Clear ${failedOrCancelledCount} failed, cancelled, or interrupted records? Successful links will be kept.`)
+    if (!window.confirm(clearPrompt)) return
     setClearingFailed(true)
     setSubscriptionMessage('')
     try {
       const response = await apiFetch(`/workbenches/${moduleKey}/results/clear-failed`, { method: 'POST' })
-      setSubscriptionMessage(text(language, `已清空 ${Number(response?.deleted_items || 0)} 条失败记录。`, `${Number(response?.deleted_items || 0)} failed records cleared.`))
+      const retained = Number(response?.retained_items || 0)
+      setSubscriptionMessage(text(
+        language,
+        `已清空 ${Number(response?.deleted_items || 0)} 条失败记录${retained ? `，保留 ${retained} 条待核对记录` : ''}。`,
+        `${Number(response?.deleted_items || 0)} failed records cleared${retained ? `; ${retained} reconciliation record(s) kept` : ''}.`,
+      ))
       await onHistoryChanged?.()
     } catch (caught) {
       setSubscriptionMessage(caught instanceof Error ? caught.message : String(caught))
@@ -2988,13 +3131,31 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
   useEffect(() => {
     if (!runId) return
-    loadResults(runId).catch(() => {})
+    let closed = false
+    let inFlight = false
+    const poll = async () => {
+      if (closed || document.hidden || inFlight) return
+      inFlight = true
+      try {
+        await Promise.all([loadRun(runId), loadResults(runId)])
+      } catch {
+        // Keep the last known run state while the backend is busy.
+      } finally {
+        inFlight = false
+      }
+    }
+    void poll()
     if (TERMINAL_RUN_STATUSES.has(runStatus)) return
-    const timer = window.setInterval(() => {
-      loadRun(runId).catch(() => {})
-      loadResults(runId).catch(() => {})
-    }, 1800)
-    return () => window.clearInterval(timer)
+    const timer = window.setInterval(poll, 1800)
+    const onVisibilityChange = () => {
+      if (!document.hidden) void poll()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      closed = true
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
   }, [loadResults, loadRun, runId, runStatus])
 
   useEffect(() => {
@@ -3019,7 +3180,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   }, [moduleKey, runId, runStatus, saveState])
 
   useEffect(() => {
-    if (moduleKey !== 'upi' || !runActive) return
+    if (!['upi', 'kakao'].includes(moduleKey) || !runActive) return
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [moduleKey, runActive])
@@ -3136,10 +3297,25 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     ? runItems.filter((item) => String(item?.run_id || '') === runId)
     : runItems
   const progressItems = currentRunItems.length > 0 ? currentRunItems : runItems
+  const runningItems = progressItems.filter((item) => {
+    const status = String(item?.status || '')
+    return !TERMINAL_RUN_STATUSES.has(status) && Boolean(item?.started_at || ['running', 'claimed'].includes(status))
+  })
+  const activeProgressItems = (
+    runningItems.length > 0
+      ? runningItems
+      : runActive
+        ? progressItems.filter((item) => !TERMINAL_RUN_STATUSES.has(String(item?.status || '')))
+        : []
+  ).slice(0, Math.max(1, Number(run?.concurrency || config.concurrency || 1)))
+  const kakaoRunningProgressItems = runningItems.slice(
+    0,
+    Math.max(1, Number(run?.concurrency || config.concurrency || 1)),
+  )
   const selectedProgressItem = progressItems.find(
     (item) => String(item?.id || item?.run_item_id || '') === selectedProgressItemId,
   ) || (
-    moduleKey === 'upi' && selectedProgressItemId
+    ['upi', 'kakao'].includes(moduleKey) && selectedProgressItemId
       ? selectedExternalProgressItem
       : null
   )
@@ -3148,10 +3324,19 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     || (run?.current_item && typeof run.current_item === 'object' ? run.current_item : null)
     || progressItems[0]
     || null
-  const activeItem = moduleKey === 'kakao' ? selectedProgressItem || null : fallbackActiveItem
+  const activeItem = moduleKey === 'kakao'
+    ? kakaoRunningProgressItems[0] || null
+    : fallbackActiveItem
   const activeUpiProgress = moduleKey === 'upi' && activeItem
     ? buildUpiProgress(activeItem, {
         now,
+        paymentEnabled: paymentEnabledForRun,
+        codexEnabled: codexEnabledForRun,
+        codex: upiCodexByAccount[String(activeItem?.account_id || runItemResult(activeItem).account_id || '')],
+      })
+    : null
+  const activeKakaoProgress = moduleKey === 'kakao' && activeItem
+    ? buildKakaoProgress(activeItem, {
         paymentEnabled: paymentEnabledForRun,
         codexEnabled: codexEnabledForRun,
         codex: upiCodexByAccount[String(activeItem?.account_id || runItemResult(activeItem).account_id || '')],
@@ -3164,7 +3349,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       : {}
   const activeItemStatus = String(activeItem?.status || runStatus || '')
   const persistedFailureStage = ['failed', 'cancelled', 'interrupted'].includes(activeItemStatus) ? itemResult.failed_stage || itemResult.last_stage : ''
-  let currentStage = activeUpiProgress?.currentStage || normalizeWorkbenchStage(persistedFailureStage || activeItem?.stage || run?.current_stage || task?.stage || run?.stage || stages[0], moduleKey)
+  let currentStage = activeUpiProgress?.currentStage || activeKakaoProgress?.currentStage || normalizeWorkbenchStage(persistedFailureStage || activeItem?.stage || run?.current_stage || task?.stage || run?.stage || stages[0], moduleKey)
   if (moduleKey === 'upi' && !stages.includes(currentStage)) {
     if (activeItemStatus === 'succeeded') currentStage = 'upi_complete'
     else if (itemResult.postflight_plan) currentStage = 'upi_plus_recheck'
@@ -3184,10 +3369,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const completed = Math.min(total || success + failed, success + failed)
   const progressPercent = total > 0 ? Math.round((completed / total) * 100) : runStatus === 'succeeded' ? 100 : 0
   const selectedProgressPercent = activeItem
-    ? activeUpiProgress?.progress ?? itemProgressPercent(activeItem, moduleKey, stages)
+    ? activeUpiProgress?.progress ?? activeKakaoProgress?.progress ?? itemProgressPercent(activeItem, moduleKey, stages)
     : progressPercent
-  const codexProgressVisible = moduleKey === 'upi' && currentStage === 'upi_codex_followup'
-  const activeCodexStatus = activeUpiProgress?.codexStatus || 'not_run'
+  const codexProgressVisible = currentStage === 'upi_codex_followup' || currentStage === 'kakao_codex_followup'
+  const activeCodexStatus = activeUpiProgress?.codexStatus || activeKakaoProgress?.codexStatus || 'not_run'
   const codexProgressRunning = codexProgressVisible && ['queued', 'running'].includes(activeCodexStatus)
   const codexProgressFailed = codexProgressVisible && ['failed', 'deactivated'].includes(activeCodexStatus)
   const progressHeadline = codexProgressVisible
@@ -3199,24 +3384,15 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     || activeItem?.subject
     || '',
   )
-  const runningItems = runItems.filter((item) => {
-    const status = String(item?.status || '')
-    return !TERMINAL_RUN_STATUSES.has(status) && Boolean(item?.started_at || ['running', 'claimed'].includes(status))
-  })
-  const activeProgressItems = (
-    runningItems.length > 0
-      ? runningItems
-      : runActive
-        ? runItems.filter((item) => !TERMINAL_RUN_STATUSES.has(String(item?.status || '')))
-        : []
-  ).slice(0, Math.max(1, Number(run?.concurrency || config.concurrency || 1)))
-  const displayedUpiProgressItems = selectedProgressItem
-    ? [selectedProgressItem]
-    : activeProgressItems.length > 0
-      ? activeProgressItems
-      : activeItem
-        ? [activeItem]
-        : []
+  const displayedAccountProgressItems = moduleKey === 'kakao'
+    ? kakaoRunningProgressItems
+    : selectedProgressItem
+      ? [selectedProgressItem]
+      : activeProgressItems.length > 0
+        ? activeProgressItems
+        : activeItem
+          ? [activeItem]
+          : []
   const runningCount = runningItems.length
   const waitingCount = runActive ? Math.max(0, total - completed - runningCount) : 0
   useEffect(() => {
@@ -3529,10 +3705,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               </div>
             </div>
             <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-[var(--bg-input)]"><div className={cn('h-full rounded-full transition-all duration-500', activeItemStatus === 'failed' || codexProgressFailed ? 'bg-red-500' : activeItemStatus === 'succeeded' && !codexProgressVisible ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${Math.max(runActive || codexProgressRunning ? 3 : 0, selectedProgressPercent)}%` }} /></div>
-            {moduleKey === 'upi' ? displayedUpiProgressItems.length > 0 ? (
+            {moduleKey === 'upi' ? displayedAccountProgressItems.length > 0 ? (
               <div className="mt-4">
                 <div className="grid gap-3 2xl:grid-cols-2">
-                {displayedUpiProgressItems.map((item, index) => {
+                {displayedAccountProgressItems.map((item, index) => {
                   const meta = upiItemProgressMeta(
                     item,
                     language,
@@ -3550,7 +3726,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     { label: 'Worker', value: worker, icon: Cpu, tone: 'text-violet-500' },
                     { label: text(language, '账号耗时', 'Account elapsed'), value: formatDuration(item?.started_at, effectiveFinishedAt(itemStatus, item?.finished_at, item?.updated_at)), icon: Clock3, tone: 'text-sky-500' },
                     { label: text(language, '链接剩余', 'Link remaining'), value: meta.rawExpiry || meta.explicitRemaining >= 0 ? formatCountdown(meta.remainingSeconds) : '-', icon: Timer, tone: meta.remainingSeconds > 0 && meta.remainingSeconds <= 60 ? 'text-red-500' : 'text-amber-500' },
-                    { label: text(language, '支付/回调', 'Payment/callback'), value: meta.remoteStatus !== '-' ? paymentStatusLabel(meta.remoteStatus, language) : meta.paymentTaskId !== '-' ? shortId(meta.paymentTaskId) : '-', icon: CreditCard, tone: 'text-emerald-500' },
+                    { label: text(language, '支付/回调', 'Payment/callback'), value: meta.paymentReached ? (meta.remoteStatus !== '-' ? paymentStatusLabel(meta.remoteStatus, language) : meta.paymentTaskId !== '-' ? shortId(meta.paymentTaskId) : '-') : '-', icon: CreditCard, tone: 'text-emerald-500' },
                   ]
                   return (
                     <div key={String(item?.id || item?.run_item_id || index)} className="min-w-0 rounded-xl border border-[var(--border)] bg-[var(--bg-input)]/45 p-3">
@@ -3579,8 +3755,54 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               </div>
             ) : (
               <div className="mt-4 rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">{run ? text(language, '当前没有正在执行的账号；可在下方结果表查看每个账号的进度与结果。', 'No account is active; review per-account progress and results in the table below.') : text(language, '任务启动后，这里会按并发账号分别显示进度。', 'Per-account progress will appear here after the run starts.')}</div>
-            ) : moduleKey === 'kakao' ? (
-              <div className="mt-4 rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">{text(language, '账号阶段时间线已移到下方账号列表中；点击任意账号即可在该行下方展开，不会自动切换或自动选中。', 'Account timelines are shown inline in the account list below. Click an account to expand it; selection never changes automatically.')}</div>
+            ) : moduleKey === 'kakao' ? displayedAccountProgressItems.length > 0 ? (
+              <div className="mt-4">
+                <div className="grid gap-3 2xl:grid-cols-2">
+                  {displayedAccountProgressItems.map((item, index) => {
+                    const meta = kakaoItemProgressMeta(
+                      item,
+                      language,
+                      paymentEnabledForRun,
+                      codexEnabledForRun,
+                      upiCodexByAccount[String(item?.account_id || runItemResult(item).account_id || '')],
+                    )
+                    const itemStatus = String(item?.status || 'pending')
+                    const itemCodexVisible = meta.stage === 'kakao_codex_followup'
+                    const account = String(item?.email || item?.account_email || item?.subject || text(language, `账号 #${item?.sequence || index + 1}`, `Account #${item?.sequence || index + 1}`))
+                    const worker = String(item?.worker_label || item?.worker_id || item?.subtask_label || text(language, `并发槽 ${index + 1} / ${Math.max(1, Number(run?.concurrency || config.concurrency || 1))}`, `Slot ${index + 1} / ${Math.max(1, Number(run?.concurrency || config.concurrency || 1))}`))
+                    const details = [
+                      { label: 'Worker', value: worker, icon: Cpu, tone: 'text-violet-500' },
+                      { label: text(language, '账号耗时', 'Account elapsed'), value: formatDuration(item?.started_at, effectiveFinishedAt(itemStatus, item?.finished_at, item?.updated_at)), icon: Clock3, tone: 'text-sky-500' },
+                      { label: text(language, '支付 API', 'Payment API'), value: meta.model.paymentReached ? (meta.paymentStatus !== '-' ? paymentStatusLabel(meta.paymentStatus, language) : meta.paymentTaskId !== '-' ? shortId(meta.paymentTaskId) : '-') : '-', icon: CreditCard, tone: 'text-emerald-500' },
+                      { label: text(language, 'Plus / 续订', 'Plus / renewal'), value: meta.model.cancellationReached ? text(language, '续订已处理', 'Renewal handled') : meta.model.plusRecheckReached ? text(language, 'Plus 已进入复检', 'Plus verification reached') : '-', icon: ShieldCheck, tone: 'text-amber-500' },
+                    ]
+                    return (
+                      <div key={String(item?.id || item?.run_item_id || index)} className="min-w-0 rounded-xl border border-[var(--border)] bg-[var(--bg-input)]/45 p-3">
+                        <div className="mb-3 flex flex-wrap items-center gap-2">
+                          <UserRound className="h-4 w-4 shrink-0 text-sky-500" />
+                          <div className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text-primary)]" title={account}>{account}</div>
+                          <Badge variant={itemCodexVisible ? codexProgressVariant(meta.codexStatus) : statusVariant(itemStatus)}>
+                            {itemCodexVisible && ['queued', 'running'].includes(meta.codexStatus) ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : null}
+                            {itemCodexVisible ? codexProgressLabel(meta.codexStatus, language) : statusLabel(itemStatus, language)}
+                          </Badge>
+                          <span className="font-mono text-[11px] text-[var(--text-muted)]">{meta.progress}%</span>
+                        </div>
+                        <StageProgress stages={stages} currentStage={meta.stage} status={itemStatus} language={language} stageResults={meta.stageResults} />
+                        <div className="mt-3 grid grid-cols-2 gap-2 lg:grid-cols-4 2xl:grid-cols-2 min-[1900px]:grid-cols-4">
+                          {details.map(({ label, value, icon: Icon, tone }) => (
+                            <div key={label} className="flex min-w-0 items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-base)]/55 px-2.5 py-2">
+                              <Icon className={cn('h-3.5 w-3.5 shrink-0', tone)} />
+                              <div className="min-w-0"><div className="text-[11px] text-[var(--text-muted)]">{label}</div><div className="mt-0.5 truncate text-xs font-semibold text-[var(--text-primary)]" title={String(value)}>{value}</div></div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="mt-4 rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">{run ? text(language, '当前没有正在执行的账号；可在下方结果表查看每个账号的进度与结果。', 'No account is active; review per-account progress and results in the table below.') : text(language, '任务启动后，这里会按并发账号分别显示进度。', 'Per-account progress will appear here after the run starts.')}</div>
             ) : (
               <div className="mt-4"><StageProgress stages={stages} currentStage={currentStage} status={activeItemStatus || runStatus} language={language} /></div>
             )}
@@ -3590,7 +3812,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
       {moduleKey === 'register'
         ? <RecentRegistrationSuccesses language={language} refreshKey={`${runStatus}-${success}-${run?.updated_at || ''}`} />
-        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={moduleKey === 'upi' ? paymentEnabledForRun : undefined} codexEnabled={moduleKey === 'upi' ? codexEnabledForRun : undefined} onSelectItem={(item, itemId) => { const nextId = String(itemId || item?.id || item?.run_item_id || ''); if (nextId) { setSelectedProgressItemId(nextId); if (moduleKey === 'upi') setSelectedExternalProgressItem(item); setLogAccountScope('selected') } else if (moduleKey !== 'upi') { setSelectedProgressItemId(''); setLogAccountScope('all') } }} onCodexStatusesChange={moduleKey === 'upi' ? setUpiCodexByAccount : undefined} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : moduleKey === 'upi' && runId ? () => loadResults(runId) : undefined} onRunCreated={moduleKey === 'upi' ? adoptCreatedRun : undefined} />}
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={(item, itemId) => { const nextId = String(itemId || item?.id || item?.run_item_id || ''); if (nextId) { setSelectedProgressItemId(nextId); if (['upi', 'kakao'].includes(moduleKey)) setSelectedExternalProgressItem(item); setLogAccountScope('selected') } else if (moduleKey !== 'upi') { setSelectedProgressItemId(''); setLogAccountScope('all') } }} onCodexStatusesChange={['upi', 'kakao'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : moduleKey === 'upi' && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} />}
 
       {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' ? null : (
         <Card className="overflow-hidden p-0">

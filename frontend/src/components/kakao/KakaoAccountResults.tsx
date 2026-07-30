@@ -7,6 +7,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  CircleStop,
   Clipboard,
   Copy,
   Ellipsis,
@@ -16,6 +17,7 @@ import {
   Mail,
   Minus,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Trash2,
@@ -25,6 +27,7 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { buildKakaoProgress, type KakaoProgressModel, type KakaoStageState, type KakaoWorkflowStatus } from '@/lib/kakao-progress'
 import { apiFetch, cn } from '@/lib/utils'
 
 type KakaoAccountResultsProps = {
@@ -33,8 +36,12 @@ type KakaoAccountResultsProps = {
   language: string
   currentRunId?: string
   selectedItemId?: string
-  onSelectItem?: (item: any | null) => void
+  paymentEnabled?: boolean
+  codexEnabled?: boolean
+  onSelectItem?: (item: any | null, itemId?: string) => void
+  onCodexStatusesChange?: (statuses: Record<string, any>) => void
   onHistoryChanged?: () => void | Promise<void>
+  onRunCreated?: (response: any) => void
 }
 
 type ViewMode = 'current' | 'history'
@@ -46,6 +53,7 @@ type FilterValue =
   | 'post_pending'
   | 'payment_issue'
   | 'plus_pending'
+  | 'renewal_pending'
   | 'codex_pending'
   | 'complete'
   | 'attention'
@@ -63,7 +71,7 @@ type StageState = {
 }
 
 type PostState = {
-  key: 'payment' | 'plus' | 'codex'
+  key: 'payment' | 'plus' | 'renewal' | 'codex'
   zh: string
   en: string
   valueZh: string
@@ -80,6 +88,7 @@ type AccountMeta = {
   url: string
   planLabel: string
   rawStatus: string
+  workflowStatus: KakaoWorkflowStatus
   active: boolean
   mainFailed: boolean
   mainLabelZh: string
@@ -94,9 +103,12 @@ type AccountMeta = {
   needsAttention: boolean
   paymentIssue: boolean
   plusPending: boolean
+  renewalPending: boolean
   codexPending: boolean
   postPending: boolean
   codex: any
+  subscriptionCancelled: boolean
+  progressModel: KakaoProgressModel
 }
 
 const ACTIVE_STATUSES = new Set(['pending', 'claimed', 'queued', 'running', 'registering', 'extracting', 'cancel_requested'])
@@ -105,6 +117,27 @@ const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'interrup
 const PAYMENT_ERROR_STATUSES = new Set(['error', 'failed', 'cancelled', 'expired'])
 const CODEX_ACTIVE_STATUSES = new Set(['queued', 'running'])
 const CODEX_ERROR_STATUSES = new Set(['failed', 'interrupted', 'deactivated'])
+
+const KAKAO_STATUS_LABELS: Record<KakaoWorkflowStatus, [string, string]> = {
+  not_run: ['未运行', 'Not run'],
+  queued: ['排队中', 'Queued'],
+  registering: ['账号准备中', 'Preparing account'],
+  preflight: ['预检中', 'Preflight'],
+  extracting_link: ['韩国提链中', 'Extracting Kakao link'],
+  link_ready: ['链接已生成', 'Link ready'],
+  paying: ['支付 API 处理中', 'Payment API processing'],
+  payment_failed: ['支付 API 失败', 'Payment API failed'],
+  plus_rechecking: ['Plus 复检中', 'Plus verification'],
+  plus_recheck_failed: ['Plus 复检失败', 'Plus verification failed'],
+  cancelling_renewal: ['取消续订中', 'Cancelling renewal'],
+  cancellation_failed: ['取消续订失败', 'Renewal cancellation failed'],
+  banned: ['账号已封禁', 'Account banned'],
+  not_eligible: ['账号不符合条件', 'Account not eligible'],
+  uncertain: ['状态待确认', 'Status uncertain'],
+  completed: ['全流程完成', 'Workflow completed'],
+  cancelled: ['已取消', 'Cancelled'],
+  link_failed: ['韩国提链失败', 'Kakao link failed'],
+}
 
 const FILTER_GROUPS: Array<{ labelZh: string; labelEn: string; options: Array<{ value: FilterValue; zh: string; en: string }> }> = [
   {
@@ -123,6 +156,7 @@ const FILTER_GROUPS: Array<{ labelZh: string; labelEn: string; options: Array<{ 
       { value: 'post_pending', zh: '后处理待完成', en: 'Post-processing pending' },
       { value: 'payment_issue', zh: '支付 API 异常', en: 'Payment API issue' },
       { value: 'plus_pending', zh: 'Plus 待确认', en: 'Plus pending' },
+      { value: 'renewal_pending', zh: '续订待处理', en: 'Renewal pending' },
       { value: 'codex_pending', zh: 'Codex 待补跑', en: 'Codex pending' },
     ],
   },
@@ -253,6 +287,22 @@ function toneVariant(tone: StateTone): 'default' | 'success' | 'warning' | 'dang
   return 'secondary'
 }
 
+function workflowTone(status: KakaoWorkflowStatus): StateTone {
+  if (['completed', 'link_ready'].includes(status)) return 'success'
+  if (['payment_failed', 'plus_recheck_failed', 'cancellation_failed', 'banned', 'link_failed'].includes(status)) return 'error'
+  if (['uncertain', 'not_eligible', 'cancelled'].includes(status)) return 'warning'
+  if (!['not_run', 'queued'].includes(status)) return 'active'
+  return 'neutral'
+}
+
+function stageTone(state: KakaoStageState): StateTone {
+  if (state === 'success') return 'success'
+  if (state === 'active') return 'active'
+  if (state === 'error') return 'error'
+  if (state === 'warning') return 'warning'
+  return 'neutral'
+}
+
 function stageFailure(result: any, item: any) {
   return normalizeStage(result.failed_stage || result.last_stage || (FAILURE_STATUSES.has(String(item?.status || '').toLowerCase()) ? item?.stage : ''))
 }
@@ -280,8 +330,11 @@ function buildAccountMeta(
   item: any,
   codexByAccount: Record<string, any>,
   verifiedPlans: Record<string, string>,
+  cancelledAccounts: Set<string>,
   language: string,
   now: number,
+  paymentEnabled: boolean,
+  codexEnabled: boolean,
 ): AccountMeta {
   const result = runItemResult(item)
   const id = String(item?.id || item?.run_item_id || `${item?.run_id || 'item'}-${item?.sequence || 0}`)
@@ -296,6 +349,12 @@ function buildAccountMeta(
   const rawPlan = String(verifiedPlans[accountId] || item?.plan_name || item?.plan_state || result.preflight_plan || 'unknown').trim().toLowerCase()
   const planLabel = ['plus', 'subscribed'].includes(rawPlan) ? 'Plus' : rawPlan === 'free' ? 'Free' : rawPlan === 'team' ? 'Team' : t(language, '待验证', 'Unverified')
   const payment = result.payment && typeof result.payment === 'object' ? result.payment : {}
+  const cancellation = item?.subscription_cancellation && typeof item.subscription_cancellation === 'object'
+    ? item.subscription_cancellation
+    : payment.cancellation && typeof payment.cancellation === 'object'
+      ? payment.cancellation
+      : {}
+  const subscriptionCancelled = cancelledAccounts.has(accountId) || cancellation.status === 'cancelled' || cancellation.will_renew === false || payment.cancellation_confirmed === true
   const followup = result.codex_followup && typeof result.codex_followup === 'object' ? result.codex_followup : {}
   const cachedCodex = codexByAccount[accountId] || {}
   const cachedCodexStatus = normalizeCodexStatus(cachedCodex.status)
@@ -303,14 +362,20 @@ function buildAccountMeta(
     ? { ...cachedCodex, status: 'queued', task_id: String(followup.task_id), message: t(language, 'Codex OAuth 补跑已进入队列', 'Codex OAuth follow-up is queued') }
     : cachedCodex
   const codexStatus = normalizeCodexStatus(codex.status)
+  const progressModel = buildKakaoProgress(item, {
+    paymentEnabled,
+    codexEnabled,
+    codex,
+  })
+  const workflowStatus = progressModel.status
 
   const paymentStatus = String(payment.status || '').trim().toLowerCase()
   const paymentFailed = PAYMENT_ERROR_STATUSES.has(paymentStatus)
     || (failedStage === 'api_payment' && FAILURE_STATUSES.has(rawStatus))
     || (payment.remote_result && typeof payment.remote_result === 'object' && payment.remote_result.ok === false && paymentStatus === 'error')
-  const paymentSucceeded = !paymentFailed && Boolean(payment.plus_confirmed || ['completed', 'succeeded', 'success'].includes(paymentStatus))
+  const paymentSucceeded = !paymentFailed && Boolean(payment.cancellation_confirmed || payment.plus_confirmed || paymentStatus === 'done')
   const paymentPresent = Object.keys(payment).length > 0
-  const paymentActive = active && ['api_payment', 'plus_recheck'].includes(currentStage) && !paymentSucceeded && !paymentFailed
+  const paymentActive = active && ['api_payment', 'plus_recheck', 'subscription_cancel'].includes(currentStage) && !paymentSucceeded && !paymentFailed
   const paymentState: PostState = paymentFailed
     ? { key: 'payment', zh: '支付 API', en: 'Payment API', valueZh: '异常', valueEn: 'Issue', tone: 'error', pending: false }
     : paymentSucceeded
@@ -334,6 +399,18 @@ function buildAccountMeta(
           ? { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '待确认', valueEn: 'Pending', tone: 'warning', pending: true }
           : { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '未执行', valueEn: 'Not run', tone: 'neutral', pending: true }
 
+  const renewalFailed = !subscriptionCancelled && failedStage === 'subscription_cancel' && FAILURE_STATUSES.has(rawStatus)
+  const renewalActive = active && currentStage === 'subscription_cancel'
+  const renewalState: PostState = subscriptionCancelled
+    ? { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '已取消', valueEn: 'Cancelled', tone: 'success', pending: false }
+    : renewalFailed
+      ? { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '取消失败', valueEn: 'Cancel failed', tone: 'error', pending: false }
+      : renewalActive
+        ? { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '处理中', valueEn: 'Processing', tone: 'active', pending: true }
+        : plusConfirmed
+          ? { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '待处理', valueEn: 'Pending', tone: 'warning', pending: true }
+          : { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '未执行', valueEn: 'Not run', tone: 'neutral', pending: true }
+
   const codexSucceeded = codexStatus === 'succeeded'
   const codexFailed = CODEX_ERROR_STATUSES.has(codexStatus)
   const codexActive = CODEX_ACTIVE_STATUSES.has(codexStatus)
@@ -349,12 +426,12 @@ function buildAccountMeta(
   const setupReached = Boolean(item?.started_at) || !['pending', 'queued'].includes(rawStatus)
   const setupActive = active && setupKeys.includes(currentStage)
   const setupFailed = mainFailed && setupKeys.includes(failedStage)
-  const setupSuccess = Boolean(result.account_id || item?.account_id || ['preflight', 'extracting', 'saving', 'api_payment', 'plus_recheck', 'codex_followup', 'completed'].includes(currentStage) || url)
+  const setupSuccess = Boolean(result.account_id || item?.account_id || ['preflight', 'extracting', 'saving', 'api_payment', 'plus_recheck', 'subscription_cancel', 'codex_followup', 'completed'].includes(currentStage) || url)
   const setupStatus = statusForStage({ reached: setupReached, active: setupActive, failed: setupFailed, success: setupSuccess })
   const preflightReached = setupSuccess || currentStage === 'preflight'
   const preflightActive = active && currentStage === 'preflight'
   const preflightFailed = mainFailed && failedStage === 'preflight'
-  const preflightSuccess = Boolean(result.preflight_plan || ['extracting', 'saving', 'api_payment', 'plus_recheck', 'codex_followup', 'completed'].includes(currentStage) || url)
+  const preflightSuccess = Boolean(result.preflight_plan || ['extracting', 'saving', 'api_payment', 'plus_recheck', 'subscription_cancel', 'codex_followup', 'completed'].includes(currentStage) || url)
   const preflightStatus = statusForStage({ reached: preflightReached, active: preflightActive, failed: preflightFailed, success: preflightSuccess })
   const extractActive = active && ['extracting', 'saving'].includes(currentStage)
   const extractFailed = mainFailed && ['extracting', 'saving'].includes(failedStage)
@@ -362,39 +439,34 @@ function buildAccountMeta(
 
   const codexDuration = codexElapsed(codex, now)
   const stages: StageState[] = [
-    { key: 'setup', zh: '账号准备', en: 'Account setup', ...setupStatus, elapsed: stageElapsed(result, setupKeys, now, setupActive) },
-    { key: 'preflight', zh: '运行预检', en: 'Preflight', ...preflightStatus, elapsed: stageElapsed(result, ['preflight'], now, preflightActive) },
-    { key: 'extracting', zh: '提取链接', en: 'Extract link', ...extractStatus, elapsed: stageElapsed(result, ['extracting', 'saving'], now, extractActive) },
-    { key: 'api_payment', zh: '支付 API', en: 'Payment API', valueZh: paymentState.valueZh, valueEn: paymentState.valueEn, tone: paymentState.tone, elapsed: stageElapsed(result, ['api_payment'], now, paymentActive) },
-    { key: 'plus_recheck', zh: 'Plus 复检', en: 'Plus verification', valueZh: plusState.valueZh, valueEn: plusState.valueEn, tone: plusState.tone, elapsed: stageElapsed(result, ['plus_recheck'], now, plusActive) },
-    { key: 'codex_followup', zh: 'Codex 补跑', en: 'Codex follow-up', valueZh: codexState.valueZh, valueEn: codexState.valueEn, tone: codexState.tone, elapsed: codexDuration !== '—' ? codexDuration : stageElapsed(result, ['codex_followup'], now, codexActive) },
+    { key: 'setup', zh: '账号准备', en: 'Account setup', ...setupStatus, tone: stageTone(progressModel.stageStates.kakao_account_setup), elapsed: stageElapsed(result, setupKeys, now, setupActive) },
+    { key: 'preflight', zh: '运行预检', en: 'Preflight', ...preflightStatus, tone: stageTone(progressModel.stageStates.kakao_preflight), elapsed: stageElapsed(result, ['preflight'], now, preflightActive) },
+    { key: 'extracting', zh: '提取链接', en: 'Extract link', ...extractStatus, tone: stageTone(progressModel.stageStates.kakao_generate_link), elapsed: stageElapsed(result, ['extracting', 'saving'], now, extractActive) },
+    { key: 'api_payment', zh: '支付 API', en: 'Payment API', valueZh: paymentState.valueZh, valueEn: paymentState.valueEn, tone: stageTone(progressModel.stageStates.kakao_api_payment), elapsed: stageElapsed(result, ['api_payment'], now, paymentActive) },
+    { key: 'plus_recheck', zh: 'Plus 复检', en: 'Plus verification', valueZh: plusState.valueZh, valueEn: plusState.valueEn, tone: stageTone(progressModel.stageStates.kakao_plus_recheck), elapsed: stageElapsed(result, ['plus_recheck'], now, plusActive) },
+    { key: 'subscription_cancel', zh: '取消续订', en: 'Cancel renewal', valueZh: renewalState.valueZh, valueEn: renewalState.valueEn, tone: stageTone(progressModel.stageStates.kakao_subscription_cancel), elapsed: stageElapsed(result, ['subscription_cancel'], now, renewalActive) },
+    { key: 'codex_followup', zh: 'Codex 补跑', en: 'Codex follow-up', valueZh: codexState.valueZh, valueEn: codexState.valueEn, tone: stageTone(progressModel.stageStates.kakao_codex_followup), elapsed: codexDuration !== '—' ? codexDuration : stageElapsed(result, ['codex_followup'], now, codexActive) },
   ]
 
-  const mainLabel = url
-    ? { zh: '提链成功', en: 'Link succeeded', tone: 'success' as StateTone, progress: 100 }
-    : mainFailed
-      ? {
-          zh: failedStage === 'preflight' ? '预检失败' : failedStage === 'extracting' || failedStage === 'saving' ? '提链失败' : '流程失败',
-          en: failedStage === 'preflight' ? 'Preflight failed' : failedStage === 'extracting' || failedStage === 'saving' ? 'Link failed' : 'Workflow failed',
-          tone: 'error' as StateTone,
-          progress: failedStage === 'preflight' ? 35 : failedStage === 'extracting' || failedStage === 'saving' ? 70 : 15,
-        }
-      : active
-        ? {
-            zh: currentStage === 'preflight' ? '运行预检' : ['extracting', 'saving'].includes(currentStage) ? '提取链接' : '准备账号',
-            en: currentStage === 'preflight' ? 'Preflight' : ['extracting', 'saving'].includes(currentStage) ? 'Extracting link' : 'Preparing account',
-            tone: 'active' as StateTone,
-            progress: currentStage === 'preflight' ? 45 : ['extracting', 'saving'].includes(currentStage) ? 70 : 20,
-          }
-        : { zh: '等待运行', en: 'Pending', tone: 'neutral' as StateTone, progress: 0 }
+  const workflowLabel = KAKAO_STATUS_LABELS[workflowStatus]
+  const mainLabel = {
+    zh: workflowLabel[0],
+    en: workflowLabel[1],
+    tone: workflowTone(workflowStatus),
+    progress: progressModel.progress,
+  }
 
-  const post = [paymentState, plusState, codexState]
-  const fullComplete = post.every((state) => state.tone === 'success')
+  const post = [paymentState, plusState, renewalState, codexState]
+  const fullComplete = progressModel.stageStates.kakao_complete === 'success'
   const paymentIssue = paymentState.tone === 'error'
   const plusPending = plusState.pending
+  const renewalPending = renewalState.pending
   const codexPending = codexState.pending
   const postPending = Boolean(url) && !fullComplete
-  const needsAttention = mainFailed || paymentIssue || (Boolean(url) && !fullComplete)
+  const needsAttention = mainFailed
+    || paymentIssue
+    || ['plus_recheck_failed', 'cancellation_failed', 'banned', 'uncertain'].includes(workflowStatus)
+    || (Boolean(url) && !fullComplete)
   const finishedAt = item?.finished_at || (TERMINAL_STATUSES.has(rawStatus) ? item?.updated_at : null)
 
   return {
@@ -405,6 +477,7 @@ function buildAccountMeta(
     url,
     planLabel,
     rawStatus,
+    workflowStatus,
     active,
     mainFailed,
     mainLabelZh: mainLabel.zh,
@@ -419,9 +492,12 @@ function buildAccountMeta(
     needsAttention,
     paymentIssue,
     plusPending,
+    renewalPending,
     codexPending,
     postPending,
     codex,
+    subscriptionCancelled,
+    progressModel,
   }
 }
 
@@ -433,6 +509,7 @@ function matchesFilter(meta: AccountMeta, filter: FilterValue) {
   if (filter === 'post_pending') return meta.postPending
   if (filter === 'payment_issue') return meta.paymentIssue
   if (filter === 'plus_pending') return meta.plusPending
+  if (filter === 'renewal_pending') return meta.renewalPending
   if (filter === 'codex_pending') return meta.codexPending
   if (filter === 'complete') return meta.fullComplete
   if (filter === 'attention') return meta.needsAttention
@@ -502,24 +579,60 @@ export function KakaoAccountResults({
   language,
   currentRunId = '',
   selectedItemId = '',
+  paymentEnabled = false,
+  codexEnabled = false,
   onSelectItem,
+  onCodexStatusesChange,
   onHistoryChanged,
+  onRunCreated,
 }: KakaoAccountResultsProps) {
   const [view, setView] = useState<ViewMode>('current')
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<FilterValue>('all')
   const [expandedId, setExpandedId] = useState('')
+  const [historyItems, setHistoryItems] = useState<any[]>([])
+  const [historyLoading, setHistoryLoading] = useState(true)
+  const [historyError, setHistoryError] = useState('')
   const [copied, setCopied] = useState('')
   const [refreshing, setRefreshing] = useState(false)
   const [clearingFailed, setClearingFailed] = useState(false)
+  const [cancellingAccountId, setCancellingAccountId] = useState('')
   const [verifyingAccountId, setVerifyingAccountId] = useState('')
   const [codexAccountId, setCodexAccountId] = useState('')
+  const [retryingItemId, setRetryingItemId] = useState('')
+  const [cancelledAccounts, setCancelledAccounts] = useState<Set<string>>(new Set())
   const [verifiedPlans, setVerifiedPlans] = useState<Record<string, string>>({})
   const [codexByAccount, setCodexByAccount] = useState<Record<string, any>>({})
   const [message, setMessage] = useState('')
   const [now, setNow] = useState(() => Date.now())
 
-  const accountIds = useMemo(() => Array.from(new Set(items.map((item) => Number(item?.account_id || runItemResult(item).account_id || 0)).filter((id) => Number.isFinite(id) && id > 0))), [items])
+  const loadHistory = useCallback(async () => {
+    setHistoryLoading(true)
+    setHistoryError('')
+    try {
+      const response = await apiFetch('/workbenches/kakao/results?page=1&page_size=1000')
+      setHistoryItems(Array.isArray(response?.items) ? response.items : Array.isArray(response) ? response : [])
+    } catch (caught) {
+      setHistoryError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setHistoryLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { void loadHistory() }, [loadHistory])
+
+  const currentSourceItems = useMemo(
+    () => currentRunId ? items.filter((item) => String(item?.run_id || '') === currentRunId) : items,
+    [currentRunId, items],
+  )
+  const historySourceItems = useMemo(() => {
+    const merged = new Map<string, any>()
+    historyItems.forEach((item) => merged.set(String(item?.id || item?.run_item_id || `${item?.run_id || ''}-${item?.sequence || ''}-${item?.email || ''}`), item))
+    currentSourceItems.forEach((item) => merged.set(String(item?.id || item?.run_item_id || `${item?.run_id || ''}-${item?.sequence || ''}-${item?.email || ''}`), item))
+    return Array.from(merged.values())
+  }, [currentSourceItems, historyItems])
+
+  const accountIds = useMemo(() => Array.from(new Set(historySourceItems.map((item) => Number(item?.account_id || runItemResult(item).account_id || 0)).filter((id) => Number.isFinite(id) && id > 0))), [historySourceItems])
   const accountIdsKey = accountIds.join(',')
 
   const loadCodexStatuses = useCallback(async () => {
@@ -531,21 +644,25 @@ export function KakaoAccountResults({
         body: JSON.stringify({ ids }),
       })
       const nextItems = Array.isArray(response?.items) ? response.items : []
+      const remoteStatuses: Record<string, any> = {}
+      nextItems.forEach((entry: any) => {
+        const accountId = String(entry?.account_id || '')
+        if (!accountId) return
+        remoteStatuses[accountId] = entry?.latest_codex && typeof entry.latest_codex === 'object' ? entry.latest_codex : {}
+      })
       setCodexByAccount((current) => {
         const next = { ...current }
-        nextItems.forEach((entry: any) => {
-          const accountId = String(entry?.account_id || '')
-          if (!accountId) return
-          const remote = entry?.latest_codex && typeof entry.latest_codex === 'object' ? entry.latest_codex : {}
+        Object.entries(remoteStatuses).forEach(([accountId, remote]) => {
           if (current[accountId]?.optimistic && normalizeCodexStatus(remote?.status) === 'not_run') return
           next[accountId] = remote
         })
         return next
       })
+      onCodexStatusesChange?.(remoteStatuses)
     } catch {
       // Preserve the last visible state and retry on the next refresh/poll.
     }
-  }, [accountIdsKey])
+  }, [accountIdsKey, onCodexStatusesChange])
 
   useEffect(() => {
     void loadCodexStatuses()
@@ -567,10 +684,13 @@ export function KakaoAccountResults({
   }, [hasActiveCodex, hasActiveItem])
 
   const allMetas = useMemo(
-    () => items.map((item) => buildAccountMeta(item, codexByAccount, verifiedPlans, language, now)),
-    [codexByAccount, items, language, now, verifiedPlans],
+    () => historySourceItems.map((item) => buildAccountMeta(item, codexByAccount, verifiedPlans, cancelledAccounts, language, now, paymentEnabled, codexEnabled)),
+    [cancelledAccounts, codexByAccount, codexEnabled, historySourceItems, language, now, paymentEnabled, verifiedPlans],
   )
-  const currentMetas = useMemo(() => currentRunId ? allMetas.filter((meta) => String(meta.item?.run_id || '') === currentRunId) : [], [allMetas, currentRunId])
+  const currentMetas = useMemo(
+    () => currentSourceItems.map((item) => buildAccountMeta(item, codexByAccount, verifiedPlans, cancelledAccounts, language, now, paymentEnabled, codexEnabled)),
+    [cancelledAccounts, codexByAccount, codexEnabled, currentSourceItems, language, now, paymentEnabled, verifiedPlans],
+  )
   const viewMetas = view === 'current' ? currentMetas : allMetas
   const normalizedSearch = search.trim().toLowerCase()
   const visibleMetas = viewMetas.filter((meta) => {
@@ -581,27 +701,26 @@ export function KakaoAccountResults({
   const linkedCount = viewMetas.filter((meta) => Boolean(meta.url)).length
   const attentionCount = viewMetas.filter((meta) => meta.needsAttention).length
   const failedOrCancelledCount = allMetas.filter((meta) => FAILURE_STATUSES.has(meta.rawStatus)).length
+  const loadingForView = view === 'current' ? loading : historyLoading
 
   useEffect(() => {
     if (expandedId && !visibleMetas.some((meta) => meta.id === expandedId)) {
       setExpandedId('')
-      onSelectItem?.(null)
     }
-  }, [expandedId, onSelectItem, visibleMetas])
+  }, [expandedId, visibleMetas])
 
   const switchView = (nextView: ViewMode) => {
     setView(nextView)
     setFilter('all')
     setSearch('')
     setExpandedId('')
-    onSelectItem?.(null)
   }
 
   const refresh = async () => {
     setRefreshing(true)
     setMessage('')
     try {
-      await Promise.all([onHistoryChanged?.(), loadCodexStatuses()])
+      await Promise.all([loadHistory(), onHistoryChanged?.(), loadCodexStatuses()])
       setNow(Date.now())
       setMessage(t(language, '状态已刷新。', 'Status refreshed.'))
     } catch (caught) {
@@ -618,7 +737,7 @@ export function KakaoAccountResults({
     try {
       const response = await apiFetch('/workbenches/kakao/results/clear-failed', { method: 'POST' })
       setMessage(t(language, `已清空 ${Number(response?.deleted_items || 0)} 条失败记录。`, `${Number(response?.deleted_items || 0)} failed records cleared.`))
-      await onHistoryChanged?.()
+      await Promise.all([loadHistory(), onHistoryChanged?.()])
     } catch (caught) {
       setMessage(caught instanceof Error ? caught.message : String(caught))
     } finally {
@@ -670,6 +789,24 @@ export function KakaoAccountResults({
     }
   }
 
+  const cancelSubscription = async (meta: AccountMeta) => {
+    if (!meta.accountId || !window.confirm(t(language, `确认使用注册代理取消 ${meta.email} 的自动续订？`, `Cancel auto-renewal for ${meta.email} through the registration proxy?`))) return
+    setCancellingAccountId(meta.accountId)
+    setMessage(t(language, `${meta.email} 正在取消自动续订…`, `${meta.email} is cancelling auto-renewal…`))
+    try {
+      const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(meta.accountId)}/subscription/cancel`, { method: 'POST' })
+      setCancelledAccounts((current) => new Set(current).add(meta.accountId))
+      setMessage(response?.already_cancelled
+        ? t(language, `${meta.email} 已经取消续订。`, `${meta.email} was already set not to renew.`)
+        : t(language, `${meta.email} 已取消续订。`, `${meta.email} auto-renewal was cancelled.`))
+      await Promise.all([loadHistory(), onHistoryChanged?.()])
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setCancellingAccountId('')
+    }
+  }
+
   const rerunCodex = async (meta: AccountMeta) => {
     if (!meta.accountId) return
     const previous = codexByAccount[meta.accountId]
@@ -704,10 +841,25 @@ export function KakaoAccountResults({
     }
   }
 
+  const retryAccount = async (meta: AccountMeta) => {
+    setRetryingItemId(meta.id)
+    setMessage('')
+    try {
+      const response = await apiFetch(`/workbenches/kakao/items/${encodeURIComponent(meta.id)}/retry`, { method: 'POST' })
+      setMessage(t(language, '已为该账号创建新的补跑任务。', 'A new retry run was created for this account.'))
+      onRunCreated?.(response)
+      await Promise.all([loadHistory(), onHistoryChanged?.()])
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setRetryingItemId('')
+    }
+  }
+
   const toggleDetails = (meta: AccountMeta) => {
-    const next = expandedId === meta.id ? '' : meta.id
-    setExpandedId(next)
-    onSelectItem?.(next ? meta.item : null)
+    const nextExpanded = expandedId !== meta.id
+    setExpandedId(nextExpanded ? meta.id : '')
+    if (nextExpanded) onSelectItem?.(meta.item, meta.id)
   }
 
   return (
@@ -794,11 +946,20 @@ export function KakaoAccountResults({
           </thead>
           <tbody>
             {visibleMetas.length === 0 ? (
-              <tr><td colSpan={6} className="px-4 py-14 text-center text-sm text-[var(--text-muted)]">{loading ? t(language, '载入结果…', 'Loading results…') : t(language, '没有符合条件的账号', 'No matching accounts')}</td></tr>
+              <tr><td colSpan={6} className="px-4 py-14 text-center text-sm text-[var(--text-muted)]">{loadingForView
+                ? t(language, '载入结果…', 'Loading results…')
+                : view === 'history' && historyError
+                  ? t(language, `账号历史加载失败：${historyError}`, `Failed to load account history: ${historyError}`)
+                  : t(language, '没有符合条件的账号', 'No matching accounts')}</td></tr>
             ) : visibleMetas.map((meta) => {
               const expanded = expandedId === meta.id
               const rowSelected = selectedItemId === meta.id || expanded
-              const busy = [verifyingAccountId, codexAccountId].includes(meta.accountId)
+              const canRetry = ['failed', 'interrupted', 'cancelled'].includes(meta.rawStatus)
+              const accountActionBusy = Boolean(meta.accountId)
+                && [verifyingAccountId, codexAccountId, cancellingAccountId].includes(meta.accountId)
+              const cancellationActive = Boolean(meta.accountId)
+                && cancellingAccountId === meta.accountId
+              const busy = accountActionBusy || retryingItemId === meta.id
               const codexStatus = normalizeCodexStatus(meta.codex?.status)
               const codexActive = CODEX_ACTIVE_STATUSES.has(codexStatus)
               return (
@@ -836,8 +997,10 @@ export function KakaoAccountResults({
                           <DropdownMenu.Portal>
                             <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
                               <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{t(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
+                              {canRetry ? <ActionMenuItem icon={retryingItemId === meta.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />} title={t(language, '补跑该账号', 'Retry this account')} description={t(language, '仅在没有生成链接或支付副作用时允许补跑', 'Retry only when no link or payment side effect exists')} tone="amber" disabled={Boolean(retryingItemId)} onSelect={() => { void retryAccount(meta) }} /> : null}
                               <ActionMenuItem icon={<ShieldCheck className="h-4 w-4" />} title={t(language, '验证订阅', 'Verify subscription')} description={t(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!meta.accountId || Boolean(verifyingAccountId)} onSelect={() => { void verifySubscription(meta) }} />
                               <ActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? t(language, 'Codex 补跑中', 'Codex follow-up running') : t(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? t(language, '状态会自动刷新', 'Status refreshes automatically') : t(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!meta.accountId || Boolean(codexAccountId) || codexActive} onSelect={() => { void rerunCodex(meta) }} />
+                              <ActionMenuItem icon={cancellationActive ? <Loader2 className="h-4 w-4 animate-spin" /> : meta.subscriptionCancelled ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={meta.subscriptionCancelled ? t(language, '已取消续订', 'Renewal cancelled') : t(language, '取消订阅', 'Cancel subscription')} description={meta.subscriptionCancelled ? t(language, '取消结果已持久化', 'Cancellation is persisted') : t(language, '使用注册代理关闭自动续订', 'Disable auto-renewal through the registration proxy')} tone={meta.subscriptionCancelled ? 'emerald' : 'red'} disabled={!meta.accountId || Boolean(cancellingAccountId) || meta.subscriptionCancelled} onSelect={() => { void cancelSubscription(meta) }} />
                               <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
                               <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{t(language, '复制账号资料', 'Copy account data')}</DropdownMenu.Label>
                               <ActionMenuItem icon={<Mail className="h-4 w-4" />} title={t(language, '复制邮箱', 'Copy email')} description={t(language, '复制账号邮箱地址', 'Copy the account email')} tone="neutral" onSelect={() => { void copyAccountMaterial(meta, 'email') }} />

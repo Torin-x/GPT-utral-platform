@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 
+import pytest
 from sqlmodel import Session
 
 from core.db import (
@@ -299,7 +300,346 @@ def test_kakao_workbench_reuses_registration_queue_and_dispatches_kakao_extract(
     assert logger.finished == "succeeded"
 
 
-def test_failed_kakao_account_stays_excluded_after_failed_history_is_cleared(
+@pytest.mark.skip(reason="Legacy submit_redeem cancellation API was removed by Customer API v1.3")
+@pytest.mark.parametrize(
+    ("remote_plan", "at_plan", "expected_source"),
+    [
+        ("plus", "free", "kakao_open_api"),
+        ("unknown", "plus", "access_token"),
+    ],
+)
+def test_kakao_api_marks_plus_from_either_source_cancels_then_queues_codex(
+    monkeypatch,
+    remote_plan,
+    at_plan,
+    expected_source,
+):
+    from application import workbench_pipeline as pipeline
+    from services import workbench_backup
+    from services import legacy_engine_bridge as bridge_module
+    from workbenches import kakao_open_api, kakao_proxy_allocator
+
+    with Session(engine) as session:
+        account = AccountModel(
+            platform="chatgpt",
+            email=f"kakao-{remote_plan}-{at_plan}@example.com",
+            password="password",
+        )
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        account_id = int(account.id)
+
+    repository, run, stored = _seed_run("kakao", "existing_accounts", 1)
+    item = stored[0]
+    repository.update_item(
+        int(item["id"]),
+        account_id=account_id,
+        credential={"access_token": "KAKAO_AT", "needs_registration": False},
+    )
+    calls: list[str] = []
+    scheduled = []
+
+    def fake_bridge(operation, *, input_data=None, config=None, **_kwargs):
+        calls.append(operation)
+        if operation == "kakao.extract":
+            return {
+                "ok": True,
+                "link": "https://pay.nicepay.co.kr/paid-demo",
+                "extraction": {"payment_method": "kakao_pay"},
+            }
+        assert operation == "upi.subscription"
+        assert input_data["access_token"] == "KAKAO_AT"
+        assert str(config["upi_inout_proxy_pool"]).splitlines()[0] == (
+            "http://register.example:8080"
+        )
+        return {
+            "ok": True,
+            "subscription": {
+                "status": at_plan,
+                "source": "subscriptions",
+                "route": "channel_via_local",
+            },
+        }
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(
+        kakao_proxy_allocator,
+        "reserve_kakao_proxy_assignments",
+        lambda _profile_id, config, count: (
+            [dict(config) for _ in range(count)],
+            {
+                "channel": {"start": 0, "nodes_per_account": 1},
+                "promotion": {"start": 0, "nodes_per_account": 1},
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        kakao_open_api,
+        "submit_redeem",
+        lambda code, link, access_token, **_kwargs: {
+            "ok": True,
+            "cancel_job_id": "cancel-job-1",
+            "redeemed_at": "2026-07-26T13:15:10Z",
+            "message": "accepted",
+        },
+    )
+    monkeypatch.setattr(
+        kakao_open_api,
+        "get_cancel_job",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "job_id": "cancel-job-1",
+            "status": "done",
+            "plan": remote_plan,
+            "result": {"ok": True, "message": "renewal cancelled"},
+        },
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_schedule_codex_oauth_followup",
+        lambda config, account_id, logger, **_kwargs: scheduled.append(account_id)
+        or {"queued": True, "task_id": "codex-task-1"},
+    )
+    monkeypatch.setattr(
+        workbench_backup.workbench_backup,
+        "request_snapshot",
+        lambda *_a, **_k: None,
+    )
+
+    run_config = {
+        "registration_proxy_pool": "http://register.example:8080",
+        "kakao_kr_proxy_pool": "http://kr.example:8080",
+        "kakao_vn_proxy_pool": "http://vn.example:8080",
+        "api_payment": {
+            "enabled": True,
+            "cdk_pool": "AAAA-BBBB-CCCC-DDDD\nEEEE-FFFF-GGGG-HHHH",
+            "used_cdk_pool": "USED-0000-0000-0000",
+            "base_url": "http://kakao.example",
+            "poll_interval": 1,
+            "cancel_timeout": 30,
+            "at_verify_interval": 1,
+        },
+        "codex_followup": {"enabled": True},
+    }
+    profile = repository.save_profile("kakao", run_config)
+
+    logger = FakeLogger()
+    pipeline.execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "kakao",
+            "entry_mode": "existing_accounts",
+            "concurrency": 1,
+            "profile_id": profile["id"],
+            "config_snapshot": run_config,
+            "items": [
+                {
+                    "run_item_id": item["id"],
+                    "sequence": item["sequence"],
+                    "account_id": account_id,
+                    "email": account.email,
+                    "access_token": "KAKAO_AT",
+                }
+            ],
+        },
+        logger,
+    )
+
+    completed = repository.list_items(run.id, include_secret=True)[0]
+    assert completed["status"] == "succeeded"
+    assert completed["result"]["payment"]["plus_confirmed"] is True
+    assert expected_source in completed["result"]["payment"]["plus_sources"]
+    assert completed["result"]["payment"]["cancellation_confirmed"] is True
+    assert completed["result"]["payment"]["cdk_pool"]["removed"] == 1
+    assert completed["result"]["codex_followup"]["queued"] is True
+    assert scheduled == [account_id]
+    assert calls == ["kakao.extract", "upi.subscription"]
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        summary = overview.get_summary()
+        assert summary["subscription_cancellation"]["status"] == "cancelled"
+        assert summary["subscription_cancellation"]["route"] == "kakao_open_api"
+    updated_profile = repository.get_profile_by_id(int(profile["id"]))
+    assert updated_profile is not None
+    assert updated_profile["config"]["api_payment"]["cdk_pool"] == (
+        "EEEE-FFFF-GGGG-HHHH"
+    )
+    assert updated_profile["config"]["api_payment"]["used_cdk_pool"].splitlines() == [
+        "USED-0000-0000-0000",
+        "AAAA-BBBB-CCCC-DDDD",
+    ]
+
+
+@pytest.mark.skip(reason="Legacy submit_redeem cancellation API was removed by Customer API v1.3")
+def test_kakao_concurrency_runs_full_isolated_flow_with_unique_cdks(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from services import workbench_backup
+    from workbenches import kakao_open_api, kakao_proxy_allocator
+
+    repository, run, stored = _seed_run("kakao", "manual_token", 3)
+    codes = [
+        "AAAA-BBBB-CCCC-DDDD",
+        "EEEE-FFFF-GGGG-HHHH",
+        "IIII-JJJJ-KKKK-LLLL",
+    ]
+    run_config = {
+        "registration_proxy_pool": "\n".join(
+            f"http://register{index}.example:8080" for index in range(3)
+        ),
+        "kakao_kr_proxy_pool": "\n".join(
+            f"http://kr{index}.example:8080" for index in range(6)
+        ),
+        "kakao_vn_proxy_pool": "\n".join(
+            f"http://vn{index}.example:8080" for index in range(3)
+        ),
+        "api_payment": {
+            "enabled": True,
+            "cdk_pool": "\n".join(codes),
+            "base_url": "http://kakao.example",
+            "poll_interval": 1,
+        },
+        "codex_followup": {"enabled": True},
+    }
+    profile = repository.save_profile("kakao", run_config)
+    lock = threading.Lock()
+    first_pair = threading.Barrier(2)
+    bridge_active = 0
+    bridge_peak = 0
+    bridge_calls = 0
+    extraction_rows = []
+    submit_rows = []
+    at_tokens = []
+    codex_accounts = []
+
+    def fake_bridge(operation, *, run_item_id, input_data=None, config=None, **_kwargs):
+        nonlocal bridge_active, bridge_peak, bridge_calls
+        if operation == "upi.subscription":
+            with lock:
+                at_tokens.append(str(input_data["access_token"]))
+            return {
+                "ok": True,
+                "subscription": {"status": "free", "source": "subscriptions"},
+            }
+        assert operation == "kakao.extract"
+        with lock:
+            bridge_active += 1
+            bridge_peak = max(bridge_peak, bridge_active)
+            bridge_calls += 1
+            call_number = bridge_calls
+            extraction_rows.append(
+                (
+                    run_item_id,
+                    str(input_data["access_token"]),
+                    str(config["kakao_kr_proxy_pool"]).splitlines()[0],
+                    str(config["kakao_vn_proxy_pool"]).splitlines()[0],
+                )
+            )
+        if call_number <= 2:
+            first_pair.wait(timeout=5)
+        time.sleep(0.03)
+        with lock:
+            bridge_active -= 1
+        return {
+            "ok": True,
+            "link": f"https://pay.nicepay.co.kr/{run_item_id}",
+            "extraction": {"payment_method": "kakao_pay"},
+        }
+
+    def fake_submit(code, link, access_token, **_kwargs):
+        with lock:
+            submit_rows.append((code, link, access_token))
+        return {
+            "ok": True,
+            "cancel_job_id": f"job-{code}",
+            "message": "accepted",
+            "redeemed_at": "2026-07-26T13:15:10Z",
+        }
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(
+        kakao_proxy_allocator,
+        "reserve_kakao_proxy_assignments",
+        lambda _profile_id, config, count: (
+            [
+                {
+                    **dict(config),
+                    "kakao_kr_proxy_pool": f"http://kr-assigned-{index}.example:8080",
+                    "kakao_vn_proxy_pool": f"http://vn-assigned-{index}.example:8080",
+                }
+                for index in range(count)
+            ],
+            {
+                "channel": {"start": 0, "nodes_per_account": 1},
+                "promotion": {"start": 0, "nodes_per_account": 1},
+            },
+        ),
+    )
+    monkeypatch.setattr(kakao_open_api, "submit_redeem", fake_submit)
+    monkeypatch.setattr(
+        kakao_open_api,
+        "get_cancel_job",
+        lambda job_id, **_kwargs: {
+            "ok": True,
+            "job_id": job_id,
+            "status": "done",
+            "plan": "plus",
+            "result": {"ok": True, "message": "renewal cancelled"},
+        },
+    )
+    monkeypatch.setattr(
+        "application.workbench_pipeline._schedule_codex_oauth_followup",
+        lambda _config, account_id, _logger, **_kwargs: codex_accounts.append(account_id)
+        or {"queued": True, "task_id": f"codex-{account_id}"},
+    )
+    monkeypatch.setattr(workbench_backup.workbench_backup, "request_snapshot", lambda *_a, **_k: None)
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "kakao",
+            "entry_mode": "manual_token",
+            "concurrency": 2,
+            "profile_id": profile["id"],
+            "config_snapshot": run_config,
+            "items": [
+                {
+                    "run_item_id": item["id"],
+                    "sequence": item["sequence"],
+                    "email": item["email"],
+                    "access_token": item["credential"]["access_token"],
+                }
+                for item in stored
+            ],
+        },
+        logger,
+    )
+
+    assert bridge_peak == 2
+    assert len(extraction_rows) == 3
+    assert len({row[0] for row in extraction_rows}) == 3
+    assert len({row[2] for row in extraction_rows}) == 3
+    assert len({row[3] for row in extraction_rows}) == 3
+    assert len(submit_rows) == 3
+    assert {row[0] for row in submit_rows} == set(codes)
+    assert len({row[1] for row in submit_rows}) == 3
+    assert set(at_tokens) == {f"TOKEN_{index}" for index in range(1, 4)}
+    assert len(codex_accounts) == 3
+    assert logger.success == 3
+    assert logger.finished == "succeeded"
+    completed = repository.list_items(run.id, include_secret=True)
+    assert {item["status"] for item in completed} == {"succeeded"}
+    assert all(item["result"]["payment"]["cancellation_confirmed"] for item in completed)
+    updated_profile = repository.get_profile_by_id(int(profile["id"]))
+    assert updated_profile is not None
+    assert updated_profile["config"]["api_payment"]["cdk_pool"] == ""
+    assert set(updated_profile["config"]["api_payment"]["used_cdk_pool"].splitlines()) == set(codes)
+
+
+def test_failed_kakao_account_returns_after_safe_failed_history_is_cleared(
     monkeypatch,
 ):
     from application.workbench_pipeline import execute_workbench_pipeline
@@ -399,7 +739,9 @@ def test_failed_kakao_account_stays_excluded_after_failed_history_is_cleared(
         scan_limit=200,
         limit=100,
     )
-    assert account_id not in {int(entry["account_id"]) for entry in selectable}
+    returned = {int(entry["account_id"]): entry for entry in selectable}
+    assert account_id in returned
+    assert returned[account_id]["inventory_source"] == "not_run"
 
 
 def test_upi_registration_pool_prepares_and_persists_before_main_flow(monkeypatch):
@@ -576,6 +918,117 @@ def test_upi_registration_failure_is_terminal_and_not_resubmitted(monkeypatch):
     failed = repository.list_items(run.id, include_secret=True)[0]
     assert failed["status"] == "failed"
     assert failed["error_message"] == "registration failed"
+    assert logger.finished == "failed"
+
+
+def test_upi_checkout_extraction_failure_skips_plus_recheck(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import workbench_backup
+    from services import legacy_engine_bridge as bridge_module
+    from workbenches import proxy_allocator
+
+    repository, run, stored = _seed_run("upi", "manual_token", 1)
+    item = stored[0]
+    subscription_checks = 0
+
+    def verify_subscription(**_kwargs):
+        nonlocal subscription_checks
+        subscription_checks += 1
+        return {"plan": "free", "source": "test", "verified": False}
+
+    def fail_after_reservation(operation, *, on_event=None, **_kwargs):
+        assert operation == "upi.extract"
+        assert on_event is not None
+        on_event(
+            {
+                "type": "payment",
+                "stage": "api_payment",
+                "update": {
+                    "job_id": "job-cancelled",
+                    "status": "cancelled",
+                    "remote_status": "cancelled",
+                    "provider": "foarge",
+                    "message": "UPI extraction failed; Foarge task cancelled",
+                },
+            }
+        )
+        on_event(
+            {
+                "type": "error",
+                "stage": "api_payment",
+                "error_type": "FoargeError",
+                "error_code": "checkout_extraction_failed",
+                "task_id": "job-cancelled",
+                "task": {"task_id": "job-cancelled", "status": "cancelled"},
+                "message": "UPI extraction failed",
+            }
+        )
+        raise RuntimeError("UPI extraction failed")
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fail_after_reservation)
+    monkeypatch.setattr(
+        "application.workbench_pipeline._verify_upi_subscription",
+        verify_subscription,
+    )
+    monkeypatch.setattr(
+        proxy_allocator,
+        "reserve_upi_proxy_assignments",
+        lambda _profile_id, _config, count: (
+            [{} for _ in range(count)],
+            {
+                "channel": {"start": 0, "nodes_per_account": 0},
+                "promotion": {"start": 0, "nodes_per_account": 0},
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        WorkbenchesRepository,
+        "list_foarge_credentials",
+        lambda _self, _profile_id, **_kwargs: {
+            "items": [
+                {
+                    "id": "test-credential",
+                    "credential": "PBK-TEST",
+                    "status": "ready",
+                    "retry_after_epoch": 0.0,
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(workbench_backup.workbench_backup, "request_snapshot", lambda *_a, **_k: None)
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "upi",
+            "entry_mode": "manual_token",
+            "concurrency": 1,
+            "config_snapshot": {
+                "api_payment": {
+                    "enabled": True,
+                    "credential": "PBK-TEST",
+                    "plus_verify_timeout": 0,
+                }
+            },
+            "items": [
+                {
+                    "run_item_id": item["id"],
+                    "sequence": item["sequence"],
+                    "email": item["email"],
+                    "access_token": item["credential"]["access_token"],
+                }
+            ],
+        },
+        logger,
+    )
+
+    failed = repository.list_items(run.id, include_secret=True)[0]
+    assert subscription_checks == 1
+    assert failed["status"] == "failed"
+    assert failed["error_code"] == "upi_link_extraction_failed"
+    assert failed["result"]["upi_state"]["current_stage"] == "terminal_failed"
+    assert failed["result"]["upi_state"].get("postcheck") in (None, {})
     assert logger.finished == "failed"
 
 

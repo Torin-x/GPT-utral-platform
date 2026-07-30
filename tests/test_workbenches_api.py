@@ -74,7 +74,7 @@ def _record_workbench_attempt(
     module_key: str,
     suffix: str,
     result: dict | None = None,
-) -> None:
+) -> int:
     with Session(engine) as session:
         run = WorkbenchRunModel(
             id=f"run_{module_key}_inventory_{suffix}",
@@ -98,10 +98,12 @@ def _record_workbench_attempt(
         session.add(run)
         session.add(item)
         session.commit()
+        session.refresh(item)
+        return int(item.id or 0)
 
 
-def _record_upi_attempt(account: dict, *, suffix: str) -> None:
-    _record_workbench_attempt(account, module_key="upi", suffix=suffix)
+def _record_upi_attempt(account: dict, *, suffix: str) -> int:
+    return _record_workbench_attempt(account, module_key="upi", suffix=suffix)
 
 
 def test_repository_creates_run_parent_before_items_with_foreign_keys(monkeypatch, tmp_path):
@@ -189,7 +191,7 @@ def test_terminal_workbench_records_have_stable_finished_times():
     assert repository.list_items(run.id)[0]["finished_at"] == expected_legacy_finished_at
 
 
-def test_upi_inventory_preparation_prioritizes_selected_then_never_run_then_registration():
+def test_upi_inventory_preparation_reuses_safe_failures_before_registration():
     service = WorkbenchesService()
     selected = _save_chatgpt_account("selected@example.com")
     _record_upi_attempt(selected, suffix="selected")
@@ -215,21 +217,122 @@ def test_upi_inventory_preparation_prioritizes_selected_then_never_run_then_regi
     assert [item["account_id"] for item in prepared] == [
         selected["id"],
         unused["id"],
-        None,
+        attempted["id"],
         None,
     ]
     assert [item["credential"]["inventory_source"] for item in prepared] == [
         "selected",
         "not_run",
-        "registration",
+        "returned",
         "registration",
     ]
     assert [item["credential"]["needs_registration"] for item in prepared] == [
         False,
         False,
-        True,
+        False,
         True,
     ]
+
+
+def test_upi_account_queued_under_cancelled_run_returns_to_inventory():
+    account = _save_chatgpt_account("cancelled-queue@example.com")
+    with Session(engine) as session:
+        run = WorkbenchRunModel(
+            id="run_upi_cancelled_queue",
+            task_id="task_upi_cancelled_queue",
+            module_key="upi",
+            entry_mode="existing_accounts",
+            status="cancelled",
+            stage="completed",
+            total=1,
+        )
+        item = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=1,
+            account_id=account["id"],
+            email=account["email"],
+            status="queued",
+            stage="queued",
+        )
+        session.add(run)
+        session.add(item)
+        session.commit()
+
+    repository = WorkbenchesRepository()
+
+    assert repository.get_upi_account_pool_state(account["id"])["status"] == "available"
+    assert account["id"] in {
+        entry["account_id"]
+        for entry in repository.list_never_run_upi_accounts(scan_limit=200, limit=100)
+    }
+
+
+def test_upi_account_with_pending_payment_is_not_returned_to_inventory():
+    account = _save_chatgpt_account("pending-payment@example.com")
+    _record_workbench_attempt(
+        account,
+        module_key="upi",
+        suffix="pending-payment",
+        result={
+            "payment_task_id": "job-pending",
+            "remote_status": "processing",
+        },
+    )
+    repository = WorkbenchesRepository()
+
+    pool_state = repository.get_upi_account_pool_state(account["id"])
+
+    assert pool_state["status"] == "reconciling"
+    assert pool_state["selectable"] is False
+    assert account["id"] not in {
+        entry["account_id"]
+        for entry in repository.list_never_run_upi_accounts(scan_limit=200, limit=100)
+    }
+
+
+def test_upi_pending_payment_cannot_bypass_reconciliation_via_retry():
+    account = _save_chatgpt_account("pending-payment-retry@example.com")
+    item_id = _record_workbench_attempt(
+        account,
+        module_key="upi",
+        suffix="pending-payment-retry",
+        result={
+            "payment_task_id": "job-pending-retry",
+            "remote_status": "processing",
+        },
+    )
+
+    with pytest.raises(ValueError, match="未决支付"):
+        WorkbenchesService().retry_upi_item(item_id)
+
+
+def test_clear_upi_failures_retains_payment_evidence_but_releases_safe_account():
+    safe_account = _save_chatgpt_account("clear-safe-upi@example.com")
+    pending_account = _save_chatgpt_account("clear-pending-upi@example.com")
+    safe_item_id = _record_workbench_attempt(
+        safe_account,
+        module_key="upi",
+        suffix="clear-safe",
+    )
+    pending_item_id = _record_workbench_attempt(
+        pending_account,
+        module_key="upi",
+        suffix="clear-pending",
+        result={
+            "payment_task_id": "job-clear-pending",
+            "remote_status": "processing",
+        },
+    )
+    repository = WorkbenchesRepository()
+
+    cleared = repository.clear_module_failed_results("upi")
+
+    assert cleared == {"deleted_items": 1, "deleted_runs": 1, "retained_items": 1}
+    with Session(engine) as session:
+        assert session.get(WorkbenchRunItemModel, safe_item_id) is None
+        assert session.get(WorkbenchRunItemModel, pending_item_id) is not None
+    assert repository.get_upi_account_pool_state(safe_account["id"])["status"] == "available"
+    assert repository.get_upi_account_pool_state(pending_account["id"])["status"] == "reconciling"
 
 
 def test_upi_inventory_allows_empty_selection_and_stops_at_existing_stock_when_refill_off():
@@ -405,16 +508,17 @@ def test_upi_inventory_summary_counts_only_confirmed_free_as_free_stock():
 
     summary = WorkbenchesRepository().get_upi_inventory_summary()
 
-    assert summary["unused_total"] == 2
-    assert summary["unused_free"] == 1
+    assert summary["unused_total"] == 3
+    assert summary["unused_free"] == 2
     assert summary["unused_unknown"] == 1
     assert summary["scan_limit"] == 200
-    assert summary["scanned_total"] == 2
-    assert summary["eligible_in_window"] == 2
+    assert summary["scanned_total"] == 3
+    assert summary["eligible_in_window"] == 3
+    assert summary["pool_status_counts"] == {"available": 3}
     assert summary["invalid_in_window"] == 0
     assert summary["subscribed_in_window"] == 0
     assert summary["invalid_free_in_window"] == 0
-    assert summary["newest_account_id"] == newest["id"]
+    assert summary["newest_account_id"] == used["id"]
     assert summary["selection_order"] == "created_at_desc"
 
 
@@ -460,20 +564,20 @@ def test_kakao_inventory_uses_the_same_account_library_dispatch_as_upi(client):
     assert [item["account_id"] for item in prepared] == [
         selected["id"],
         unused["id"],
-        None,
+        attempted["id"],
         None,
     ]
     assert [item["credential"]["inventory_source"] for item in prepared] == [
         "selected",
         "not_run",
-        "registration",
+        "returned",
         "registration",
     ]
 
     response = client.get("/api/workbenches/kakao/inventory?scan_limit=200")
     assert response.status_code == 200
     body = response.json()
-    assert body["selection_policy"] == "newest_never_run_after_skip_then_dynamic_refill"
+    assert body["selection_policy"] == "newest_available_after_skip_then_dynamic_refill"
     assert body["accounts"]["banned_total"] == 0
     assert body["dynamic_refill"] is True
 
@@ -615,7 +719,86 @@ def test_kakao_run_item_records_stage_timings_for_account_timeline():
     assert timings["extracting"]["elapsed_seconds"] >= 0
 
 
-def test_clear_kakao_failed_results_keeps_successful_rows_and_links(client):
+def test_kakao_run_item_stage_does_not_regress_from_bridge_events():
+    repository = WorkbenchesRepository()
+    run_id = "run_kakao_monotonic_stage"
+    repository.create_run(
+        WorkbenchRunModel(
+            id=run_id,
+            task_id="task_kakao_monotonic_stage",
+            module_key="kakao",
+            entry_mode="existing_accounts",
+            status="running",
+            stage="running",
+            total=1,
+        ),
+        [
+            WorkbenchRunItemModel(
+                run_id=run_id,
+                sequence=1,
+                email="monotonic-stage@example.com",
+                status="pending",
+                stage="pending",
+            )
+        ],
+    )
+    item_id = int(repository.list_items(run_id)[0]["id"])
+
+    repository.update_item(
+        item_id,
+        status="running",
+        stage="preflight",
+        started_at=datetime.now(timezone.utc),
+    )
+    extracting = repository.update_item(item_id, stage="extracting")
+    assert extracting["stage"] == "extracting"
+    assert extracting["result"]["workflow_status"] == "extracting_link"
+
+    delayed_preflight = repository.update_item(item_id, stage="preflight")
+    assert delayed_preflight["stage"] == "extracting"
+    assert delayed_preflight["result"]["workflow_status"] == "extracting_link"
+
+    for bridge_stage in ("checkout", "promotion", "provider", "approval", "redirect"):
+        bridge_update = repository.update_item(item_id, stage=bridge_stage)
+        assert bridge_update["stage"] == "extracting"
+        assert bridge_update["result"]["workflow_status"] == "extracting_link"
+
+    repository.update_item(item_id, stage="saving")
+    paying = repository.update_item(item_id, stage="api_payment")
+    assert paying["result"]["workflow_status"] == "paying"
+
+    delayed_approval = repository.update_item(item_id, stage="approval")
+    assert delayed_approval["stage"] == "api_payment"
+    assert delayed_approval["result"]["workflow_status"] == "paying"
+
+    unknown_bridge_stage = repository.update_item(item_id, stage="engine")
+    assert unknown_bridge_stage["stage"] == "api_payment"
+    assert unknown_bridge_stage["result"]["workflow_status"] == "paying"
+
+    expected_later_stages = (
+        ("plus_recheck", "preflight"),
+        ("subscription_cancel", "provider"),
+        ("codex_followup", "saving"),
+        ("completed", "checkout"),
+    )
+    latest = unknown_bridge_stage
+    for main_stage, delayed_bridge_stage in expected_later_stages:
+        latest = repository.update_item(item_id, stage=main_stage)
+        delayed_update = repository.update_item(item_id, stage=delayed_bridge_stage)
+        assert delayed_update["stage"] == main_stage
+        latest = delayed_update
+
+    timings = latest["result"]["stage_timings"]
+    assert timings["preflight"]["attempts"] == 1
+    assert timings["extracting"]["attempts"] == 1
+    assert timings["saving"]["attempts"] == 1
+    assert timings["api_payment"]["attempts"] == 1
+    assert timings["plus_recheck"]["attempts"] == 1
+    assert timings["subscription_cancel"]["attempts"] == 1
+    assert timings["codex_followup"]["attempts"] == 1
+
+
+def test_clear_kakao_failed_results_retains_any_row_with_a_generated_link(client):
     repository = WorkbenchesRepository()
     run_id = "run_kakao_clear_mixed"
     with Session(engine) as session:
@@ -673,23 +856,31 @@ def test_clear_kakao_failed_results_keeps_successful_rows_and_links(client):
     response = client.post("/api/workbenches/kakao/results/clear-failed")
 
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "deleted_items": 1, "deleted_runs": 0}
+    assert response.json() == {
+        "ok": True,
+        "deleted_items": 0,
+        "deleted_runs": 0,
+        "retained_items": 1,
+    }
     with Session(engine) as session:
         stored_run = session.get(WorkbenchRunModel, run_id)
         assert stored_run is not None
-        assert stored_run.status == "succeeded"
-        assert stored_run.total == 1
+        assert stored_run.status == "partially_succeeded"
+        assert stored_run.total == 2
         assert stored_run.success_count == 1
-        assert stored_run.error_count == 0
+        assert stored_run.error_count == 1
         remaining_items = session.exec(
             select(WorkbenchRunItemModel).where(WorkbenchRunItemModel.run_id == run_id)
         ).all()
-        assert [item.id for item in remaining_items] == [succeeded_id]
+        assert {item.id for item in remaining_items} == {succeeded_id, failed_id}
         remaining_links = session.exec(
             select(ExtractedLinkModel).where(ExtractedLinkModel.run_id == run_id)
         ).all()
-        assert [link.run_item_id for link in remaining_links] == [succeeded_id]
-        assert remaining_links[0].url == "https://pay.example/success"
+        assert {link.run_item_id for link in remaining_links} == {succeeded_id, failed_id}
+        assert {link.url for link in remaining_links} == {
+            "https://pay.example/success",
+            "https://pay.example/failed",
+        }
 
 
 def test_clear_kakao_failed_results_removes_an_empty_failed_run(client):
@@ -700,7 +891,12 @@ def test_clear_kakao_failed_results_removes_an_empty_failed_run(client):
     response = client.post("/api/workbenches/kakao/results/clear-failed")
 
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "deleted_items": 1, "deleted_runs": 1}
+    assert response.json() == {
+        "ok": True,
+        "deleted_items": 1,
+        "deleted_runs": 1,
+        "retained_items": 0,
+    }
     with Session(engine) as session:
         assert session.get(WorkbenchRunModel, run_id) is None
         remaining = session.exec(
@@ -717,9 +913,9 @@ def test_clear_kakao_failed_results_removes_an_empty_failed_run(client):
         scan_limit=200,
         limit=100,
     )
-    assert int(account["id"]) not in {
-        int(item["account_id"]) for item in selectable
-    }
+    returned = {int(item["account_id"]): item for item in selectable}
+    assert int(account["id"]) in returned
+    assert returned[int(account["id"])]["inventory_source"] == "not_run"
 
 
 def test_manifest_profile_and_credential_parse_api(client):
@@ -1035,6 +1231,51 @@ def test_retry_single_upi_item_creates_a_new_run():
     assert retry_items[0]["credential"]["access_token"] == _token("retry-one@example.com")
 
 
+def test_retry_single_kakao_item_creates_a_new_run_when_safe(client):
+    service = WorkbenchesService()
+    created = service.create_run(
+        "kakao",
+        {
+            "entry_mode": "manual_token",
+            "credential_text": _token("retry-one-kakao@example.com"),
+        },
+    )
+    source_run_id = created["run"]["id"]
+    item = service.repository.list_items(source_run_id, include_secret=True)[0]
+    service.repository.update_item(
+        int(item["id"]),
+        status="interrupted",
+        stage="completed",
+        error_code="service_restart",
+        error_message="restart",
+        result={"failed_stage": "extracting"},
+    )
+
+    response = client.post(f"/api/workbenches/kakao/items/{int(item['id'])}/retry")
+
+    assert response.status_code == 202
+    retried = response.json()
+    assert retried["source_run_id"] == source_run_id
+    assert retried["source_item_id"] == int(item["id"])
+    assert retried["run"]["id"] != source_run_id
+    retry_items = service.repository.list_items(retried["run"]["id"], include_secret=True)
+    assert len(retry_items) == 1
+    assert retry_items[0]["credential"]["access_token"] == _token("retry-one-kakao@example.com")
+
+
+def test_retry_single_kakao_item_rejects_generated_link():
+    account = _save_chatgpt_account("retry-held-kakao@example.com")
+    item_id = _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix="retry-held-link",
+        result={"link": "https://pay.example/kakao-held-retry"},
+    )
+
+    with pytest.raises(ValueError, match="generated link or payment side effect"):
+        WorkbenchesService().retry_kakao_item(item_id)
+
+
 def test_reconcile_upi_item_refreshes_foarge_and_confirms_plus(monkeypatch):
     service = WorkbenchesService()
     account = _save_chatgpt_account("reconcile@example.com")
@@ -1213,6 +1454,8 @@ def test_upi_test_services_map_requests_to_the_isolated_bridge(monkeypatch):
     assert calls[3]["input"]["local_proxy"] == "http://127.0.0.1:7899"
     assert calls[4]["operation"] == "upi.foarge_test"
     assert calls[4]["input"]["credential"] == "publisher-token"
+    assert calls[4]["input"]["local_proxy"] == "http://127.0.0.1:7899"
+    assert calls[4]["config"]["local_proxy"] == "http://127.0.0.1:7899"
 
 
 def test_upi_test_services_reject_empty_required_values():

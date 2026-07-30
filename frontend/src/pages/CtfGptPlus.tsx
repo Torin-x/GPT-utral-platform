@@ -1237,17 +1237,19 @@ export default function CtfGptPlus() {
           body: JSON.stringify({ ids }),
         },
       );
-      const updated = Number(result?.updated || 0);
+      const updated = Number(result?.success ?? result?.updated ?? 0);
       const total = Array.isArray(result?.items) ? result.items.length : 0;
+      const failed = Number(result?.failed ?? Math.max(0, total - updated));
+      const unauthorized = Number(result?.unauthorized ?? 0);
       const timedOut = Number(result?.timed_out || 0);
       // eslint-disable-next-line no-console
       console.info(
         `[refreshQuota] ${updated}/${total} 已刷新, ${timedOut} 超时`,
         result,
       );
-      if (timedOut > 0) {
+      if (failed > 0) {
         setError(
-          `本批 ${timedOut} 个账户超时未刷新（共 ${total} 个），请稍后再点一次"刷新配额"`,
+          `套餐刷新完成：成功 ${updated}/${total}，失败 ${failed}${unauthorized ? `，Token 失效 ${unauthorized}` : ""}${timedOut ? `，超时 ${timedOut}` : ""}`,
         );
       }
       await load();

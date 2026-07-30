@@ -97,11 +97,18 @@ export function TaskLogPanel({
       }
     };
 
+    let syncInFlight = false;
     const syncTask = async () => {
-      const latest = await apiFetch(`/tasks/${taskId}`);
-      setTask(latest);
-      if (isTerminalTaskStatus(latest.status) && !doneRef.current) {
-        pushEvent({ done: true, status: latest.status });
+      if (document.hidden || syncInFlight) return;
+      syncInFlight = true;
+      try {
+        const latest = await apiFetch(`/tasks/${taskId}`);
+        setTask(latest);
+        if (isTerminalTaskStatus(latest.status) && !doneRef.current) {
+          pushEvent({ done: true, status: latest.status });
+        }
+      } finally {
+        syncInFlight = false;
       }
     };
 
@@ -135,8 +142,10 @@ export function TaskLogPanel({
       syncTask().catch(() => {});
     }, 1500);
 
+    let eventPollInFlight = false;
     const fallbackPoll = window.setInterval(async () => {
-      if (doneRef.current || sseHealthyRef.current) return;
+      if (document.hidden || doneRef.current || sseHealthyRef.current || eventPollInFlight) return;
+      eventPollInFlight = true;
       try {
         const data = await apiFetch(
           `/tasks/${taskId}/events?since=${cursorRef.current}`,
@@ -146,6 +155,8 @@ export function TaskLogPanel({
         }
       } catch {
         // passive
+      } finally {
+        eventPollInFlight = false;
       }
     }, 1000);
 

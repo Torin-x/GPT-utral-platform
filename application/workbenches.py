@@ -19,9 +19,18 @@ from infrastructure.workbenches_repository import (
 )
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 from workbenches.credential_parser import ParsedCredential, parse_credentials
+from workbenches.kakao_account_pool import classify_kakao_account_pool_state
 from workbenches.kakao_config import canonical_kakao_config
+from workbenches.kakao_workflow_status import classify_kakao_workflow_status
 from workbenches.proxy_config import canonical_upi_config, normalize_proxy_lines
 from workbenches.registry import get_workbench, list_workbenches
+from workbenches.upi_account_pool import classify_upi_account_pool_state
+from workbenches.upi_workflow_status import (
+    UPI_WORKFLOW_ALIASES,
+    UPI_WORKFLOW_LABELS,
+    UPI_WORKFLOW_STATUSES,
+    classify_upi_workflow_status,
+)
 
 
 ENTRY_AUTO_REGISTER = "auto_register"
@@ -33,52 +42,6 @@ TERMINAL_RUN_STATUSES = {
     "failed",
     "cancelled",
     "interrupted",
-}
-UPI_WORKFLOW_STATUSES = {
-    "not_run",
-    "queued",
-    "registering",
-    "free_preflight",
-    "extracting_link",
-    "waiting_payment",
-    "paying",
-    "link_expired",
-    "link_failed",
-    "payment_failed",
-    "plus_rechecking",
-    "plus_recheck_failed",
-    "banned",
-    "not_eligible",
-    "uncertain",
-    "completed",
-    "cancelled",
-}
-UPI_WORKFLOW_LABELS = {
-    "not_run": "未运行",
-    "queued": "排队中",
-    "registering": "注册中",
-    "free_preflight": "Free 预检",
-    "extracting_link": "提链中",
-    "waiting_payment": "等待支付",
-    "paying": "支付处理中",
-    "link_expired": "链接已过期",
-    "link_failed": "提链失败",
-    "payment_failed": "支付失败",
-    "plus_rechecking": "Plus 复检中",
-    "plus_recheck_failed": "Plus 复检失败",
-    "banned": "账号已封禁",
-    "not_eligible": "不符合条件",
-    "uncertain": "状态待确认",
-    "completed": "已完成",
-    "cancelled": "已取消",
-}
-UPI_WORKFLOW_ALIASES = {
-    "never_run": "not_run",
-    "free_precheck": "free_preflight",
-    "extracting": "extracting_link",
-    "awaiting_payment": "waiting_payment",
-    "extraction_failed": "link_failed",
-    "plus_verify_failed": "plus_recheck_failed",
 }
 CODEX_STATUSES = {
     "not_run",
@@ -116,6 +79,34 @@ CODEX_STATUS_ALIASES = {
 _WORKBENCH_INVENTORY_CREATE_LOCK = threading.Lock()
 
 
+class SubscriptionVerificationError(ValueError):
+    def __init__(self, message: str, *, error_code: str, attempts: int = 0):
+        super().__init__(message)
+        self.error_code = str(error_code or "subscription_verify_failed")
+        self.attempts = max(0, int(attempts or 0))
+
+
+def _subscription_verification_error_code(error: Exception) -> str:
+    text = str(error or "").strip().lower()
+    if "401" in text or "unauthorized" in text or "access token" in text and "失效" in text:
+        return "unauthorized"
+    if "429" in text or "rate_limited" in text or "频繁" in text:
+        return "rate_limited"
+    if "403" in text or "http_403" in text:
+        return "http_403"
+    if "timeout" in text or "超时" in text:
+        return "timeout"
+    if "proxy" in text or "代理" in text:
+        return "proxy_unavailable"
+    if any(token in text for token in ("network", "curl", "connection", "dns", "tls")):
+        return "network_error"
+    if "account_id" in text or "account id" in text:
+        return "account_id_missing"
+    if "unknown_plan" in text or "明确" in text:
+        return "unknown_plan"
+    return "subscription_verify_failed"
+
+
 def reconcile_workbench_runs_after_restart() -> None:
     """Project terminal Task recovery into workbench run/item state."""
     active = {"pending", "claimed", "running", "cancel_requested"}
@@ -138,6 +129,28 @@ def reconcile_workbench_runs_after_restart() -> None:
                     item.stage = "completed"
                     item.error_code = "service_restart"
                     item.error_message = task.error or "服务重启结束了该运行"
+                    normalized_module = str(run.module_key or "").strip().lower()
+                    if normalized_module == "upi":
+                        result = item.get_result()
+                        result["workflow_status"] = classify_upi_workflow_status(
+                            item_status=item.status,
+                            item_stage=item.stage,
+                            result=result,
+                            error_code=item.error_code,
+                            error_message=item.error_message,
+                            now=now,
+                        )
+                        item.set_result(result)
+                    elif normalized_module == "kakao":
+                        result = item.get_result()
+                        result["workflow_status"] = classify_kakao_workflow_status(
+                            item_status=item.status,
+                            item_stage=item.stage,
+                            result=result,
+                            error_code=item.error_code,
+                            error_message=item.error_message,
+                        )
+                        item.set_result(result)
                     item.finished_at = item.finished_at or now
                     item.updated_at = now
                     session.add(item)
@@ -250,6 +263,7 @@ def _workflow_message(
         "registering": "正在完成账号注册",
         "free_preflight": "正在检查账号是否为 Free 套餐",
         "extracting_link": "正在生成 UPI 支付链接",
+        "link_ready": "UPI 支付链接已生成",
         "waiting_payment": "UPI 链接已生成，等待支付",
         "paying": "正在等待支付终态或 Plus 复检",
         "link_expired": "本次 UPI 链接已经过期",
@@ -279,127 +293,20 @@ def _serialize_latest_upi_workflow(item: WorkbenchRunItemModel | None) -> dict[s
 
     result = item.get_result()
     state = dict(result.get("upi_state") or {}) if isinstance(result.get("upi_state"), dict) else {}
-    stage = str(state.get("current_stage") or item.stage or "").strip().lower()
-    terminal = str(state.get("terminal") or "").strip().lower()
     error_code = str(item.error_code or (state.get("error") or {}).get("code") or "").strip().lower()
     remote_status = str(result.get("remote_status") or state.get("remote_status") or "").strip().lower()
-    item_status = str(item.status or "").strip().lower()
     banned = is_upi_unauthorized_failure(
         error_code=error_code,
         error_message=item.error_message,
         result=result,
     )
-    postflight_plan = str(
-        result.get("postflight_plan")
-        or state.get("postflight_plan")
-        or (state.get("postcheck") or {}).get("plan")
-        or ""
-    ).strip().lower()
-    state_error = dict(state.get("error") or {})
-    error_stage = str(state_error.get("stage") or "").strip().lower()
-    link_expires_at = str(
-        result.get("link_expires_at")
-        or state.get("link_expires_at")
-        or (state.get("link_window") or {}).get("link_expires_at")
-        or ""
-    ).strip()
-
-    def link_is_expired() -> bool:
-        if not link_expires_at:
-            return False
-        try:
-            numeric = float(link_expires_at)
-        except (TypeError, ValueError):
-            numeric = 0.0
-        if numeric > 0:
-            timestamp = numeric / 1000 if numeric >= 1e12 else numeric
-            return timestamp <= _utcnow().timestamp()
-        try:
-            parsed = datetime.fromisoformat(link_expires_at.replace("Z", "+00:00"))
-        except ValueError:
-            return False
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc) <= _utcnow()
-
-    plus_failed = error_code in {"plus_not_confirmed", "plus_verification_unknown"} or (
-        error_stage == "postcheck_plus" and terminal != "plus_confirmed"
+    status = classify_upi_workflow_status(
+        item_status=item.status,
+        item_stage=item.stage,
+        result=result,
+        error_code=error_code,
+        error_message=item.error_message,
     )
-    payment_failed = (
-        error_code.startswith("api_task_")
-        and any(value in error_code for value in ("failed", "rejected", "cancelled", "canceled"))
-    ) or error_code in {
-        "api_payment_failed",
-        "api_payment_rejected",
-        "api_payment_cancelled",
-        "api_payment_canceled",
-    }
-    uncertain = (
-        terminal == "unknown"
-        or stage in {"payment_uncertain", "bridge_uncertain", "terminal_unknown"}
-        or error_code in {
-            "api_network_error",
-            "api_payment_timeout",
-            "api_queue_timeout",
-            "api_payment_callback_missing",
-            "api_payment_callback_mismatch",
-            "api_payment_terminal_unknown",
-            "at_plan_unknown",
-            "preflight_uncertain",
-        }
-    )
-
-    if banned:
-        status = "banned"
-    elif terminal == "plus_confirmed" or (
-        item_status == "succeeded" and postflight_plan == "plus"
-    ):
-        status = "completed"
-    elif plus_failed:
-        status = "plus_recheck_failed"
-    elif payment_failed:
-        status = "payment_failed"
-    elif error_code in {"api_payment_expired", "api_task_expired"} or "link_expired" in error_code or (
-        terminal == "timed_out" and "link" in error_code
-    ) or (remote_status == "expired" and terminal != "plus_confirmed") or link_is_expired():
-        status = "link_expired"
-    elif uncertain:
-        status = "uncertain"
-    elif item_status == "cancelled" or terminal == "cancelled":
-        status = "cancelled"
-    elif error_code == "at_not_free":
-        status = "not_eligible"
-    elif terminal == "link_ready" or stage in {
-        "link_ready",
-        "terminal_link_ready",
-        "countdown",
-        "waiting_payment",
-    }:
-        status = "waiting_payment"
-    elif item_status in {"queued", "pending", "claimed"} or stage in {"created", "queued"}:
-        status = "queued"
-    elif stage in {"registering", "credential_ready"}:
-        status = "registering"
-    elif stage.startswith("preflight") or stage in {"free_precheck", "precheck_free"}:
-        status = "free_preflight"
-    elif stage in {"extracting", "checkout", "promotion", "provider", "generate_link"}:
-        status = "extracting_link"
-    elif stage in {"postflight_checking", "plus_confirmed"}:
-        status = "plus_rechecking"
-    elif stage in {
-        "api_payment",
-        "paid_remote",
-        "payment_uncertain",
-        "bridge_terminal",
-        "bridge_uncertain",
-    } or remote_status in {"queued", "awaiting_checkout", "pending", "assigned", "processing"}:
-        status = "paying"
-    elif item_status == "succeeded":
-        status = "completed"
-    elif item_status in {"failed", "interrupted"}:
-        status = "link_failed"
-    else:
-        status = "queued"
     return {
         "status": status,
         "label": UPI_WORKFLOW_LABELS[status],
@@ -563,7 +470,11 @@ class WorkbenchesService:
         return {
             "accounts": accounts,
             "mailboxes": mailboxes,
-            "selection_policy": "newest_never_run_after_skip_then_dynamic_refill",
+            "selection_policy": (
+                "newest_available_after_skip_then_dynamic_refill"
+                if key in {"upi", "kakao"}
+                else "newest_never_run_after_skip_then_dynamic_refill"
+            ),
             "dynamic_refill": True,
         }
 
@@ -844,23 +755,39 @@ class WorkbenchesService:
     def verify_account_subscription(self, account_id: int) -> dict[str, Any]:
         normalized_account_id = int(account_id or 0)
         if normalized_account_id <= 0:
-            raise ValueError("账号 ID 无效")
+            raise SubscriptionVerificationError(
+                "账号 ID 无效",
+                error_code="account_id_invalid",
+            )
         with Session(engine) as session:
             model = session.get(AccountModel, normalized_account_id)
             if not model:
-                raise ValueError("账号不存在")
+                raise SubscriptionVerificationError(
+                    "账号不存在",
+                    error_code="account_missing",
+                )
             if str(model.platform or "").strip().lower() != "chatgpt":
-                raise ValueError("仅支持验证 ChatGPT 账号订阅")
+                raise SubscriptionVerificationError(
+                    "仅支持验证 ChatGPT 账号订阅",
+                    error_code="unsupported_platform",
+                )
             account = build_platform_account(session, model)
             token = str(account.token or "").strip()
             email = str(model.email or "").strip()
+            overview = session.get(AccountOverviewModel, normalized_account_id)
+            overview_summary = overview.get_summary() if overview else {}
+            legacy_extra = (
+                dict(overview_summary.get("legacy_extra") or {})
+                if isinstance(overview_summary.get("legacy_extra"), dict)
+                else {}
+            )
         action_id = f"verify_subscription_{uuid.uuid4().hex[:12]}"
         self._record_account_action(
             normalized_account_id,
             action_id=action_id,
             action="subscription_verify",
             status="started",
-            message="已手动提交订阅验证，正在通过注册代理检查 Free / Plus",
+            message="已提交订阅验证，正在通过账号代理和注册代理池检查 Free / Plus",
         )
         if not token:
             self._record_account_action(
@@ -870,62 +797,133 @@ class WorkbenchesService:
                 status="failed",
                 message=f"订阅验证失败：账号缺少 Access Token: {email}",
             )
-            raise ValueError(f"账号缺少 Access Token: {email}")
+            raise SubscriptionVerificationError(
+                f"账号缺少 Access Token: {email}",
+                error_code="missing_access_token",
+            )
 
         profile = self.repository.get_profile("kakao")
         config = canonical_kakao_config(dict((profile or {}).get("config") or {}))
         from application.workbench_pipeline import _mark_account_subscription, _resolve_local_proxy
 
-        registration_proxies = normalize_proxy_lines(
-            str(account.extra.get("proxy_used") or config.get("registration_proxy_pool") or "")
-        )
-        if not registration_proxies:
-            self._record_account_action(
-                normalized_account_id,
-                action_id=action_id,
-                action="subscription_verify",
-                status="failed",
-                message="订阅验证失败：注册代理池为空，已禁止本地 IP 直连",
-            )
-            raise ValueError("订阅验证需要注册代理池，禁止使用本地 IP 直连")
-        config["local_proxy"] = _resolve_local_proxy(config)
-        config["upi_inout_proxy_pool"] = registration_proxies[0]
-        try:
-            result = legacy_engine_bridge.run(
-                "upi.subscription",
-                run_item_id=0,
-                input_data={"access_token": token},
-                config=config,
-                timeout=max(
-                    35.0,
-                    float(config.get("subscription_check_timeout") or 25.0) + 10.0,
-                ),
-            )
-        except LegacyBridgeError as exc:
-            self._record_account_action(
-                normalized_account_id,
-                action_id=action_id,
-                action="subscription_verify",
-                status="failed",
-                message=f"订阅验证失败：{exc}",
-            )
-            raise ValueError(f"订阅验证失败：{exc}") from exc
-
-        subscription = (
-            dict(result.get("subscription") or {})
-            if isinstance(result.get("subscription"), dict)
+        account_overview = (
+            dict(account.extra.get("account_overview") or {})
+            if isinstance(account.extra.get("account_overview"), dict)
             else {}
         )
-        plan = str(subscription.get("status") or "unknown").strip().lower()
-        if plan not in {"free", "plus", "team"}:
+        nested_legacy_extra = (
+            dict(account_overview.get("legacy_extra") or {})
+            if isinstance(account_overview.get("legacy_extra"), dict)
+            else {}
+        )
+        proxy_used = str(
+            account.extra.get("proxy_used")
+            or nested_legacy_extra.get("proxy_used")
+            or legacy_extra.get("proxy_used")
+            or ""
+        ).strip()
+        proxy_candidates = normalize_proxy_lines(proxy_used)
+        for candidate in normalize_proxy_lines(str(config.get("registration_proxy_pool") or "")):
+            if candidate not in proxy_candidates:
+                proxy_candidates.append(candidate)
+        if not proxy_candidates:
             self._record_account_action(
                 normalized_account_id,
                 action_id=action_id,
                 action="subscription_verify",
                 status="failed",
-                message="订阅验证失败：没有返回明确的 Free / Plus / Team 状态",
+                message="订阅验证失败：账号代理和注册代理池均为空，已禁止本地 IP 直连",
             )
-            raise ValueError("订阅验证未返回明确的 Free / Plus / Team 状态")
+            raise SubscriptionVerificationError(
+                "订阅验证需要账号代理或注册代理池，禁止使用本地 IP 直连",
+                error_code="proxy_pool_empty",
+            )
+        config["local_proxy"] = _resolve_local_proxy(config)
+        configured_attempts = config.get("subscription_proxy_attempts") or 3
+        try:
+            max_attempts = max(1, min(int(configured_attempts), 10))
+        except (TypeError, ValueError):
+            max_attempts = 3
+        proxy_candidates = proxy_candidates[:max_attempts]
+        attempts: list[dict[str, Any]] = []
+        successful_proxy = ""
+        result: dict[str, Any] = {}
+        subscription: dict[str, Any] = {}
+        plan = "unknown"
+        terminal_error: Exception | None = None
+        terminal_error_code = "subscription_verify_failed"
+
+        for attempt_index, candidate in enumerate(proxy_candidates, start=1):
+            attempt_config = dict(config)
+            attempt_config["registration_proxy_pool"] = candidate
+            attempt_config["upi_inout_proxy_pool"] = candidate
+            try:
+                result = legacy_engine_bridge.run(
+                    "upi.subscription",
+                    run_item_id=0,
+                    input_data={"access_token": token},
+                    config=attempt_config,
+                    timeout=max(
+                        35.0,
+                        float(attempt_config.get("subscription_check_timeout") or 25.0) + 10.0,
+                    ),
+                )
+                subscription = (
+                    dict(result.get("subscription") or {})
+                    if isinstance(result.get("subscription"), dict)
+                    else {}
+                )
+                plan = str(subscription.get("status") or "unknown").strip().lower()
+                if plan not in {"free", "plus", "team"}:
+                    raise SubscriptionVerificationError(
+                        "订阅验证未返回明确的 Free / Plus / Team 状态",
+                        error_code="unknown_plan",
+                        attempts=attempt_index,
+                    )
+                successful_proxy = candidate
+                attempts.append({"attempt": attempt_index, "status": "succeeded"})
+                break
+            except (LegacyBridgeError, SubscriptionVerificationError) as exc:
+                error_code = (
+                    exc.error_code
+                    if isinstance(exc, SubscriptionVerificationError)
+                    else _subscription_verification_error_code(exc)
+                )
+                terminal_error = exc
+                terminal_error_code = error_code
+                attempts.append(
+                    {
+                        "attempt": attempt_index,
+                        "status": "failed",
+                        "error_code": error_code,
+                    }
+                )
+                if error_code in {
+                    "unauthorized",
+                    "missing_access_token",
+                    "account_id_missing",
+                }:
+                    break
+
+        if not successful_proxy:
+            error_text = str(terminal_error or "所有订阅验证代理均不可用")
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_verify",
+                status="failed",
+                message=f"订阅验证失败：{error_text}",
+                details={
+                    "error_code": terminal_error_code,
+                    "attempts": attempts,
+                },
+            )
+            raise SubscriptionVerificationError(
+                error_text,
+                error_code=terminal_error_code,
+                attempts=len(attempts),
+            ) from terminal_error
+
         checked_at = _utcnow().isoformat().replace("+00:00", "Z")
         checked = {
             "plan": plan,
@@ -936,13 +934,38 @@ class WorkbenchesService:
             "checked_at": checked_at,
         }
         _mark_account_subscription(normalized_account_id, checked)
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if model:
+                overview = session.get(AccountOverviewModel, normalized_account_id)
+                summary = overview.get_summary() if overview else {}
+                refreshed_legacy_extra = (
+                    dict(summary.get("legacy_extra") or {})
+                    if isinstance(summary.get("legacy_extra"), dict)
+                    else {}
+                )
+                refreshed_legacy_extra["proxy_used"] = successful_proxy
+                from core.account_graph import patch_account_graph
+
+                patch_account_graph(
+                    session,
+                    model,
+                    summary_updates={"legacy_extra": refreshed_legacy_extra},
+                )
+                session.commit()
         self._record_account_action(
             normalized_account_id,
             action_id=action_id,
             action="subscription_verify",
             status="succeeded",
             message=f"订阅验证完成：{plan.title()}",
-            details={"plan": plan, "source": checked["source"], "route": checked["route"]},
+            details={
+                "plan": plan,
+                "source": checked["source"],
+                "route": checked["route"],
+                "attempt_count": len(attempts),
+                "proxy_source": "account" if proxy_used and successful_proxy == proxy_used else "pool",
+            },
         )
         return {
             "ok": True,
@@ -953,6 +976,8 @@ class WorkbenchesService:
             "checked_at": checked_at,
             "source": checked["source"],
             "route": checked["route"],
+            "attempt_count": len(attempts),
+            "proxy_source": "account" if proxy_used and successful_proxy == proxy_used else "pool",
         }
 
     def get_account_export_line(self, account_id: int) -> dict[str, Any]:
@@ -1164,6 +1189,11 @@ class WorkbenchesService:
 
     def test_foarge(self, payload: dict[str, Any]) -> dict:
         data = dict(payload or {})
+        local_proxy = str(data.get("local_proxy") or "").strip()
+        if not local_proxy:
+            from application.workbench_pipeline import _resolve_local_proxy
+
+            local_proxy = _resolve_local_proxy({})
         credential = str(data.get("credential") or "").strip()
         if not credential:
             raise ValueError("Foarge API 凭证不能为空")
@@ -1176,8 +1206,9 @@ class WorkbenchesService:
                     "base_url": str(
                         data.get("base_url") or "https://foarge.com/api/publisher/v1"
                     ).strip(),
+                    "local_proxy": local_proxy,
                 },
-                config={},
+                config={"local_proxy": local_proxy},
                 timeout=20.0,
             )
         except LegacyBridgeError as exc:
@@ -1370,6 +1401,8 @@ class WorkbenchesService:
         items: list[dict[str, Any]] = []
         summary = {"total": 0, "matched": total, "plus": 0, "free": 0, "unknown": 0, "valid": 0, "invalid": 0, "exported": 0, "unexported": 0, "codex_exportable": 0, "codex_incomplete": 0, "codex_exported": 0, "codex_unexported": 0}
         summary.update({f"codex_{status}": 0 for status in CODEX_STATUSES})
+        page_account_ids = [int(model.id or 0) for model in models if int(model.id or 0) > 0]
+        upi_pool_by_id = self.repository.get_upi_account_pool_states(page_account_ids)
         with Session(engine) as session:
             account_query = select(AccountModel)
             if platform:
@@ -1379,7 +1412,6 @@ class WorkbenchesService:
                 int(item.account_id): item
                 for item in session.exec(select(AccountOverviewModel)).all()
             }
-            page_account_ids = [int(model.id or 0) for model in models if int(model.id or 0) > 0]
             plus_confirmation_by_id: dict[int, str] = {}
             if page_account_ids:
                 for run_item in session.exec(
@@ -1504,6 +1536,7 @@ class WorkbenchesService:
                             int(model.id or 0),
                             _serialize_latest_upi_workflow(None),
                         ),
+                        "upi_pool": upi_pool_by_id.get(int(model.id or 0), {}),
                         "latest_codex": _serialize_latest_codex(
                             overview,
                             exportable=required_export_keys.issubset(
@@ -2060,6 +2093,22 @@ class WorkbenchesService:
             raise ValueError("该记录不属于 UPI 工作台")
         if str(item.status or "").strip().lower() not in {"failed", "interrupted", "cancelled"}:
             raise ValueError("只有失败、中断或取消的账号可以创建补跑任务")
+        if item.account_id:
+            pool_state = self.repository.get_upi_account_pool_state(int(item.account_id))
+        else:
+            pool_state = classify_upi_account_pool_state(
+                item_status=item.status,
+                item_stage=item.stage,
+                result=item.get_result(),
+                error_code=item.error_code,
+                error_message=item.error_message,
+                updated_at=item.updated_at,
+            )
+        if not pool_state.get("selectable"):
+            raise ValueError(
+                "该账号存在有效链接或未决支付，不能直接补跑："
+                f"{pool_state.get('status')} ({pool_state.get('reason')})"
+            )
         credential = dict(item.get_credential() or {})
         if not credential:
             raise ValueError("该账号缺少原始运行凭证，无法创建补跑任务")
@@ -2070,6 +2119,63 @@ class WorkbenchesService:
         )
         response = self._create_prepared_run(
             module_key="upi",
+            entry_mode=str(source.get("entry_mode") or ENTRY_EXISTING_ACCOUNTS),
+            profile=profile,
+            config_snapshot=dict(source.get("config_snapshot") or {}),
+            prepared=[
+                {
+                    "account_id": item.account_id,
+                    "email": str(item.email or ""),
+                    "credential": credential,
+                }
+            ],
+            concurrency=1,
+            client_request_id=None,
+        )
+        response["source_run_id"] = str(item.run_id or "")
+        response["source_item_id"] = normalized_item_id
+        return response
+
+    def retry_kakao_item(self, item_id: int) -> dict[str, Any]:
+        normalized_item_id = int(item_id or 0)
+        item = self.repository.get_item_model(normalized_item_id)
+        if not item:
+            raise ValueError("Kakao run item does not exist")
+        source = self.repository.get_run(str(item.run_id or ""), include_secret=True)
+        if not source or str(source.get("module_key") or "") != "kakao":
+            raise ValueError("The run item does not belong to the Kakao workbench")
+        if str(item.status or "").strip().lower() not in {"failed", "interrupted", "cancelled"}:
+            raise ValueError("Only failed, interrupted, or cancelled accounts can be retried")
+        if item.account_id:
+            pool_state = self.repository.get_kakao_account_pool_state(int(item.account_id))
+        else:
+            item_result = item.get_result()
+            persisted_link = self.repository.get_item_link_url(normalized_item_id)
+            if persisted_link and not any(item_result.get(key) for key in ("link", "url", "long_link")):
+                item_result = {**item_result, "link": persisted_link}
+            pool_state = classify_kakao_account_pool_state(
+                item_status=item.status,
+                item_stage=item.stage,
+                result=item_result,
+                error_code=item.error_code,
+                error_message=item.error_message,
+                updated_at=item.updated_at,
+            )
+        if not pool_state.get("selectable"):
+            raise ValueError(
+                "The account has a generated link or payment side effect and cannot be retried: "
+                f"{pool_state.get('status')} ({pool_state.get('reason')})"
+            )
+        credential = dict(item.get_credential() or {})
+        if not credential:
+            raise ValueError("The original run credential is missing")
+        profile = (
+            self.repository.get_profile_by_id(int(source["profile_id"]))
+            if source.get("profile_id")
+            else None
+        )
+        response = self._create_prepared_run(
+            module_key="kakao",
             entry_mode=str(source.get("entry_mode") or ENTRY_EXISTING_ACCOUNTS),
             profile=profile,
             config_snapshot=dict(source.get("config_snapshot") or {}),
@@ -2151,6 +2257,54 @@ class WorkbenchesService:
         failed = self.repository.list_failed_items(source["id"], include_secret=True)
         if not failed:
             raise ValueError("该运行没有可重试的失败项")
+        skipped_items: list[dict[str, Any]] = []
+        source_module = str(source.get("module_key") or "").strip().lower()
+        if source_module in {"upi", "kakao"}:
+            retryable: list[dict[str, Any]] = []
+            for item in failed:
+                account_id = int(item.get("account_id") or 0)
+                if account_id > 0:
+                    pool_state = (
+                        self.repository.get_upi_account_pool_state(account_id)
+                        if source_module == "upi"
+                        else self.repository.get_kakao_account_pool_state(account_id)
+                    )
+                else:
+                    classifier = (
+                        classify_upi_account_pool_state
+                        if source_module == "upi"
+                        else classify_kakao_account_pool_state
+                    )
+                    item_result = dict(item.get("result") or {})
+                    if source_module == "kakao":
+                        persisted_link = self.repository.get_item_link_url(
+                            int(item.get("id") or 0)
+                        )
+                        if persisted_link and not any(
+                            item_result.get(key) for key in ("link", "url", "long_link")
+                        ):
+                            item_result = {**item_result, "link": persisted_link}
+                    pool_state = classifier(
+                        item_status=str(item.get("status") or ""),
+                        item_stage=str(item.get("stage") or ""),
+                        result=item_result,
+                        error_code=str(item.get("error_code") or ""),
+                        error_message=str(item.get("error_message") or ""),
+                        updated_at=item.get("updated_at"),
+                    )
+                if pool_state.get("selectable"):
+                    retryable.append(item)
+                else:
+                    skipped_items.append(
+                        {
+                            "item_id": int(item.get("id") or 0),
+                            "account_id": account_id or None,
+                            "pool_state": pool_state,
+                        }
+                    )
+            failed = retryable
+            if not failed:
+                raise ValueError("失败项均存在有效链接或未决支付，必须先完成状态核对")
         prepared = [
             {
                 "account_id": item.get("account_id"),
@@ -2174,6 +2328,8 @@ class WorkbenchesService:
             client_request_id=None,
         )
         response["source_run_id"] = source["id"]
+        if skipped_items:
+            response["skipped_items"] = skipped_items
         return response
 
     def _resolve_profile(self, module_key: str, profile_id: Any) -> dict | None:
@@ -2303,10 +2459,26 @@ class WorkbenchesService:
         prepared: list[dict] = []
         with Session(engine) as session:
             for account_id in selected_account_ids:
-                if self.repository.is_workbench_account_failed(module_key, account_id):
-                    continue
-                if module_key == "upi" and self.repository.is_upi_account_banned(account_id):
-                    raise ValueError(f"账号已因 HTTP 401 标记封禁，不能继续提链: {account_id}")
+                if module_key in {"upi", "kakao"}:
+                    pool_state = (
+                        self.repository.get_upi_account_pool_state(account_id)
+                        if module_key == "upi"
+                        else self.repository.get_kakao_account_pool_state(account_id)
+                    )
+                    if not pool_state.get("selectable"):
+                        reason = str(
+                            pool_state.get("reason")
+                            or pool_state.get("status")
+                            or "unavailable"
+                        )
+                        if reason == "account_banned_401":
+                            raise ValueError(
+                                f"账号已因 HTTP 401 标记封禁，不能继续提链: {account_id}"
+                            )
+                        raise ValueError(
+                            f"账号当前不能进入 {module_key.upper()} 任务: {account_id} "
+                            f"({pool_state.get('status')}: {reason})"
+                        )
                 model = session.get(AccountModel, account_id)
                 if not model:
                     raise ValueError(f"账号不存在: {account_id}")
@@ -2345,7 +2517,9 @@ class WorkbenchesService:
                         "credential": {
                             "access_token": str(item.get("access_token") or ""),
                             "email": str(item.get("email") or ""),
-                            "inventory_source": "not_run",
+                            "inventory_source": str(
+                                item.get("inventory_source") or "not_run"
+                            ),
                             "needs_registration": False,
                         },
                     }
