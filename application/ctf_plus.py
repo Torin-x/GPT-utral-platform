@@ -134,6 +134,7 @@ class CtfPlusAccountsService:
         account_id: int,
         browser_mode: str = "legacy_cloak",
         bit_profile_id: str = "",
+        local_proxy: str = "",
         sms_provider: str = "",
         sms_service: str = "",
         sms_country: str = "",
@@ -146,6 +147,15 @@ class CtfPlusAccountsService:
         log = log_fn or (lambda _message: None)
         normalized_browser_mode = str(browser_mode or "legacy_cloak").strip().lower()
         if normalized_browser_mode in {"legacy", "legacy_cloak", "old_project", "source_project"}:
+            resolved_proxy = str(local_proxy or "").strip()
+            bridge_config = (
+                {
+                    "local_proxy": resolved_proxy,
+                    "outlook_proxy": resolved_proxy,
+                }
+                if resolved_proxy
+                else {}
+            )
             from services.legacy_engine_bridge import legacy_engine_bridge
 
             log(f"准备为 {account.email} 执行旧项目 Codex OAuth（Cloak）")
@@ -153,7 +163,7 @@ class CtfPlusAccountsService:
                 "codex.oauth",
                 run_item_id=int(account_id),
                 input_data={"email": account.email},
-                config={},
+                config=bridge_config,
                 on_event=lambda event: log(
                     str(event.get("message") or event.get("line") or "")
                 ) if str(event.get("message") or event.get("line") or "").strip() else None,

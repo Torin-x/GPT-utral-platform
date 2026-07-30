@@ -1115,7 +1115,8 @@ def test_auto_register_followup_queues_codex_oauth_not_phone_bind(monkeypatch):
                 "phone_lines": "ignored-by-codex-followup",
                 "browser_mode": "bitbrowser_hidden",
                 "bit_profile_id": "profile-1",
-            }
+            },
+            "local_proxy": "http://127.0.0.1:7890",
         },
         42,
         FakeLogger(),
@@ -1126,6 +1127,7 @@ def test_auto_register_followup_queues_codex_oauth_not_phone_bind(monkeypatch):
         "ids": [42],
         "browser_mode": "bitbrowser_hidden",
         "bit_profile_id": "profile-1",
+        "local_proxy": "http://127.0.0.1:7890",
         "concurrency": 1,
     }
     assert queued["woke"] is True
