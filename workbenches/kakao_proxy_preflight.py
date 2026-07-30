@@ -71,7 +71,10 @@ def preflight_kakao_proxy_pool(
             indexes = (
                 [0]
                 if size == 1
-                else [round(position * (len(all_items) - 1) / (size - 1)) for position in range(size)]
+                else [
+                    round(position * (len(all_items) - 1) / (size - 1))
+                    for position in range(size)
+                ]
             )
             selected = [all_items[index] for index in indexes]
 
@@ -82,7 +85,7 @@ def preflight_kakao_proxy_pool(
     invalid_token_indexes: set[int] = set()
 
     def probe(probe_index: int, item: tuple[int, str, str]) -> dict[str, Any]:
-        source_index, original, normalized = item
+        source_index, _original, normalized = item
         started = time.monotonic()
         token_account = ""
         tokens_tried = 0
@@ -142,7 +145,10 @@ def preflight_kakao_proxy_pool(
         }
 
     results: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kakao-pool-preflight") as pool:
+    with ThreadPoolExecutor(
+        max_workers=workers,
+        thread_name_prefix="kakao-pool-preflight",
+    ) as pool:
         futures = {
             pool.submit(probe, probe_index, item): item
             for probe_index, item in enumerate(selected)
@@ -152,7 +158,7 @@ def preflight_kakao_proxy_pool(
             try:
                 results.append(future.result())
             except Exception as exc:
-                source_index, original, normalized = item
+                source_index, _original, normalized = item
                 results.append(
                     {
                         "source_index": source_index,
@@ -174,9 +180,7 @@ def preflight_kakao_proxy_pool(
         if item.get("_exception_type") in {"ImportError", "ModuleNotFoundError"}
     ]
     if import_errors:
-        raise RuntimeError(
-            f"代理预检程序错误，代理池未修改：{import_errors[0]['error']}"
-        )
+        raise RuntimeError(f"代理预检程序错误，代理池未修改：{import_errors[0]['error']}")
     if exception_results and len(exception_results) == len(results):
         signatures = {
             (str(item.get("_exception_type")), str(item.get("error")))
@@ -184,7 +188,8 @@ def preflight_kakao_proxy_pool(
         }
         if len(signatures) == 1:
             raise RuntimeError(
-                f"代理预检全部因同一本地异常失败，代理池未修改：{exception_results[0]['error']}"
+                "代理预检全部因同一本地异常失败，代理池未修改："
+                f"{exception_results[0]['error']}"
             )
     if normalized_role == "checkout" and results and all(
         item.get("status_code") == 401 for item in results
@@ -222,7 +227,9 @@ def preflight_kakao_proxy_pool(
         "removed_count": len(selected) - success_count,
         "concurrency": workers,
         "elapsed_ms": int((time.monotonic() - started_at) * 1000),
-        "token_account": successful_token_accounts[0] if successful_token_accounts else "",
+        "token_account": successful_token_accounts[0]
+        if successful_token_accounts
+        else "",
         "token_accounts": successful_token_accounts,
         "token_candidate_count": len(token_candidates),
         "cleaned_proxy_pool": "\n".join(cleaned),

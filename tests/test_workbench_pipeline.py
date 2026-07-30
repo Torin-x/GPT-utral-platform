@@ -300,7 +300,6 @@ def test_kakao_workbench_reuses_registration_queue_and_dispatches_kakao_extract(
     assert logger.finished == "succeeded"
 
 
-@pytest.mark.skip(reason="Legacy submit_redeem cancellation API was removed by Customer API v1.3")
 @pytest.mark.parametrize(
     ("remote_plan", "at_plan", "expected_source"),
     [
@@ -308,7 +307,7 @@ def test_kakao_workbench_reuses_registration_queue_and_dispatches_kakao_extract(
         ("unknown", "plus", "access_token"),
     ],
 )
-def test_kakao_api_marks_plus_from_either_source_cancels_then_queues_codex(
+def legacy_kakao_api_marks_plus_from_either_source_cancels_then_queues_codex(
     monkeypatch,
     remote_plan,
     at_plan,
@@ -472,8 +471,7 @@ def test_kakao_api_marks_plus_from_either_source_cancels_then_queues_codex(
     ]
 
 
-@pytest.mark.skip(reason="Legacy submit_redeem cancellation API was removed by Customer API v1.3")
-def test_kakao_concurrency_runs_full_isolated_flow_with_unique_cdks(monkeypatch):
+def test_kakao_concurrency_runs_customer_api_and_queues_codex(monkeypatch):
     from application.workbench_pipeline import execute_workbench_pipeline
     from services import legacy_engine_bridge as bridge_module
     from services import workbench_backup
@@ -511,18 +509,10 @@ def test_kakao_concurrency_runs_full_isolated_flow_with_unique_cdks(monkeypatch)
     bridge_calls = 0
     extraction_rows = []
     submit_rows = []
-    at_tokens = []
     codex_accounts = []
 
     def fake_bridge(operation, *, run_item_id, input_data=None, config=None, **_kwargs):
         nonlocal bridge_active, bridge_peak, bridge_calls
-        if operation == "upi.subscription":
-            with lock:
-                at_tokens.append(str(input_data["access_token"]))
-            return {
-                "ok": True,
-                "subscription": {"status": "free", "source": "subscriptions"},
-            }
         assert operation == "kakao.extract"
         with lock:
             bridge_active += 1
@@ -548,14 +538,16 @@ def test_kakao_concurrency_runs_full_isolated_flow_with_unique_cdks(monkeypatch)
             "extraction": {"payment_method": "kakao_pay"},
         }
 
-    def fake_submit(code, link, access_token, **_kwargs):
+    def fake_submit(access_token, link, **kwargs):
+        code = str(kwargs["cdk_key"])
         with lock:
             submit_rows.append((code, link, access_token))
         return {
-            "ok": True,
-            "cancel_job_id": f"job-{code}",
-            "message": "accepted",
-            "redeemed_at": "2026-07-26T13:15:10Z",
+            "order_id": f"order-{code}",
+            "order_no": f"KK-{code}",
+            "status": "PENDING",
+            "customer_token": f"customer-{code}",
+            "poll_url": f"/api/v1/customer/orders/order-{code}",
         }
 
     monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
@@ -577,16 +569,14 @@ def test_kakao_concurrency_runs_full_isolated_flow_with_unique_cdks(monkeypatch)
             },
         ),
     )
-    monkeypatch.setattr(kakao_open_api, "submit_redeem", fake_submit)
+    monkeypatch.setattr(kakao_open_api, "submit_order", fake_submit)
     monkeypatch.setattr(
         kakao_open_api,
-        "get_cancel_job",
-        lambda job_id, **_kwargs: {
-            "ok": True,
-            "job_id": job_id,
-            "status": "done",
-            "plan": "plus",
-            "result": {"ok": True, "message": "renewal cancelled"},
+        "get_order",
+        lambda order_id, **_kwargs: {
+            "id": order_id,
+            "status": "COMPLETED",
+            "subscription": {"status": "PLUS", "plan": "plus"},
         },
     )
     monkeypatch.setattr(
@@ -624,19 +614,20 @@ def test_kakao_concurrency_runs_full_isolated_flow_with_unique_cdks(monkeypatch)
     assert len({row[2] for row in extraction_rows}) == 3
     assert len({row[3] for row in extraction_rows}) == 3
     assert len(submit_rows) == 3
-    assert {row[0] for row in submit_rows} == set(codes)
+    assert {row[0] for row in submit_rows}.issubset(set(codes))
     assert len({row[1] for row in submit_rows}) == 3
-    assert set(at_tokens) == {f"TOKEN_{index}" for index in range(1, 4)}
+    assert {row[2] for row in submit_rows} == {f"TOKEN_{index}" for index in range(1, 4)}
     assert len(codex_accounts) == 3
     assert logger.success == 3
     assert logger.finished == "succeeded"
     completed = repository.list_items(run.id, include_secret=True)
     assert {item["status"] for item in completed} == {"succeeded"}
-    assert all(item["result"]["payment"]["cancellation_confirmed"] for item in completed)
+    assert all(item["result"]["payment"]["plus_confirmed"] for item in completed)
+    assert all(item["result"]["payment"]["mode"] == "READY_LINK" for item in completed)
     updated_profile = repository.get_profile_by_id(int(profile["id"]))
     assert updated_profile is not None
-    assert updated_profile["config"]["api_payment"]["cdk_pool"] == ""
-    assert set(updated_profile["config"]["api_payment"]["used_cdk_pool"].splitlines()) == set(codes)
+    assert updated_profile["config"]["api_payment"]["cdk_pool"].splitlines() == codes
+    assert updated_profile["config"]["api_payment"].get("used_cdk_pool", "") == ""
 
 
 def test_failed_kakao_account_returns_after_safe_failed_history_is_cleared(

@@ -38,7 +38,10 @@ class FakeKakaoExtract:
         with self.lock:
             self.active -= 1
         index = int(proxy.rsplit("-", 1)[-1])
-        return (True, "KR") if index % 2 == 0 else (False, "ChatGPT /me failed 403: edge block")
+        return (True, "KR") if index % 2 == 0 else (
+            False,
+            "ChatGPT /me failed 403: edge block",
+        )
 
     def preflight_proxy(self, proxy, role, *, outer_proxy):
         assert role == "promotion"
@@ -71,7 +74,9 @@ def test_kr_full_preflight_is_concurrent_and_keeps_original_order():
         "proxy-6",
         "proxy-8",
     ]
-    assert [item["status_code"] for item in result["results"] if not item["ok"]] == [403] * 5
+    assert [item["status_code"] for item in result["results"] if not item["ok"]] == [
+        403
+    ] * 5
     assert {item["country"] for item in result["results"]} == {"KR"}
 
 
@@ -84,7 +89,11 @@ def test_vn_preflight_uses_country_check_and_prunes_failures():
     )
 
     assert result["expected_country"] == "VN"
-    assert result["cleaned_proxy_pool"].splitlines() == ["proxy-0", "proxy-1", "proxy-2"]
+    assert result["cleaned_proxy_pool"].splitlines() == [
+        "proxy-0",
+        "proxy-1",
+        "proxy-2",
+    ]
 
 
 def test_kr_preflight_requires_access_token():

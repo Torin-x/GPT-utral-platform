@@ -116,6 +116,10 @@ def classify_kakao_workflow_status(
         or payload.get("long_link")
     )
     payment_present = bool(payment)
+    customer_ready_link = (
+        _normalized(payment.get("provider")) == "i7wap_customer_api"
+        or _normalized(payment.get("mode")) == "ready_link"
+    )
     plus_confirmed = bool(payment.get("plus_confirmed")) or any(
         value in {"plus", "team", "subscribed"}
         for value in (remote_plan, at_plan, plan)
@@ -135,6 +139,8 @@ def classify_kakao_workflow_status(
         return "not_eligible"
     if status == "cancelled":
         return "cancelled"
+    if plus_confirmed and customer_ready_link:
+        return "completed"
 
     active = status in {"pending", "queued", "claimed", "running", "cancel_requested"}
     if active:

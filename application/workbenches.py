@@ -1085,13 +1085,189 @@ class WorkbenchesService:
             "export_format": str(codex.get("export_format") or "manual_mailbox_line"),
         }
 
+    def cancel_account_subscription(self, account_id: int) -> dict[str, Any]:
+        normalized_account_id = int(account_id or 0)
+        if normalized_account_id <= 0:
+            raise ValueError("账号 ID 无效")
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if not model:
+                raise ValueError("账号不存在")
+            if str(model.platform or "").strip().lower() != "chatgpt":
+                raise ValueError("仅支持取消 ChatGPT 账号订阅")
+            account = build_platform_account(session, model)
+            overview = session.get(AccountOverviewModel, normalized_account_id)
+            overview_summary = overview.get_summary() if overview else {}
+            existing_cancellation = overview_summary.get("subscription_cancellation")
+            if not isinstance(existing_cancellation, dict):
+                existing_cancellation = {}
+            token = str(account.token or "").strip()
+            remote_account_id = str(
+                account.extra.get("account_id")
+                or account.extra.get("chatgpt_account_id")
+                or ""
+            ).strip()
+            session_token = str(
+                account.extra.get("session_token")
+                or account.extra.get("sessionToken")
+                or ""
+            ).strip()
+            email = str(model.email or "").strip()
+        action_id = f"cancel_subscription_{uuid.uuid4().hex[:12]}"
+        if existing_cancellation.get("status") == "cancelled" or existing_cancellation.get("will_renew") is False:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_cancel",
+                status="succeeded",
+                message="取消订阅已确认，跳过重复执行",
+                details={"already_cancelled": True},
+            )
+            return {
+                **dict(existing_cancellation),
+                "ok": True,
+                "account_id": normalized_account_id,
+                "email": email,
+                "already_cancelled": True,
+                "will_renew": False,
+            }
+        self._record_account_action(
+            normalized_account_id,
+            action_id=action_id,
+            action="subscription_cancel",
+            status="started",
+            message="已手动提交取消订阅，正在使用注册代理关闭自动续订",
+        )
+        if not token:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_cancel",
+                status="failed",
+                message=f"取消订阅失败：账号缺少 Access Token: {email}",
+            )
+            raise ValueError(f"账号缺少 Access Token: {email}")
+
+        profile = self.repository.get_profile("kakao")
+        config = canonical_kakao_config(dict((profile or {}).get("config") or {}))
+        from application.workbench_pipeline import _resolve_local_proxy
+
+        registration_proxies = normalize_proxy_lines(
+            str(account.extra.get("proxy_used") or config.get("registration_proxy_pool") or "")
+        )
+        if not registration_proxies:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_cancel",
+                status="failed",
+                message="取消订阅失败：注册代理池为空，已禁止本地 IP 直连",
+            )
+            raise ValueError("取消订阅需要注册代理池，禁止使用本地 IP 直连")
+        config["local_proxy"] = _resolve_local_proxy(config)
+        config["registration_proxy_pool"] = registration_proxies[0]
+        try:
+            result = legacy_engine_bridge.run(
+                "kakao.subscription_cancel",
+                run_item_id=0,
+                input_data={
+                    "access_token": token,
+                    "account_id": remote_account_id,
+                    "session_token": session_token,
+                },
+                config=config,
+                timeout=max(
+                    90.0,
+                    float(config.get("subscription_cancel_timeout") or 25.0) * 5 + 15.0,
+                ),
+            )
+        except LegacyBridgeError as exc:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_cancel",
+                status="failed",
+                message=f"取消订阅失败：{exc}",
+            )
+            raise ValueError(f"取消订阅失败：{exc}") from exc
+
+        subscription = (
+            dict(result.get("subscription") or {})
+            if isinstance(result.get("subscription"), dict)
+            else {}
+        )
+        if not result.get("ok") or subscription.get("will_renew") is not False:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="subscription_cancel",
+                status="failed",
+                message="取消请求未确认成功，请稍后刷新订阅状态再试",
+            )
+            raise ValueError("取消请求未确认成功，请稍后刷新订阅状态再试")
+        cancelled_at = _utcnow().isoformat().replace("+00:00", "Z")
+        from core.account_graph import patch_account_graph
+
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if model:
+                patch_account_graph(
+                    session,
+                    model,
+                    summary_updates={
+                        "subscription_will_renew": False,
+                        "subscription_cancellation": {
+                            "status": "cancelled",
+                            "already_cancelled": bool(result.get("already_cancelled")),
+                            "will_renew": False,
+                            "cancellation_outcome": str(
+                                subscription.get("cancellation_outcome") or "deactivate"
+                            ),
+                            "active_until": subscription.get("active_until"),
+                            "route": str(result.get("route") or ""),
+                            "cancelled_at": cancelled_at,
+                        },
+                    },
+                )
+                session.commit()
+        self._record_account_action(
+            normalized_account_id,
+            action_id=action_id,
+            action="subscription_cancel",
+            status="succeeded",
+            message="自动续订已取消并持久化",
+            details={
+                "already_cancelled": bool(result.get("already_cancelled")),
+                "will_renew": False,
+                "route": str(result.get("route") or ""),
+                "cancelled_at": cancelled_at,
+            },
+        )
+        return {
+            "ok": True,
+            "account_id": normalized_account_id,
+            "email": email,
+            "already_cancelled": bool(result.get("already_cancelled")),
+            "route": str(result.get("route") or ""),
+            "subscription": subscription,
+            "cancelled_at": cancelled_at,
+        }
+
     def test_proxy_pool(self, payload: dict[str, Any]) -> dict:
         data = dict(payload or {})
         proxy_pool = str(data.get("proxy_pool") or "").strip()
         if not proxy_pool:
             raise ValueError("代理池不能为空")
         kind = str(data.get("kind") or "upi").strip().lower()
-        if kind not in {"registration", "upi", "inout", "promotion", "kakao", "kakao_kr", "kakao_vn"}:
+        if kind not in {
+            "registration",
+            "upi",
+            "inout",
+            "promotion",
+            "kakao",
+            "kakao_kr",
+            "kakao_vn",
+        }:
             raise ValueError("代理测试类型无效")
         local_proxy = str(data.get("local_proxy") or "").strip()
         if not local_proxy:
@@ -1117,7 +1293,10 @@ class WorkbenchesService:
                 with Session(engine) as session:
                     credentials = session.exec(
                         select(AccountCredentialModel, AccountModel)
-                        .join(AccountModel, AccountCredentialModel.account_id == AccountModel.id)
+                        .join(
+                            AccountModel,
+                            AccountCredentialModel.account_id == AccountModel.id,
+                        )
                         .where(AccountModel.platform == "chatgpt")
                         .where(AccountCredentialModel.scope == "platform")
                         .where(
@@ -1137,13 +1316,13 @@ class WorkbenchesService:
                     candidate = str(credential.value or "").strip()
                     if not candidate or any(item[0] == candidate for item in access_tokens):
                         continue
-                    access_tokens.append(
-                        (candidate, str(account.email or account.id or ""))
-                    )
+                    access_tokens.append((candidate, str(account.email or account.id or "")))
                 if access_tokens:
                     access_token, token_account = access_tokens[0]
                 if not access_token:
-                    raise ValueError("KR /me 预检需要账号库中至少有一个 ChatGPT Access Token")
+                    raise ValueError(
+                        "KR /me 预检需要账号库中至少有一个 ChatGPT Access Token"
+                    )
             try:
                 requested_concurrency = int(data.get("concurrency") or 3)
                 runtime_concurrency = max(
@@ -2211,30 +2390,13 @@ class WorkbenchesService:
             task_runtime.wake_up()
             status = str(task.get("status") or "cancel_requested")
             if status in {"succeeded", "failed", "interrupted", "cancelled"}:
-                # A terminal task cannot accept a new cancellation request. If
-                # its workbench row was left active by an early-return path,
-                # project the real terminal state instead of leaving a zombie
-                # run whose Stop button can be clicked forever.
-                now = _utcnow()
-                for item in self.repository.list_items(run["id"]):
-                    if str(item.get("status") or "") not in {
-                        "queued", "pending", "claimed", "running"
-                    }:
-                        continue
-                    self.repository.update_item(
-                        int(item["id"]),
-                        status=status,
-                        stage="completed",
-                        error_code="stale_terminal_task",
-                        error_message=str(task.get("error") or "底层任务已结束"),
-                        finished_at=now,
+                if status == "cancelled":
+                    self.repository.update_run(
+                        run["id"],
+                        status="cancelled",
+                        stage="cancelled",
+                        finished_at=_utcnow(),
                     )
-                self.repository.update_run(
-                    run["id"],
-                    status=status,
-                    stage="completed",
-                    finished_at=now,
-                )
             else:
                 self.repository.update_run(
                     run["id"],

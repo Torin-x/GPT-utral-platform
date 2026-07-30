@@ -36,14 +36,16 @@ def _error(body: dict[str, Any], fallback: str) -> tuple[str, str, dict[str, Any
         return (
             str(raw.get("code") or "kakao_api_error").strip(),
             str(raw.get("message") or fallback).strip(),
-            dict(raw.get("details") or {}) if isinstance(raw.get("details"), dict) else {},
+            dict(raw.get("details") or {})
+            if isinstance(raw.get("details"), dict)
+            else {},
         )
     return "kakao_api_error", str(body.get("message") or raw or fallback).strip(), {}
 
 
-def _normalized_base(value: str) -> str:
-    # Korea payments are pinned to the current Customer API. Ignore legacy
-    # profile values so an old deployment URL cannot silently take over.
+def _normalized_base(_value: str) -> str:
+    # Pin Korea payments to the Customer API so legacy profile values cannot
+    # silently route orders to the retired redeem endpoint.
     return DEFAULT_API_BASE
 
 
@@ -62,7 +64,9 @@ def submit_order(
     if not token:
         raise KakaoOpenApiError("access_token_required", "韩国 API 支付需要账号 Access Token")
     if not link.startswith(("http://", "https://")):
-        raise KakaoOpenApiError("payment_url_required", "韩国 API 支付需要本地生成的 NicePay 长链")
+        raise KakaoOpenApiError(
+            "payment_url_required", "韩国 API 支付需要本地生成的 NicePay 长链"
+        )
     if not key:
         raise KakaoOpenApiError("cdk_required", "韩国 API 支付需要 CDK")
 
@@ -183,7 +187,8 @@ def get_order(
             code,
             message,
             status_code=int(response.status_code),
-            uncertain=response.status_code in {404, 409, 425, 429} or response.status_code >= 500,
+            uncertain=response.status_code in {404, 409, 425, 429}
+            or response.status_code >= 500,
             details=details,
         )
     data = dict(body.get("data") or {}) if isinstance(body.get("data"), dict) else {}

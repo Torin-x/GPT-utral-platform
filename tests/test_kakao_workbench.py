@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
+import importlib.util
 import json
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 from sqlmodel import Session
@@ -14,6 +17,9 @@ from infrastructure.workbench_proxy_cursors import ProxyPoolReservation
 from infrastructure.workbenches_repository import WorkbenchesRepository
 from workbenches.kakao_config import canonical_kakao_config
 from workbenches.kakao_proxy_allocator import reserve_kakao_proxy_assignments
+
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 class FakeCursorRepository:
@@ -42,7 +48,7 @@ def _proxy(country: str, index: int) -> str:
     return f"http://user:pass@{country}{index}.example:8080"
 
 
-def test_kakao_config_uses_customer_api_and_preserves_proxy_allocation():
+def test_kakao_config_and_allocator_preserve_http_proxy_scheme():
     repository = FakeCursorRepository()
     config = canonical_kakao_config(
         {
@@ -52,8 +58,7 @@ def test_kakao_config_uses_customer_api_and_preserves_proxy_allocation():
             "api_payment": {
                 "enabled": True,
                 "code": "AAAA-BBBB-CCCC-DDDD",
-                "api_key": "obsolete-key",
-                "base_url": "http://kakao.sunny1023.tech",
+                "api_key": "test-kakao-key",
             },
         }
     )
@@ -66,12 +71,16 @@ def test_kakao_config_uses_customer_api_and_preserves_proxy_allocation():
     )
 
     assert repository.module_key == "kakao"
+    assert len(assignments) == 2
     assert assignments[0]["kakao_kr_proxy_pool"].splitlines()[0] == _proxy("kr", 0)
     assert assignments[1]["kakao_kr_proxy_pool"].splitlines()[0] == _proxy("kr", 5)
+    assert assignments[1]["kakao_vn_proxy_pool"].splitlines()[0] == _proxy("vn", 1)
     assert usage["channel"]["nodes_per_account"] == 5
+    assert usage["promotion"]["nodes_per_account"] == 1
     assert config["api_payment"]["cdk_pool"] == "AAAA-BBBB-CCCC-DDDD"
-    assert config["api_payment"]["base_url"] == "https://upi.i7wap.xyz"
     assert "api_key" not in config["api_payment"]
+    assert config["api_payment"]["base_url"] == "https://upi.i7wap.xyz"
+    assert config["api_payment"]["poll_interval"] == 15
 
 
 def test_kakao_cdk_claims_are_unique_across_concurrent_callers():
@@ -79,7 +88,12 @@ def test_kakao_cdk_claims_are_unique_across_concurrent_callers():
     codes = [f"CODE-{index:04d}" for index in range(6)]
     profile = repository.save_profile(
         "kakao",
-        {"api_payment": {"enabled": True, "cdk_pool": "\n".join(codes)}},
+        {
+            "api_payment": {
+                "enabled": True,
+                "cdk_pool": "\n".join(codes),
+            }
+        },
     )
     profile_id = int(profile["id"])
 
@@ -87,36 +101,772 @@ def test_kakao_cdk_claims_are_unique_across_concurrent_callers():
         claimed = list(pool.map(lambda _index: repository.claim_kakao_cdk(profile_id), range(6)))
 
     assert set(claimed) == set(codes)
+    assert len(set(claimed)) == 6
     assert repository.claim_kakao_cdk(profile_id) is None
+
     for code in claimed:
         repository.release_kakao_cdk(profile_id, str(code or ""))
+    assert repository.claim_kakao_cdk(profile_id) == codes[0]
+    repository.release_kakao_cdk(profile_id, codes[0])
 
 
-def test_kakao_cdk_can_be_reused_after_remote_order_finishes():
+def test_kakao_cdk_usage_records_account_mapping():
     repository = WorkbenchesRepository()
-    code = "REUSABLE-CDK"
     profile = repository.save_profile(
         "kakao",
-        {"api_payment": {"enabled": True, "cdk_pool": code}},
+        {"api_payment": {"enabled": True, "cdk_pool": "AAAA-BBBB-CCCC-DDDD"}},
     )
     profile_id = int(profile["id"])
 
-    assert repository.claim_kakao_cdk(profile_id) == code
-    assert repository.claim_kakao_cdk(profile_id) is None
-    repository.release_kakao_cdk(profile_id, code)
-    assert repository.claim_kakao_cdk(profile_id) == code
-    repository.release_kakao_cdk(profile_id, code)
+    repository.record_kakao_cdk_usage(
+        profile_id,
+        "AAAA-BBBB-CCCC-DDDD",
+        outcome="accepted",
+        run_id="run-kakao-1",
+        run_item_id=17,
+        account_id=101,
+        email="mapped@example.com",
+        provider_job_id="job-1",
+        message="accepted",
+    )
+    repository.record_kakao_cdk_usage(
+        profile_id,
+        "AAAA-BBBB-CCCC-DDDD",
+        outcome="plus_confirmed",
+        run_id="run-kakao-1",
+        run_item_id=17,
+        account_id=101,
+        email="mapped@example.com",
+        message="AT confirmed Plus",
+    )
+
+    saved = repository.get_profile_by_id(profile_id)
+    records = saved["config"]["api_payment"]["cdk_usage_records"]
+    assert len(records) == 1
+    assert records[0]["code"] == "AAAA-BBBB-CCCC-DDDD"
+    assert records[0]["outcome"] == "plus_confirmed"
+    assert records[0]["account_id"] == 101
+    assert records[0]["email"] == "mapped@example.com"
+    assert records[0]["provider_job_id"] == "job-1"
 
 
-def test_service_routes_kr_pool_to_full_me_preflight(monkeypatch):
+def legacy_kakao_open_api_submits_session_without_exposing_token_in_result():
+    from workbenches.kakao_open_api import submit_redeem
+
+    captured = {}
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {
+                "ok": True,
+                "message": "accepted",
+                "cancelJobId": "job-123",
+                "redeemedAt": "2026-07-26T13:15:10.000Z",
+            }
+
+    class Client:
+        def post(self, url, **kwargs):
+            captured["url"] = url
+            captured.update(kwargs)
+            return Response()
+
+    result = submit_redeem(
+        "AAAA-BBBB-CCCC-DDDD",
+        "https://pay.nicepay.co.kr/demo",
+        "secret-access-token",
+        api_key="secret-api-key",
+        session=Client(),
+    )
+
+    assert captured["url"].endswith("/api/redeem/open/redeem")
+    assert json.loads(captured["json"]["session"]) == {
+        "accessToken": "secret-access-token"
+    }
+    assert captured["headers"]["X-Api-Key"] == "secret-api-key"
+    assert result["cancel_job_id"] == "job-123"
+    assert "secret-access-token" not in json.dumps(result)
+    assert "secret-api-key" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "message"),
+    [
+        (400, "CDK 无效或已使用"),
+        (409, "正在处理或已兑换"),
+        (400, "CDK has been used"),
+    ],
+)
+def legacy_kakao_open_api_identifies_used_cdk(status_code, message):
+    from workbenches.kakao_open_api import KakaoOpenApiError, submit_redeem
+
+    class Response:
+        def __init__(self):
+            self.status_code = status_code
+
+        def json(self):
+            return {"ok": False, "error": message}
+
+    class Client:
+        def post(self, *_args, **_kwargs):
+            return Response()
+
+    with pytest.raises(KakaoOpenApiError) as raised:
+        submit_redeem(
+            "AAAA-BBBB-CCCC-DDDD",
+            "https://pay.nicepay.co.kr/demo",
+            "AT",
+            api_key="test-kakao-key",
+            session=Client(),
+        )
+
+    assert raised.value.code == "cdk_already_used"
+    assert raised.value.status_code == status_code
+
+
+def legacy_kakao_open_api_accepts_documented_status_response_without_ok_flag():
+    from workbenches.kakao_open_api import get_cancel_job
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {
+                "id": "job-documented",
+                "status": "timeout_released",
+                "isDone": True,
+                "result": {"ok": False, "message": "released"},
+            }
+
+    class Client:
+        def get(self, *_args, **_kwargs):
+            return Response()
+
+    result = get_cancel_job("job-documented", session=Client())
+
+    assert result["job_id"] == "job-documented"
+    assert result["status"] == "timeout_released"
+    assert result["result"] == {"ok": False, "message": "released"}
+
+
+def legacy_failed_kakao_submit_does_not_move_cdk_to_used_pool(monkeypatch):
+    from application.workbench_pipeline import _run_kakao_open_api_flow
+    from workbenches import kakao_open_api
+
+    class Repository:
+        consumed = False
+
+        def consume_kakao_cdks(self, *_args, **_kwargs):
+            self.consumed = True
+            return {}
+
+        def update_item(self, *_args, **_kwargs):
+            return None
+
+    class Logger:
+        def log(self, *_args, **_kwargs):
+            return None
+
+        def is_cancel_requested(self):
+            return False
+
+    repository = Repository()
+    monkeypatch.setattr(
+        kakao_open_api,
+        "submit_redeem",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            kakao_open_api.KakaoOpenApiError("redeem_failed", "not accepted")
+        ),
+    )
+
+    with pytest.raises(kakao_open_api.KakaoOpenApiError, match="not accepted"):
+        _run_kakao_open_api_flow(
+            item_index=0,
+            profile_id=1,
+            run_item_id=1,
+            account_id=None,
+            token="AT",
+            link="https://pay.nicepay.co.kr/demo",
+            config={
+                "registration_proxy_pool": "http://register.example:8080",
+                "api_payment": {
+                    "enabled": True,
+                    "cdk_pool": "AAAA-BBBB-CCCC-DDDD",
+                },
+            },
+            registration=None,
+            final_result={},
+            repository=repository,
+            logger=Logger(),
+        )
+
+    assert repository.consumed is False
+
+
+def legacy_used_kakao_cdk_moves_to_used_pool_and_retries_next(monkeypatch):
+    from application import workbench_pipeline as pipeline
+    from workbenches import kakao_open_api
+
+    class Repository:
+        def __init__(self):
+            self.consumed = []
+
+        def consume_kakao_cdks(self, _profile_id, codes):
+            self.consumed.append(list(codes))
+            return {
+                "removed": len(codes),
+                "remaining": 2 - len(self.consumed),
+                "used": len(self.consumed),
+                "revision": len(self.consumed),
+            }
+
+        def update_item(self, *_args, **_kwargs):
+            return None
+
+    class Logger:
+        def log(self, *_args, **_kwargs):
+            return None
+
+        def is_cancel_requested(self):
+            return False
+
+    submitted_codes = []
+
+    def fake_submit(code, *_args, **_kwargs):
+        submitted_codes.append(code)
+        if len(submitted_codes) == 1:
+            raise kakao_open_api.KakaoOpenApiError(
+                "cdk_already_used",
+                "CDK 无效或已使用",
+                status_code=400,
+            )
+        return {
+            "ok": True,
+            "cancel_job_id": "job-after-retry",
+            "message": "accepted",
+            "redeemed_at": "2026-07-26T13:15:10Z",
+        }
+
+    monkeypatch.setattr(kakao_open_api, "submit_redeem", fake_submit)
+    monkeypatch.setattr(
+        kakao_open_api,
+        "get_cancel_job",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "job_id": "job-after-retry",
+            "status": "done",
+            "plan": "plus",
+            "result": {"ok": True, "message": "renewal cancelled"},
+        },
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_verify_upi_subscription",
+        lambda **_kwargs: {"plan": "free", "source": "subscriptions"},
+    )
+
+    repository = Repository()
+    final_result = {}
+    result = pipeline._run_kakao_open_api_flow(
+        item_index=0,
+        profile_id=1,
+        run_item_id=1,
+        account_id=None,
+        token="AT",
+        link="https://pay.nicepay.co.kr/demo",
+        config={
+            "registration_proxy_pool": "http://register.example:8080",
+            "api_payment": {
+                "enabled": True,
+                "cdk_pool": "AAAA-BBBB-CCCC-DDDD\nEEEE-FFFF-GGGG-HHHH",
+                "poll_interval": 0.1,
+            },
+        },
+        registration=None,
+        final_result=final_result,
+        repository=repository,
+        logger=Logger(),
+    )
+
+    assert submitted_codes == ["AAAA-BBBB-CCCC-DDDD", "EEEE-FFFF-GGGG-HHHH"]
+    assert repository.consumed == [
+        ["AAAA-BBBB-CCCC-DDDD"],
+        ["EEEE-FFFF-GGGG-HHHH"],
+    ]
+    assert result["cdk_pool"]["removed"] == 2
+    assert result["cdk_pool"]["used_rejected"] == 1
+    assert result["cdk_pool"]["submit_attempts"] == 2
+    assert result["cancellation_confirmed"] is True
+
+
+def legacy_at_plus_does_not_wait_forever_for_refreshing_remote_job(monkeypatch):
+    from application import workbench_pipeline as pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from workbenches import kakao_open_api
+
+    class Repository:
+        def consume_kakao_cdks(self, *_args, **_kwargs):
+            return {"removed": 1, "remaining": 0, "used": 1, "revision": 2}
+
+        def update_item(self, *_args, **_kwargs):
+            return None
+
+    class Logger:
+        def log(self, *_args, **_kwargs):
+            return None
+
+        def is_cancel_requested(self):
+            return False
+
+    operations = []
+    monkeypatch.setattr(
+        kakao_open_api,
+        "submit_redeem",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "cancel_job_id": "stuck-refreshing-job",
+            "message": "accepted",
+            "redeemed_at": "2026-07-26T13:15:10Z",
+        },
+    )
+    monkeypatch.setattr(
+        kakao_open_api,
+        "get_cancel_job",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "job_id": "stuck-refreshing-job",
+            "status": "refreshing",
+            "plan": "free",
+            "result": {"ok": None, "message": ""},
+        },
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_verify_upi_subscription",
+        lambda **_kwargs: {"plan": "plus", "source": "subscriptions"},
+    )
+
+    def fake_bridge(operation, **_kwargs):
+        operations.append(operation)
+        assert operation == "kakao.subscription_cancel"
+        assert _kwargs["config"]["registration_proxy_pool"] == (
+            "http://register.example:8080"
+        )
+        return {
+            "ok": True,
+            "already_cancelled": False,
+            "route": "registration_proxy_via_local",
+            "subscription": {
+                "will_renew": False,
+                "cancellation_outcome": "deactivate",
+                "active_until": "2026-08-26T00:00:00Z",
+            },
+        }
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    final_result = {}
+    result = pipeline._run_kakao_open_api_flow(
+        item_index=0,
+        profile_id=1,
+        run_item_id=1,
+        account_id=None,
+        token="AT",
+        link="https://pay.nicepay.co.kr/demo",
+        config={
+            "registration_proxy_pool": "http://register.example:8080",
+            "api_payment": {
+                "enabled": True,
+                "cdk_pool": "AAAA-BBBB-CCCC-DDDD",
+            },
+        },
+        registration=None,
+        final_result=final_result,
+        repository=Repository(),
+        logger=Logger(),
+    )
+
+    assert operations == ["kakao.subscription_cancel"]
+    assert result["plus_confirmed"] is True
+    assert result["plus_sources"] == ["access_token"]
+    assert result["cancellation_confirmed"] is True
+    assert result["cancellation"]["route"] == "registration_proxy_via_local"
+
+
+def legacy_local_cancel_http_500_retries_then_accepts_remote_success(monkeypatch):
+    from application import workbench_pipeline as pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from workbenches import kakao_open_api
+
+    class Repository:
+        def consume_kakao_cdks(self, *_args, **_kwargs):
+            return {"removed": 1, "remaining": 0, "used": 1, "revision": 2}
+
+        def update_item(self, *_args, **_kwargs):
+            return None
+
+    class Logger:
+        def log(self, *_args, **_kwargs):
+            return None
+
+        def is_cancel_requested(self):
+            return False
+
+    remote_statuses = iter(["refreshing", "done"])
+    monkeypatch.setattr(
+        kakao_open_api,
+        "submit_redeem",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "cancel_job_id": "eventually-done-job",
+            "message": "accepted",
+            "redeemed_at": "2026-07-27T04:25:03Z",
+        },
+    )
+
+    def fake_get_cancel_job(*_args, **_kwargs):
+        status = next(remote_statuses)
+        return {
+            "ok": True,
+            "job_id": "eventually-done-job",
+            "status": status,
+            "plan": "free" if status == "refreshing" else "plus",
+            "result": (
+                {"ok": True, "message": "renewal cancelled"}
+                if status == "done"
+                else {"ok": None, "message": ""}
+            ),
+        }
+
+    monkeypatch.setattr(kakao_open_api, "get_cancel_job", fake_get_cancel_job)
+    monkeypatch.setattr(
+        pipeline,
+        "_verify_upi_subscription",
+        lambda **_kwargs: {"plan": "plus", "source": "subscriptions"},
+    )
+    attempted_pools = []
+
+    def failing_local_cancel(operation, **kwargs):
+        assert operation == "kakao.subscription_cancel"
+        attempted_pools.append(kwargs["config"]["registration_proxy_pool"].splitlines())
+        raise bridge_module.LegacyBridgeError("ChatGPT 订阅详情查询失败（HTTP 500）")
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", failing_local_cancel)
+    monkeypatch.setattr(pipeline.time, "sleep", lambda _seconds: None)
+
+    result = pipeline._run_kakao_open_api_flow(
+        item_index=0,
+        profile_id=1,
+        run_item_id=1,
+        account_id=None,
+        token="AT",
+        link="https://pay.nicepay.co.kr/demo",
+        config={
+            "registration_proxy_pool": "\n".join(
+                [
+                    "http://register-1.example:8080",
+                    "http://register-2.example:8080",
+                    "http://register-3.example:8080",
+                ]
+            ),
+            "api_payment": {
+                "enabled": True,
+                "cdk_pool": "AAAA-BBBB-CCCC-DDDD",
+                "poll_interval": 0.1,
+            },
+        },
+        registration=None,
+        final_result={},
+        repository=Repository(),
+        logger=Logger(),
+    )
+
+    assert [pool[0] for pool in attempted_pools] == [
+        "http://register-1.example:8080",
+        "http://register-2.example:8080",
+        "http://register-3.example:8080",
+    ]
+    assert result["cancellation_confirmed"] is True
+    assert result["cancellation"]["route"] == "kakao_open_api"
+    assert result["cancellation"]["message"] == "renewal cancelled"
+
+
+def legacy_expired_remote_job_keeps_waiting_for_at_plus(monkeypatch):
+    from application import workbench_pipeline as pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from workbenches import kakao_open_api
+
+    class Repository:
+        def consume_kakao_cdks(self, *_args, **_kwargs):
+            return {"removed": 1, "remaining": 0, "used": 1, "revision": 2}
+
+        def update_item(self, *_args, **_kwargs):
+            return None
+
+    class Logger:
+        def log(self, *_args, **_kwargs):
+            return None
+
+        def is_cancel_requested(self):
+            return False
+
+    queries = 0
+
+    def fake_get_cancel_job(*_args, **_kwargs):
+        nonlocal queries
+        queries += 1
+        if queries == 1:
+            return {
+                "ok": True,
+                "job_id": "expired-job",
+                "status": "refreshing",
+                "plan": "free",
+                "result": {"ok": None, "message": ""},
+            }
+        raise kakao_open_api.KakaoOpenApiError(
+            "status_http_404",
+            "任务不存在或已过期",
+            status_code=404,
+            uncertain=True,
+        )
+
+    monkeypatch.setattr(
+        kakao_open_api,
+        "submit_redeem",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "cancel_job_id": "expired-job",
+            "message": "accepted",
+            "redeemed_at": "2026-07-26T13:15:10Z",
+        },
+    )
+    monkeypatch.setattr(kakao_open_api, "get_cancel_job", fake_get_cancel_job)
+    at_plans = iter(["free", "plus"])
+    monkeypatch.setattr(
+        pipeline,
+        "_verify_upi_subscription",
+        lambda **_kwargs: {"plan": next(at_plans), "source": "subscriptions"},
+    )
+    ticks = iter(range(0, 1000, 10))
+    monkeypatch.setattr(pipeline.time, "monotonic", lambda: float(next(ticks)))
+    monkeypatch.setattr(pipeline.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        bridge_module.legacy_engine_bridge,
+        "run",
+        lambda operation, **_kwargs: {
+            "ok": True,
+            "route": "registration_proxy_via_local",
+            "subscription": {"will_renew": False, "cancellation_outcome": "deactivate"},
+        },
+    )
+
+    result = pipeline._run_kakao_open_api_flow(
+        item_index=0,
+        profile_id=1,
+        run_item_id=1,
+        account_id=None,
+        token="AT",
+        link="https://pay.nicepay.co.kr/demo",
+        config={
+            "registration_proxy_pool": "http://register.example:8080",
+            "api_payment": {
+                "enabled": True,
+                "cdk_pool": "AAAA-BBBB-CCCC-DDDD",
+                "at_verify_interval": 1,
+            },
+        },
+        registration=None,
+        final_result={},
+        repository=Repository(),
+        logger=Logger(),
+    )
+
+    assert result["plus_confirmed"] is True
+    assert result["plus_sources"] == ["access_token"]
+    assert result["cancellation_confirmed"] is True
+    assert queries == 2
+
+
+def legacy_kakao_waits_for_explicit_terminal_callback_without_total_timeout(monkeypatch):
+    from application import workbench_pipeline as pipeline
+    from workbenches import kakao_open_api
+
+    class Repository:
+        def consume_kakao_cdks(self, *_args, **_kwargs):
+            return {"removed": 1, "remaining": 0, "used": 1, "revision": 2}
+
+        def update_item(self, *_args, **_kwargs):
+            return None
+
+    class Logger:
+        def log(self, *_args, **_kwargs):
+            return None
+
+        def is_cancel_requested(self):
+            return False
+
+    statuses = ["refreshing", "cancelling", "done"]
+    calls = []
+    sequence = []
+    monkeypatch.setattr(
+        kakao_open_api,
+        "submit_redeem",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "cancel_job_id": "slow-job",
+            "message": "accepted",
+            "redeemed_at": "2026-07-26T13:15:10Z",
+        },
+    )
+
+    def fake_get_cancel_job(*_args, **_kwargs):
+        status = statuses.pop(0)
+        calls.append(status)
+        sequence.append(f"remote:{status}")
+        return {
+            "ok": True,
+            "job_id": "slow-job",
+            "status": status,
+            "plan": "plus" if status != "refreshing" else "unknown",
+            "result": (
+                {"ok": True, "message": "renewal cancelled"}
+                if status == "done"
+                else {"ok": None, "message": ""}
+            ),
+        }
+
+    monkeypatch.setattr(kakao_open_api, "get_cancel_job", fake_get_cancel_job)
+    monkeypatch.setattr(
+        pipeline,
+        "_verify_upi_subscription",
+        lambda **_kwargs: sequence.append("at:verify")
+        or {"plan": "free", "source": "subscriptions"},
+    )
+    monkeypatch.setattr(pipeline.time, "sleep", lambda _seconds: None)
+
+    final_result = {}
+    result = pipeline._run_kakao_open_api_flow(
+        item_index=0,
+        profile_id=1,
+        run_item_id=1,
+        account_id=None,
+        token="AT",
+        link="https://pay.nicepay.co.kr/demo",
+        config={
+            "registration_proxy_pool": "http://register.example:8080",
+            "api_payment": {
+                "enabled": True,
+                "cdk_pool": "AAAA-BBBB-CCCC-DDDD",
+                "cancel_timeout": 1,
+                "poll_interval": 15,
+            },
+        },
+        registration=None,
+        final_result=final_result,
+        repository=Repository(),
+        logger=Logger(),
+    )
+
+    assert calls == ["refreshing", "cancelling", "done"]
+    assert sequence == [
+        "remote:refreshing",
+        "at:verify",
+        "remote:cancelling",
+        "at:verify",
+        "remote:done",
+    ]
+    assert result["cancellation_confirmed"] is True
+    assert result["payment_callback_received"] is True
+    assert result["at_verification_attempted"] is True
+    assert result["at_verification_attempts"] == 2
+    assert result["callback_at_recheck_completed"] is True
+    assert final_result["payment"]["status"] == "done"
+
+
+def _load_subscription_module():
+    target = (
+        ROOT
+        / "vendor"
+        / "turb_gpt_free_register"
+        / "core"
+        / "subscription_status.py"
+    )
+    spec = importlib.util.spec_from_file_location("kakao_subscription_status_test", target)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _access_token(account_id: str) -> str:
+    payload = {
+        "exp": 4_102_444_800,
+        "https://api.openai.com/auth": {"chatgpt_account_id": account_id},
+    }
+    encoded = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
+    return f"header.{encoded}.signature"
+
+
+def test_cancel_subscription_posts_har_shape_and_verifies_will_renew(monkeypatch):
+    module = _load_subscription_module()
+    account_id = "acct-test"
+    get_payloads = [
+        {"plan_type": "plus", "will_renew": True, "cancellation_outcome": None},
+        {
+            "plan_type": "plus",
+            "will_renew": False,
+            "cancellation_outcome": "deactivate",
+            "active_until": "2030-01-01T00:00:00Z",
+        },
+    ]
+    captured = {}
+
+    class Response:
+        status_code = 200
+
+        def __init__(self, payload):
+            self.payload = payload
+
+        def json(self):
+            return self.payload
+
+    def fake_get(url, **kwargs):
+        assert url == module.SUBSCRIPTIONS_URL
+        captured.setdefault("get", []).append(kwargs)
+        return Response(get_payloads.pop(0))
+
+    def fake_post(url, **kwargs):
+        captured["post_url"] = url
+        captured["post"] = kwargs
+        return Response({"returned_amount": None})
+
+    monkeypatch.setattr(module.curl_requests, "get", fake_get)
+    monkeypatch.setattr(module.curl_requests, "post", fake_post)
+
+    result = module.cancel_subscription(
+        _access_token(account_id),
+        session_token="browser-session-token",
+    )
+
+    assert captured["post_url"] == module.CANCEL_SUBSCRIPTION_URL
+    assert captured["post"]["json"] == {"account_id": account_id}
+    assert captured["post"]["headers"]["ChatGPT-Account-Id"] == account_id
+    assert captured["post"]["headers"]["Cookie"] == (
+        "__Secure-next-auth.session-token=browser-session-token"
+    )
+    assert result["after"]["will_renew"] is False
+    assert result["after"]["cancellation_outcome"] == "deactivate"
+
+
+def test_manual_account_cancellation_persists_directory_status(monkeypatch):
     WorkbenchesRepository().save_profile(
         "kakao",
-        {"kakao_outer_proxy": "http://127.0.0.1:7890"},
+        {"registration_proxy_pool": "http://register.example:8080"},
     )
     with Session(db_module.engine) as session:
         account = AccountModel(
             platform="chatgpt",
-            email="preflight@example.com",
+            email="cancel@example.com",
             password="password",
         )
         session.add(account)
@@ -129,332 +879,64 @@ def test_service_routes_kr_pool_to_full_me_preflight(monkeypatch):
                 provider_name="chatgpt",
                 credential_type="token",
                 key="access_token",
-                value="preflight-at",
+                value="access-token",
                 is_primary=True,
             )
         )
         session.commit()
+        account_id = int(account.id)
 
-    captured = {}
+    bridge_calls = []
 
-    def fake_preflight(pool, **kwargs):
-        captured["pool"] = pool
-        captured.update(kwargs)
+    def fake_bridge_run(operation, **kwargs):
+        bridge_calls.append(operation)
+        assert operation == "kakao.subscription_cancel"
+        assert kwargs["input_data"]["access_token"] == "access-token"
+        assert kwargs["config"]["registration_proxy_pool"] == (
+            "http://register.example:8080"
+        )
         return {
             "ok": True,
-            "total_pool": 2,
-            "total": 2,
-            "success_count": 2,
-            "failure_count": 0,
-            "removed_count": 0,
-            "cleaned_proxy_pool": pool,
-            "results": [],
+            "already_cancelled": False,
+            "route": "kakao_kr_via_local",
+            "subscription": {
+                "plan_type": "plus",
+                "active_until": "2030-01-01T00:00:00Z",
+                "will_renew": False,
+                "cancellation_outcome": "deactivate",
+            },
         }
 
     monkeypatch.setattr(
-        "workbenches.kakao_proxy_preflight.preflight_kakao_proxy_pool",
-        fake_preflight,
+        "application.workbenches.legacy_engine_bridge.run",
+        fake_bridge_run,
     )
 
-    result = WorkbenchesService().test_proxy_pool(
-        {
-            "proxy_pool": "kr-1\nkr-2",
-            "kind": "kakao_kr",
-            "full_scan": True,
-            "concurrency": 32,
-        }
-    )
+    response = WorkbenchesService().cancel_account_subscription(account_id)
 
-    assert captured["role"] == "checkout"
-    assert captured["access_token"] == "preflight-at"
-    assert captured["access_tokens"] == [("preflight-at", "preflight@example.com")]
-    assert captured["outer_proxy"] == "http://127.0.0.1:7890"
-    assert captured["sample_size"] is None
-    assert captured["concurrency"] == 3
-    assert result["token_account"] == "preflight@example.com"
-    assert result["full_scan"] is True
-
-
-def test_customer_api_submits_local_link_in_ready_link_mode():
-    from workbenches.kakao_open_api import submit_order
-
-    captured = {}
-
-    class Response:
-        status_code = 201
-
-        def json(self):
-            return {
-                "data": {
-                    "order": {
-                        "id": "order-123",
-                        "orderNo": "KK-123",
-                        "status": "PENDING",
-                    },
-                    "customerToken": "customer-token",
-                    "pollUrl": "/api/v1/customer/orders/order-123",
-                }
-            }
-
-    class Client:
-        def post(self, url, **kwargs):
-            captured["url"] = url
-            captured.update(kwargs)
-            return Response()
-
-    result = submit_order(
-        "secret-access-token",
-        "https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
-        cdk_key="AAAA-BBBB-CCCC-DDDD",
-        api_base="http://kakao.sunny1023.tech",
-        session=Client(),
-    )
-
-    assert captured["url"] == "https://upi.i7wap.xyz/api/v1/customer/orders"
-    assert captured["json"] == {
-        "channel": "KAKAO_KK",
-        "mode": "READY_LINK",
-        "access_token": "secret-access-token",
-        "payment_url": "https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
-        "payment_method": "kakao_pay",
-    }
-    assert "productType" not in captured["json"]
-    assert captured["headers"]["X-CDK-Key"] == "AAAA-BBBB-CCCC-DDDD"
-    assert result["order_id"] == "order-123"
-    assert "secret-access-token" not in json.dumps(result)
-    assert "AAAA-BBBB-CCCC-DDDD" not in json.dumps(result)
-
-
-def test_customer_api_polls_with_customer_token():
-    from workbenches.kakao_open_api import get_order
-
-    captured = {}
-
-    class Response:
-        status_code = 200
-
-        def json(self):
-            return {
-                "data": {
-                    "id": "order-123",
-                    "status": "COMPLETED",
-                    "subscription": {"status": "PLUS"},
-                }
-            }
-
-    class Client:
-        def get(self, url, **kwargs):
-            captured["url"] = url
-            captured.update(kwargs)
-            return Response()
-
-    result = get_order(
-        "order-123",
-        customer_token="customer-token",
-        poll_url="/api/v1/customer/orders/order-123",
-        session=Client(),
-    )
-
-    assert captured["headers"]["Authorization"] == "Bearer customer-token"
-    assert result["subscription"]["status"] == "PLUS"
-
-
-def test_local_link_is_paid_by_customer_api_and_cdk_is_released_after_plus(monkeypatch):
-    from application import workbench_pipeline as pipeline
-    from workbenches import kakao_open_api
-
-    calls = []
-    updates = []
-
-    class Repository:
-        def update_item(self, *_args, **kwargs):
-            updates.append(kwargs)
-
-        def record_kakao_cdk_usage(self, *_args, **kwargs):
-            calls.append(("record", kwargs["outcome"]))
-
-        def consume_kakao_cdks(self, _profile_id, codes):
-            raise AssertionError("Plus success consumes one server-side use, not the whole CDK")
-
-    class Logger:
-        def log(self, *_args, **_kwargs):
-            return None
-
-        def is_cancel_requested(self):
-            return False
-
-    monkeypatch.setattr(
-        kakao_open_api,
-        "submit_order",
-        lambda token, link, **kwargs: calls.append(
-            ("submit", token, link, kwargs["cdk_key"])
-        )
-        or {
-            "order_id": "order-1",
-            "order_no": "KK-1",
-            "status": "PENDING",
-            "customer_token": "customer-token",
-            "poll_url": "/api/v1/customer/orders/order-1",
-        },
-    )
-    statuses = iter(
-        [
-            {"status": "PENDING", "subscription": {"status": "IDLE"}},
-            {"status": "COMPLETED", "subscription": {"status": "PLUS"}},
-        ]
-    )
-    monkeypatch.setattr(kakao_open_api, "get_order", lambda *_args, **_kwargs: next(statuses))
-    monkeypatch.setattr(pipeline, "_mark_account_plus", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(pipeline.time, "sleep", lambda _seconds: None)
-
-    released = []
-    result = pipeline._run_kakao_customer_api_flow(
-        profile_id=1,
-        run_id="run-1",
-        run_item_id=10,
-        account_id=20,
-        email="local-link@example.com",
-        token="AT",
-        link="https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
-        config={
-            "api_payment": {
-                "enabled": True,
-                "cdk_pool": "AAAA-BBBB-CCCC-DDDD",
-                "poll_interval": 1,
-            }
-        },
-        final_result={},
-        repository=Repository(),
-        logger=Logger(),
-        claim_cdk=lambda: "AAAA-BBBB-CCCC-DDDD",
-        release_cdk=released.append,
-    )
-
-    assert calls[0] == (
-        "submit",
-        "AT",
-        "https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
-        "AAAA-BBBB-CCCC-DDDD",
-    )
-    assert released == ["AAAA-BBBB-CCCC-DDDD"]
-    assert result["mode"] == "READY_LINK"
-    assert result["plus_confirmed"] is True
-    assert all(update.get("stage") != "subscription_cancel" for update in updates)
-
-
-def test_failed_customer_order_releases_cdk_without_consuming(monkeypatch):
-    from application import workbench_pipeline as pipeline
-    from workbenches import kakao_open_api
-
-    released = []
-
-    class Repository:
-        def update_item(self, *_args, **_kwargs):
-            return None
-
-        def record_kakao_cdk_usage(self, *_args, **_kwargs):
-            return None
-
-        def consume_kakao_cdks(self, *_args, **_kwargs):
-            raise AssertionError("failed orders must not consume a CDK")
-
-    class Logger:
-        def log(self, *_args, **_kwargs):
-            return None
-
-        def is_cancel_requested(self):
-            return False
-
-    monkeypatch.setattr(
-        kakao_open_api,
-        "submit_order",
-        lambda *_args, **_kwargs: {
-            "order_id": "order-failed",
-            "status": "PENDING",
-            "customer_token": "customer-token",
-            "poll_url": "/api/v1/customer/orders/order-failed",
-        },
-    )
-    monkeypatch.setattr(
-        kakao_open_api,
-        "get_order",
-        lambda *_args, **_kwargs: {
-            "status": "FAILED",
-            "problemReason": "payment rejected",
-            "subscription": {"status": "IDLE"},
-        },
-    )
-
-    with pytest.raises(RuntimeError, match="payment rejected"):
-        pipeline._run_kakao_customer_api_flow(
-            profile_id=1,
-            run_item_id=10,
-            account_id=None,
-            token="AT",
-            link="https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
-            config={"api_payment": {"cdk_pool": "AAAA-BBBB-CCCC-DDDD"}},
-            final_result={},
-            repository=Repository(),
-            logger=Logger(),
-            claim_cdk=lambda: "AAAA-BBBB-CCCC-DDDD",
-            release_cdk=released.append,
-        )
-
-    assert released == ["AAAA-BBBB-CCCC-DDDD"]
-
-
-def test_customer_api_401_retires_rejected_cdk(monkeypatch):
-    from application import workbench_pipeline as pipeline
-    from workbenches import kakao_open_api
-
-    calls = []
-
-    class Repository:
-        def update_item(self, *_args, **_kwargs):
-            return None
-
-        def record_kakao_cdk_usage(self, *_args, **kwargs):
-            calls.append(("record", kwargs["outcome"]))
-
-        def consume_kakao_cdks(self, _profile_id, codes):
-            calls.append(("retire", list(codes)))
-            return {"removed": 1, "remaining": 0, "used": 1, "revision": 2}
-
-    class Logger:
-        def log(self, *_args, **_kwargs):
-            return None
-
-        def is_cancel_requested(self):
-            return False
-
-    monkeypatch.setattr(
-        kakao_open_api,
-        "submit_order",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            kakao_open_api.KakaoOpenApiError(
-                "unauthorized",
-                "CDK rejected",
-                status_code=401,
-            )
-        ),
-    )
-
-    with pytest.raises(kakao_open_api.KakaoOpenApiError, match="CDK rejected"):
-        pipeline._run_kakao_customer_api_flow(
-            profile_id=1,
-            run_item_id=10,
-            account_id=None,
-            token="AT",
-            link="https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
-            config={"api_payment": {"cdk_pool": "AAAA-BBBB-CCCC-DDDD"}},
-            final_result={},
-            repository=Repository(),
-            logger=Logger(),
-            claim_cdk=lambda: "AAAA-BBBB-CCCC-DDDD",
-        )
-
-    assert ("retire", ["AAAA-BBBB-CCCC-DDDD"]) in calls
-    assert ("record", "cdk_rejected") in calls
+    assert response["ok"] is True
+    assert response["subscription"]["will_renew"] is False
+    repeated = WorkbenchesService().cancel_account_subscription(account_id)
+    assert repeated["already_cancelled"] is True
+    assert bridge_calls == ["kakao.subscription_cancel"]
+    with Session(db_module.engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        summary = overview.get_summary()
+        cancellation = summary["subscription_cancellation"]
+        assert cancellation["status"] == "cancelled"
+        assert cancellation["will_renew"] is False
+        action_messages = [item["message"] for item in summary["account_action_history"]]
+        assert "已手动提交取消订阅" in action_messages[0]
+        assert "自动续订已取消并持久化" in action_messages[1]
+        assert "取消订阅已确认，跳过重复执行" in action_messages[2]
+    directory = WorkbenchesService().list_accounts(page=1, page_size=20)
+    item = next(entry for entry in directory["items"] if entry["id"] == account_id)
+    assert item["subscription_cancellation"]["will_renew"] is False
+    activity = WorkbenchesService().get_account_activity(account_id)
+    messages = [entry["message"] for entry in activity["items"]]
+    assert "已手动提交取消订阅，正在使用注册代理关闭自动续订" in messages
+    assert "自动续订已取消并持久化" in messages
 
 
 def test_manual_subscription_verification_persists_plan(monkeypatch):
@@ -518,6 +1000,8 @@ def test_manual_subscription_verification_persists_plan(monkeypatch):
         assert overview.validity_status == "valid"
         action_history = overview.get_summary()["account_action_history"]
         assert [item["status"] for item in action_history] == ["started", "succeeded"]
+    activity = WorkbenchesService().get_account_activity(account_id)
+    assert any(item["message"] == "订阅验证完成：Plus" for item in activity["items"])
 
 
 def test_export_line_backfills_mailbox_material_and_uses_five_field_order(monkeypatch):

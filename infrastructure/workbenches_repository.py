@@ -90,6 +90,7 @@ _KAKAO_STAGE_ORDER = {
     "saving": 4,
     "api_payment": 5,
     "plus_recheck": 6,
+    "plus_confirmed": 7,
     "subscription_cancel": 7,
     "codex_followup": 8,
     "completed": 9,
@@ -997,10 +998,10 @@ class WorkbenchesRepository:
                     if line.strip() and not line.lstrip().startswith("#")
                 ]
             reserved = _KAKAO_CDK_RESERVATIONS.setdefault(normalized_profile_id, {})
-            # Keep at most one remote order in flight per CDK. The Customer API
-            # owns the actual remaining-use count; after an order finishes the
-            # same CDK becomes claimable again.
-            code = next((candidate for candidate in current if not reserved.get(candidate.upper())), None)
+            code = next(
+                (candidate for candidate in current if not reserved.get(candidate.upper())),
+                None,
+            )
             if code:
                 reserved[code.upper()] = 1
             elif not reserved:

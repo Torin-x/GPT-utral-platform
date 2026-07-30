@@ -53,7 +53,6 @@ type FilterValue =
   | 'post_pending'
   | 'payment_issue'
   | 'plus_pending'
-  | 'renewal_pending'
   | 'codex_pending'
   | 'complete'
   | 'attention'
@@ -71,7 +70,7 @@ type StageState = {
 }
 
 type PostState = {
-  key: 'payment' | 'plus' | 'renewal' | 'codex'
+  key: 'payment' | 'plus' | 'codex'
   zh: string
   en: string
   valueZh: string
@@ -103,7 +102,6 @@ type AccountMeta = {
   needsAttention: boolean
   paymentIssue: boolean
   plusPending: boolean
-  renewalPending: boolean
   codexPending: boolean
   postPending: boolean
   codex: any
@@ -156,7 +154,6 @@ const FILTER_GROUPS: Array<{ labelZh: string; labelEn: string; options: Array<{ 
       { value: 'post_pending', zh: '后处理待完成', en: 'Post-processing pending' },
       { value: 'payment_issue', zh: '支付 API 异常', en: 'Payment API issue' },
       { value: 'plus_pending', zh: 'Plus 待确认', en: 'Plus pending' },
-      { value: 'renewal_pending', zh: '续订待处理', en: 'Renewal pending' },
       { value: 'codex_pending', zh: 'Codex 待补跑', en: 'Codex pending' },
     ],
   },
@@ -373,9 +370,9 @@ function buildAccountMeta(
   const paymentFailed = PAYMENT_ERROR_STATUSES.has(paymentStatus)
     || (failedStage === 'api_payment' && FAILURE_STATUSES.has(rawStatus))
     || (payment.remote_result && typeof payment.remote_result === 'object' && payment.remote_result.ok === false && paymentStatus === 'error')
-  const paymentSucceeded = !paymentFailed && Boolean(payment.cancellation_confirmed || payment.plus_confirmed || paymentStatus === 'done')
+  const paymentSucceeded = !paymentFailed && Boolean(payment.plus_confirmed || ['completed', 'succeeded', 'success'].includes(paymentStatus))
   const paymentPresent = Object.keys(payment).length > 0
-  const paymentActive = active && ['api_payment', 'plus_recheck', 'subscription_cancel'].includes(currentStage) && !paymentSucceeded && !paymentFailed
+  const paymentActive = active && ['api_payment', 'plus_recheck'].includes(currentStage) && !paymentSucceeded && !paymentFailed
   const paymentState: PostState = paymentFailed
     ? { key: 'payment', zh: '支付 API', en: 'Payment API', valueZh: '异常', valueEn: 'Issue', tone: 'error', pending: false }
     : paymentSucceeded
@@ -398,18 +395,6 @@ function buildAccountMeta(
         : url
           ? { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '待确认', valueEn: 'Pending', tone: 'warning', pending: true }
           : { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '未执行', valueEn: 'Not run', tone: 'neutral', pending: true }
-
-  const renewalFailed = !subscriptionCancelled && failedStage === 'subscription_cancel' && FAILURE_STATUSES.has(rawStatus)
-  const renewalActive = active && currentStage === 'subscription_cancel'
-  const renewalState: PostState = subscriptionCancelled
-    ? { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '已取消', valueEn: 'Cancelled', tone: 'success', pending: false }
-    : renewalFailed
-      ? { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '取消失败', valueEn: 'Cancel failed', tone: 'error', pending: false }
-      : renewalActive
-        ? { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '处理中', valueEn: 'Processing', tone: 'active', pending: true }
-        : plusConfirmed
-          ? { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '待处理', valueEn: 'Pending', tone: 'warning', pending: true }
-          : { key: 'renewal', zh: '续订', en: 'Renewal', valueZh: '未执行', valueEn: 'Not run', tone: 'neutral', pending: true }
 
   const codexSucceeded = codexStatus === 'succeeded'
   const codexFailed = CODEX_ERROR_STATUSES.has(codexStatus)
@@ -444,7 +429,6 @@ function buildAccountMeta(
     { key: 'extracting', zh: '提取链接', en: 'Extract link', ...extractStatus, tone: stageTone(progressModel.stageStates.kakao_generate_link), elapsed: stageElapsed(result, ['extracting', 'saving'], now, extractActive) },
     { key: 'api_payment', zh: '支付 API', en: 'Payment API', valueZh: paymentState.valueZh, valueEn: paymentState.valueEn, tone: stageTone(progressModel.stageStates.kakao_api_payment), elapsed: stageElapsed(result, ['api_payment'], now, paymentActive) },
     { key: 'plus_recheck', zh: 'Plus 复检', en: 'Plus verification', valueZh: plusState.valueZh, valueEn: plusState.valueEn, tone: stageTone(progressModel.stageStates.kakao_plus_recheck), elapsed: stageElapsed(result, ['plus_recheck'], now, plusActive) },
-    { key: 'subscription_cancel', zh: '取消续订', en: 'Cancel renewal', valueZh: renewalState.valueZh, valueEn: renewalState.valueEn, tone: stageTone(progressModel.stageStates.kakao_subscription_cancel), elapsed: stageElapsed(result, ['subscription_cancel'], now, renewalActive) },
     { key: 'codex_followup', zh: 'Codex 补跑', en: 'Codex follow-up', valueZh: codexState.valueZh, valueEn: codexState.valueEn, tone: stageTone(progressModel.stageStates.kakao_codex_followup), elapsed: codexDuration !== '—' ? codexDuration : stageElapsed(result, ['codex_followup'], now, codexActive) },
   ]
 
@@ -456,11 +440,10 @@ function buildAccountMeta(
     progress: progressModel.progress,
   }
 
-  const post = [paymentState, plusState, renewalState, codexState]
+  const post = [paymentState, plusState, codexState]
   const fullComplete = progressModel.stageStates.kakao_complete === 'success'
   const paymentIssue = paymentState.tone === 'error'
   const plusPending = plusState.pending
-  const renewalPending = renewalState.pending
   const codexPending = codexState.pending
   const postPending = Boolean(url) && !fullComplete
   const needsAttention = mainFailed
@@ -492,7 +475,6 @@ function buildAccountMeta(
     needsAttention,
     paymentIssue,
     plusPending,
-    renewalPending,
     codexPending,
     postPending,
     codex,
@@ -509,7 +491,6 @@ function matchesFilter(meta: AccountMeta, filter: FilterValue) {
   if (filter === 'post_pending') return meta.postPending
   if (filter === 'payment_issue') return meta.paymentIssue
   if (filter === 'plus_pending') return meta.plusPending
-  if (filter === 'renewal_pending') return meta.renewalPending
   if (filter === 'codex_pending') return meta.codexPending
   if (filter === 'complete') return meta.fullComplete
   if (filter === 'attention') return meta.needsAttention

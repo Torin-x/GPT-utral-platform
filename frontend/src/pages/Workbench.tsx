@@ -244,12 +244,10 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
       enabled: false,
       cdk_pool: '',
       used_cdk_pool: '',
-      api_key: '',
       base_url: 'https://upi.i7wap.xyz',
       submit_timeout: 75,
       status_timeout: 30,
       poll_interval: 15,
-      at_verify_interval: 15,
     },
     codex_followup: {
       enabled: false,
@@ -513,7 +511,7 @@ function kakaoItemProgressMeta(
     codexStatus: model.codexStatus,
     stageResults,
     paymentStatus: String(payment.status || '-'),
-    paymentTaskId: String(payment.cancel_job_id || payment.job_id || '-'),
+    paymentTaskId: String(payment.order_id || payment.cancel_job_id || payment.job_id || '-'),
   }
 }
 
@@ -569,7 +567,7 @@ function getStages(moduleKey: WorkbenchKey, mode: WorkbenchEntryMode) {
     return [...UPI_PROGRESS_STAGES]
   }
   if (moduleKey === 'kakao') {
-    return [...KAKAO_PROGRESS_STAGES]
+    return KAKAO_PROGRESS_STAGES.filter((stage) => stage !== 'kakao_subscription_cancel')
   }
   if (mode === 'manual_token') {
     return moduleKey === 'register'
@@ -613,6 +611,7 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   kakao_complete: ['完成', 'Complete'],
   api_payment: ['提交支付 API', 'Submit payment API'],
   plus_recheck: ['Plus 双源复检', 'Dual Plus verification'],
+  subscription_cancel: ['取消自动续订', 'Cancel renewal'],
   codex_followup: ['Codex 补跑', 'Codex follow-up'],
   completed: ['完成', 'Complete'],
 }
@@ -652,6 +651,7 @@ function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
       saving: 'kakao_generate_link',
       api_payment: 'kakao_api_payment',
       plus_recheck: 'kakao_plus_recheck',
+      plus_confirmed: 'kakao_plus_recheck',
       subscription_cancel: 'kakao_subscription_cancel',
       codex_followup: 'kakao_codex_followup',
       completed: 'kakao_complete',
@@ -962,11 +962,7 @@ function CompactProxyPoolRow({
     try {
       const response = await apiFetch('/workbenches/upi/proxy-test', {
         method: 'POST',
-        body: JSON.stringify({
-          proxy_pool: value,
-          kind: testKind === 'kakao_kr' || testKind === 'kakao_vn' ? 'kakao' : testKind,
-          sample_size: 10,
-        }),
+        body: JSON.stringify({ proxy_pool: value, kind: testKind, sample_size: 10 }),
       })
       setTestState(response?.ok === false ? 'failed' : 'success')
       setTestResult(response)
@@ -1197,7 +1193,7 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
     ? text(language, '提链后等待远端支付与回调终态', 'Wait for remote payment and callback state')
     : isKakao
       ? text(language, '提交本地 NicePay 长链，通过新版 Customer API 完成 Kakao Pay 并确认 Plus', 'Submit a local NicePay link through the new Customer API, complete Kakao Pay, and confirm Plus')
-      : text(language, 'Plus 确认后进入独立 Codex OAuth 队列', 'Queue Codex OAuth independently after Plus is confirmed')
+    : text(language, 'Plus 确认后进入独立 Codex OAuth 队列', 'Queue Codex OAuth independently after Plus is confirmed')
   const Icon = isPaymentApi ? CreditCard : FileKey2
   const recordedCdkUsage = Array.isArray(draft.cdk_usage_records) ? draft.cdk_usage_records.filter((item: any) => item && typeof item === 'object') : []
   const recordedCdkCodes = new Set(recordedCdkUsage.map((item: any) => String(item?.code || '').trim().toUpperCase()).filter(Boolean))
@@ -1207,12 +1203,12 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
   const filteredCdkUsage = cdkUsageRecords.filter((item: any) => !normalizedCdkSearch || [item?.code, item?.email, item?.account_id, item?.run_id].some((value) => String(value || '').toLowerCase().includes(normalizedCdkSearch)))
   const cdkOutcome = (value: unknown) => {
     const outcome = String(value || '').toLowerCase()
-    if (outcome === 'completed') return { label: text(language, 'Plus 已确认', 'Plus confirmed'), variant: 'success' as const }
     if (outcome === 'plus_confirmed') return { label: text(language, '已确认 Plus', 'Plus confirmed'), variant: 'success' as const }
     if (outcome === 'accepted') return { label: text(language, 'API 已受理', 'API accepted'), variant: 'default' as const }
-    if (outcome === 'already_used') return { label: text(language, 'API 判定已使用', 'Already used'), variant: 'danger' as const }
-    if (outcome === 'remote_job_expired_waiting_at') return { label: text(language, '远端失效，等待 AT', 'Waiting for AT'), variant: 'warning' as const }
-    return { label: text(language, '历史已使用，未映射', 'Legacy unmapped'), variant: 'secondary' as const }
+    if (outcome === 'cdk_rejected') return { label: text(language, 'CDK 已被拒绝', 'CDK rejected'), variant: 'danger' as const }
+    if (outcome === 'submit_uncertain') return { label: text(language, '提交结果待确认', 'Submit uncertain'), variant: 'warning' as const }
+    if (['submit_failed', 'status_failed', 'failed'].includes(outcome)) return { label: text(language, '订单失败', 'Order failed'), variant: 'danger' as const }
+    return { label: text(language, '历史记录', 'History'), variant: 'secondary' as const }
   }
 
   const update = (key: string, next: any) => setDraft((current) => ({ ...current, [key]: next }))
@@ -1229,10 +1225,7 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
   const save = async () => {
     setSaving(true)
     try {
-      const normalizedDraft = isKakao
-        ? { ...draft, base_url: 'https://upi.i7wap.xyz' }
-        : draft
-      const ok = await onSave(normalizedDraft)
+      const ok = await onSave(draft)
       if (!ok) return
       if (isFoarge) {
         const credentials = Array.from(new Set(newFoargeCredentials.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)))
@@ -1353,21 +1346,21 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
                   ))}
                 </div>
                 <div><FieldLabel>{text(language, '可用 CDK 池（每行一个，按账号顺序使用）', 'Available CDK pool (one per line, assigned in account order)')}</FieldLabel><textarea rows={5} value={draft.cdk_pool || ''} onChange={(event) => update('cdk_pool', event.target.value)} className="control-surface min-h-28 font-mono" placeholder="XXXX-XXXX-XXXX-XXXX" /></div>
-                <div><FieldLabel>{text(language, '已消耗 / 历史不可用 CDK 池（新版仅 Plus 确认后扣除）', 'Consumed / legacy unavailable CDKs (new API charges only after Plus confirmation)')}</FieldLabel><textarea rows={4} value={draft.used_cdk_pool || ''} readOnly className="control-surface min-h-24 font-mono opacity-75" placeholder={text(language, '暂无已消耗 CDK', 'No consumed CDKs yet')} /></div>
+                <div><FieldLabel>{text(language, '不可再用 CDK 池（仅 Customer API 明确拒绝后移入）', 'Unavailable CDK pool (only Customer API rejection retires a CDK)')}</FieldLabel><textarea rows={4} value={draft.used_cdk_pool || ''} readOnly className="control-surface min-h-24 font-mono opacity-75" placeholder={text(language, '暂无不可再用 CDK', 'No unavailable CDKs yet')} /></div>
                 <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-3">
                   <div className="flex flex-wrap items-center gap-2"><div className="min-w-0 flex-1"><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, 'CDK 使用记录查询', 'CDK usage lookup')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '按完整/部分 CDK、账号邮箱或账号 ID 查找。', 'Search by full/partial CDK, account email, or account ID.')}</div></div><Badge variant="secondary">{filteredCdkUsage.length}/{cdkUsageRecords.length}</Badge></div>
                   <label className="relative mt-2 block"><Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" /><input value={cdkSearch} onChange={(event) => setCdkSearch(event.target.value)} className="control-surface h-9 pl-8 font-mono text-xs" placeholder={text(language, '输入 CDK 或账号…', 'Enter a CDK or account…')} /></label>
                   <div className="mt-2 max-h-52 overflow-auto rounded-md border border-[var(--border)] bg-[var(--bg-base)]/50">
-                    {filteredCdkUsage.length === 0 ? <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)]">{text(language, '没有匹配的 CDK 记录', 'No matching CDK records')}</div> : filteredCdkUsage.map((item: any) => { const meta = cdkOutcome(item?.outcome); return <div key={String(item?.code)} className="grid gap-1 border-b border-[var(--border)]/60 px-3 py-2.5 last:border-0 sm:grid-cols-[190px_minmax(0,1fr)_auto]"><div className="font-mono text-xs font-semibold text-[var(--text-primary)]">{item?.code}</div><div className="min-w-0"><div className="truncate text-xs text-[var(--text-secondary)]" title={String(item?.email || '')}>{item?.email || text(language, '历史记录没有账号映射', 'No account mapping in legacy record')}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{item?.account_id ? `ID ${item.account_id}` : item?.run_item_id ? `Item ${item.run_item_id}` : '-'}</div></div><div className="flex items-start justify-end"><Badge variant={meta.variant}>{meta.label}</Badge></div></div> })}
+                    {filteredCdkUsage.length === 0 ? <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)]">{text(language, '没有匹配的 CDK 记录', 'No matching CDK records')}</div> : filteredCdkUsage.map((item: any, index: number) => { const meta = cdkOutcome(item?.outcome); return <div key={`${String(item?.code)}:${String(item?.run_item_id || '')}:${String(item?.updated_at || index)}`} className="grid gap-1 border-b border-[var(--border)]/60 px-3 py-2.5 last:border-0 sm:grid-cols-[190px_minmax(0,1fr)_auto]"><div className="font-mono text-xs font-semibold text-[var(--text-primary)]">{item?.code}</div><div className="min-w-0"><div className="truncate text-xs text-[var(--text-secondary)]" title={String(item?.email || '')}>{item?.email || text(language, '历史记录没有账号映射', 'No account mapping in legacy record')}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{item?.account_id ? `ID ${item.account_id}` : item?.run_item_id ? `Item ${item.run_item_id}` : '-'}</div></div><div className="flex items-start justify-end"><Badge variant={meta.variant}>{meta.label}</Badge></div></div> })}
                   </div>
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <div><FieldLabel>{text(language, 'API 地址（新版固定）', 'API base URL (fixed)')}</FieldLabel><input value="https://upi.i7wap.xyz" readOnly className="control-surface font-mono opacity-80" /></div>
+                  <div><FieldLabel>{text(language, 'API 地址', 'API base URL')}</FieldLabel><input value="https://upi.i7wap.xyz" readOnly className="control-surface opacity-75" /></div>
                   <div><FieldLabel>{text(language, '提交超时（秒）', 'Submit timeout (s)')}</FieldLabel><input type="number" min="5" max="300" value={draft.submit_timeout || 75} onChange={(event) => update('submit_timeout', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '状态轮询间隔（秒）', 'Status poll interval (s)')}</FieldLabel><input type="number" min="1" max="60" value={draft.poll_interval || 15} onChange={(event) => update('poll_interval', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '单次状态请求超时（秒）', 'Status request timeout (s)')}</FieldLabel><input type="number" min="5" max="120" value={draft.status_timeout || 30} onChange={(event) => update('status_timeout', Number(event.target.value))} className="control-surface" /></div>
                 </div>
-                <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, '本地 NicePay 长链 → KAKAO_KK / READY_LINK → Kakao Pay → Plus 确认并扣除 CDK。失败、超时或资格检测异常不扣除；新版 API 不提供客户取消。', 'Local NicePay link → KAKAO_KK / READY_LINK → Kakao Pay → Plus confirmation and CDK consumption. Failures, timeouts, and eligibility errors are not charged; customer cancellation is unavailable in the new API.')}</div>
+                <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, '本地 NicePay 长链 → KAKAO_KK / READY_LINK → Kakao Pay → Plus 确认。成功后释放本地 CDK 占用供后续订单复用；只有 Customer API 明确拒绝 CDK 时才移入不可用池。新版 API 不提供客户取消。', 'Local NicePay link → KAKAO_KK / READY_LINK → Kakao Pay → Plus confirmation. The local CDK reservation is released after success for reuse; only Customer API rejection retires the CDK. Customer cancellation is unavailable in the new API.')}</div>
               </div>
             ) : <><div className="grid gap-3 sm:grid-cols-2"><div><FieldLabel>{text(language, '执行流程', 'Execution flow')}</FieldLabel><select value={draft.browser_mode || 'legacy_cloak'} onChange={(event) => update('browser_mode', event.target.value)} className="control-surface"><option value="legacy_cloak">{text(language, '旧项目原流程（Cloak）', 'Legacy source flow (Cloak)')}</option><option value="camoufox_headed">Camoufox 前台</option><option value="camoufox_headless">Camoufox 后台</option><option value="bitbrowser_headed">BitBrowser 前台</option><option value="bitbrowser_hidden">BitBrowser 隐藏</option><option value="bitbrowser_headless">BitBrowser 后台</option></select></div><div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={draft.concurrency || 1} onChange={(event) => update('concurrency', Number(event.target.value))} className="control-surface" /></div></div><div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, '默认直接复用旧项目 .env 中的 Cloak、邮箱 OTP、接码平台和国家配置。', 'By default this reuses the source project .env for Cloak, email OTP, SMS provider, and country settings.')}</div></>}
             {testMessage ? <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">{testMessage}</div> : null}
@@ -1444,7 +1437,7 @@ function getUpiWorkflowFallbackMessage(status: string, language: string) {
   return ''
 }
 
-function AccountSelector({ selected, onSelectedChange, disabled, language, enhanced = false, showUpiWorkflow = false, allowCodexFollowup = false, selectable = true, showSort = false, defaultSortBy = 'created_at', activityModule, codexFollowup = {} }: {
+function AccountSelector({ selected, onSelectedChange, disabled, language, enhanced = false, showUpiWorkflow = false, allowCodexFollowup = false, allowSubscriptionCancel = false, selectable = true, showSort = false, defaultSortBy = 'created_at', activityModule, codexFollowup = {} }: {
   selected: Set<string>
   onSelectedChange: (next: Set<string>) => void
   disabled: boolean
@@ -1452,6 +1445,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   enhanced?: boolean
   showUpiWorkflow?: boolean
   allowCodexFollowup?: boolean
+  allowSubscriptionCancel?: boolean
   selectable?: boolean
   showSort?: boolean
   defaultSortBy?: 'created_at' | 'recent_activity'
@@ -1471,6 +1465,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   const [loading, setLoading] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [codexRunning, setCodexRunning] = useState(false)
+  const [cancellingSubscriptionId, setCancellingSubscriptionId] = useState('')
   const [exportFormat, setExportFormat] = useState<'cpa' | 'sub2api'>('cpa')
   const [exporting, setExporting] = useState<'' | 'selected' | 'filtered'>('')
   const [error, setError] = useState('')
@@ -1568,6 +1563,33 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       setActionMessage(caught instanceof Error ? caught.message : String(caught))
     } finally {
       setRefreshing(false)
+    }
+  }
+
+  const cancelSubscription = async (item: any) => {
+    const id = String(item?.id || '')
+    if (!id) return
+    const accountLabel = String(item?.email || id)
+    const confirmed = window.confirm(text(
+      language,
+      `确认取消 ${accountLabel} 的自动续订？账号会保留 Plus 到当前有效期结束。`,
+      `Cancel auto-renewal for ${accountLabel}? Plus remains active until the current period ends.`,
+    ))
+    if (!confirmed) return
+    setCancellingSubscriptionId(id)
+    setActionMessage('')
+    try {
+      const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(id)}/subscription/cancel`, {
+        method: 'POST',
+      })
+      setActionMessage(response?.already_cancelled
+        ? text(language, `${accountLabel} 已经处于取消续订状态。`, `${accountLabel} was already set not to renew.`)
+        : text(language, `${accountLabel} 已取消续订。`, `${accountLabel} auto-renewal was cancelled.`))
+      await load()
+    } catch (caught) {
+      setActionMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setCancellingSubscriptionId('')
     }
   }
 
@@ -1752,7 +1774,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             {loading ? text(language, '载入账号…', 'Loading accounts…') : text(language, '没有匹配账号', 'No matching accounts')}
           </div>
         ) : (
-          <table className={cn('w-full', enhanced ? allowCodexFollowup ? 'min-w-[1240px] text-sm' : 'min-w-[980px] text-sm' : 'text-xs')}>
+          <table className={cn('w-full', enhanced ? allowCodexFollowup ? 'min-w-[1240px] text-sm' : allowSubscriptionCancel ? 'min-w-[1120px] text-sm' : 'min-w-[980px] text-sm' : 'text-xs')}>
             <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
               <tr className="border-b border-[var(--border)]">
                 <th className="w-9 px-3 py-2 text-left">
@@ -1765,6 +1787,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 {allowCodexFollowup ? <th className="min-w-56 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, 'Codex 补跑', 'Codex follow-up')}</th> : null}
                 {showUpiWorkflow ? <th className="min-w-52 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '最近 UPI 自动化', 'Latest UPI workflow')}</th> : null}
                 <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{enhanced ? text(language, '汇总', 'Summary') : 'Token'}</th>
+                {allowSubscriptionCancel ? <th className="min-w-40 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '订阅操作', 'Subscription action')}</th> : null}
               </tr>
             </thead>
             <tbody>
@@ -1778,6 +1801,8 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const codexStatus = getCodexFollowupStatus(latestCodex.status)
                 const codexMessage = String(latestCodex.error || latestCodex.message || '')
                 const codexUpdatedAt = latestCodex.finished_at || latestCodex.updated_at || latestCodex.started_at || latestCodex.queued_at
+                const cancellation = item.subscription_cancellation && typeof item.subscription_cancellation === 'object' ? item.subscription_cancellation : {}
+                const subscriptionCancelled = cancellation.status === 'cancelled' || cancellation.will_renew === false
                 const workbenchFailures = item.link_workbench_failures && typeof item.link_workbench_failures === 'object' ? item.link_workbench_failures : {}
                 const moduleFailure = activityModule ? workbenchFailures[activityModule] : null
                 const upiPool = item.upi_pool && typeof item.upi_pool === 'object' ? item.upi_pool : {}
@@ -1852,6 +1877,21 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                     <td className="px-3 py-2.5">
                       {enhanced ? <div><div className="text-[11px] text-[var(--text-secondary)]">{item.plan_name || '-'} · {item.has_token ? 'Token OK' : 'No token'}</div><div className="mt-0.5 text-[10px] text-[var(--text-muted)]">{showSort ? text(language, `${activityModule === 'kakao' ? '最近韩国提链' : '最近活动'} ${formatTime(item.last_activity_at || item.updated_at || item.created_at)}`, `${activityModule === 'kakao' ? 'Kakao' : 'Active'} ${formatTime(item.last_activity_at || item.updated_at || item.created_at)}`) : item.checked_at ? formatTime(item.checked_at) : text(language, '未检查套餐', 'Not checked')}</div></div> : item.has_token ? <CheckCircle2 className="h-4 w-4 text-emerald-500" /> : <XCircle className="h-4 w-4 text-red-500" />}
                     </td>
+                    {allowSubscriptionCancel ? (
+                      <td className="px-3 py-2.5 align-top">
+                        {subscriptionCancelled ? (
+                          <div>
+                            <Badge variant="success">{text(language, '已取消续订', 'Renewal cancelled')}</Badge>
+                            <div className="mt-1 text-[10px] text-[var(--text-muted)]">{cancellation.active_until ? text(language, `有效至 ${formatTime(cancellation.active_until)}`, `Active until ${formatTime(cancellation.active_until)}`) : cancellation.cancelled_at ? formatTime(cancellation.cancelled_at) : ''}</div>
+                          </div>
+                        ) : (
+                          <Button type="button" variant="destructive" size="sm" onClick={() => cancelSubscription(item)} disabled={disabled || !item.has_token || Boolean(cancellingSubscriptionId)}>
+                            {cancellingSubscriptionId === id ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}
+                            {text(language, '取消订阅', 'Cancel subscription')}
+                          </Button>
+                        )}
+                      </td>
+                    ) : null}
                   </tr>
                 )
               })}
@@ -1860,6 +1900,49 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
         )}
       </div>
     </div>
+  )
+}
+
+function SubscriptionCancelDialog({ disabled, language }: { disabled: boolean; language: string }) {
+  return (
+    <Dialog.Root>
+      <Dialog.Trigger asChild>
+        <Button type="button" variant="destructive" size="sm" disabled={disabled}>
+          <CircleStop className="mr-1.5 h-3.5 w-3.5" />
+          {text(language, '手动取消订阅', 'Cancel subscription manually')}
+        </Button>
+      </Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px]" />
+        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 flex max-h-[calc(100dvh-32px)] w-[min(1180px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-card)] shadow-2xl outline-none">
+          <div className="flex items-start gap-3 border-b border-[var(--border)] px-4 py-3.5">
+            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-red-500/10 text-red-500"><CircleStop className="h-4 w-4" /></span>
+            <span className="min-w-0 flex-1">
+              <Dialog.Title className="text-sm font-semibold text-[var(--text-primary)]">{text(language, '选择账号取消订阅', 'Select an account to cancel')}</Dialog.Title>
+              <Dialog.Description className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '搜索指定账号并手动关闭自动续订；当前未接支付 API，因此不会自动执行。', 'Search for an account and disable auto-renewal manually. Automatic cancellation remains disabled until the payment API is connected.')}</Dialog.Description>
+            </span>
+            <Dialog.Close asChild><button type="button" className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X className="h-4 w-4" /></button></Dialog.Close>
+          </div>
+          <div className="min-h-0 flex-1 overflow-auto p-4">
+            <AccountSelector
+              selected={new Set<string>()}
+              onSelectedChange={() => {}}
+              disabled={disabled}
+              language={language}
+              enhanced
+              selectable={false}
+              allowSubscriptionCancel
+              showSort
+              defaultSortBy="recent_activity"
+              activityModule="kakao"
+            />
+          </div>
+          <div className="flex justify-end border-t border-[var(--border)] bg-[var(--bg-pane)]/55 px-4 py-3">
+            <Dialog.Close asChild><Button type="button" variant="outline" size="sm">{text(language, '关闭', 'Close')}</Button></Dialog.Close>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   )
 }
 
@@ -2366,9 +2449,11 @@ function ResultsTable(props: ResultsTableProps) {
 function GenericResultsTable({ items, loading, language, moduleKey, entryMode, currentRunId = '', selectedItemId = '', onSelectItem, onHistoryChanged }: ResultsTableProps) {
   const [filter, setFilter] = useState(moduleKey === 'kakao' ? 'linked' : 'all')
   const [copied, setCopied] = useState('')
+  const [cancellingAccountId, setCancellingAccountId] = useState('')
   const [verifyingAccountId, setVerifyingAccountId] = useState('')
   const [codexAccountId, setCodexAccountId] = useState('')
   const [clearingFailed, setClearingFailed] = useState(false)
+  const [cancelledAccounts, setCancelledAccounts] = useState<Set<string>>(new Set())
   const [verifiedPlans, setVerifiedPlans] = useState<Record<string, string>>({})
   const [codexByAccount, setCodexByAccount] = useState<Record<string, any>>({})
   const [subscriptionMessage, setSubscriptionMessage] = useState('')
@@ -2455,6 +2540,27 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
       window.setTimeout(() => setCopied(''), 1200)
     } catch {
       setCopied('')
+    }
+  }
+  const cancelRunItemSubscription = async (item: any) => {
+    const accountId = String(item?.account_id || runItemResult(item).account_id || '')
+    if (!accountId) return
+    const accountLabel = String(item?.email || item?.account_email || accountId)
+    if (!window.confirm(text(language, `确认使用注册代理取消 ${accountLabel} 的自动续订？`, `Cancel auto-renewal for ${accountLabel} through the registration proxy?`))) return
+    setCancellingAccountId(accountId)
+    setSubscriptionMessage(text(language, `${accountLabel} 正在使用注册代理取消自动续订…`, `${accountLabel} is cancelling auto-renewal through the registration proxy…`))
+    try {
+      const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(accountId)}/subscription/cancel`, { method: 'POST' })
+      setCancelledAccounts((current) => new Set(current).add(accountId))
+      setSubscriptionMessage(response?.already_cancelled
+        ? text(language, `${accountLabel} 已经取消续订。`, `${accountLabel} was already set not to renew.`)
+        : text(language, `${accountLabel} 已取消续订。`, `${accountLabel} auto-renewal was cancelled.`))
+      await onHistoryChanged?.()
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : String(caught)
+      setSubscriptionMessage(text(language, `取消订阅失败：${message}`, `Subscription cancellation failed: ${message}`))
+    } finally {
+      setCancellingAccountId('')
     }
   }
   const verifyRunItemSubscription = async (item: any) => {
@@ -2613,6 +2719,8 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
                 : cachedCodex
               const codexStatus = getCodexFollowupStatus(latestCodex?.status)
               const codexActive = ['queued', 'running'].includes(codexStatus.value)
+              const cancellation = item?.subscription_cancellation && typeof item.subscription_cancellation === 'object' ? item.subscription_cancellation : {}
+              const subscriptionCancelled = cancelledAccounts.has(accountId) || cancellation.status === 'cancelled' || cancellation.will_renew === false
               const belongsToCurrentRun = !currentRunId || String(item.run_id || '') === currentRunId
               const progressSelectable = Boolean(onSelectItem && belongsToCurrentRun)
               const progressSelected = selectedItemId === id
@@ -2641,7 +2749,7 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
                       <div className={cn('h-full rounded-full', status === 'failed' || status === 'banned' ? 'bg-red-500' : status === 'succeeded' ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${itemProgressPercent(item, moduleKey, itemStages)}%` }} />
                     </div>
                   </td>
-                  <td className="px-4 py-3"><Badge variant={statusVariant(status)}>{statusLabel(status, language)}</Badge>{item.error_message || item.error ? <div className="mt-1 max-w-60 truncate text-[10px] text-red-500" title={String(item.error_message || item.error)}>{String(item.error_message || item.error)}</div> : null}{moduleKey === 'kakao' && latestCodex ? <div className="mt-2 max-w-64 border-t border-[var(--border)]/60 pt-2"><div className="flex flex-wrap items-center gap-1.5"><Badge variant={codexStatus.variant}>Codex · {text(language, codexStatus.zh, codexStatus.en)}</Badge>{codexActive ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> : null}</div><div className={cn('mt-1 text-[10px] leading-4', codexStatus.value === 'failed' ? 'text-red-500' : 'text-[var(--text-muted)]')} title={String(latestCodex.error || latestCodex.message || '')}>{latestCodex.error || latestCodex.message || '-'}</div>{latestCodex.task_id ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]" title={String(latestCodex.task_id)}>Task {shortId(latestCodex.task_id)}</div> : null}</div> : null}</td>
+                  <td className="px-4 py-3"><div className="flex flex-wrap items-center gap-1.5"><Badge variant={statusVariant(status)}>{statusLabel(status, language)}</Badge>{cancellingAccountId === accountId ? <Badge variant="warning"><Loader2 className="mr-1 h-3 w-3 animate-spin" />{text(language, '取消续订处理中', 'Cancelling renewal')}</Badge> : subscriptionCancelled ? <Badge variant="success"><Check className="mr-1 h-3 w-3" />{text(language, '已取消续订', 'Renewal cancelled')}</Badge> : null}</div>{item.error_message || item.error ? <div className="mt-1 max-w-60 truncate text-[10px] text-red-500" title={String(item.error_message || item.error)}>{String(item.error_message || item.error)}</div> : null}{moduleKey === 'kakao' && latestCodex ? <div className="mt-2 max-w-64 border-t border-[var(--border)]/60 pt-2"><div className="flex flex-wrap items-center gap-1.5"><Badge variant={codexStatus.variant}>Codex · {text(language, codexStatus.zh, codexStatus.en)}</Badge>{codexActive ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> : null}</div><div className={cn('mt-1 text-[10px] leading-4', codexStatus.value === 'failed' ? 'text-red-500' : 'text-[var(--text-muted)]')} title={String(latestCodex.error || latestCodex.message || '')}>{latestCodex.error || latestCodex.message || '-'}</div>{latestCodex.task_id ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]" title={String(latestCodex.task_id)}>Task {shortId(latestCodex.task_id)}</div> : null}</div> : null}</td>
                   {moduleKey !== 'kakao' ? <td className="px-4 py-3 text-[var(--text-muted)]">{item.proxy_label || item.proxy_group || '-'}</td> : null}
                   <td className="px-4 py-3"><div className="max-w-72 truncate font-mono text-[10px] text-[var(--text-accent)]" title={url}>{url || item.result_summary || '-'}</div></td>
                   <td className="px-4 py-3 whitespace-nowrap text-[var(--text-muted)]">{item.elapsed || formatDuration(item.started_at, effectiveFinishedAt(status, item.finished_at, item.updated_at))}</td>
@@ -2649,7 +2757,7 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
                     <DropdownMenu.Root>
                       <DropdownMenu.Trigger asChild>
                         <button type="button" className="table-action-btn h-8 w-8" aria-label={text(language, '打开账号操作', 'Open account actions')} title={text(language, '账号操作', 'Account actions')}>
-                          {[verifyingAccountId, codexAccountId].includes(accountId) ? <Loader2 className="h-4 w-4 animate-spin" /> : <Ellipsis className="h-4 w-4" />}
+                          {[verifyingAccountId, codexAccountId, cancellingAccountId].includes(accountId) ? <Loader2 className="h-4 w-4 animate-spin" /> : <Ellipsis className="h-4 w-4" />}
                         </button>
                       </DropdownMenu.Trigger>
                       <DropdownMenu.Portal>
@@ -2658,6 +2766,7 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
                           {moduleKey === 'kakao' ? <>
                             <ResultActionMenuItem icon={<ShieldCheck className="h-4 w-4" />} title={text(language, '验证订阅', 'Verify subscription')} description={text(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!accountId || Boolean(verifyingAccountId)} onSelect={() => { void verifyRunItemSubscription(item) }} />
                             <ResultActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? text(language, 'Codex 补跑中', 'Codex follow-up running') : text(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? text(language, '页面会自动刷新成功或失败结果', 'The page will refresh the success or failure result automatically') : text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!accountId || Boolean(codexAccountId) || codexActive} onSelect={() => { void rerunCodex(item) }} />
+                            <ResultActionMenuItem icon={cancellingAccountId === accountId ? <Loader2 className="h-4 w-4 animate-spin" /> : subscriptionCancelled ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={subscriptionCancelled ? text(language, '已取消续订', 'Renewal cancelled') : text(language, '取消订阅', 'Cancel subscription')} description={subscriptionCancelled ? text(language, '取消结果已持久化，无需重复操作', 'The cancellation is persisted; no further action is needed') : text(language, '韩国提链专属：使用注册代理关闭自动续订', 'Kakao only: disable auto-renewal through the registration proxy')} tone={subscriptionCancelled ? 'emerald' : 'red'} disabled={!accountId || Boolean(cancellingAccountId) || subscriptionCancelled} onSelect={() => { void cancelRunItemSubscription(item) }} />
                           </> : null}
                           <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
                           <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '复制与打开', 'Copy and open')}</DropdownMenu.Label>
@@ -2891,7 +3000,6 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
   const runStatus = String(run?.status || task?.status || '')
   const runActive = Boolean(run && !TERMINAL_RUN_STATUSES.has(runStatus))
-  const runStopping = runStatus === 'cancel_requested' || String(task?.status || '') === 'cancel_requested'
   const runTerminal = Boolean(task?.terminal || (runStatus && TERMINAL_RUN_STATUSES.has(runStatus)))
   const runId = String(run?.id || run?.run_id || '')
   const taskId = String(task?.id || task?.task_id || run?.task_id || '')
@@ -3240,15 +3348,12 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   }
 
   const cancelRun = async () => {
-    if (!runId || runStopping || runActionLoading) return
-    setPageError('')
+    if (!runId) return
     setRunActionLoading(true)
     try {
       const response = await apiFetch(`/workbenches/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' })
       setRun(normalizeRun(response))
       if (response?.task) setTask(response.task)
-    } catch (caught) {
-      setPageError(caught instanceof Error ? caught.message : String(caught))
     } finally {
       setRunActionLoading(false)
     }
@@ -3431,9 +3536,9 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
           <div className="flex w-full flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end">
             <SaveIndicator state={saveState} updatedAt={profile?.updated_at} language={language} onRetry={() => saveProfile(true).catch(() => {})} />
             {!isInventoryWorkbench ? runActive ? (
-              <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading || runStopping}>
-                {runActionLoading || runStopping ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}
-                {runStopping ? text(language, '停止中', 'Stopping') : text(language, '停止任务', 'Stop run')}
+              <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading}>
+                {runActionLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}
+                {text(language, '停止任务', 'Stop run')}
               </Button>
             ) : (
               <Button size="sm" onClick={startRun} disabled={starting || saveState === 'loading'}>
@@ -3482,7 +3587,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             {mode === 'manual_token' ? (
               <div className="mt-4">
                 <ManualCredentialPanel value={manualValue} onChange={setManualValue} parsed={parsedCredentials} selected={selectedCredentials} onParsed={setParsedCredentials} onSelectedChange={setSelectedCredentials} disabled={runActive} language={language} />
-                <div className="mt-3 flex justify-end">{runActive ? <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading || runStopping} className="w-full sm:w-auto">{runActionLoading || runStopping ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}{runStopping ? text(language, '停止中', 'Stopping') : text(language, '停止当前任务', 'Stop current run')}</Button> : <Button size="sm" onClick={startRun} disabled={startDisabled} className="w-full sm:w-auto">{starting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Play className="mr-1.5 h-3.5 w-3.5" />}{text(language, meta.actionZh, meta.actionEn)}</Button>}</div>
+                <div className="mt-3 flex justify-end">{runActive ? <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading} className="w-full sm:w-auto">{runActionLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}{text(language, '停止当前任务', 'Stop current run')}</Button> : <Button size="sm" onClick={startRun} disabled={startDisabled} className="w-full sm:w-auto">{starting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Play className="mr-1.5 h-3.5 w-3.5" />}{text(language, meta.actionZh, meta.actionEn)}</Button>}</div>
               </div>
             ) : (
               <>
@@ -3495,7 +3600,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                   <div><FieldLabel>{text(language, '本次 Free 目标', 'Free target')}</FieldLabel><input type="number" min="1" max="1000" value={config.account_batch_target || 10} disabled={runActive} onChange={(event) => updateConfig('account_batch_target', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '最新账号检查上限', 'Newest scan limit')}</FieldLabel><input type="number" min="1" max="1000000" value={accountScanLimit} disabled={runActive} onChange={(event) => updateConfig('account_scan_limit', Math.max(1, Number(event.target.value)))} className="control-surface" /></div>
                   <button type="button" role="switch" aria-checked={smartAccountRefill} disabled={runActive} onClick={() => updateConfig('smart_account_refill', !smartAccountRefill)} className="flex h-10 items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 text-left disabled:opacity-60"><span className="min-w-0 flex-1"><span className="block text-xs font-semibold text-[var(--text-primary)]">{text(language, '智能补号', 'Smart refill')}</span><span className="block truncate text-[11px] text-[var(--text-muted)]">{smartAccountRefill ? text(language, '库存不足时注册', 'Register when short') : text(language, '仅现有库存', 'Existing only')}</span></span><span className={cn('relative h-6 w-11 shrink-0 rounded-full', smartAccountRefill ? 'bg-[var(--accent)]' : 'bg-[var(--border)]')}><span className={cn('absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform', smartAccountRefill ? 'translate-x-5' : 'translate-x-0.5')} /></span></button>
-                  {runActive ? <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading || runStopping} className="h-10 w-full md:w-auto">{runActionLoading || runStopping ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}{runStopping ? text(language, '停止中', 'Stopping') : text(language, '停止', 'Stop')}</Button> : <Button size="sm" onClick={startRun} disabled={startDisabled} className="h-10 w-full md:w-auto">{starting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Play className="mr-1.5 h-3.5 w-3.5" />}{text(language, meta.actionZh, meta.actionEn)}</Button>}
+                  {runActive ? <Button variant="destructive" size="sm" onClick={cancelRun} disabled={runActionLoading} className="h-10 w-full md:w-auto">{runActionLoading ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CircleStop className="mr-1.5 h-3.5 w-3.5" />}{text(language, '停止', 'Stop')}</Button> : <Button size="sm" onClick={startRun} disabled={startDisabled} className="h-10 w-full md:w-auto">{starting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Play className="mr-1.5 h-3.5 w-3.5" />}{text(language, meta.actionZh, meta.actionEn)}</Button>}
                 </div>
                 <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">
                   <Route className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
@@ -3529,6 +3634,16 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 </div>
                 {upiReadiness.errors.length > 0 ? <div className="mt-2 grid gap-1 text-[11px] text-red-400">{upiReadiness.errors.map((message) => <div key={message}>• {message}</div>)}</div> : null}
                 {upiReadiness.warnings.length > 0 ? <div className="mt-2 grid gap-1 text-[11px] text-amber-400">{upiReadiness.warnings.map((message) => <div key={message}>• {message}</div>)}</div> : null}
+              </div>
+            ) : null}
+
+            {moduleKey === 'kakao' ? (
+              <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, '订阅管理', 'Subscription management')}</div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '新版 Customer API 不执行自动取消；这里保留手动验证和取消入口用于需要时处理。', 'The new Customer API does not cancel automatically; manual verification and cancellation remain available when needed.')}</div>
+                </div>
+                <SubscriptionCancelDialog disabled={runActive} language={language} />
               </div>
             ) : null}
 
@@ -3626,25 +3741,25 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     <CompactProxyPoolRow
                       label={text(language, '韩国 KR 代理池', 'Korea KR proxy pool')}
                       description={text(language, 'Checkout、Provider、Approve 共用；每账号按游标领取独立起始窗口', 'Shared by checkout, provider, and approve with a per-account cursor window')}
-                      routeLabel="KR Checkout / Provider / Approve"
+                      routeLabel="KR 出口 + ChatGPT /me"
                       value={String(config.kakao_kr_proxy_pool || '')}
                       savedAt={proxySavedAt.kakao_kr_proxy_pool || profile?.updated_at}
                       disabled={runActive}
                       placeholder="http://user:pass@kr-host:port"
                       language={language}
-                      testKind="kakao"
+                      testKind="kakao_kr"
                       onSave={(value) => saveProxyPool('kakao_kr_proxy_pool', value)}
                     />
                     <CompactProxyPoolRow
                       label={text(language, '越南 VN 代理池', 'Vietnam VN proxy pool')}
                       description={text(language, '仅用于 checkout/update Promotion 中间段', 'Used only for the checkout/update promotion stage')}
-                      routeLabel="VN Promotion"
+                      routeLabel="VN Promotion 出口"
                       value={String(config.kakao_vn_proxy_pool || '')}
                       savedAt={proxySavedAt.kakao_vn_proxy_pool || profile?.updated_at}
                       disabled={runActive}
                       placeholder="http://user:pass@vn-host:port"
                       language={language}
-                      testKind="kakao"
+                      testKind="kakao_vn"
                       onSave={(value) => saveProxyPool('kakao_vn_proxy_pool', value)}
                     />
                     <UpiServiceDialogRow kind="kakao" value={config.api_payment || {}} savedAt={proxySavedAt.api_payment || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('api_payment', value)} />
