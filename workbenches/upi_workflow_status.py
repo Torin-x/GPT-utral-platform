@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -98,8 +99,7 @@ def is_upi_unauthorized_failure(
     return (
         401 in status_codes
         or bool(codes & {"account_banned_401", "unauthorized", "http_401"})
-        or "http 401" in normalized_text
-        or "status_code=401" in normalized_text
+        or re.search(r"(?<!\d)401(?!\d)", normalized_text) is not None
     )
 
 

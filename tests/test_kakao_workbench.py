@@ -79,11 +79,11 @@ def test_kakao_config_and_allocator_preserve_http_proxy_scheme():
     assert usage["promotion"]["nodes_per_account"] == 1
     assert config["api_payment"]["cdk_pool"] == "AAAA-BBBB-CCCC-DDDD"
     assert "api_key" not in config["api_payment"]
-    assert config["api_payment"]["base_url"] == "https://upi.i7wap.xyz"
+    assert config["api_payment"]["base_url"] == "https://customer.i7wap.xyz"
     assert config["api_payment"]["poll_interval"] == 15
 
 
-def test_kakao_cdk_claims_are_unique_across_concurrent_callers():
+def test_kakao_cdk_claims_reuse_first_live_code_across_concurrent_callers():
     repository = WorkbenchesRepository()
     codes = [f"CODE-{index:04d}" for index in range(6)]
     profile = repository.save_profile(
@@ -100,14 +100,15 @@ def test_kakao_cdk_claims_are_unique_across_concurrent_callers():
     with ThreadPoolExecutor(max_workers=6) as pool:
         claimed = list(pool.map(lambda _index: repository.claim_kakao_cdk(profile_id), range(6)))
 
-    assert set(claimed) == set(codes)
-    assert len(set(claimed)) == 6
-    assert repository.claim_kakao_cdk(profile_id) is None
+    assert claimed == [codes[0]] * 6
+    assert repository.claim_kakao_cdk(profile_id) == codes[0]
 
     for code in claimed:
         repository.release_kakao_cdk(profile_id, str(code or ""))
     assert repository.claim_kakao_cdk(profile_id) == codes[0]
-    repository.release_kakao_cdk(profile_id, codes[0])
+
+    repository.consume_kakao_cdks(profile_id, [codes[0]])
+    assert repository.claim_kakao_cdk(profile_id) == codes[1]
 
 
 def test_kakao_cdk_usage_records_account_mapping():

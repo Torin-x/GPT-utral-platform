@@ -91,7 +91,7 @@ def canonical_kakao_config(config: dict[str, Any]) -> dict[str, Any]:
     api_payment["cdk_usage_records"] = _normalized_cdk_usage_records(
         api_payment.get("cdk_usage_records")
     )
-    api_payment["base_url"] = "https://upi.i7wap.xyz"
+    api_payment["base_url"] = "https://customer.i7wap.xyz"
     api_payment.pop("payment_method", None)
     api_payment["submit_timeout"] = _bounded_int(
         api_payment.get("submit_timeout"), 75, 5, 300

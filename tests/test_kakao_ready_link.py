@@ -39,18 +39,18 @@ def test_customer_api_submits_local_link_in_ready_link_mode():
             return Response()
 
     result = submit_order(
-        "secret-access-token",
+        '{"accessToken":"secret-access-token","expires":"2026-08-30"}',
         "https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
         cdk_key="AAAA-BBBB-CCCC-DDDD",
         api_base="http://legacy.example",
         session=Client(),
     )
 
-    assert captured["url"] == "https://upi.i7wap.xyz/api/v1/customer/orders"
+    assert captured["url"] == "https://customer.i7wap.xyz/api/v1/customer/orders"
     assert captured["json"] == {
         "channel": "KAKAO_KK",
         "mode": "READY_LINK",
-        "access_token": "secret-access-token",
+        "session_cookie": '{"accessToken":"secret-access-token","expires":"2026-08-30"}',
         "payment_url": "https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
         "payment_method": "kakao_pay",
     }
@@ -173,7 +173,7 @@ def test_local_link_is_paid_and_cdk_is_released_after_plus(monkeypatch):
         run_item_id=10,
         account_id=20,
         email="local-link@example.com",
-        token="AT",
+        session_cookie='{"accessToken":"AT"}',
         link="https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
         config={"api_payment": {"cdk_pool": "AAAA-BBBB-CCCC-DDDD", "poll_interval": 1}},
         final_result={},
@@ -185,7 +185,7 @@ def test_local_link_is_paid_and_cdk_is_released_after_plus(monkeypatch):
 
     assert calls[0] == (
         "submit",
-        "AT",
+        '{"accessToken":"AT"}',
         "https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
         "AAAA-BBBB-CCCC-DDDD",
     )
@@ -243,7 +243,7 @@ def test_failed_customer_order_releases_cdk_without_retiring(monkeypatch):
             profile_id=1,
             run_item_id=10,
             account_id=None,
-            token="AT",
+            session_cookie='{"accessToken":"AT"}',
             link="https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
             config={"api_payment": {"cdk_pool": "AAAA-BBBB-CCCC-DDDD"}},
             final_result={},
@@ -297,7 +297,7 @@ def test_customer_api_401_retires_rejected_cdk(monkeypatch):
             profile_id=1,
             run_item_id=10,
             account_id=None,
-            token="AT",
+            session_cookie='{"accessToken":"AT"}',
             link="https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
             config={"api_payment": {"cdk_pool": "AAAA-BBBB-CCCC-DDDD"}},
             final_result={},

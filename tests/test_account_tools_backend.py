@@ -237,6 +237,55 @@ def test_email_import_generic_api_as_registered_builds_registered_account_graph(
     assert legacy_state["registered_count"] >= 1
 
 
+def test_email_import_auto_detects_icloud_account_key_format_and_hides_key(client):
+    email = "icloud-pool-user@icloud.com"
+    access_key = "PRIVATE_ICLOUD_ACCESS_KEY"
+    line = f"{email}-{access_key}"
+
+    response = client.post(
+        "/api/account-tools/email-import",
+        json={"source": "outlook", "text": line, "as_registered": False},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": True,
+        "source": "icloud",
+        "as_registered": False,
+        "parsed": 1,
+        "inserted": 1,
+        "updated": 0,
+        "skipped": 0,
+        "errors": [],
+    }
+    assert access_key not in response.text
+
+    with Session(engine) as session:
+        model = session.exec(
+            select(AccountModel)
+            .where(AccountModel.platform == "mailbox")
+            .where(AccountModel.email == email)
+        ).one()
+        graph = load_account_graphs(session, [int(model.id or 0)])[int(model.id or 0)]
+
+    provider = graph["provider_accounts"][0]
+    assert provider["provider_name"] == "icloud"
+    assert provider["credentials"]["access_key"] == access_key
+    assert provider["credentials"]["code_url"] == (
+        "https://icloud.rangertalking.com/api/v1/verification-code"
+    )
+    assert provider["credentials"]["original_line"] == line
+
+    icloud_rows = client.get(
+        "/api/account-tools/email-pool?source=icloud&status_filter=available&limit=500"
+    ).json()["items"]
+    generic_rows = client.get(
+        "/api/account-tools/email-pool?source=generic_api&status_filter=available&limit=500"
+    ).json()["items"]
+    assert email in {item["email"] for item in icloud_rows}
+    assert email not in {item["email"] for item in generic_rows}
+
+
 @pytest.mark.parametrize(
     "body",
     [

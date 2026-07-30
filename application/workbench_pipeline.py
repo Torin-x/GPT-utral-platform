@@ -23,6 +23,10 @@ from infrastructure.workbenches_repository import (
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 from workbenches.credential_parser import parse_credentials
 from workbenches.kakao_config import canonical_kakao_config
+from workbenches.kakao_workflow_status import (
+    is_kakao_blocked_failure,
+    is_kakao_unauthorized_failure,
+)
 from workbenches.proxy_config import canonical_upi_config, normalize_proxy_lines
 from workbenches.upi_state_machine import (
     UpiBridgeEvidence,
@@ -113,6 +117,28 @@ def _token_from_payload(item: dict[str, Any]) -> str:
     ).strip()
 
 
+def _session_credential_from_payload(item: dict[str, Any]) -> str:
+    credential = _credential_from_payload(item)
+    containers = [credential]
+    extra = credential.get("extra")
+    if isinstance(extra, dict):
+        containers.append(extra)
+    for container in containers:
+        for key in ("session", "session_json", "session_cookie", "cookies"):
+            value = container.get(key)
+            if isinstance(value, (dict, list)):
+                return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            text = str(value or "").strip()
+            if text:
+                return text
+        session_token = str(
+            container.get("session_token") or container.get("sessionToken") or ""
+        ).strip()
+        if session_token:
+            return f"__Secure-next-auth.session-token={session_token}"
+    return ""
+
+
 def _bool_from_payload(value: Any, *, default: bool = False) -> bool:
     if value is None:
         return default
@@ -172,6 +198,8 @@ def _ensure_account_mailbox_material(account_id: int, email: str) -> dict[str, A
         return existing
     if source == "generic_api" and str(existing.get("code_url") or "").strip():
         return existing
+    if source == "icloud" and str(existing.get("access_key") or "").strip():
+        return existing
 
     result = legacy_engine_bridge.run(
         "email.pool-material",
@@ -186,7 +214,7 @@ def _ensure_account_mailbox_material(account_id: int, email: str) -> dict[str, A
         else {}
     )
     source = str(material.get("source") or "").strip().lower()
-    if not result.get("ok") or source not in {"outlook", "generic_api"}:
+    if not result.get("ok") or source not in {"outlook", "generic_api", "icloud"}:
         return existing
 
     resolved_email = str(material.get("email") or email or "").strip()
@@ -199,11 +227,19 @@ def _ensure_account_mailbox_material(account_id: int, email: str) -> dict[str, A
             key: str(material.get(key) or "").strip()
             for key in ("password", "client_id", "refresh_token")
         }
-    else:
+    elif source == "generic_api":
         original_line = "----".join(
             [resolved_email, str(material.get("code_url") or "").strip()]
         )
         credentials = {"code_url": str(material.get("code_url") or "").strip()}
+    else:
+        original_line = "-".join(
+            [resolved_email, str(material.get("access_key") or "").strip()]
+        )
+        credentials = {
+            "code_url": str(material.get("code_url") or "").strip(),
+            "access_key": str(material.get("access_key") or "").strip(),
+        }
     credentials["original_line"] = original_line
 
     from core.account_graph import patch_account_graph
@@ -496,7 +532,7 @@ def _run_kakao_customer_api_flow(
     profile_id: int,
     run_item_id: int,
     account_id: int | None,
-    token: str,
+    session_cookie: str,
     link: str,
     config: dict[str, Any],
     final_result: dict[str, Any],
@@ -511,9 +547,6 @@ def _run_kakao_customer_api_flow(
 
     payment = dict(config.get("api_payment") or {})
     cdk = claim_cdk() if claim_cdk is not None else next(iter(_kakao_cdk_codes(config)), None)
-    while not cdk and claim_cdk is not None and not logger.is_cancel_requested():
-        time.sleep(0.25)
-        cdk = claim_cdk()
     if not cdk:
         raise RuntimeError("韩国支付 CDK 池中没有可用 CDK")
 
@@ -553,7 +586,7 @@ def _run_kakao_customer_api_flow(
     )
     try:
         submitted = submit_order(
-            token,
+            session_cookie,
             link,
             cdk_key=cdk,
             api_base=str(payment.get("base_url") or ""),
@@ -1280,13 +1313,16 @@ def _run_kakao_open_api_flow(
         time.sleep(max(0.1, float(payment.get("poll_interval") or 15.0)))
 
 
-def _mark_account_upi_banned(
+def _mark_account_link_blocked(
     account_id: int | None,
     *,
+    module_key: str,
     reason: str,
-    status_code: int = 401,
+    error_code: str,
+    status_code: int | None = None,
 ) -> None:
-    if not account_id:
+    normalized_module = str(module_key or "").strip().lower()
+    if not account_id or normalized_module not in {"upi", "kakao"}:
         return
     from core.account_graph import patch_account_graph
 
@@ -1294,20 +1330,47 @@ def _mark_account_upi_banned(
         model = session.get(AccountModel, int(account_id))
         if not model:
             return
+        blocked_at = _utcnow().isoformat().replace("+00:00", "Z")
+        updates = {
+            "valid": False,
+            f"{normalized_module}_blocked": True,
+            f"{normalized_module}_eligible": False,
+            "link_workbench_retry_blocked": True,
+            "link_workbench_block_reason": str(reason or error_code)[:500],
+            "link_workbench_block_code": str(error_code or "account_blocked")[:200],
+            "link_workbench_blocked_at": blocked_at,
+        }
+        if status_code is not None:
+            updates.update(
+                {
+                    f"{normalized_module}_banned": True,
+                    "ban_reason": str(reason or "HTTP 401 / unauthorized")[:500],
+                    "ban_status_code": int(status_code),
+                    "banned_at": blocked_at,
+                }
+            )
         patch_account_graph(
             session,
             model,
             lifecycle_status="invalid",
-            summary_updates={
-                "valid": False,
-                "upi_banned": True,
-                "upi_eligible": False,
-                "ban_reason": str(reason or "HTTP 401 / unauthorized")[:500],
-                "ban_status_code": int(status_code or 401),
-                "banned_at": _utcnow().isoformat().replace("+00:00", "Z"),
-            },
+            summary_updates=updates,
         )
         session.commit()
+
+
+def _mark_account_upi_banned(
+    account_id: int | None,
+    *,
+    reason: str,
+    status_code: int = 401,
+) -> None:
+    _mark_account_link_blocked(
+        account_id,
+        module_key="upi",
+        reason=reason,
+        error_code="account_banned_401",
+        status_code=status_code,
+    )
 
 
 def _mark_account_link_workbench_failed(
@@ -1319,6 +1382,7 @@ def _mark_account_link_workbench_failed(
     error_code: str,
     error_message: str,
     failed_stage: str,
+    retry_blocked: bool = False,
 ) -> None:
     if not account_id or module_key not in {"upi", "kakao"}:
         return
@@ -1341,6 +1405,7 @@ def _mark_account_link_workbench_failed(
             "error_code": str(error_code or "workflow_failed")[:200],
             "error": str(error_message or "提链失败")[:1000],
             "failed_at": failed_at,
+            "retry_blocked": bool(retry_blocked),
         }
         patch_account_graph(
             session,
@@ -1582,6 +1647,14 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             "开始省流无头注册",
             detail={"stage": "registering", "run_item_id": item_id},
         )
+        registration_proxies = normalize_proxy_lines(
+            str(config.get("registration_proxy_pool") or "")
+        )
+        registration_proxy = str(item.get("proxy") or "").strip()
+        if not registration_proxy and registration_proxies:
+            registration_proxy = registration_proxies[index % len(registration_proxies)]
+        if module_key in {"upi", "kakao"} and not registration_proxy:
+            raise RuntimeError("省流无头注册需要注册代理池，禁止使用本地 IP 直连")
         registration_result = legacy_engine_bridge.run(
             "register.headless",
             run_item_id=item_id,
@@ -1590,7 +1663,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 "email": email,
                 "name": str(item.get("name") or ""),
                 "birthday": str(item.get("birthday") or ""),
-                "proxy": str(item.get("proxy") or ""),
+                "proxy": registration_proxy,
             },
             config=config,
             on_event=lambda event: _handle_bridge_event(repository, item_id, logger, event),
@@ -1599,6 +1672,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         )
         registration = dict(registration_result.get("registration") or {})
         token = str(registration.get("access_token") or "").strip()
+        session_credential = _session_credential_from_payload(registration)
         email = str(registration.get("email") or email).strip()
         if not token:
             raise RuntimeError("注册完成但未取得 access token")
@@ -1623,6 +1697,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         credential.update(
             {
                 "access_token": token,
+                "session": session_credential,
                 "email": email,
                 "inventory_source": credential.get("inventory_source") or "registration",
                 "needs_registration": False,
@@ -1658,6 +1733,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     "account_id": account_id,
                     "email": email,
                     "access_token": token,
+                    "session": _session_credential_from_payload(registration),
                     "needs_registration": False,
                     "_registration": registration,
                 }
@@ -1722,6 +1798,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         account_id = int(item.get("account_id") or 0) or None
         email = str(item.get("email") or "").strip()
         token = _token_from_payload(item)
+        session_credential = _session_credential_from_payload(item)
         final_result: dict[str, Any] = {
             "module_key": module_key,
             "entry_mode": entry_mode,
@@ -1914,7 +1991,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                 run_item_id=item_id,
                                 account_id=account_id,
                                 email=email,
-                                token=token,
+                                session_cookie=session_credential,
                                 link=link,
                                 config=item_config,
                                 final_result=final_result,
@@ -2175,20 +2252,67 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             )
             status = "cancelled" if cancelled else "failed"
             error_text = str(exc)[:1000]
-            if module_key == "upi" and account_id and is_upi_unauthorized_failure(
-                error_code=error_code,
-                error_message=error_text,
-                result=final_result,
-            ):
+            unauthorized = bool(
+                account_id
+                and (
+                    (
+                        module_key == "upi"
+                        and is_upi_unauthorized_failure(
+                            error_code=error_code,
+                            error_message=error_text,
+                            result=final_result,
+                        )
+                    )
+                    or (
+                        module_key == "kakao"
+                        and is_kakao_unauthorized_failure(
+                            error_code=error_code,
+                            error_message=error_text,
+                            result=final_result,
+                        )
+                    )
+                )
+            )
+            blocked = bool(
+                account_id
+                and module_key == "kakao"
+                and is_kakao_blocked_failure(
+                    error_code=error_code,
+                    error_message=error_text,
+                    result=final_result,
+                )
+            )
+            retry_blocked = unauthorized or blocked
+            if unauthorized:
                 error_code = "account_banned_401"
-                error_text = "账号返回 HTTP 401，已标记封禁并禁止再次提链"
+                error_text = "Account returned HTTP 401; marked banned and excluded from future link runs"
                 final_result["account_banned"] = {
                     "banned": True,
                     "status_code": 401,
                     "reason": error_text,
                     "banned_at": _utcnow().isoformat().replace("+00:00", "Z"),
                 }
-                _mark_account_upi_banned(account_id, reason=error_text)
+                _mark_account_link_blocked(
+                    account_id,
+                    module_key=module_key,
+                    reason=error_text,
+                    error_code=error_code,
+                    status_code=401,
+                )
+            elif blocked:
+                error_code = "account_blocked"
+                error_text = "Account returned states=blocked; excluded from future link runs"
+                final_result["account_blocked"] = {
+                    "blocked": True,
+                    "reason": error_text,
+                    "blocked_at": _utcnow().isoformat().replace("+00:00", "Z"),
+                }
+                _mark_account_link_blocked(
+                    account_id,
+                    module_key=module_key,
+                    reason=error_text,
+                    error_code=error_code,
+                )
             if status == "failed" and module_key in {"upi", "kakao"}:
                 _mark_account_link_workbench_failed(
                     account_id,
@@ -2202,6 +2326,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         or final_result.get("last_stage")
                         or "completed"
                     ),
+                    retry_blocked=retry_blocked,
                 )
             repository.update_item(
                 item_id,

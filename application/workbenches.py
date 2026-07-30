@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
 import uuid
@@ -85,6 +86,23 @@ _TASK_TO_WORKBENCH_TERMINAL = {
     "interrupted": "interrupted",
     "cancelled": "cancelled",
 }
+
+
+def _chatgpt_session_credential(extra: dict[str, Any] | None) -> str:
+    values = dict(extra or {})
+    for key in ("session", "session_json", "session_cookie", "cookies"):
+        value = values.get(key)
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        text = str(value or "").strip()
+        if text:
+            return text
+    session_token = str(
+        values.get("session_token") or values.get("sessionToken") or ""
+    ).strip()
+    if session_token:
+        return f"__Secure-next-auth.session-token={session_token}"
+    return ""
 
 
 class SubscriptionVerificationError(ValueError):
@@ -2623,6 +2641,7 @@ class WorkbenchesService:
                     "email": item.email,
                     "credential": {
                         "access_token": item.token,
+                        "session": item.session,
                         "fingerprint": item.fingerprint,
                         "email": item.email,
                         "name": item.name,
@@ -2754,6 +2773,7 @@ class WorkbenchesService:
                         "email": model.email,
                         "credential": {
                             "access_token": token,
+                            "session": _chatgpt_session_credential(account.extra),
                             "email": model.email,
                             "inventory_source": "selected",
                             "needs_registration": False,
@@ -2776,6 +2796,7 @@ class WorkbenchesService:
                         "email": str(item.get("email") or ""),
                         "credential": {
                             "access_token": str(item.get("access_token") or ""),
+                            "session": str(item.get("session") or ""),
                             "email": str(item.get("email") or ""),
                             "inventory_source": str(
                                 item.get("inventory_source") or "not_run"
