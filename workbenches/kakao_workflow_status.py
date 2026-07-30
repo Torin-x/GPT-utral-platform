@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 
@@ -77,9 +78,45 @@ def is_kakao_unauthorized_failure(
     return (
         401 in statuses
         or bool(codes & {"account_banned_401", "unauthorized", "http_401"})
-        or "http 401" in text
-        or "status_code=401" in text
+        or re.search(r"(?<!\d)401(?!\d)", text) is not None
         or "unauthorized" in text
+    )
+
+
+def is_kakao_blocked_failure(
+    *,
+    error_code: str = "",
+    error_message: str = "",
+    result: dict | None = None,
+) -> bool:
+    """Return whether Kakao explicitly rejected this account as blocked."""
+
+    payload = _dict(result)
+    account_blocked = _dict(payload.get("account_blocked"))
+    if account_blocked.get("blocked") is True:
+        return True
+
+    codes = {
+        _normalized(error_code),
+        _normalized(account_blocked.get("error_code") or account_blocked.get("code")),
+    }
+    if codes & {"account_blocked", "approve_blocked", "kakao_account_blocked"}:
+        return True
+
+    text = " ".join(
+        str(value or "")
+        for value in (
+            error_message,
+            account_blocked.get("message"),
+            account_blocked.get("reason"),
+        )
+    ).lower()
+    return (
+        re.search(
+            r"\bstates?\s*=\s*block(?:ed)?(?:\s*,\s*block(?:ed)?)*\b",
+            text,
+        )
+        is not None
     )
 
 
@@ -130,6 +167,12 @@ def classify_kakao_workflow_status(
     )
 
     if is_kakao_unauthorized_failure(
+        error_code=error_code,
+        error_message=error_message,
+        result=payload,
+    ):
+        return "banned"
+    if is_kakao_blocked_failure(
         error_code=error_code,
         error_message=error_message,
         result=payload,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 import threading
 from typing import Any
 
@@ -12,9 +13,14 @@ from core.db import AccountModel, engine
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 
 
-EMAIL_IMPORT_SOURCES = {"outlook", "generic_api"}
+EMAIL_IMPORT_SOURCES = {"outlook", "generic_api", "icloud"}
 MAX_EMAIL_IMPORT_LINES = 5000
 _EMAIL_IMPORT_LOCK = threading.Lock()
+_ICLOUD_LINE_RE = re.compile(
+    r"^(?P<email>[^\s@]+@icloud\.com)\s*-\s*(?P<access_key>\S+)\s*$",
+    re.IGNORECASE,
+)
+_ICLOUD_CODE_URL = "https://icloud.rangertalking.com/api/v1/verification-code"
 
 
 def _utcnow() -> datetime:
@@ -34,8 +40,26 @@ def _is_email(value: str) -> bool:
 
 
 def _parse_line(source: str, raw: str) -> tuple[dict[str, str] | None, str, str]:
+    icloud_match = _ICLOUD_LINE_RE.fullmatch(raw)
+    if icloud_match:
+        email = icloud_match.group("email").strip()
+        access_key = icloud_match.group("access_key").strip()
+        if not _is_email(email):
+            return None, "email_invalid", "邮箱格式无效"
+        return {
+            "email": email,
+            "access_key": access_key,
+            "code_url": _ICLOUD_CODE_URL,
+            "provider_type": "icloud",
+            "delimiter": "-",
+            "original_line": raw,
+            "_source": "icloud",
+        }, "", ""
+
     delimiter = "----" if "----" in raw else "====" if "====" in raw else ""
     if not delimiter:
+        if source == "icloud":
+            return None, "icloud_format_invalid", "iCloud 每行需要使用 账号-取件密钥 格式"
         return None, "delimiter_missing", "需要使用 ---- 或 ==== 分隔字段"
     parts = [part.strip() for part in raw.split(delimiter)]
     if source == "outlook":
@@ -53,6 +77,7 @@ def _parse_line(source: str, raw: str) -> tuple[dict[str, str] | None, str, str]
             "totp_secret": parts[5] if len(parts) > 5 else "",
             "delimiter": delimiter,
             "original_line": raw,
+            "_source": "outlook",
         }, "", ""
 
     if len(parts) < 2 or not parts[0] or not parts[1]:
@@ -66,6 +91,7 @@ def _parse_line(source: str, raw: str) -> tuple[dict[str, str] | None, str, str]
         "totp_secret": parts[3] if len(parts) > 3 else "",
         "delimiter": delimiter,
         "original_line": raw,
+        "_source": "generic_api",
     }, "", ""
 
 
@@ -73,6 +99,8 @@ def _provider_credentials(source: str, record: dict[str, str]) -> dict[str, str]
     keys = (
         ("password", "client_id", "refresh_token", "access_token", "totp_secret")
         if source == "outlook"
+        else ("code_url", "access_key")
+        if source == "icloud"
         else ("code_url", "access_token", "totp_secret")
     )
     credentials = {
@@ -103,6 +131,8 @@ def _platform_credentials(
     keys = (
         ("client_id", "refresh_token", "access_token", "totp_secret")
         if source == "outlook"
+        else ("code_url", "access_key")
+        if source == "icloud"
         else ("code_url", "access_token", "totp_secret")
     )
     for key in keys:
@@ -190,7 +220,7 @@ class AccountToolsService:
     ) -> dict[str, Any]:
         normalized_source = str(source or "all").strip().lower()
         if normalized_source not in {"all", *EMAIL_IMPORT_SOURCES}:
-            raise ValueError("source 必须是 all、outlook 或 generic_api")
+            raise ValueError("source 必须是 all、outlook、generic_api 或 icloud")
         normalized_status = str("available" if status is None else status).strip().lower()
         if normalized_status not in {"available", "used", "failed", "disabled", ""}:
             raise ValueError("邮箱状态无效")
@@ -241,7 +271,7 @@ class AccountToolsService:
         if not email or not _is_email(email):
             raise ValueError("邮箱格式无效")
         if source not in EMAIL_IMPORT_SOURCES:
-            raise ValueError("source 必须是 outlook 或 generic_api")
+            raise ValueError("source 必须是 outlook、generic_api 或 icloud")
         if status not in {"available", "used", "failed", "disabled"}:
             raise ValueError("邮箱状态无效")
 
@@ -336,7 +366,7 @@ class AccountToolsService:
         data = dict(payload or {})
         source = str(data.get("source") or "").strip().lower()
         if source not in EMAIL_IMPORT_SOURCES:
-            raise ValueError("source 必须是 outlook 或 generic_api")
+            raise ValueError("source 必须是 outlook、generic_api 或 icloud")
         text = str(data.get("text") or "")
         as_registered = bool(data.get("as_registered", False))
         source_lines = text.splitlines()
@@ -366,25 +396,31 @@ class AccountToolsService:
         if not records:
             raise ValueError("没有解析到有效邮箱素材")
 
+        records_by_source: dict[str, list[dict[str, str]]] = {}
+        for record in records:
+            record_source = str(record.get("_source") or source).strip().lower()
+            records_by_source.setdefault(record_source, []).append(record)
+
         try:
-            legacy_engine_bridge.run(
-                "email.import",
-                run_item_id=0,
-                input_data={
-                    "source": source,
-                    "as_registered": as_registered,
-                    "records": [
-                        {
-                            key: value
-                            for key, value in record.items()
-                            if key != "line_number"
-                        }
-                        for record in records
-                    ],
-                },
-                config={},
-                timeout=60,
-            )
+            for record_source, source_records in records_by_source.items():
+                legacy_engine_bridge.run(
+                    "email.import",
+                    run_item_id=0,
+                    input_data={
+                        "source": record_source,
+                        "as_registered": as_registered,
+                        "records": [
+                            {
+                                key: value
+                                for key, value in record.items()
+                                if key not in {"line_number", "_source"}
+                            }
+                            for record in source_records
+                        ],
+                    },
+                    config={},
+                    timeout=60,
+                )
         except LegacyBridgeError as exc:
             raise ValueError(
                 f"邮箱素材同步到注册运行时失败: {type(exc).__name__}"
@@ -398,6 +434,7 @@ class AccountToolsService:
         with Session(engine) as session:
             for record in records:
                 email = record["email"]
+                record_source = str(record.get("_source") or source).strip().lower()
                 models_by_platform = {
                     platform_name: session.exec(
                         select(AccountModel)
@@ -434,7 +471,7 @@ class AccountToolsService:
                 for model in sync_models:
                     account_id = int(model.id or 0)
                     graph = load_account_graphs(session, [account_id]).get(account_id, {})
-                    existing_resource = _find_provider_resource(graph, source, email)
+                    existing_resource = _find_provider_resource(graph, record_source, email)
                     existing_metadata = dict(existing_resource.get("metadata") or {})
                     existing_status = str(
                         existing_metadata.get("status")
@@ -447,7 +484,7 @@ class AccountToolsService:
                     status_value = "used" if effective_registered else existing_status
                     resource_metadata: dict[str, Any] = {
                         "email": email,
-                        "source": source,
+                        "source": record_source,
                         "status": status_value,
                         "as_registered": effective_registered,
                         "imported_at": existing_metadata.get("imported_at") or now_iso,
@@ -457,9 +494,9 @@ class AccountToolsService:
                         resource_metadata["used_at"] = existing_metadata.get("used_at") or now_iso
                         resource_metadata["completed_at"] = existing_metadata.get("completed_at") or now_iso
 
-                    provider_credentials = _provider_credentials(source, record)
+                    provider_credentials = _provider_credentials(record_source, record)
                     platform_credentials = _platform_credentials(
-                        source,
+                        record_source,
                         record,
                         as_registered=model.platform == "chatgpt",
                     )
@@ -467,7 +504,7 @@ class AccountToolsService:
                     changed = changed or _has_changes(
                         model=model,
                         graph=graph,
-                        source=source,
+                        source=record_source,
                         record=record,
                         as_registered=effective_registered,
                         provider_credentials=provider_credentials,
@@ -493,7 +530,7 @@ class AccountToolsService:
                             else status_value
                         ),
                         summary_updates={
-                            "email_source": source,
+                            "email_source": record_source,
                             "imported_registered": effective_registered,
                             "mailbox_status": status_value,
                             "mailbox_imported_at": resource_metadata["imported_at"],
@@ -502,12 +539,12 @@ class AccountToolsService:
                         provider_accounts=[
                             {
                                 "provider_type": "mailbox",
-                                "provider_name": source,
+                                "provider_name": record_source,
                                 "login_identifier": email,
                                 "display_name": email,
                                 "credentials": provider_credentials,
                                 "metadata": {
-                                    "source": source,
+                                    "source": record_source,
                                     "status": status_value,
                                     "as_registered": effective_registered,
                                 },
@@ -516,7 +553,7 @@ class AccountToolsService:
                         provider_resources=[
                             {
                                 "provider_type": "mailbox",
-                                "provider_name": source,
+                                "provider_name": record_source,
                                 "resource_type": "mailbox",
                                 "resource_identifier": email,
                                 "handle": email,
@@ -539,7 +576,7 @@ class AccountToolsService:
         workbench_backup.request_snapshot("email_materials_imported")
         result = {
             "ok": True,
-            "source": source,
+            "source": next(iter(records_by_source)) if len(records_by_source) == 1 else "mixed",
             "as_registered": as_registered,
             "parsed": len(records),
             "inserted": inserted,
@@ -548,4 +585,8 @@ class AccountToolsService:
             "errors": errors,
             "_registered_account_ids": registered_account_ids,
         }
+        if len(records_by_source) > 1:
+            result["source_counts"] = {
+                key: len(value) for key, value in records_by_source.items()
+            }
         return result

@@ -244,7 +244,7 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
       enabled: false,
       cdk_pool: '',
       used_cdk_pool: '',
-      base_url: 'https://upi.i7wap.xyz',
+      base_url: 'https://customer.i7wap.xyz',
       submit_timeout: 75,
       status_timeout: 30,
       poll_interval: 15,
@@ -1503,7 +1503,7 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
                   </div>
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <div><FieldLabel>{text(language, 'API 地址', 'API base URL')}</FieldLabel><input value="https://upi.i7wap.xyz" readOnly className="control-surface opacity-75" /></div>
+                  <div><FieldLabel>{text(language, 'API 地址', 'API base URL')}</FieldLabel><input value="https://customer.i7wap.xyz" readOnly className="control-surface opacity-75" /></div>
                   <div><FieldLabel>{text(language, '提交超时（秒）', 'Submit timeout (s)')}</FieldLabel><input type="number" min="5" max="300" value={draft.submit_timeout || 75} onChange={(event) => update('submit_timeout', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '状态轮询间隔（秒）', 'Status poll interval (s)')}</FieldLabel><input type="number" min="1" max="60" value={draft.poll_interval || 15} onChange={(event) => update('poll_interval', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '单次状态请求超时（秒）', 'Status request timeout (s)')}</FieldLabel><input type="number" min="5" max="120" value={draft.status_timeout || 30} onChange={(event) => update('status_timeout', Number(event.target.value))} className="control-surface" /></div>
@@ -1955,7 +1955,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const moduleFailure = activityModule ? workbenchFailures[activityModule] : null
                 const upiPool = item.upi_pool && typeof item.upi_pool === 'object' ? item.upi_pool : {}
                 const upiPoolUnavailable = activityModule === 'upi' && upiPool.selectable === false
-                const selectionBlocked = activityModule === 'upi' ? upiPoolUnavailable : Boolean(moduleFailure?.failed)
+                const selectionBlocked = activityModule === 'upi' ? upiPoolUnavailable : Boolean(moduleFailure?.retry_blocked)
                 const upiPoolLabel = ({
                   in_use: text(language, '运行中', 'In use'),
                   holding_link: text(language, '链接有效', 'Link active'),

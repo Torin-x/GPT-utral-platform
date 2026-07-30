@@ -18,6 +18,9 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+HOST_ROOT = ROOT.parent.parent
+if str(HOST_ROOT) not in sys.path:
+    sys.path.append(str(HOST_ROOT))
 
 PROTOCOL_VERSION = 1
 PROXY_SECRET_RE = re.compile(r"(?P<scheme>https?|socks5h?)://[^\s/@:]+:[^\s/@]+@", re.I)
@@ -57,6 +60,133 @@ def emit(event_type: str, **payload: Any) -> None:
 def safe_message(value: Any) -> str:
     text = str(value or "")
     return PROXY_SECRET_RE.sub(lambda m: f"{m.group('scheme')}://***:***@", text)[:4000]
+
+
+def _is_icloud_pool_row(value: Any) -> bool:
+    row = dict(value) if isinstance(value, dict) else {}
+    provider = str(row.get("provider_type") or row.get("provider") or "").strip().lower()
+    email = str(row.get("email") or "").strip().lower()
+    access_key = str(row.get("access_key") or "").strip()
+    return provider == "icloud" or (email.endswith("@icloud.com") and bool(access_key))
+
+
+def _legacy_email_source(source: str) -> str:
+    return "outlook" if str(source or "").strip().lower() == "outlook" else "generic_api"
+
+
+def _logical_pool_summary(rows: list[dict[str, Any]]) -> dict[str, int]:
+    summary = {"available": 0, "used": 0, "failed": 0, "disabled": 0}
+    for row in rows:
+        status = str(row.get("status") or "available").strip().lower()
+        summary[status] = summary.get(status, 0) + 1
+    summary["total"] = sum(value for key, value in summary.items() if key != "total")
+    return summary
+
+
+def _apply_generic_record_metadata(legacy_db: Any, records: list[dict[str, Any]]) -> None:
+    rows = legacy_db._load_generic_api_emails()
+    changed = False
+    for raw in records:
+        email = str(raw.get("email") or "").strip()
+        row = legacy_db._find_by_email(rows, email) if email else None
+        if row is None:
+            continue
+        for key in (
+            "access_key",
+            "provider_type",
+            "access_token",
+            "totp_secret",
+            "original_line",
+        ):
+            value = str(raw.get(key) or "").strip()
+            if value and row.get(key) != value:
+                row[key] = value
+                changed = True
+    if changed:
+        legacy_db._save_generic_api_emails(rows)
+
+
+def _install_icloud_mailbox_adapter() -> None:
+    from core import db as legacy_db
+    from core import generic_api_mail_client
+
+    if getattr(generic_api_mail_client, "_icloud_adapter_installed", False):
+        return
+    from workbenches.icloud_mailbox import wait_for_verification_code
+
+    original_fetch = generic_api_mail_client.fetch_latest_otp
+
+    def fetch_latest_otp(
+        email: str,
+        after_ts: float | None = None,
+        max_wait: int | None = None,
+        poll_interval: int | None = None,
+        settle_seconds: int | None = None,
+    ) -> str:
+        row = legacy_db.get_generic_api_email_by_email(email)
+        if not _is_icloud_pool_row(row):
+            return original_fetch(
+                email,
+                after_ts=after_ts,
+                max_wait=max_wait,
+                poll_interval=poll_interval,
+                settle_seconds=settle_seconds,
+            )
+        access_key = str((row or {}).get("access_key") or "").strip()
+        return wait_for_verification_code(
+            access_key,
+            max_wait=float(max_wait or generic_api_mail_client._email_cfg.OTP_MAX_WAIT),
+            poll_interval=float(poll_interval or 20),
+            after_ts=after_ts,
+            log=lambda message: log(message, stage="registration_otp"),
+        )
+
+    generic_api_mail_client.fetch_latest_otp = fetch_latest_otp
+    generic_api_mail_client._icloud_adapter_installed = True
+
+
+def _registration_session_material(
+    session_payload: dict[str, Any],
+    captured: dict[str, Any],
+) -> dict[str, Any]:
+    payload = dict(session_payload or {})
+    if not payload:
+        extra = dict(captured.get("extra") or {})
+        payload = {
+            key: value
+            for key, value in {
+                "user": extra.get("user"),
+                "account": extra.get("account"),
+                "expires": extra.get("expires"),
+                "accessToken": captured.get("access_token"),
+            }.items()
+            if value not in (None, "", {}, [])
+        }
+    session_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    storage_state = dict((captured.get("extra") or {}).get("storage_state") or {})
+    cookies = [
+        dict(item)
+        for item in storage_state.get("cookies") or []
+        if isinstance(item, dict) and str(item.get("name") or "").strip()
+    ]
+    session_token = next(
+        (
+            str(item.get("value") or "").strip()
+            for item in cookies
+            if str(item.get("name") or "") == "__Secure-next-auth.session-token"
+        ),
+        "",
+    )
+    cookie_header = "; ".join(
+        f"{str(item.get('name') or '').strip()}={str(item.get('value') or '').strip()}"
+        for item in cookies
+        if str(item.get("value") or "").strip()
+    )
+    return {
+        "session": session_json,
+        "session_token": session_token,
+        "cookies": cookie_header,
+    }
 
 
 def log(message: str, *, stage: str = "engine", level: str = "info") -> None:
@@ -628,7 +758,15 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
         if source_key in config:
             setattr(email_config, target_key, config.get(source_key))
             setattr(legacy_config, target_key, config.get(source_key))
-    available_materials = path_bindings["_OUTLOOK_JSON"].is_file() or path_bindings["_OUTLOOK_TXT"].is_file()
+    available_materials = any(
+        path_bindings[key].is_file()
+        for key in (
+            "_OUTLOOK_JSON",
+            "_OUTLOOK_TXT",
+            "_GENERIC_API_EMAIL_JSON",
+            "_GENERIC_API_EMAIL_TXT",
+        )
+    )
     use_email_service = config.get("legacy_use_email_service")
     if use_email_service is None:
         env_value = str(runtime_env.get("USE_EMAIL_SERVICE") or "").strip().lower()
@@ -1441,8 +1579,22 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     from core import headless_registration
     from config import email as email_config
 
+    _install_icloud_mailbox_adapter()
+
     captured: dict[str, Any] = {}
+    captured_session: dict[str, Any] = {}
     active_reporter: _RegistrationProgress | None = None
+
+    original_browser_session = headless_registration._browser_session
+
+    def capture_browser_session(*args: Any, **kwargs: Any):
+        session_payload, session_page = original_browser_session(*args, **kwargs)
+        if isinstance(session_payload, dict) and session_payload.get("accessToken"):
+            captured_session.clear()
+            captured_session.update(session_payload)
+        return session_payload, session_page
+
+    headless_registration._browser_session = capture_browser_session
 
     def capture_account(**kwargs):
         captured.update(kwargs)
@@ -1524,10 +1676,32 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         # Reuse the source project's original material selection rules without
         # copying or rewriting its email-pool and OTP core.
         from core.registration_service import _prepare_registration_args
+        from core import db as legacy_db
 
         emit("progress", stage="registration_material", message="正在领取注册邮箱材料")
         with legacy_email_pool_lock(runtime):
-            acquired_email, acquired_name, acquired_birthday = _prepare_registration_args()
+            generic_rows = legacy_db._load_generic_api_emails()
+            icloud_row = next(
+                (
+                    row
+                    for row in sorted(generic_rows, key=lambda item: int(item.get("id") or 0))
+                    if str(row.get("status") or "available") == "available"
+                    and _is_icloud_pool_row(row)
+                ),
+                None,
+            )
+            if icloud_row is not None:
+                icloud_row["status"] = "used"
+                icloud_row["used_at"] = legacy_db._now()
+                icloud_row["note"] = None
+                legacy_db._save_generic_api_emails(generic_rows)
+                acquired_email, acquired_name, acquired_birthday = (
+                    str(icloud_row.get("email") or ""),
+                    "User",
+                    "1995-05-15",
+                )
+            else:
+                acquired_email, acquired_name, acquired_birthday = _prepare_registration_args()
         email = acquired_email
         name = name or acquired_name
         birthday = birthday or acquired_birthday
@@ -1586,7 +1760,14 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
             log(str(result.get("error") or "registration failed"), stage="registering", level="warning")
     if not result.get("success"):
         raise RuntimeError(str(result.get("error") or "registration failed"))
-    return {"ok": True, "registration": {**captured, **result}}
+    headless_registration._browser_session = original_browser_session
+    registration = {**captured, **result}
+    session_material = _registration_session_material(captured_session, registration)
+    extra = dict(registration.get("extra") or {})
+    extra.update({key: value for key, value in session_material.items() if value})
+    registration.update({key: value for key, value in session_material.items() if value})
+    registration["extra"] = extra
+    return {"ok": True, "registration": registration}
 
 
 def run_bridge_ping(_request: dict[str, Any]) -> dict[str, Any]:
@@ -1659,6 +1840,9 @@ def _upsert_registered_email_accounts(
             )
         else:
             assign(pool, "code_url", raw.get("code_url") or raw.get("url"))
+            if source == "icloud":
+                assign(pool, "access_key", raw.get("access_key"))
+                assign(pool, "provider_type", "icloud")
             original_line = legacy_db._generic_api_email_line(
                 {"email": email, "code_url": raw.get("code_url") or raw.get("url")}
             )
@@ -1710,9 +1894,11 @@ def _upsert_registered_email_accounts(
     if new_records:
         inserted, source_skipped = legacy_db.import_registered_email_accounts(
             new_records,
-            source=source,
+            source=_legacy_email_source(source),
         )
         skipped += int(source_skipped)
+        if source != "outlook":
+            _apply_generic_record_metadata(legacy_db, new_records)
     return int(inserted), int(updated), int(skipped)
 
 
@@ -1742,6 +1928,8 @@ def _upsert_email_pool_records(
         keys = (
             ("password", "client_id", "refresh_token", "access_token", "totp_secret")
             if source == "outlook"
+            else ("code_url", "access_key", "provider_type")
+            if source == "icloud"
             else ("code_url", "access_token", "totp_secret")
         )
         for key in keys:
@@ -1774,6 +1962,7 @@ def _upsert_email_pool_records(
             inserted, source_skipped = legacy_db.import_outlook_accounts(new_records)
         else:
             inserted, source_skipped = legacy_db.import_generic_api_emails(new_records)
+            _apply_generic_record_metadata(legacy_db, new_records)
         skipped += int(source_skipped)
     return int(inserted), int(updated), int(skipped)
 
@@ -1782,8 +1971,8 @@ def run_email_import(request: dict[str, Any]) -> dict[str, Any]:
     """Persist imported mailbox material through the source project's DB core."""
     data = dict(request.get("input") or {})
     source = str(data.get("source") or "").strip().lower()
-    if source not in {"outlook", "generic_api"}:
-        raise ValueError("source must be outlook or generic_api")
+    if source not in {"outlook", "generic_api", "icloud"}:
+        raise ValueError("source must be outlook, generic_api or icloud")
     records = [dict(item) for item in data.get("records") or [] if isinstance(item, dict)]
     if not records:
         raise ValueError("records must not be empty")
@@ -1882,8 +2071,8 @@ def run_email_pool_list(request: dict[str, Any]) -> dict[str, Any]:
     """Return a public, status-filtered view of the redirected source pool."""
     data = dict(request.get("input") or {})
     source = str(data.get("source") or "").strip().lower()
-    if source not in {"outlook", "generic_api"}:
-        raise ValueError("source must be outlook or generic_api")
+    if source not in {"outlook", "generic_api", "icloud"}:
+        raise ValueError("source must be outlook, generic_api or icloud")
     raw_status = data.get("status")
     status = str("available" if raw_status is None else raw_status).strip().lower()
     if status not in {"available", "used", "failed", "disabled", ""}:
@@ -1893,16 +2082,22 @@ def run_email_pool_list(request: dict[str, Any]) -> dict[str, Any]:
     from core import db as legacy_db
 
     with legacy_email_pool_lock(runtime):
-        rows = (
-            legacy_db.list_outlook_pool(status=status or None, limit=limit)
-            if source == "outlook"
-            else legacy_db.list_generic_api_email_pool(status=status or None, limit=limit)
-        )
-        summary = (
-            legacy_db.outlook_pool_summary()
-            if source == "outlook"
-            else legacy_db.generic_api_email_pool_summary()
-        )
+        if source == "outlook":
+            rows = legacy_db.list_outlook_pool(status=status or None, limit=limit)
+            summary = legacy_db.outlook_pool_summary()
+        else:
+            all_rows = legacy_db.list_generic_api_email_pool(status=None, limit=5000)
+            logical_rows = [
+                row
+                for row in all_rows
+                if _is_icloud_pool_row(row) == (source == "icloud")
+            ]
+            summary = _logical_pool_summary(logical_rows)
+            rows = [
+                row
+                for row in logical_rows
+                if not status or str(row.get("status") or "available") == status
+            ][:limit]
     public_rows = [
         {
             "id": int(row.get("id") or 0),
@@ -1949,12 +2144,14 @@ def run_email_pool_material(request: dict[str, Any]) -> dict[str, Any]:
             }
         generic = legacy_db._find_by_email(legacy_db._load_generic_api_emails(), email)
         if generic is not None:
+            logical_source = "icloud" if _is_icloud_pool_row(generic) else "generic_api"
             return {
                 "ok": True,
                 "material": {
-                    "source": "generic_api",
+                    "source": logical_source,
                     "email": email,
                     "code_url": str(generic.get("code_url") or generic.get("url") or ""),
+                    "access_key": str(generic.get("access_key") or ""),
                 },
             }
     return {"ok": False, "material": {}, "error": "mailbox material not found"}
@@ -1990,8 +2187,8 @@ def run_email_pool_status(request: dict[str, Any]) -> dict[str, Any]:
         status = str(item.get("status") or default_status).strip().lower()
         if not email:
             raise ValueError("email must not be empty")
-        if source not in {"outlook", "generic_api"}:
-            raise ValueError("source must be outlook or generic_api")
+        if source not in {"outlook", "generic_api", "icloud"}:
+            raise ValueError("source must be outlook, generic_api or icloud")
         if status not in {"available", "used", "failed", "disabled"}:
             raise ValueError("unsupported email pool status")
         key = f"{source}:{email.casefold()}"
@@ -2012,7 +2209,7 @@ def run_email_pool_status(request: dict[str, Any]) -> dict[str, Any]:
 
     updated: list[dict[str, str]] = []
     with legacy_email_pool_lock(runtime):
-        for source in ("outlook", "generic_api"):
+        for source in ("outlook", "generic_api", "icloud"):
             source_items = [item for item in normalized if item["source"] == source]
             if not source_items:
                 continue

@@ -238,6 +238,7 @@ def test_kakao_workbench_reuses_registration_queue_and_dispatches_kakao_extract(
     def fake_bridge(operation, *, run_item_id, input_data=None, **_kwargs):
         operations.append(operation)
         if operation == "register.headless":
+            assert input_data["proxy"] == "http://register.example:8080"
             return {
                 "ok": True,
                 "registration": {
@@ -282,6 +283,9 @@ def test_kakao_workbench_reuses_registration_queue_and_dispatches_kakao_extract(
             "module_key": "kakao",
             "entry_mode": "auto_register",
             "concurrency": 1,
+            "config_snapshot": {
+                "registration_proxy_pool": "http://register.example:8080",
+            },
             "items": [
                 {
                     "run_item_id": item["id"],
@@ -508,6 +512,7 @@ def test_kakao_concurrency_runs_customer_api_and_queues_codex(monkeypatch):
     extraction_rows = []
     submit_rows = []
     codex_accounts = []
+    first_submissions = threading.Barrier(2)
 
     def fake_bridge(operation, *, run_item_id, input_data=None, config=None, **_kwargs):
         nonlocal bridge_active, bridge_peak, bridge_calls
@@ -536,10 +541,13 @@ def test_kakao_concurrency_runs_customer_api_and_queues_codex(monkeypatch):
             "extraction": {"payment_method": "kakao_pay"},
         }
 
-    def fake_submit(access_token, link, **kwargs):
+    def fake_submit(session_cookie, link, **kwargs):
         code = str(kwargs["cdk_key"])
         with lock:
-            submit_rows.append((code, link, access_token))
+            submit_rows.append((code, link, session_cookie))
+            submit_number = len(submit_rows)
+        if submit_number <= 2:
+            first_submissions.wait(timeout=5)
         return {
             "order_id": f"order-{code}",
             "order_no": f"KK-{code}",
@@ -599,6 +607,7 @@ def test_kakao_concurrency_runs_customer_api_and_queues_codex(monkeypatch):
                     "sequence": item["sequence"],
                     "email": item["email"],
                     "access_token": item["credential"]["access_token"],
+                    "session": f"SESSION_{item['sequence']}",
                 }
                 for item in stored
             ],
@@ -614,7 +623,7 @@ def test_kakao_concurrency_runs_customer_api_and_queues_codex(monkeypatch):
     assert len(submit_rows) == 3
     assert {row[0] for row in submit_rows} == set(codes)
     assert len({row[1] for row in submit_rows}) == 3
-    assert {row[2] for row in submit_rows} == {f"TOKEN_{index}" for index in range(1, 4)}
+    assert {row[2] for row in submit_rows} == {f"SESSION_{index}" for index in range(1, 4)}
     assert len(codex_accounts) == 3
     assert logger.success == 3
     assert logger.finished == "succeeded"
@@ -819,7 +828,10 @@ def test_upi_registration_pool_prepares_and_persists_before_main_flow(monkeypatc
             "module_key": "upi",
             "entry_mode": "existing_accounts",
             "concurrency": 1,
-            "config_snapshot": {"account_inventory_target": 1},
+            "config_snapshot": {
+                "account_inventory_target": 1,
+                "registration_proxy_pool": "http://register.example:8080",
+            },
             "items": [
                 {
                     "run_item_id": existing["id"],
@@ -891,6 +903,9 @@ def test_upi_registration_failure_is_terminal_and_not_resubmitted(monkeypatch):
             "module_key": "upi",
             "entry_mode": "existing_accounts",
             "concurrency": 1,
+            "config_snapshot": {
+                "registration_proxy_pool": "http://register.example:8080",
+            },
             "items": [
                 {
                     "run_item_id": placeholder["id"],
@@ -1074,6 +1089,35 @@ def test_mark_upi_banned_projects_401_into_account_graph():
         assert summary["upi_banned"] is True
         assert summary["upi_eligible"] is False
         assert summary["ban_status_code"] == 401
+
+
+def test_mark_kakao_blocked_projects_permanent_retry_lock():
+    from application.workbench_pipeline import _mark_account_link_blocked
+
+    with Session(engine) as session:
+        account = AccountModel(platform="chatgpt", email="pipeline-blocked@example.com", password="pw")
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        account_id = int(account.id or 0)
+
+    _mark_account_link_blocked(
+        account_id,
+        module_key="kakao",
+        reason="states=blocked",
+        error_code="account_blocked",
+    )
+
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        assert overview.lifecycle_status == "invalid"
+        assert overview.validity_status == "invalid"
+        summary = overview.get_summary()
+        assert summary["kakao_blocked"] is True
+        assert summary["kakao_eligible"] is False
+        assert summary["link_workbench_retry_blocked"] is True
+        assert summary["link_workbench_block_code"] == "account_blocked"
 
 
 def test_global_local_proxy_port_overrides_url_port(monkeypatch):

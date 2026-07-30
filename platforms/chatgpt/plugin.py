@@ -1,4 +1,5 @@
 """ChatGPT / Codex CLI 平台插件"""
+import json
 import os
 import re
 import secrets
@@ -17,6 +18,12 @@ def _result_text(result, key: str) -> str:
     if isinstance(result, dict):
         return str(result.get(key, "") or "")
     return str(getattr(result, key, "") or "")
+
+
+def _session_json(value) -> str:
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return str(value or "").strip()
 
 
 def _assert_complete_oauth_callback(result) -> None:
@@ -267,6 +274,7 @@ class ChatGPTPlatform(BasePlatform):
                 "session_token": result.get("session_token", ""),
                 "workspace_id": result.get("workspace_id", ""),
                 "cookies": result.get("cookies", ""),
+                "session": _session_json(result.get("session")),
                 "profile": result.get("profile", {}),
                 "expires_at": result.get("expires_at", ""),
             },
@@ -350,9 +358,9 @@ class ChatGPTPlatform(BasePlatform):
                     "session_token": session_token,
                     "workspace_id": result.workspace_id,
                     "cookies": metadata.get("cookies", ""),
+                    "session": _session_json(metadata.get("session")),
                     "profile": metadata.get("profile", {}),
                     "expires_at": metadata.get("expires_at", ""),
-                    "session": metadata.get("session", {}),
                 },
             )
 

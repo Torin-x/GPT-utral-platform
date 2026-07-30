@@ -53,6 +53,7 @@ def _metadata_from_container(container: Any) -> tuple[str, str]:
 @dataclass(frozen=True, slots=True)
 class ParsedCredential:
     token: str
+    session: str
     fingerprint: str
     email: str
     name: str
@@ -76,7 +77,14 @@ class ParsedCredential:
         }
 
 
-def _credential(token: str, *, email: str = "", name: str = "", now: int = 0) -> ParsedCredential:
+def _credential(
+    token: str,
+    *,
+    email: str = "",
+    name: str = "",
+    session: str = "",
+    now: int = 0,
+) -> ParsedCredential:
     claims = _decode_segment(token)
     profile = claims.get("https://api.openai.com/profile")
     auth = claims.get("https://api.openai.com/auth")
@@ -95,6 +103,7 @@ def _credential(token: str, *, email: str = "", name: str = "", now: int = 0) ->
         expires_at = 0
     return ParsedCredential(
         token=token,
+        session=session,
         fingerprint=hashlib.sha256(token.encode("utf-8")).hexdigest(),
         email=resolved_email,
         name=resolved_name,
@@ -120,7 +129,25 @@ def parse_credentials(value: str, *, now: int = 0) -> list[ParsedCredential]:
             return
         seen.add(token)
         email, name = _metadata_from_container(container)
-        found.append(_credential(token, email=email, name=name, now=now))
+        session = ""
+        if isinstance(container, dict) and any(
+            isinstance(container.get(key), str)
+            for key in ("accessToken", "access_token")
+        ):
+            session = json.dumps(
+                container,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        found.append(
+            _credential(
+                token,
+                email=email,
+                name=name,
+                session=session,
+                now=now,
+            )
+        )
 
     def walk(node: Any, context: Any = None) -> None:
         if isinstance(node, dict):

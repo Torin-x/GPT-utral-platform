@@ -7,7 +7,7 @@ from urllib.parse import urljoin
 import requests
 
 
-DEFAULT_API_BASE = "https://upi.i7wap.xyz"
+DEFAULT_API_BASE = "https://customer.i7wap.xyz"
 
 
 @dataclass(slots=True)
@@ -50,7 +50,7 @@ def _normalized_base(_value: str) -> str:
 
 
 def submit_order(
-    access_token: str,
+    session_cookie: str,
     payment_url: str,
     *,
     cdk_key: str,
@@ -58,11 +58,14 @@ def submit_order(
     timeout: float = 75.0,
     session: requests.Session | None = None,
 ) -> dict[str, Any]:
-    token = str(access_token or "").strip()
+    session_value = str(session_cookie or "").strip()
     link = str(payment_url or "").strip()
     key = str(cdk_key or "").strip()
-    if not token:
-        raise KakaoOpenApiError("access_token_required", "韩国 API 支付需要账号 Access Token")
+    if not session_value:
+        raise KakaoOpenApiError(
+            "session_cookie_required",
+            "韩国 API 支付需要 ChatGPT Session Cookie 或 Session JSON",
+        )
     if not link.startswith(("http://", "https://")):
         raise KakaoOpenApiError(
             "payment_url_required", "韩国 API 支付需要本地生成的 NicePay 长链"
@@ -77,7 +80,7 @@ def submit_order(
             json={
                 "channel": "KAKAO_KK",
                 "mode": "READY_LINK",
-                "access_token": token,
+                "session_cookie": session_value,
                 "payment_url": link,
                 "payment_method": "kakao_pay",
             },

@@ -4,6 +4,7 @@ from typing import Any, Iterable
 
 from workbenches.kakao_workflow_status import (
     classify_kakao_workflow_status,
+    is_kakao_blocked_failure,
     is_kakao_unauthorized_failure,
 )
 
@@ -75,6 +76,16 @@ def classify_kakao_account_pool_state(
             KAKAO_POOL_BLOCKED,
             workflow_status=workflow_status,
             reason="account_banned_401",
+        )
+    if is_kakao_blocked_failure(
+        error_code=error_code,
+        error_message=error_message,
+        result=payload,
+    ):
+        return _pool_result(
+            KAKAO_POOL_BLOCKED,
+            workflow_status=workflow_status,
+            reason="account_blocked",
         )
     if workflow_status == "not_eligible":
         return _pool_result(

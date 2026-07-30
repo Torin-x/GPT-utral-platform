@@ -75,6 +75,7 @@ def _record_workbench_attempt(
     module_key: str,
     suffix: str,
     result: dict | None = None,
+    error_message: str = "",
 ) -> int:
     with Session(engine) as session:
         run = WorkbenchRunModel(
@@ -94,6 +95,7 @@ def _record_workbench_attempt(
             status="failed",
             stage="completed",
             error_code="test_failure",
+            error_message=error_message,
         )
         item.set_result(result or {})
         session.add(run)
@@ -1303,6 +1305,29 @@ def test_retry_single_kakao_item_rejects_generated_link():
     )
 
     with pytest.raises(ValueError, match="generated link or payment side effect"):
+        WorkbenchesService().retry_kakao_item(item_id)
+
+
+@pytest.mark.parametrize(
+    ("error_message", "reason"),
+    [
+        ("ChatGPT /me failed 401: token_invalidated", "account_banned_401"),
+        ("approve failed: states=blocked,blocked", "account_blocked"),
+    ],
+)
+def test_retry_single_kakao_item_rejects_permanently_blocked_account(
+    error_message,
+    reason,
+):
+    account = _save_chatgpt_account(f"retry-{reason}@example.com")
+    item_id = _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix=f"retry-{reason}",
+        error_message=error_message,
+    )
+
+    with pytest.raises(ValueError, match=reason):
         WorkbenchesService().retry_kakao_item(item_id)
 
 

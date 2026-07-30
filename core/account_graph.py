@@ -23,6 +23,8 @@ PLATFORM_CREDENTIAL_TYPES: dict[str, str] = {
     "refresh_token": "token",
     "firebase_refresh_token": "token",
     "session_token": "token",
+    "session": "cookie",
+    "session_json": "cookie",
     "session_cookie": "cookie",
     "id_token": "token",
     "client_id": "identifier",

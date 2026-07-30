@@ -96,7 +96,6 @@ _KAKAO_STAGE_ORDER = {
     "completed": 9,
 }
 _KAKAO_CDK_LOCK = Lock()
-_KAKAO_CDK_RESERVATIONS: dict[int, dict[str, int]] = {}
 _FOARGE_CREDENTIAL_LOCK = Lock()
 
 
@@ -575,10 +574,16 @@ _SECRET_KEYS = {
     "refresh_token",
     "refreshToken",
     "session",
+    "session_json",
+    "session_cookie",
     "session_token",
     "sessionToken",
+    "cookies",
     "password",
     "credential",
+    "proxy",
+    "proxy_used",
+    "storage_state",
 }
 
 
@@ -625,11 +630,7 @@ def _item_dict(
             error_message=item.error_message,
         )
         result = {**result, "workflow_status": workflow_status}
-    public_credential = {
-        key: value
-        for key, value in credential.items()
-        if include_secret or key not in {"token", "access_token", "session"}
-    }
+    public_credential = credential if include_secret else _public_json(credential)
     return {
         "id": item.id,
         "run_id": item.run_id,
@@ -925,60 +926,52 @@ class WorkbenchesRepository:
             return {"removed": 0, "remaining": 0, "used": 0, "revision": 0}
         normalized_profile_id = int(profile_id or 0)
         with _KAKAO_CDK_LOCK:
-            try:
-                with Session(engine) as session:
-                    item = session.get(WorkbenchProfileModel, normalized_profile_id)
-                    if item is None or str(item.module_key or "").strip().lower() != "kakao":
-                        raise RuntimeError("kakao_profile_missing")
-                    config = dict(item.get_config() or {})
-                    payment = (
-                        dict(config.get("api_payment") or {})
-                        if isinstance(config.get("api_payment"), dict)
-                        else {}
-                    )
-                    current = [
-                        line.strip()
-                        for line in str(payment.get("cdk_pool") or "").splitlines()
-                        if line.strip() and not line.lstrip().startswith("#")
-                    ]
-                    used = [
-                        line.strip()
-                        for line in str(payment.get("used_cdk_pool") or "").splitlines()
-                        if line.strip() and not line.lstrip().startswith("#")
-                    ]
-                    remaining = [code for code in current if code not in consumed]
-                    removed = len(current) - len(remaining)
-                    if removed:
-                        used_set = set(used)
-                        for code in current:
-                            if code in consumed and code not in used_set:
-                                used.append(code)
-                                used_set.add(code)
-                        payment["cdk_pool"] = "\n".join(remaining)
-                        payment["used_cdk_pool"] = "\n".join(used)
-                        config["api_payment"] = payment
-                        item.set_config(config)
-                        item.revision = int(item.revision or 0) + 1
-                        item.updated_at = _utcnow()
-                        session.add(item)
-                        session.commit()
-                        session.refresh(item)
-                    return {
-                        "removed": removed,
-                        "remaining": len(remaining),
-                        "used": len(used),
-                        "revision": int(item.revision or 0),
-                    }
-            finally:
-                reserved = _KAKAO_CDK_RESERVATIONS.get(normalized_profile_id)
-                if reserved is not None:
-                    for code in consumed:
-                        reserved.pop(code.upper(), None)
-                    if not reserved:
-                        _KAKAO_CDK_RESERVATIONS.pop(normalized_profile_id, None)
+            with Session(engine) as session:
+                item = session.get(WorkbenchProfileModel, normalized_profile_id)
+                if item is None or str(item.module_key or "").strip().lower() != "kakao":
+                    raise RuntimeError("kakao_profile_missing")
+                config = dict(item.get_config() or {})
+                payment = (
+                    dict(config.get("api_payment") or {})
+                    if isinstance(config.get("api_payment"), dict)
+                    else {}
+                )
+                current = [
+                    line.strip()
+                    for line in str(payment.get("cdk_pool") or "").splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")
+                ]
+                used = [
+                    line.strip()
+                    for line in str(payment.get("used_cdk_pool") or "").splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")
+                ]
+                remaining = [code for code in current if code not in consumed]
+                removed = len(current) - len(remaining)
+                if removed:
+                    used_set = set(used)
+                    for code in current:
+                        if code in consumed and code not in used_set:
+                            used.append(code)
+                            used_set.add(code)
+                    payment["cdk_pool"] = "\n".join(remaining)
+                    payment["used_cdk_pool"] = "\n".join(used)
+                    config["api_payment"] = payment
+                    item.set_config(config)
+                    item.revision = int(item.revision or 0) + 1
+                    item.updated_at = _utcnow()
+                    session.add(item)
+                    session.commit()
+                    session.refresh(item)
+                return {
+                    "removed": removed,
+                    "remaining": len(remaining),
+                    "used": len(used),
+                    "revision": int(item.revision or 0),
+                }
 
     def claim_kakao_cdk(self, profile_id: int) -> str | None:
-        """Reserve the next live Kakao CDK without holding a lock during network I/O."""
+        """Return a live Kakao CDK; each key may back multiple concurrent orders."""
 
         normalized_profile_id = int(profile_id or 0)
         with _KAKAO_CDK_LOCK:
@@ -997,31 +990,10 @@ class WorkbenchesRepository:
                     for line in str(payment.get("cdk_pool") or "").splitlines()
                     if line.strip() and not line.lstrip().startswith("#")
                 ]
-            reserved = _KAKAO_CDK_RESERVATIONS.setdefault(normalized_profile_id, {})
-            code = next(
-                (candidate for candidate in current if not reserved.get(candidate.upper())),
-                None,
-            )
-            if code:
-                reserved[code.upper()] = 1
-            elif not reserved:
-                _KAKAO_CDK_RESERVATIONS.pop(normalized_profile_id, None)
-            return code
+            return current[0] if current else None
 
     def release_kakao_cdk(self, profile_id: int, code: str) -> None:
-        """Release a failed/unaccepted CDK so it remains available for a later attempt."""
-
-        normalized_profile_id = int(profile_id or 0)
-        normalized_code = str(code or "").strip()
-        if not normalized_code:
-            return
-        with _KAKAO_CDK_LOCK:
-            reserved = _KAKAO_CDK_RESERVATIONS.get(normalized_profile_id)
-            if reserved is None:
-                return
-            reserved.pop(normalized_code.upper(), None)
-            if not reserved:
-                _KAKAO_CDK_RESERVATIONS.pop(normalized_profile_id, None)
+        """Compatibility no-op: reusable Kakao CDKs are never reserved per order."""
 
     def record_kakao_cdk_usage(
         self,
@@ -2030,6 +2002,10 @@ class WorkbenchesRepository:
                                 "legacy_token",
                                 "session_token",
                                 "sessionToken",
+                                "session",
+                                "session_json",
+                                "session_cookie",
+                                "cookies",
                             ]
                         )
                     )
@@ -2050,20 +2026,44 @@ class WorkbenchesRepository:
                 )
             }
             token_by_account: dict[int, tuple[int, str]] = {}
+            session_priority = {
+                key: index
+                for index, key in enumerate(
+                    [
+                        "session",
+                        "session_json",
+                        "session_cookie",
+                        "cookies",
+                        "session_token",
+                        "sessionToken",
+                    ]
+                )
+            }
+            session_by_account: dict[int, tuple[int, str]] = {}
             for credential in credentials:
                 value = str(credential.value or "").strip()
                 if not value:
                     continue
                 account_id = int(credential.account_id)
-                rank = priority.get(str(credential.key or ""), len(priority))
-                current = token_by_account.get(account_id)
-                if current is None or rank < current[0]:
-                    token_by_account[account_id] = (rank, value)
+                rank = priority.get(str(credential.key or ""))
+                if rank is not None:
+                    current = token_by_account.get(account_id)
+                    if current is None or rank < current[0]:
+                        token_by_account[account_id] = (rank, value)
+                session_rank = session_priority.get(str(credential.key or ""))
+                if session_rank is not None:
+                    session_value = value
+                    if str(credential.key or "") in {"session_token", "sessionToken"}:
+                        session_value = f"__Secure-next-auth.session-token={value}"
+                    current_session = session_by_account.get(account_id)
+                    if current_session is None or session_rank < current_session[0]:
+                        session_by_account[account_id] = (session_rank, session_value)
             return [
                 {
                     "account_id": int(item.id or 0),
                     "email": item.email,
                     "access_token": token_by_account[int(item.id or 0)][1],
+                    "session": session_by_account.get(int(item.id or 0), (0, ""))[1],
                     "inventory_source": (
                         "returned"
                         if pool_states.get(int(item.id or 0), {}).get("workflow_status")
