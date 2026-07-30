@@ -254,15 +254,21 @@ function stageElapsed(result: any, keys: string[], now: number, active: boolean)
     const timing = timings[key]
     if (!timing || typeof timing !== 'object') return
     const explicit = Number(timing.elapsed_seconds)
-    if (Number.isFinite(explicit) && explicit >= 0) {
+    const hasExplicit = Number.isFinite(explicit) && explicit >= 0
+    const started = parseDate(timing.started_at)
+    const finished = parseDate(timing.finished_at)
+    if (active && started && !finished) {
+      total += (hasExplicit ? explicit : 0) + Math.max(0, (now - started.getTime()) / 1000)
+      found = true
+      return
+    }
+    if (hasExplicit) {
       total += explicit
       found = true
       return
     }
-    const started = parseDate(timing.started_at)
-    const finished = parseDate(timing.finished_at)
-    if (!started || (!finished && !active)) return
-    total += Math.max(0, ((finished?.getTime() ?? now) - started.getTime()) / 1000)
+    if (!started || !finished) return
+    total += Math.max(0, (finished.getTime() - started.getTime()) / 1000)
     found = true
   })
   return found ? formatDurationSeconds(total) : '—'

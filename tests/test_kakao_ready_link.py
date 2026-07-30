@@ -371,6 +371,95 @@ def test_service_routes_kr_pool_to_me_preflight(monkeypatch):
     assert captured["access_tokens"] == [("preflight-at", "preflight@example.com")]
     assert captured["outer_proxy"] == "http://127.0.0.1:7890"
     assert captured["sample_size"] is None
-    assert captured["concurrency"] == 3
+    assert captured["concurrency"] == 20
     assert result["token_account"] == "preflight@example.com"
     assert result["full_scan"] is True
+
+
+def test_proxy_pool_event_stream_reports_progress_before_completion(monkeypatch):
+    service = WorkbenchesService()
+
+    def fake_test_proxy_pool(_payload, *, progress_callback=None):
+        assert progress_callback is not None
+        progress_callback(
+            {
+                "completed": 1,
+                "total": 2,
+                "success_count": 1,
+                "failure_count": 0,
+                "concurrency": 20,
+                "elapsed_ms": 25,
+            }
+        )
+        progress_callback(
+            {
+                "completed": 2,
+                "total": 2,
+                "success_count": 1,
+                "failure_count": 1,
+                "concurrency": 20,
+                "elapsed_ms": 50,
+            }
+        )
+        return {"ok": False, "total": 2, "success_count": 1, "failure_count": 1}
+
+    monkeypatch.setattr(service, "test_proxy_pool", fake_test_proxy_pool)
+
+    events = list(service.test_proxy_pool_events({"kind": "kakao_vn"}))
+
+    assert [event["type"] for event in events] == [
+        "progress",
+        "progress",
+        "completed",
+    ]
+    assert events[0]["completed"] == 1
+    assert events[1]["completed"] == 2
+    assert events[2]["result"]["failure_count"] == 1
+
+
+def test_proxy_pool_progress_endpoint_streams_ndjson(client, monkeypatch):
+    from api import workbenches as workbenches_api
+
+    monkeypatch.setattr(
+        workbenches_api.service,
+        "test_proxy_pool_events",
+        lambda _payload: iter(
+            [
+                {
+                    "type": "progress",
+                    "completed": 1,
+                    "total": 2,
+                    "success_count": 1,
+                    "failure_count": 0,
+                    "concurrency": 20,
+                    "elapsed_ms": 25,
+                },
+                {
+                    "type": "completed",
+                    "result": {
+                        "ok": True,
+                        "total": 2,
+                        "success_count": 2,
+                        "failure_count": 0,
+                    },
+                },
+            ]
+        ),
+    )
+
+    response = client.post(
+        "/api/workbenches/upi/proxy-test/stream",
+        json={
+            "proxy_pool": "proxy-1\nproxy-2",
+            "kind": "kakao_vn",
+            "full_scan": True,
+            "concurrency": 20,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/x-ndjson")
+    events = [json.loads(line) for line in response.text.splitlines() if line]
+    assert [event["type"] for event in events] == ["progress", "completed"]
+    assert events[0]["concurrency"] == 20
+    assert events[1]["result"]["success_count"] == 2

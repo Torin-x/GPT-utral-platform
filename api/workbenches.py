@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, status
@@ -49,7 +50,7 @@ class ProxyPoolTestRequest(BaseModel):
     kind: str = "upi"
     sample_size: int = 10
     full_scan: bool = False
-    concurrency: int = 32
+    concurrency: int = 20
 
 
 class FoargeTestRequest(BaseModel):
@@ -206,6 +207,19 @@ def test_upi_proxy_pool(body: ProxyPoolTestRequest):
         return service.test_proxy_pool(body.model_dump())
     except ValueError as exc:
         _raise_validation(exc)
+
+
+@router.post("/upi/proxy-test/stream")
+def stream_upi_proxy_pool_test(body: ProxyPoolTestRequest):
+    def events():
+        for event in service.test_proxy_pool_events(body.model_dump()):
+            yield json.dumps(event, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(
+        events(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/upi/foarge-test")
