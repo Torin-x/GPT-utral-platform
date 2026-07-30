@@ -152,6 +152,7 @@ class CtfPlusAccountsService:
                 {
                     "local_proxy": resolved_proxy,
                     "outlook_proxy": resolved_proxy,
+                    "sms_proxy": resolved_proxy,
                 }
                 if resolved_proxy
                 else {}

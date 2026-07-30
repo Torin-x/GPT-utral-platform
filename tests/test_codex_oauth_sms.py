@@ -97,6 +97,7 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
     assert bridge_calls[0][1]["config"] == {
         "local_proxy": "socks5h://127.0.0.1:7898",
         "outlook_proxy": "socks5h://127.0.0.1:7898",
+        "sms_proxy": "socks5h://127.0.0.1:7898",
     }
     assert repository.updates
 

@@ -62,6 +62,12 @@ class SmsCodeTimeout(SmsProviderError):
 
 def _http() -> CurlSession:
     s = CurlSession(impersonate=IMPERSONATE)
+    raw_proxy = str(getattr(_cfg, "SMS_PROXY", "") or "").strip()
+    if raw_proxy:
+        from config.proxy import normalize_proxy_url
+
+        proxy = normalize_proxy_url(raw_proxy)
+        s.proxies = {"http": proxy, "https": proxy}
     s.timeout = _cfg.SMS_REQUEST_TIMEOUT
     return s
 
