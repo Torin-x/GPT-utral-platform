@@ -303,7 +303,34 @@ class AccountToolsService:
 
     def import_email_materials(self, payload: dict[str, Any]) -> dict[str, Any]:
         with _EMAIL_IMPORT_LOCK:
-            return self._import_email_materials_unlocked(payload)
+            result = self._import_email_materials_unlocked(payload)
+        registered_account_ids = result.pop("_registered_account_ids", [])
+        if result.get("as_registered") and registered_account_ids:
+            unique_account_ids = list(dict.fromkeys(registered_account_ids))
+            try:
+                from application.tasks import create_subscription_verify_task
+                from services.task_runtime import task_runtime
+
+                task = create_subscription_verify_task(unique_account_ids, concurrency=10)
+                task_runtime.wake_up()
+                result["verification"] = {
+                    "status": "queued",
+                    "task_id": str(task.get("task_id") or task.get("id") or ""),
+                    "total": len(unique_account_ids),
+                    "max_workers": 10,
+                }
+            except Exception:
+                result["verification"] = {
+                    "status": "failed",
+                    "task_id": "",
+                    "total": len(unique_account_ids),
+                    "success": 0,
+                    "failed": len(unique_account_ids),
+                    "unauthorized": 0,
+                    "timed_out": 0,
+                    "plans": {"free": 0, "plus": 0, "team": 0},
+                }
+        return result
 
     def _import_email_materials_unlocked(self, payload: dict[str, Any]) -> dict[str, Any]:
         data = dict(payload or {})
@@ -365,6 +392,7 @@ class AccountToolsService:
 
         inserted = 0
         updated = 0
+        registered_account_ids: list[int] = []
         now = _utcnow()
         now_iso = _iso_z(now)
         with Session(engine) as session:
@@ -391,6 +419,9 @@ class AccountToolsService:
                     session.add(primary_model)
                     session.flush()
                     models_by_platform[primary_platform] = primary_model
+
+                if as_registered and primary_model.id:
+                    registered_account_ids.append(int(primary_model.id))
 
                 effective_registered = as_registered or models_by_platform["chatgpt"] is not None
                 sync_models = [primary_model]
@@ -506,7 +537,7 @@ class AccountToolsService:
         from services.workbench_backup import workbench_backup
 
         workbench_backup.request_snapshot("email_materials_imported")
-        return {
+        result = {
             "ok": True,
             "source": source,
             "as_registered": as_registered,
@@ -515,4 +546,6 @@ class AccountToolsService:
             "updated": updated,
             "skipped": skipped,
             "errors": errors,
+            "_registered_account_ids": registered_account_ids,
         }
+        return result

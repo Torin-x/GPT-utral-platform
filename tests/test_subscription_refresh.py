@@ -7,6 +7,7 @@ import pytest
 from sqlmodel import Session, select
 
 from application.account_checks import AccountChecksService
+from application.tasks import create_subscription_verify_task, execute_task
 from application.workbenches import (
     SubscriptionVerificationError,
     WorkbenchesService,
@@ -182,6 +183,53 @@ def test_bulk_subscription_refresh_caps_concurrency_at_ten(monkeypatch):
     assert result["failed"] == 0
     assert result["max_workers"] == 10
     assert max_active == 10
+
+
+def test_import_subscription_verification_task_runs_with_ten_workers(monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_events(_service, platform, *, account_ids, max_workers):
+        captured.update(
+            platform=platform,
+            account_ids=list(account_ids),
+            max_workers=max_workers,
+        )
+        yield {"type": "started", "total": len(account_ids), "max_workers": max_workers}
+        for completed, account_id in enumerate(account_ids, start=1):
+            yield {
+                "type": "progress",
+                "completed": completed,
+                "total": len(account_ids),
+                "item": {"ok": True, "account_id": account_id, "plan": "free"},
+            }
+        yield {
+            "type": "completed",
+            "result": {
+                "total": len(account_ids),
+                "success": len(account_ids),
+                "failed": 0,
+                "plans": {"free": len(account_ids), "plus": 0, "team": 0},
+            },
+        }
+
+    monkeypatch.setattr(AccountChecksService, "refresh_plan_events", fake_events)
+    account_ids = list(range(1, 13))
+    task = create_subscription_verify_task(account_ids, concurrency=99)
+
+    execute_task(task["task_id"])
+
+    assert captured == {
+        "platform": "chatgpt",
+        "account_ids": account_ids,
+        "max_workers": 10,
+    }
+    with Session(db_module.engine) as session:
+        stored = session.get(db_module.TaskModel, task["task_id"])
+        assert stored is not None
+        assert stored.status == "succeeded"
+        assert stored.progress_current == len(account_ids)
+        assert stored.success_count == len(account_ids)
+        assert stored.get_result()["data"]["success"] == len(account_ids)
 
 
 def test_bulk_subscription_refresh_streams_cumulative_progress(monkeypatch):
