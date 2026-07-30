@@ -181,7 +181,14 @@ function runItemResult(item: any) {
 
 function parseDate(value: unknown) {
   if (!value) return null
-  const date = new Date(String(value))
+  const raw = String(value).trim()
+  if (!raw) return null
+  // Database timestamps are stored as UTC but may arrive without an offset.
+  // Mark those values explicitly so browsers do not reinterpret them as local time.
+  const normalized = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(raw)
+    ? `${raw.replace(' ', 'T')}Z`
+    : raw
+  const date = new Date(normalized)
   return Number.isNaN(date.getTime()) ? null : date
 }
 
