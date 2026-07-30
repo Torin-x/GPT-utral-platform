@@ -1543,14 +1543,6 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         from workbenches.kakao_proxy_allocator import reserve_kakao_proxy_assignments
 
         canonical = canonical_kakao_config(config)
-        if dict(canonical.get("api_payment") or {}).get("enabled"):
-            cdk_count = len(_kakao_cdk_codes(canonical))
-            if cdk_count < len(raw_items):
-                logger.finish(
-                    "failed",
-                    error=f"Kakao CDK 数量不足：需要 {len(raw_items)} 个，当前 {cdk_count} 个",
-                )
-                return
         profile_id = int(payload.get("profile_id") or 1)
         proxy_assignments, proxy_usage = reserve_kakao_proxy_assignments(
             profile_id,

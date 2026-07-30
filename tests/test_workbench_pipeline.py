@@ -480,8 +480,6 @@ def test_kakao_concurrency_runs_customer_api_and_queues_codex(monkeypatch):
     repository, run, stored = _seed_run("kakao", "manual_token", 3)
     codes = [
         "AAAA-BBBB-CCCC-DDDD",
-        "EEEE-FFFF-GGGG-HHHH",
-        "IIII-JJJJ-KKKK-LLLL",
     ]
     run_config = {
         "registration_proxy_pool": "\n".join(
@@ -614,7 +612,7 @@ def test_kakao_concurrency_runs_customer_api_and_queues_codex(monkeypatch):
     assert len({row[2] for row in extraction_rows}) == 3
     assert len({row[3] for row in extraction_rows}) == 3
     assert len(submit_rows) == 3
-    assert {row[0] for row in submit_rows}.issubset(set(codes))
+    assert {row[0] for row in submit_rows} == set(codes)
     assert len({row[1] for row in submit_rows}) == 3
     assert {row[2] for row in submit_rows} == {f"TOKEN_{index}" for index in range(1, 4)}
     assert len(codex_accounts) == 3

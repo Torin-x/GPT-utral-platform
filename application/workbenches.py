@@ -78,6 +78,13 @@ CODEX_STATUS_ALIASES = {
     "canceled": "cancelled",
 }
 _WORKBENCH_INVENTORY_CREATE_LOCK = threading.Lock()
+_ACTIVE_WORKBENCH_STATUSES = {"pending", "claimed", "running", "cancel_requested"}
+_TASK_TO_WORKBENCH_TERMINAL = {
+    "succeeded": "succeeded",
+    "failed": "failed",
+    "interrupted": "interrupted",
+    "cancelled": "cancelled",
+}
 
 
 class SubscriptionVerificationError(ValueError):
@@ -108,58 +115,104 @@ def _subscription_verification_error_code(error: Exception) -> str:
     return "subscription_verify_failed"
 
 
+def _project_terminal_task_to_run(
+    session: Session,
+    run: WorkbenchRunModel,
+    task: TaskModel,
+    *,
+    now: datetime,
+) -> bool:
+    task_status = str(task.status or "").strip().lower()
+    target = _TASK_TO_WORKBENCH_TERMINAL.get(task_status)
+    if not target:
+        return False
+
+    error_code = {
+        "failed": "task_failed",
+        "interrupted": "service_restart",
+        "cancelled": "task_cancelled",
+    }.get(task_status, "")
+    error_message = str(task.error or "").strip() or {
+        "failed": "工作台任务失败",
+        "interrupted": "服务重启结束了该运行",
+        "cancelled": "工作台任务已取消",
+    }.get(task_status, "")
+    items = session.exec(
+        select(WorkbenchRunItemModel).where(WorkbenchRunItemModel.run_id == run.id)
+    ).all()
+    normalized_module = str(run.module_key or "").strip().lower()
+    for item in items:
+        if str(item.status or "").strip().lower() not in _ACTIVE_WORKBENCH_STATUSES | {"queued"}:
+            continue
+        item.status = target
+        item.stage = "completed"
+        if error_code:
+            item.error_code = error_code
+            item.error_message = error_message
+        result = item.get_result()
+        if normalized_module == "upi":
+            result["workflow_status"] = classify_upi_workflow_status(
+                item_status=item.status,
+                item_stage=item.stage,
+                result=result,
+                error_code=item.error_code,
+                error_message=item.error_message,
+                now=now,
+            )
+            item.set_result(result)
+        elif normalized_module == "kakao":
+            result["workflow_status"] = classify_kakao_workflow_status(
+                item_status=item.status,
+                item_stage=item.stage,
+                result=result,
+                error_code=item.error_code,
+                error_message=item.error_message,
+            )
+            item.set_result(result)
+        item.finished_at = item.finished_at or now
+        item.updated_at = now
+        session.add(item)
+
+    run.success_count = sum(item.status == "succeeded" for item in items)
+    run.error_count = sum(item.status == "failed" for item in items)
+    run.status = (
+        "partially_succeeded"
+        if target == "failed" and run.success_count > 0
+        else target
+    )
+    run.stage = "completed"
+    run.finished_at = run.finished_at or now
+    run.updated_at = now
+    session.add(run)
+    return True
+
+
+def reconcile_workbench_run(run_id: str) -> bool:
+    """Project a terminal Task state into one still-active workbench run."""
+    with Session(engine) as session:
+        run = session.get(WorkbenchRunModel, str(run_id or ""))
+        if not run or str(run.status or "").strip().lower() not in _ACTIVE_WORKBENCH_STATUSES:
+            return False
+        task = session.get(TaskModel, run.task_id)
+        if not task or not _project_terminal_task_to_run(session, run, task, now=_utcnow()):
+            return False
+        session.commit()
+        return True
+
+
 def reconcile_workbench_runs_after_restart() -> None:
     """Project terminal Task recovery into workbench run/item state."""
-    active = {"pending", "claimed", "running", "cancel_requested"}
     with Session(engine) as session:
         runs = session.exec(
-            select(WorkbenchRunModel).where(WorkbenchRunModel.status.in_(active))
+            select(WorkbenchRunModel).where(
+                WorkbenchRunModel.status.in_(_ACTIVE_WORKBENCH_STATUSES)
+            )
         ).all()
         now = _utcnow()
         for run in runs:
             task = session.get(TaskModel, run.task_id)
-            if not task or task.status not in {"interrupted", "cancelled"}:
-                continue
-            target = "cancelled" if task.status == "cancelled" else "interrupted"
-            items = session.exec(
-                select(WorkbenchRunItemModel).where(WorkbenchRunItemModel.run_id == run.id)
-            ).all()
-            for item in items:
-                if item.status in {"queued", "running"}:
-                    item.status = target
-                    item.stage = "completed"
-                    item.error_code = "service_restart"
-                    item.error_message = task.error or "服务重启结束了该运行"
-                    normalized_module = str(run.module_key or "").strip().lower()
-                    if normalized_module == "upi":
-                        result = item.get_result()
-                        result["workflow_status"] = classify_upi_workflow_status(
-                            item_status=item.status,
-                            item_stage=item.stage,
-                            result=result,
-                            error_code=item.error_code,
-                            error_message=item.error_message,
-                            now=now,
-                        )
-                        item.set_result(result)
-                    elif normalized_module == "kakao":
-                        result = item.get_result()
-                        result["workflow_status"] = classify_kakao_workflow_status(
-                            item_status=item.status,
-                            item_stage=item.stage,
-                            result=result,
-                            error_code=item.error_code,
-                            error_message=item.error_message,
-                        )
-                        item.set_result(result)
-                    item.finished_at = item.finished_at or now
-                    item.updated_at = now
-                    session.add(item)
-            run.status = target
-            run.stage = "completed"
-            run.finished_at = run.finished_at or now
-            run.updated_at = now
-            session.add(run)
+            if task:
+                _project_terminal_task_to_run(session, run, task, now=now)
         session.commit()
 
 
@@ -2427,18 +2480,21 @@ class WorkbenchesService:
         from application.tasks import request_cancel
         from services.task_runtime import task_runtime
 
+        current_task = self._get_task(run["task_id"])
+        if current_task and str(current_task.get("status") or "") in _TASK_TO_WORKBENCH_TERMINAL:
+            reconcile_workbench_run(run["id"])
+            return {
+                "ok": True,
+                "run": self.repository.get_run(run["id"]),
+                "task": current_task,
+            }
+
         task = request_cancel(run["task_id"])
         if task:
             task_runtime.wake_up()
             status = str(task.get("status") or "cancel_requested")
-            if status in {"succeeded", "failed", "interrupted", "cancelled"}:
-                if status == "cancelled":
-                    self.repository.update_run(
-                        run["id"],
-                        status="cancelled",
-                        stage="cancelled",
-                        finished_at=_utcnow(),
-                    )
+            if status in _TASK_TO_WORKBENCH_TERMINAL:
+                reconcile_workbench_run(run["id"])
             else:
                 self.repository.update_run(
                     run["id"],

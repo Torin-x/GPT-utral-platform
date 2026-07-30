@@ -16,6 +16,7 @@ from core.db import (
     AccountModel,
     AccountOverviewModel,
     ExtractedLinkModel,
+    TaskModel,
     WorkbenchRunItemModel,
     WorkbenchRunModel,
     engine,
@@ -1144,6 +1145,35 @@ def test_create_manual_run_is_idempotent_and_cancel_pending():
     assert cancelled is not None
     assert cancelled["task"]["status"] == "cancelled"
     assert cancelled["run"]["status"] == "cancelled"
+
+
+def test_cancel_run_reconciles_an_already_failed_task():
+    service = WorkbenchesService()
+    created = service.create_run(
+        "kakao",
+        {
+            "entry_mode": "manual_token",
+            "credential_text": _token("failed-before-stop@example.com"),
+        },
+    )
+    run_id = created["run"]["id"]
+    task_id = created["task"]["id"]
+    with Session(engine) as session:
+        task = session.get(TaskModel, task_id)
+        task.status = "failed"
+        task.error = "Kakao startup validation failed"
+        session.add(task)
+        session.commit()
+
+    cancelled = service.cancel_run(run_id)
+
+    assert cancelled is not None
+    assert cancelled["task"]["status"] == "failed"
+    assert cancelled["run"]["status"] == "failed"
+    detail = service.get_run(run_id)
+    assert detail is not None
+    assert detail["items"][0]["status"] == "failed"
+    assert detail["items"][0]["error_code"] == "task_failed"
 
 
 def test_retry_failed_creates_a_new_run():

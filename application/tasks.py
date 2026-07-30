@@ -948,12 +948,12 @@ def _execute_workbench_pipeline_task(payload: dict[str, Any], logger: TaskLogger
     # and the vendored engine is imported only inside isolated bridge workers.
     from application.workbench_pipeline import execute_workbench_pipeline
 
+    run_id = str(payload.get("run_id") or "")
     try:
         execute_workbench_pipeline(payload, logger)
     except Exception as exc:
         error = str(exc)[:1000]
         logger.record_error(error)
-        run_id = str(payload.get("run_id") or "")
         if run_id:
             try:
                 from infrastructure.workbenches_repository import WorkbenchesRepository
@@ -968,6 +968,14 @@ def _execute_workbench_pipeline_task(payload: dict[str, Any], logger: TaskLogger
             except Exception:
                 pass
         logger.finish(TASK_STATUS_FAILED, error=error)
+    finally:
+        if run_id:
+            try:
+                from application.workbenches import reconcile_workbench_run
+
+                reconcile_workbench_run(run_id)
+            except Exception:
+                pass
 
 
 def _resolve_sms_provider_for_task(extra: dict[str, Any]) -> tuple[str, dict[str, Any]]:
