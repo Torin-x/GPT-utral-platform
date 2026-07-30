@@ -84,6 +84,7 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
     result = CtfPlusAccountsService(repository=repository).run_codex_oauth_browser(
         account_id=account.id,
         browser_mode="legacy_cloak",
+        local_proxy="socks5h://127.0.0.1:7898",
     )
 
     assert result == {
@@ -93,6 +94,11 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
     }
     assert bridge_calls[0][0] == "codex.oauth"
     assert bridge_calls[0][1]["input_data"] == {"email": account.email}
+    assert bridge_calls[0][1]["config"] == {
+        "local_proxy": "socks5h://127.0.0.1:7898",
+        "outlook_proxy": "socks5h://127.0.0.1:7898",
+        "sms_proxy": "socks5h://127.0.0.1:7898",
+    }
     assert repository.updates
 
 
@@ -231,6 +237,7 @@ def test_codex_task_deduplicates_ids_updates_graph_and_redacts_result(monkeypatc
             "sms_provider": "herosms",
             "sms_service": "dr",
             "sms_country": "187",
+            "local_proxy": "http://127.0.0.1:7890",
             "concurrency": 5,
         },
         logger,
@@ -240,6 +247,7 @@ def test_codex_task_deduplicates_ids_updates_graph_and_redacts_result(monkeypatc
     assert calls[0]["sms_provider"] == "herosms"
     assert calls[0]["sms_service"] == "dr"
     assert calls[0]["sms_country"] == "187"
+    assert calls[0]["local_proxy"] == "http://127.0.0.1:7890"
     assert logger.result_data["total"] == 1
     public = logger.result_data["results"][0]
     assert public == {
@@ -256,6 +264,33 @@ def test_codex_task_deduplicates_ids_updates_graph_and_redacts_result(monkeypatc
     assert codex["started_at"]
     assert codex["finished_at"]
     assert overview.codex_status == "succeeded"
+
+
+def test_codex_task_falls_back_to_global_local_proxy(monkeypatch):
+    account_id = _create_account("global-proxy@example.com")
+    calls = []
+
+    class Service:
+        def run_codex_oauth_browser(self, **kwargs):
+            calls.append(kwargs)
+            return {
+                "ok": True,
+                "account_id": kwargs["account_id"],
+                "email": "global-proxy@example.com",
+            }
+
+    monkeypatch.setattr(tasks_module, "CtfPlusAccountsService", Service)
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "socks5h://127.0.0.1:8899",
+    )
+
+    tasks_module._execute_codex_oauth_task(
+        {"ids": [account_id], "browser_mode": "legacy_cloak"},
+        FakeLogger("task-codex-global-proxy"),
+    )
+
+    assert calls[0]["local_proxy"] == "socks5h://127.0.0.1:8899"
 
 
 def test_codex_task_records_sanitized_failed_status(monkeypatch):

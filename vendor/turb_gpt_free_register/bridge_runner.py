@@ -569,10 +569,6 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
         if hasattr(legacy_db, key):
             setattr(legacy_db, key, value)
 
-    import config as legacy_config
-    from config import email as email_config
-    from config import proxy as proxy_config
-
     runtime_env: dict[str, Any] = {}
     runtime_env_path = runtime / ".env"
     if runtime_env_path.is_file():
@@ -587,7 +583,14 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
         except Exception:
             runtime_env = {}
 
+    # Legacy config modules read environment variables while being imported.
+    # Apply the migrated runtime values before importing any of those modules.
     _apply_runtime_env(runtime_env)
+
+    import config as legacy_config
+    from config import codex as codex_config
+    from config import email as email_config
+    from config import proxy as proxy_config
 
     email_config.OUTLOOK_ACCOUNTS_FILE = str(path_bindings["_OUTLOOK_TXT"])
     legacy_config.OUTLOOK_ACCOUNTS_FILE = email_config.OUTLOOK_ACCOUNTS_FILE
@@ -644,6 +647,14 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
     ).strip()
     email_config.OUTLOOK_PROXY = outlook_proxy
     legacy_config.OUTLOOK_PROXY = outlook_proxy
+    sms_proxy = str(
+        config.get("sms_proxy")
+        or config.get("local_proxy")
+        or runtime_env.get("SMS_PROXY")
+        or ""
+    ).strip()
+    codex_config.SMS_PROXY = sms_proxy
+    legacy_config.SMS_PROXY = sms_proxy
     proxy_config._PROXY_STATE_FILE = runtime / "注册代理状态.json"
     registration_pool = str(config.get("registration_proxy_pool") or "").strip()
     if not registration_pool:

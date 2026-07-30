@@ -76,6 +76,69 @@ print(json.dumps({"proxy": email.OUTLOOK_PROXY}))
     }
 
 
+def test_bridge_uses_local_proxy_for_sms(tmp_path):
+    result = _run_legacy(
+        """
+import json
+import bridge_runner
+from config import codex
+bridge_runner.configure_legacy_runtime({"local_proxy": "socks5h://127.0.0.1:7898"})
+print(json.dumps({"proxy": codex.SMS_PROXY}))
+""",
+        APP_DATA_DIR=str(tmp_path),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "proxy": "socks5h://127.0.0.1:7898"
+    }
+
+
+def test_bridge_loads_local_codex_auth_source_before_importing_config(tmp_path):
+    runtime = tmp_path / "legacy" / "turb-gpt-free-register"
+    runtime.mkdir(parents=True)
+    (runtime / ".env").write_text(
+        'CODEX_AUTH_URL_SOURCE="local"\n',
+        encoding="utf-8",
+    )
+    result = _run_legacy(
+        """
+import json
+import bridge_runner
+bridge_runner.configure_legacy_runtime({})
+from core import codex_oauth
+print(json.dumps({"auth_source": codex_oauth._codex_auth_url_source()}))
+""",
+        APP_DATA_DIR=str(tmp_path),
+        CODEX_AUTH_URL_SOURCE="",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {"auth_source": "local"}
+
+
+def test_sms_http_session_uses_configured_proxy():
+    result = _run_legacy(
+        """
+import json
+from config import codex
+codex.SMS_PROXY = "127.0.0.1:7897"
+from core import sms_provider
+session = sms_provider._http()
+try:
+    print(json.dumps(session.proxies, sort_keys=True))
+finally:
+    session.close()
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "http": "http://127.0.0.1:7897",
+        "https": "http://127.0.0.1:7897",
+    }
+
+
 def test_outlook_transport_failure_is_not_reported_as_otp_timeout():
     result = _run_legacy(
         """

@@ -1789,6 +1789,11 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
     sms_provider = str(payload.get("sms_provider") or "").strip()
     sms_service = str(payload.get("sms_service") or "").strip()
     sms_country = str(payload.get("sms_country") or "").strip()
+    local_proxy = str(payload.get("local_proxy") or "").strip()
+    if not local_proxy:
+        from application.workbench_pipeline import _resolve_local_proxy
+
+        local_proxy = _resolve_local_proxy({})
     task_id = str(getattr(logger, "task_id", "") or payload.get("task_id") or "")
     if logger.is_cancel_requested():
         for account_id in ids:
@@ -1827,6 +1832,7 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
                 account_id=account_id,
                 browser_mode=browser_mode,
                 bit_profile_id=bit_profile_id,
+                local_proxy=local_proxy,
                 sms_provider=sms_provider,
                 sms_service=sms_service,
                 sms_country=sms_country,

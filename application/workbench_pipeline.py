@@ -1446,6 +1446,7 @@ def _schedule_codex_oauth_followup(
                 "ids": [int(account_id)],
                 "browser_mode": str(followup.get("browser_mode") or "legacy_cloak"),
                 "bit_profile_id": str(followup.get("bit_profile_id") or ""),
+                "local_proxy": str(config.get("local_proxy") or "").strip(),
                 "concurrency": max(
                     1, min(int(followup.get("concurrency") or 1), 10)
                 ),
