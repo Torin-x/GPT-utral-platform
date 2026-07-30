@@ -237,6 +237,59 @@ def test_upi_inventory_preparation_reuses_safe_failures_before_registration():
     ]
 
 
+def test_kakao_manual_access_token_reuses_stored_account_session():
+    from core.account_graph import patch_account_graph
+
+    email = "manual-kakao-session@example.com"
+    token = _token(email)
+    account = _save_chatgpt_account(email)
+    session_json = json.dumps(
+        {"user": {"email": email}, "accessToken": token},
+        separators=(",", ":"),
+    )
+    with Session(engine) as session:
+        model = session.get(AccountModel, account["id"])
+        patch_account_graph(
+            session,
+            model,
+            primary_token=token,
+            credential_updates={
+                "access_token": token,
+                "session": session_json,
+            },
+        )
+        session.commit()
+
+    prepared = WorkbenchesService()._prepare_inputs(
+        "kakao",
+        "manual_token",
+        {"credential_text": token},
+    )
+
+    assert prepared[0]["account_id"] == account["id"]
+    assert prepared[0]["email"] == email
+    assert prepared[0]["credential"]["session"] == session_json
+
+
+def test_kakao_customer_api_rejects_manual_token_without_session_before_creation():
+    token = _token("manual-kakao-no-session@example.com")
+
+    with pytest.raises(ValueError, match="Session Cookie 或 Session JSON"):
+        WorkbenchesService().create_run(
+            "kakao",
+            {
+                "entry_mode": "manual_token",
+                "credential_text": token,
+                "options": {
+                    "api_payment": {
+                        "enabled": True,
+                        "cdk_pool": "TEST-CDK",
+                    }
+                },
+            },
+        )
+
+
 def test_upi_account_queued_under_cancelled_run_returns_to_inventory():
     account = _save_chatgpt_account("cancelled-queue@example.com")
     with Session(engine) as session:

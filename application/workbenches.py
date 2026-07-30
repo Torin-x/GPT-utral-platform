@@ -105,6 +105,52 @@ def _chatgpt_session_credential(extra: dict[str, Any] | None) -> str:
     return ""
 
 
+def _stored_chatgpt_credential(
+    access_token: str,
+    *,
+    email: str = "",
+) -> dict[str, Any]:
+    token = str(access_token or "").strip()
+    if not token:
+        return {}
+    with Session(engine) as session:
+        statement = (
+            select(AccountModel)
+            .join(
+                AccountCredentialModel,
+                AccountCredentialModel.account_id == AccountModel.id,
+            )
+            .where(
+                AccountModel.platform == "chatgpt",
+                AccountCredentialModel.scope == "platform",
+                AccountCredentialModel.key.in_(
+                    ("access_token", "accessToken", "legacy_token")
+                ),
+                AccountCredentialModel.value == token,
+            )
+            .distinct()
+            .order_by(AccountModel.updated_at.desc(), AccountModel.id.desc())
+        )
+        candidates = list(session.exec(statement).all())
+        if not candidates:
+            return {}
+        normalized_email = str(email or "").strip().lower()
+        model = next(
+            (
+                candidate
+                for candidate in candidates
+                if normalized_email and candidate.email.strip().lower() == normalized_email
+            ),
+            candidates[0],
+        )
+        account = build_platform_account(session, model)
+        return {
+            "account_id": int(model.id or 0) or None,
+            "email": model.email,
+            "session": _chatgpt_session_credential(account.extra),
+        }
+
+
 class SubscriptionVerificationError(ValueError):
     def __init__(self, message: str, *, error_code: str, attempts: int = 0):
         super().__init__(message)
@@ -2066,6 +2112,29 @@ class WorkbenchesService:
                         "task": self._get_task(existing_run["task_id"]),
                     }
             prepared = self._prepare_inputs(key, entry_mode, payload)
+            if key == "kakao" and dict(config_snapshot.get("api_payment") or {}).get(
+                "enabled"
+            ):
+                missing_session = [
+                    item
+                    for item in prepared
+                    if not bool(
+                        dict(item.get("credential") or {}).get("needs_registration")
+                    )
+                    and not _chatgpt_session_credential(
+                        dict(item.get("credential") or {})
+                    )
+                ]
+                if missing_session:
+                    labels = ", ".join(
+                        str(item.get("email") or f"#{index + 1}")
+                        for index, item in enumerate(missing_session[:5])
+                    )
+                    raise ValueError(
+                        "韩国 Customer API 支付需要 ChatGPT Session Cookie 或 Session JSON。"
+                        "只粘贴 AT 时，请使用账号库中已保存 Session 的同一账号，"
+                        f"或同时粘贴 Session JSON（缺少 Session: {labels}）"
+                    )
             return self._create_prepared_run(
                 module_key=key,
                 entry_mode=entry_mode,
@@ -2635,23 +2704,27 @@ class WorkbenchesService:
                 parsed = [item for item in parsed if item.fingerprint in selected_fingerprints]
             if not parsed:
                 raise ValueError("未解析到有效的 Access Token 或 Session JSON")
-            return [
-                {
-                    "account_id": None,
-                    "email": item.email,
-                    "credential": {
-                        "access_token": item.token,
-                        "session": item.session,
-                        "fingerprint": item.fingerprint,
-                        "email": item.email,
-                        "name": item.name,
-                        "subject": item.subject,
-                        "remote_account_id": item.account_id,
-                        "expires_at": item.expires_at,
-                    },
-                }
-                for item in parsed
-            ]
+            prepared: list[dict[str, Any]] = []
+            for item in parsed:
+                stored = _stored_chatgpt_credential(item.token, email=item.email)
+                resolved_email = str(item.email or stored.get("email") or "").strip()
+                prepared.append(
+                    {
+                        "account_id": stored.get("account_id"),
+                        "email": resolved_email,
+                        "credential": {
+                            "access_token": item.token,
+                            "session": item.session or str(stored.get("session") or ""),
+                            "fingerprint": item.fingerprint,
+                            "email": resolved_email,
+                            "name": item.name,
+                            "subject": item.subject,
+                            "remote_account_id": item.account_id,
+                            "expires_at": item.expires_at,
+                        },
+                    }
+                )
+            return prepared
 
         if entry_mode == ENTRY_EXISTING_ACCOUNTS:
             account_ids = []
