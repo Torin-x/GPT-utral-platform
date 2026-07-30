@@ -47,6 +47,74 @@ class FakeLogger:
         self.finished = (status, error)
 
 
+def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
+    account = AccountRecord(
+        id=8,
+        platform="chatgpt",
+        email="passwordless@example.com",
+        password="",
+    )
+
+    class Repository:
+        def __init__(self):
+            self.updates = []
+
+        def get(self, account_id):
+            return account if int(account_id) == account.id else None
+
+        def update(self, account_id, command):
+            self.updates.append((account_id, command))
+
+    bridge_calls = []
+
+    def fake_bridge_run(operation, **kwargs):
+        bridge_calls.append((operation, kwargs))
+        return {
+            "ok": True,
+            "status": "succeeded",
+            "credentials": {"access_token": "codex-at"},
+        }
+
+    monkeypatch.setattr(
+        "services.legacy_engine_bridge.legacy_engine_bridge.run",
+        fake_bridge_run,
+    )
+
+    repository = Repository()
+    result = CtfPlusAccountsService(repository=repository).run_codex_oauth_browser(
+        account_id=account.id,
+        browser_mode="legacy_cloak",
+    )
+
+    assert result == {
+        "ok": True,
+        "account_id": account.id,
+        "email": account.email,
+    }
+    assert bridge_calls[0][0] == "codex.oauth"
+    assert bridge_calls[0][1]["input_data"] == {"email": account.email}
+    assert repository.updates
+
+
+def test_non_legacy_codex_oauth_still_requires_account_password():
+    account = AccountRecord(
+        id=9,
+        platform="chatgpt",
+        email="passwordless-browser@example.com",
+        password="",
+    )
+
+    class Repository:
+        def get(self, account_id):
+            return account if int(account_id) == account.id else None
+
+    with pytest.raises(ValueError, match="account password is empty"):
+        CtfPlusAccountsService(repository=Repository()).run_codex_oauth_browser(
+            account_id=account.id,
+            browser_mode="camoufox_headed",
+        )
+
+
 def test_codex_browser_uses_global_sms_provider_injects_callback_and_cleans_up(monkeypatch):
     account = AccountRecord(
         id=7,
