@@ -569,11 +569,6 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
         if hasattr(legacy_db, key):
             setattr(legacy_db, key, value)
 
-    import config as legacy_config
-    from config import codex as codex_config
-    from config import email as email_config
-    from config import proxy as proxy_config
-
     runtime_env: dict[str, Any] = {}
     runtime_env_path = runtime / ".env"
     if runtime_env_path.is_file():
@@ -588,7 +583,14 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
         except Exception:
             runtime_env = {}
 
+    # Legacy config modules read environment variables while being imported.
+    # Apply the migrated runtime values before importing any of those modules.
     _apply_runtime_env(runtime_env)
+
+    import config as legacy_config
+    from config import codex as codex_config
+    from config import email as email_config
+    from config import proxy as proxy_config
 
     email_config.OUTLOOK_ACCOUNTS_FILE = str(path_bindings["_OUTLOOK_TXT"])
     legacy_config.OUTLOOK_ACCOUNTS_FILE = email_config.OUTLOOK_ACCOUNTS_FILE
