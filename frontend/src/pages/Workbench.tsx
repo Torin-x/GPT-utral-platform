@@ -331,17 +331,47 @@ function isBannedRunItem(item: any) {
   return Boolean(result.account_banned?.banned) || statusCode === 401 || code === 'account_banned_401' || code === 'unauthorized' || message.includes('http 401')
 }
 
-function formatDuration(startedAt: unknown, finishedAt?: unknown) {
+function formatDuration(startedAt: unknown, finishedAt?: unknown, now = Date.now()) {
   const startDate = parseApiDate(startedAt)
   const endDate = finishedAt ? parseApiDate(finishedAt) : null
   if (!startDate || (finishedAt && !endDate)) return '-'
   const start = startDate.getTime()
-  const end = endDate?.getTime() ?? Date.now()
+  const end = endDate?.getTime() ?? now
   const seconds = Math.max(0, Math.round((end - start) / 1000))
   if (seconds < 60) return `${seconds}s`
   const minutes = Math.floor(seconds / 60)
   const rest = seconds % 60
   return `${minutes}m ${rest}s`
+}
+
+function LiveDuration({ startedAt, finishedAt, active, className = '' }: { startedAt: unknown; finishedAt?: unknown; active?: boolean; className?: string }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active || finishedAt) return undefined
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [active, finishedAt])
+  return <span className={className}>{formatDuration(startedAt, finishedAt, now)}</span>
+}
+
+function LiveCountdown({ expiry, fallbackSeconds, className = '' }: { expiry?: unknown; fallbackSeconds?: number; className?: string }) {
+  const [now, setNow] = useState(() => Date.now())
+  const [fallbackRemaining, setFallbackRemaining] = useState(() => Math.max(0, Number(fallbackSeconds) || 0))
+  const expiryMs = (() => {
+    const numeric = Number(expiry)
+    if (Number.isFinite(numeric) && numeric > 0) return numeric > 10_000_000_000 ? numeric : numeric * 1000
+    return parseApiDate(expiry)?.getTime() || 0
+  })()
+  useEffect(() => {
+    if (!expiryMs && !Number.isFinite(Number(fallbackSeconds))) return undefined
+    const timer = window.setInterval(() => {
+      if (expiryMs) setNow(Date.now())
+      else setFallbackRemaining((current) => Math.max(0, current - 1))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [expiryMs, fallbackSeconds])
+  const seconds = expiryMs ? Math.max(0, Math.floor((expiryMs - now) / 1000)) : fallbackRemaining
+  return <span className={className}>{formatCountdown(seconds)}</span>
 }
 
 function formatCountdown(seconds: number) {
@@ -2303,6 +2333,10 @@ function structuredLogFromPayload(payload: any): StructuredLog | null {
   }
 }
 
+const MAX_LOG_BUFFER = 1500
+const MAX_RENDERED_LOGS = 300
+const LOG_BATCH_INTERVAL_MS = 150
+
 function StructuredLogPanel({ taskId, runId, terminal = false, language, selectedItem, accountScope = 'all', onAccountScopeChange }: { taskId?: string; runId?: string; terminal?: boolean; language: string; selectedItem?: any; accountScope?: LogAccountScope; onAccountScopeChange?: (scope: LogAccountScope) => void }) {
   const [logs, setLogs] = useState<StructuredLog[]>([])
   const [accountHistoryLogs, setAccountHistoryLogs] = useState<StructuredLog[]>([])
@@ -2317,9 +2351,19 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
   const seenRef = useRef(new Set<string>())
   const bottomRef = useRef<HTMLDivElement>(null)
   const scrollContainerRef = useRef<HTMLDivElement>(null)
+  const pendingLogsRef = useRef<StructuredLog[]>([])
+  const flushTimerRef = useRef<number | null>(null)
   const selectedRunItemId = String(selectedItem?.id || selectedItem?.run_item_id || '')
   const selectedAccountId = String(selectedItem?.account_id || runItemResult(selectedItem).account_id || '')
   const selectedAccountLabel = String(selectedItem?.email || selectedItem?.account_email || selectedItem?.subject || '')
+
+  const flushPendingLogs = useCallback(() => {
+    flushTimerRef.current = null
+    const pending = pendingLogsRef.current
+    if (pending.length === 0) return
+    pendingLogsRef.current = []
+    setLogs((current) => [...current, ...pending].slice(-MAX_LOG_BUFFER))
+  }, [])
 
   const append = useCallback((payload: any) => {
     const rawId = payload?.id ?? `${Date.now()}-${Math.random()}`
@@ -2330,15 +2374,21 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
     if (numeric) cursorRef.current = Math.max(cursorRef.current, numeric)
     const normalized = structuredLogFromPayload(payload)
     if (!normalized) return
-    setLogs((current) => [
-      ...current.slice(-1499),
-      normalized,
-    ])
-  }, [])
+    pendingLogsRef.current.push(normalized)
+    if (flushTimerRef.current === null) {
+      flushTimerRef.current = window.setTimeout(flushPendingLogs, LOG_BATCH_INTERVAL_MS)
+    }
+  }, [flushPendingLogs])
 
   useEffect(() => {
     cursorRef.current = 0
     seenRef.current = new Set()
+    pendingLogsRef.current = []
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current)
+      flushTimerRef.current = null
+    }
+    setLogs([])
     if (!taskId) return
     let closed = false
     let source: EventSource | null = null
@@ -2364,6 +2414,9 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
     if (terminal) {
       return () => {
         closed = true
+        if (flushTimerRef.current !== null) window.clearTimeout(flushTimerRef.current)
+        flushTimerRef.current = null
+        pendingLogsRef.current = []
       }
     }
     source = new EventSource(`${API_BASE}/tasks/${encodeURIComponent(taskId)}/logs/stream`)
@@ -2393,6 +2446,9 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
       closed = true
       source?.close()
       window.clearInterval(timer)
+      if (flushTimerRef.current !== null) window.clearTimeout(flushTimerRef.current)
+      flushTimerRef.current = null
+      pendingLogsRef.current = []
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [append, taskId, runId, terminal])
@@ -2445,12 +2501,13 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
     if (effectiveStageFilter && log.stage !== effectiveStageFilter) return false
     return true
   }), [accountScopedLogs, effectiveStageFilter, levelFilter])
+  const renderedLogs = useMemo(() => filtered.slice(-MAX_RENDERED_LOGS), [filtered])
 
   useEffect(() => {
-    if (!paused && filtered.length > 0 && scrollContainerRef.current) {
+    if (!paused && renderedLogs.length > 0 && scrollContainerRef.current) {
       scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight
     }
-  }, [filtered.length, paused])
+  }, [paused, renderedLogs.length])
 
   const connectionMeta: Record<LogConnection, { label: string; tone: string }> = {
     idle: { label: text(language, '等待任务', 'Waiting'), tone: 'bg-zinc-500' },
@@ -2475,7 +2532,7 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
           <span className={cn('h-2 w-2 rounded-full', connectionMeta[connection].tone, connection === 'connecting' && 'animate-pulse')} />
           {connectionMeta[connection].label}
         </span>
-        <span className="text-[11px] text-slate-500">{filtered.length}/{accountScopedLogs.length}</span>
+        <span className="text-[11px] text-slate-500" title={text(language, '已渲染 / 当前筛选日志', 'Rendered / filtered logs')}>{renderedLogs.length}/{filtered.length}</span>
         {selectedItem && onAccountScopeChange ? <div className="flex items-center overflow-hidden rounded-md border border-white/10 bg-white/[0.03] p-0.5">
           <button type="button" onClick={() => onAccountScopeChange('all')} className={cn('rounded px-2 py-1 text-[11px] transition-colors', accountScope === 'all' ? 'bg-sky-500/20 text-sky-300' : 'text-slate-400 hover:text-slate-200')}>{text(language, '全部账号', 'All accounts')}</button>
           <button type="button" onClick={() => onAccountScopeChange('selected')} className={cn('max-w-48 truncate rounded px-2 py-1 text-[11px] transition-colors', accountScope === 'selected' ? 'bg-violet-500/20 text-violet-300' : 'text-slate-400 hover:text-slate-200')} title={selectedAccountLabel || selectedAccountId || selectedRunItemId}>{text(language, '当前账号', 'Selected account')}{selectedAccountLabel ? ` · ${selectedAccountLabel}` : ''}</button>
@@ -2508,7 +2565,7 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
       <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-auto font-mono text-xs">
         {filtered.length === 0 ? (
           <div className="flex min-h-[220px] items-center justify-center text-slate-600">{accountScope === 'selected' ? text(language, '当前账号暂时没有运行日志', 'No runtime events for the selected account yet') : text(language, '暂无流程记录', 'No runtime events')}</div>
-        ) : filtered.map((log) => (
+        ) : renderedLogs.map((log) => (
           <div key={log.id} className="grid grid-cols-[76px_58px_92px_minmax(100px,0.4fr)_minmax(260px,1.6fr)_54px] gap-2 border-b border-white/[0.055] px-3 py-2 leading-5 hover:bg-white/[0.035]">
             <span className="text-slate-500">{parseApiDate(log.time)?.toLocaleTimeString(undefined, { hour12: false }) || '-'}</span>
             <span className={cn(log.level === 'error' && 'text-red-400', ['warn', 'warning'].includes(log.level) && 'text-amber-400', log.level === 'success' && 'text-emerald-400', !['error', 'warn', 'warning', 'success'].includes(log.level) && 'text-sky-400')}>{log.level}</span>
@@ -3110,7 +3167,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const [runActionLoading, setRunActionLoading] = useState(false)
   const [pageError, setPageError] = useState('')
   const [proxySavedAt, setProxySavedAt] = useState<Record<string, string>>({})
-  const [now, setNow] = useState(() => Date.now())
+  const now = Date.now()
   const [emailInventory, setEmailInventory] = useState<Record<string, any>>({ available: 0, total: 0 })
   const [workbenchInventory, setWorkbenchInventory] = useState<Record<string, any>>({ accounts: {}, mailboxes: {} })
   const [foargePool, setFoargePool] = useState<Record<string, any>>({ total: 0, available: 0, cooldown: 0, invalid: 0, usable: 0, items: [] })
@@ -3404,12 +3461,6 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       })
       .catch(() => {})
   }, [moduleKey, runId, runStatus, saveState])
-
-  useEffect(() => {
-    if (!['upi', 'kakao'].includes(moduleKey) || !runActive) return
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [moduleKey, runActive])
 
   const startRun = async () => {
     setPageError('')
@@ -3934,7 +3985,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h2 className="text-base font-semibold text-[var(--text-primary)]">{run ? progressHeadline : text(language, '等待开始', 'Ready to start')}</h2>{runId ? <span className="font-mono text-[11px] text-[var(--text-muted)]">{shortId(runId)}</span> : null}</div><p className="mt-0.5 truncate text-xs text-[var(--text-muted)]">{run ? `${selectedProgressAccount ? `${selectedProgressAccount} · ` : ''}${text(language, '当前阶段', 'Current stage')}: ${STAGE_LABELS[currentStage]?.[language === 'zh-CN' ? 0 : 1] || currentStage}` : moduleKey === 'upi' ? text(language, '配置完成后在顶部启动 UPI 流程', 'Configure the workbench and start the UPI flow above') : text(language, '配置完成后开始任务', 'Configure the workbench and start the run')}</p></div>
               </div>
               <div className="grid grid-cols-3 gap-2 text-center sm:grid-cols-6">
-                {[[text(language, activeItem ? '账号进度' : '进度', activeItem ? 'Account progress' : 'Progress'), `${selectedProgressPercent}%`], [text(language, '运行中', 'Running'), runningCount], [text(language, '等待', 'Waiting'), waitingCount], [text(language, '成功', 'Success'), success], [text(language, '失败', 'Failed'), failed], [text(language, '耗时', 'Elapsed'), formatDuration(activeItem?.started_at || run?.started_at, effectiveFinishedAt(activeItemStatus || runStatus, activeItem?.finished_at || run?.finished_at, activeItem?.updated_at || run?.updated_at))]].map(([label, value]) => <div key={String(label)} className="min-w-16 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2 py-2"><div className="text-[11px] text-[var(--text-muted)]">{label}</div><div className="mt-0.5 truncate text-sm font-semibold text-[var(--text-primary)]">{value}</div></div>)}
+                {[[text(language, activeItem ? '账号进度' : '进度', activeItem ? 'Account progress' : 'Progress'), `${selectedProgressPercent}%`], [text(language, '运行中', 'Running'), runningCount], [text(language, '等待', 'Waiting'), waitingCount], [text(language, '成功', 'Success'), success], [text(language, '失败', 'Failed'), failed], [text(language, '耗时', 'Elapsed'), <LiveDuration startedAt={activeItem?.started_at || run?.started_at} finishedAt={effectiveFinishedAt(activeItemStatus || runStatus, activeItem?.finished_at || run?.finished_at, activeItem?.updated_at || run?.updated_at)} active={runActive || Boolean(activeItem && !TERMINAL_RUN_STATUSES.has(activeItemStatus))} />]].map(([label, value]) => <div key={String(label)} className="min-w-16 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2 py-2"><div className="text-[11px] text-[var(--text-muted)]">{label}</div><div className="mt-0.5 truncate text-sm font-semibold text-[var(--text-primary)]">{value}</div></div>)}
               </div>
             </div>
             <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-[var(--bg-input)]"><div className={cn('h-full rounded-full transition-all duration-500', activeItemStatus === 'failed' || codexProgressFailed ? 'bg-red-500' : activeItemStatus === 'succeeded' && !codexProgressVisible ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${Math.max(runActive || codexProgressRunning ? 3 : 0, selectedProgressPercent)}%` }} /></div>
@@ -3957,8 +4008,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                   const perAccountProgress = meta.progress
                   const details = [
                     { label: 'Worker', value: worker, icon: Cpu, tone: 'text-violet-500' },
-                    { label: text(language, '账号耗时', 'Account elapsed'), value: formatDuration(item?.started_at, effectiveFinishedAt(itemStatus, item?.finished_at, item?.updated_at)), icon: Clock3, tone: 'text-sky-500' },
-                    { label: text(language, '链接剩余', 'Link remaining'), value: meta.rawExpiry || meta.explicitRemaining >= 0 ? formatCountdown(meta.remainingSeconds) : '-', icon: Timer, tone: meta.remainingSeconds > 0 && meta.remainingSeconds <= 60 ? 'text-red-500' : 'text-amber-500' },
+                    { label: text(language, '账号耗时', 'Account elapsed'), value: <LiveDuration startedAt={item?.started_at} finishedAt={effectiveFinishedAt(itemStatus, item?.finished_at, item?.updated_at)} active={!TERMINAL_RUN_STATUSES.has(itemStatus)} />, icon: Clock3, tone: 'text-sky-500' },
+                    { label: text(language, '链接剩余', 'Link remaining'), value: meta.rawExpiry || meta.explicitRemaining >= 0 ? <LiveCountdown key={String(meta.rawExpiry || meta.remainingSeconds)} expiry={meta.rawExpiry} fallbackSeconds={meta.remainingSeconds} /> : '-', icon: Timer, tone: meta.remainingSeconds > 0 && meta.remainingSeconds <= 60 ? 'text-red-500' : 'text-amber-500' },
                     { label: text(language, '支付/回调', 'Payment/callback'), value: meta.paymentReached ? (meta.remoteStatus !== '-' ? paymentStatusLabel(meta.remoteStatus, language) : meta.paymentTaskId !== '-' ? shortId(meta.paymentTaskId) : '-') : '-', icon: CreditCard, tone: 'text-emerald-500' },
                   ]
                   return (
@@ -4005,7 +4056,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     const worker = String(item?.worker_label || item?.worker_id || item?.subtask_label || text(language, `并发槽 ${index + 1} / ${Math.max(1, Number(run?.concurrency || config.concurrency || 1))}`, `Slot ${index + 1} / ${Math.max(1, Number(run?.concurrency || config.concurrency || 1))}`))
                     const details = [
                       { label: 'Worker', value: worker, icon: Cpu, tone: 'text-violet-500' },
-                      { label: text(language, '账号耗时', 'Account elapsed'), value: formatDuration(item?.started_at, effectiveFinishedAt(itemStatus, item?.finished_at, item?.updated_at)), icon: Clock3, tone: 'text-sky-500' },
+                      { label: text(language, '账号耗时', 'Account elapsed'), value: <LiveDuration startedAt={item?.started_at} finishedAt={effectiveFinishedAt(itemStatus, item?.finished_at, item?.updated_at)} active={!TERMINAL_RUN_STATUSES.has(itemStatus)} />, icon: Clock3, tone: 'text-sky-500' },
                       { label: text(language, '支付 API', 'Payment API'), value: meta.model.paymentReached ? (meta.paymentStatus !== '-' ? paymentStatusLabel(meta.paymentStatus, language) : meta.paymentTaskId !== '-' ? shortId(meta.paymentTaskId) : '-') : '-', icon: CreditCard, tone: 'text-emerald-500' },
                       { label: text(language, 'Plus / 续订', 'Plus / renewal'), value: meta.model.cancellationReached ? text(language, '续订已处理', 'Renewal handled') : meta.model.plusRecheckReached ? text(language, 'Plus 已进入复检', 'Plus verification reached') : '-', icon: ShieldCheck, tone: 'text-amber-500' },
                     ]

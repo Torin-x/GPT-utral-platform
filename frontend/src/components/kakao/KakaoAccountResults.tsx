@@ -67,6 +67,8 @@ type StageState = {
   valueEn: string
   tone: StateTone
   elapsed: string
+  timingKeys?: string[]
+  active?: boolean
 }
 
 type PostState = {
@@ -282,6 +284,26 @@ function codexElapsed(codex: any, now: number) {
   return formatDuration(started, finished, now, CODEX_ACTIVE_STATUSES.has(status))
 }
 
+function LiveElapsed({ startedAt, finishedAt, active }: { startedAt: unknown; finishedAt: unknown; active: boolean }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active || finishedAt) return undefined
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [active, finishedAt])
+  return <>{formatDuration(startedAt, finishedAt, now, active)}</>
+}
+
+function LiveStageElapsed({ result, keys, active, fallback }: { result: any; keys: string[]; active: boolean; fallback: string }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return undefined
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [active])
+  return <>{active ? stageElapsed(result, keys, now, true) : fallback}</>
+}
+
 function toneVariant(tone: StateTone): 'default' | 'success' | 'warning' | 'danger' | 'secondary' {
   if (tone === 'success') return 'success'
   if (tone === 'error') return 'danger'
@@ -335,10 +357,10 @@ function buildAccountMeta(
   verifiedPlans: Record<string, string>,
   cancelledAccounts: Set<string>,
   language: string,
-  now: number,
   paymentEnabled: boolean,
   codexEnabled: boolean,
 ): AccountMeta {
+  const now = Date.now()
   const result = runItemResult(item)
   const id = String(item?.id || item?.run_item_id || `${item?.run_id || 'item'}-${item?.sequence || 0}`)
   const accountId = String(item?.account_id || result.account_id || '')
@@ -430,12 +452,12 @@ function buildAccountMeta(
 
   const codexDuration = codexElapsed(codex, now)
   const stages: StageState[] = [
-    { key: 'setup', zh: '账号准备', en: 'Account setup', ...setupStatus, tone: stageTone(progressModel.stageStates.kakao_account_setup), elapsed: stageElapsed(result, setupKeys, now, setupActive) },
-    { key: 'preflight', zh: '运行预检', en: 'Preflight', ...preflightStatus, tone: stageTone(progressModel.stageStates.kakao_preflight), elapsed: stageElapsed(result, ['preflight'], now, preflightActive) },
-    { key: 'extracting', zh: '提取链接', en: 'Extract link', ...extractStatus, tone: stageTone(progressModel.stageStates.kakao_generate_link), elapsed: stageElapsed(result, ['extracting', 'saving'], now, extractActive) },
-    { key: 'api_payment', zh: '支付 API', en: 'Payment API', valueZh: paymentState.valueZh, valueEn: paymentState.valueEn, tone: stageTone(progressModel.stageStates.kakao_api_payment), elapsed: stageElapsed(result, ['api_payment'], now, paymentActive) },
-    { key: 'plus_recheck', zh: 'Plus 复检', en: 'Plus verification', valueZh: plusState.valueZh, valueEn: plusState.valueEn, tone: stageTone(progressModel.stageStates.kakao_plus_recheck), elapsed: stageElapsed(result, ['plus_recheck'], now, plusActive) },
-    { key: 'codex_followup', zh: 'Codex 补跑', en: 'Codex follow-up', valueZh: codexState.valueZh, valueEn: codexState.valueEn, tone: stageTone(progressModel.stageStates.kakao_codex_followup), elapsed: codexDuration !== '—' ? codexDuration : stageElapsed(result, ['codex_followup'], now, codexActive) },
+    { key: 'setup', zh: '账号准备', en: 'Account setup', ...setupStatus, tone: stageTone(progressModel.stageStates.kakao_account_setup), elapsed: stageElapsed(result, setupKeys, now, setupActive), timingKeys: setupKeys, active: setupActive },
+    { key: 'preflight', zh: '运行预检', en: 'Preflight', ...preflightStatus, tone: stageTone(progressModel.stageStates.kakao_preflight), elapsed: stageElapsed(result, ['preflight'], now, preflightActive), timingKeys: ['preflight'], active: preflightActive },
+    { key: 'extracting', zh: '提取链接', en: 'Extract link', ...extractStatus, tone: stageTone(progressModel.stageStates.kakao_generate_link), elapsed: stageElapsed(result, ['extracting', 'saving'], now, extractActive), timingKeys: ['extracting', 'saving'], active: extractActive },
+    { key: 'api_payment', zh: '支付 API', en: 'Payment API', valueZh: paymentState.valueZh, valueEn: paymentState.valueEn, tone: stageTone(progressModel.stageStates.kakao_api_payment), elapsed: stageElapsed(result, ['api_payment'], now, paymentActive), timingKeys: ['api_payment'], active: paymentActive },
+    { key: 'plus_recheck', zh: 'Plus 复检', en: 'Plus verification', valueZh: plusState.valueZh, valueEn: plusState.valueEn, tone: stageTone(progressModel.stageStates.kakao_plus_recheck), elapsed: stageElapsed(result, ['plus_recheck'], now, plusActive), timingKeys: ['plus_recheck'], active: plusActive },
+    { key: 'codex_followup', zh: 'Codex 补跑', en: 'Codex follow-up', valueZh: codexState.valueZh, valueEn: codexState.valueEn, tone: stageTone(progressModel.stageStates.kakao_codex_followup), elapsed: codexDuration !== '—' ? codexDuration : stageElapsed(result, ['codex_followup'], now, codexActive), timingKeys: ['codex_followup'], active: codexActive },
   ]
 
   const workflowLabel = KAKAO_STATUS_LABELS[workflowStatus]
@@ -591,7 +613,6 @@ export function KakaoAccountResults({
   const [verifiedPlans, setVerifiedPlans] = useState<Record<string, string>>({})
   const [codexByAccount, setCodexByAccount] = useState<Record<string, any>>({})
   const [message, setMessage] = useState('')
-  const [now, setNow] = useState(() => Date.now())
 
   const loadHistory = useCallback(async () => {
     setHistoryLoading(true)
@@ -656,29 +677,20 @@ export function KakaoAccountResults({
   }, [loadCodexStatuses])
 
   const hasActiveCodex = Object.values(codexByAccount).some((codex: any) => CODEX_ACTIVE_STATUSES.has(normalizeCodexStatus(codex?.status)))
-  const hasActiveItem = items.some((item) => ACTIVE_STATUSES.has(String(item?.status || '').toLowerCase()))
-
   useEffect(() => {
     if (!hasActiveCodex) return undefined
     const timer = window.setInterval(() => { void loadCodexStatuses() }, 2500)
     return () => window.clearInterval(timer)
   }, [hasActiveCodex, loadCodexStatuses])
 
-  useEffect(() => {
-    if (!hasActiveItem && !hasActiveCodex) return undefined
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [hasActiveCodex, hasActiveItem])
-
-  const allMetas = useMemo(
-    () => historySourceItems.map((item) => buildAccountMeta(item, codexByAccount, verifiedPlans, cancelledAccounts, language, now, paymentEnabled, codexEnabled)),
-    [cancelledAccounts, codexByAccount, codexEnabled, historySourceItems, language, now, paymentEnabled, verifiedPlans],
+  const viewSourceItems = useMemo(
+    () => view === 'current' ? currentSourceItems : historySourceItems,
+    [currentSourceItems, historySourceItems, view],
   )
-  const currentMetas = useMemo(
-    () => currentSourceItems.map((item) => buildAccountMeta(item, codexByAccount, verifiedPlans, cancelledAccounts, language, now, paymentEnabled, codexEnabled)),
-    [cancelledAccounts, codexByAccount, codexEnabled, currentSourceItems, language, now, paymentEnabled, verifiedPlans],
+  const viewMetas = useMemo(
+    () => viewSourceItems.map((item) => buildAccountMeta(item, codexByAccount, verifiedPlans, cancelledAccounts, language, paymentEnabled, codexEnabled)),
+    [cancelledAccounts, codexByAccount, codexEnabled, language, paymentEnabled, verifiedPlans, viewSourceItems],
   )
-  const viewMetas = view === 'current' ? currentMetas : allMetas
   const normalizedSearch = search.trim().toLowerCase()
   const visibleMetas = viewMetas.filter((meta) => {
     const searchMatches = !normalizedSearch || meta.email.toLowerCase().includes(normalizedSearch) || meta.accountId.includes(normalizedSearch) || meta.id.includes(normalizedSearch)
@@ -687,7 +699,7 @@ export function KakaoAccountResults({
   const runningCount = viewMetas.filter((meta) => meta.active).length
   const linkedCount = viewMetas.filter((meta) => Boolean(meta.url)).length
   const attentionCount = viewMetas.filter((meta) => meta.needsAttention).length
-  const failedOrCancelledCount = allMetas.filter((meta) => FAILURE_STATUSES.has(meta.rawStatus)).length
+  const failedOrCancelledCount = historySourceItems.filter((item) => FAILURE_STATUSES.has(String(item?.status || item?.result_status || '').trim().toLowerCase())).length
   const loadingForView = view === 'current' ? loading : historyLoading
 
   useEffect(() => {
@@ -708,7 +720,6 @@ export function KakaoAccountResults({
     setMessage('')
     try {
       await Promise.all([loadHistory(), onHistoryChanged?.(), loadCodexStatuses()])
-      setNow(Date.now())
       setMessage(t(language, '状态已刷新。', 'Status refreshed.'))
     } catch (caught) {
       setMessage(caught instanceof Error ? caught.message : String(caught))
@@ -854,8 +865,8 @@ export function KakaoAccountResults({
       <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-3">
         <div className="flex flex-wrap gap-1 rounded-lg bg-[var(--bg-input)] p-1" role="tablist" aria-label={t(language, '账号视图', 'Account view')}>
           {([
-            ['current', t(language, '当前任务', 'Current run'), currentMetas.length],
-            ['history', t(language, '账号历史', 'Account history'), allMetas.length],
+            ['current', t(language, '当前任务', 'Current run'), currentSourceItems.length],
+            ['history', t(language, '账号历史', 'Account history'), historySourceItems.length],
           ] as Array<[ViewMode, string, number]>).map(([key, label, count]) => (
             <button
               key={key}
@@ -964,7 +975,7 @@ export function KakaoAccountResults({
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-1.5"><Badge variant={toneVariant(meta.mainTone)}><StateIcon tone={meta.mainTone} className="mr-1 h-3 w-3" />{t(language, meta.mainLabelZh, meta.mainLabelEn)}</Badge><span className="font-mono text-[10px] text-[var(--text-muted)]">{meta.progress}%</span></div>
                       <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[var(--bg-input)]"><div className={cn('h-full rounded-full transition-all', meta.mainTone === 'error' ? 'bg-red-500' : meta.mainTone === 'success' ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${meta.progress}%` }} /></div>
-                      <div className="mt-1 text-[10px] text-[var(--text-muted)]">{meta.elapsed}</div>
+                      <div className="mt-1 text-[10px] text-[var(--text-muted)]"><LiveElapsed startedAt={meta.item?.started_at} finishedAt={meta.item?.finished_at || (TERMINAL_STATUSES.has(meta.rawStatus) ? meta.item?.updated_at : null)} active={meta.active} /></div>
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex max-w-[360px] flex-wrap gap-1.5">
@@ -1011,7 +1022,7 @@ export function KakaoAccountResults({
                             {meta.stages.map((stage) => (
                               <div key={stage.key} className={cn('rounded-lg border px-3 py-2.5', stage.tone === 'error' ? 'border-red-500/25 bg-red-500/5' : stage.tone === 'success' ? 'border-emerald-500/20 bg-emerald-500/5' : stage.tone === 'active' ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)]/45')}>
                                 <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)]"><StateIcon tone={stage.tone} className={cn('h-3.5 w-3.5', stage.tone === 'success' && 'text-emerald-500', stage.tone === 'error' && 'text-red-500', stage.tone === 'warning' && 'text-amber-500', stage.tone === 'active' && 'text-[var(--accent)]')} />{t(language, stage.zh, stage.en)}</div>
-                                <div className="mt-1 text-[10px] text-[var(--text-muted)]">{t(language, stage.valueZh, stage.valueEn)} · {stage.elapsed}</div>
+                                <div className="mt-1 text-[10px] text-[var(--text-muted)]">{t(language, stage.valueZh, stage.valueEn)} · <LiveStageElapsed result={runItemResult(meta.item)} keys={stage.timingKeys || []} active={Boolean(stage.active)} fallback={stage.elapsed} /></div>
                               </div>
                             ))}
                           </div>
