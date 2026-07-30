@@ -90,12 +90,13 @@ _KAKAO_STAGE_ORDER = {
     "saving": 4,
     "api_payment": 5,
     "plus_recheck": 6,
+    "plus_confirmed": 7,
     "subscription_cancel": 7,
     "codex_followup": 8,
     "completed": 9,
 }
 _KAKAO_CDK_LOCK = Lock()
-_KAKAO_CDK_RESERVATIONS: dict[int, set[str]] = {}
+_KAKAO_CDK_RESERVATIONS: dict[int, dict[str, int]] = {}
 _FOARGE_CREDENTIAL_LOCK = Lock()
 
 
@@ -913,7 +914,7 @@ class WorkbenchesRepository:
         profile_id: int,
         codes: list[str],
     ) -> dict:
-        """Atomically move accepted CDKs from the available pool to the used pool."""
+        """Atomically retire CDKs that the Customer API explicitly rejects."""
 
         consumed = {
             str(code or "").strip()
@@ -971,7 +972,8 @@ class WorkbenchesRepository:
             finally:
                 reserved = _KAKAO_CDK_RESERVATIONS.get(normalized_profile_id)
                 if reserved is not None:
-                    reserved.difference_update(consumed)
+                    for code in consumed:
+                        reserved.pop(code.upper(), None)
                     if not reserved:
                         _KAKAO_CDK_RESERVATIONS.pop(normalized_profile_id, None)
 
@@ -995,10 +997,13 @@ class WorkbenchesRepository:
                     for line in str(payment.get("cdk_pool") or "").splitlines()
                     if line.strip() and not line.lstrip().startswith("#")
                 ]
-            reserved = _KAKAO_CDK_RESERVATIONS.setdefault(normalized_profile_id, set())
-            code = next((candidate for candidate in current if candidate not in reserved), None)
+            reserved = _KAKAO_CDK_RESERVATIONS.setdefault(normalized_profile_id, {})
+            code = next(
+                (candidate for candidate in current if not reserved.get(candidate.upper())),
+                None,
+            )
             if code:
-                reserved.add(code)
+                reserved[code.upper()] = 1
             elif not reserved:
                 _KAKAO_CDK_RESERVATIONS.pop(normalized_profile_id, None)
             return code
@@ -1014,7 +1019,7 @@ class WorkbenchesRepository:
             reserved = _KAKAO_CDK_RESERVATIONS.get(normalized_profile_id)
             if reserved is None:
                 return
-            reserved.discard(normalized_code)
+            reserved.pop(normalized_code.upper(), None)
             if not reserved:
                 _KAKAO_CDK_RESERVATIONS.pop(normalized_profile_id, None)
 
@@ -1058,8 +1063,9 @@ class WorkbenchesRepository:
                 existing = next(
                     (
                         record
-                        for record in records
+                        for record in reversed(records)
                         if str(record.get("code") or "").strip().upper() == normalized_code
+                        and int(record.get("run_item_id") or 0) == int(run_item_id or 0)
                     ),
                     None,
                 )

@@ -128,6 +128,12 @@ function fallbackWorkflowStatus(item: any, result: any): KakaoWorkflowStatus {
 }
 
 function workflowStatus(item: any, result: any): KakaoWorkflowStatus {
+  const payment = result.payment && typeof result.payment === 'object' ? result.payment : {}
+  const readyLinkComplete = Boolean(payment.plus_confirmed) && (
+    normalized(payment.provider) === 'i7wap_customer_api'
+    || normalized(payment.mode) === 'ready_link'
+  )
+  if (readyLinkComplete) return 'completed'
   const status = normalized(item?.workflow_status || result.workflow_status)
   return Object.prototype.hasOwnProperty.call(PROGRESS_BY_STATUS, status)
     ? status as KakaoWorkflowStatus

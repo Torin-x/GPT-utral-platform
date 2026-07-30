@@ -78,8 +78,8 @@ def test_kakao_config_and_allocator_preserve_http_proxy_scheme():
     assert usage["channel"]["nodes_per_account"] == 5
     assert usage["promotion"]["nodes_per_account"] == 1
     assert config["api_payment"]["cdk_pool"] == "AAAA-BBBB-CCCC-DDDD"
-    assert config["api_payment"]["api_key"] == "test-kakao-key"
-    assert config["api_payment"]["base_url"] == "http://kakao.sunny1023.tech"
+    assert "api_key" not in config["api_payment"]
+    assert config["api_payment"]["base_url"] == "https://upi.i7wap.xyz"
     assert config["api_payment"]["poll_interval"] == 15
 
 
@@ -133,6 +133,10 @@ def test_kakao_cdk_usage_records_account_mapping():
         profile_id,
         "AAAA-BBBB-CCCC-DDDD",
         outcome="plus_confirmed",
+        run_id="run-kakao-1",
+        run_item_id=17,
+        account_id=101,
+        email="mapped@example.com",
         message="AT confirmed Plus",
     )
 
@@ -146,7 +150,7 @@ def test_kakao_cdk_usage_records_account_mapping():
     assert records[0]["provider_job_id"] == "job-1"
 
 
-def test_kakao_open_api_submits_session_without_exposing_token_in_result():
+def legacy_kakao_open_api_submits_session_without_exposing_token_in_result():
     from workbenches.kakao_open_api import submit_redeem
 
     captured = {}
@@ -194,7 +198,7 @@ def test_kakao_open_api_submits_session_without_exposing_token_in_result():
         (400, "CDK has been used"),
     ],
 )
-def test_kakao_open_api_identifies_used_cdk(status_code, message):
+def legacy_kakao_open_api_identifies_used_cdk(status_code, message):
     from workbenches.kakao_open_api import KakaoOpenApiError, submit_redeem
 
     class Response:
@@ -221,7 +225,7 @@ def test_kakao_open_api_identifies_used_cdk(status_code, message):
     assert raised.value.status_code == status_code
 
 
-def test_kakao_open_api_accepts_documented_status_response_without_ok_flag():
+def legacy_kakao_open_api_accepts_documented_status_response_without_ok_flag():
     from workbenches.kakao_open_api import get_cancel_job
 
     class Response:
@@ -246,7 +250,7 @@ def test_kakao_open_api_accepts_documented_status_response_without_ok_flag():
     assert result["result"] == {"ok": False, "message": "released"}
 
 
-def test_failed_kakao_submit_does_not_move_cdk_to_used_pool(monkeypatch):
+def legacy_failed_kakao_submit_does_not_move_cdk_to_used_pool(monkeypatch):
     from application.workbench_pipeline import _run_kakao_open_api_flow
     from workbenches import kakao_open_api
 
@@ -300,7 +304,7 @@ def test_failed_kakao_submit_does_not_move_cdk_to_used_pool(monkeypatch):
     assert repository.consumed is False
 
 
-def test_used_kakao_cdk_moves_to_used_pool_and_retries_next(monkeypatch):
+def legacy_used_kakao_cdk_moves_to_used_pool_and_retries_next(monkeypatch):
     from application import workbench_pipeline as pipeline
     from workbenches import kakao_open_api
 
@@ -396,7 +400,7 @@ def test_used_kakao_cdk_moves_to_used_pool_and_retries_next(monkeypatch):
     assert result["cancellation_confirmed"] is True
 
 
-def test_at_plus_does_not_wait_forever_for_refreshing_remote_job(monkeypatch):
+def legacy_at_plus_does_not_wait_forever_for_refreshing_remote_job(monkeypatch):
     from application import workbench_pipeline as pipeline
     from services import legacy_engine_bridge as bridge_module
     from workbenches import kakao_open_api
@@ -489,7 +493,7 @@ def test_at_plus_does_not_wait_forever_for_refreshing_remote_job(monkeypatch):
     assert result["cancellation"]["route"] == "registration_proxy_via_local"
 
 
-def test_local_cancel_http_500_retries_then_accepts_remote_success(monkeypatch):
+def legacy_local_cancel_http_500_retries_then_accepts_remote_success(monkeypatch):
     from application import workbench_pipeline as pipeline
     from services import legacy_engine_bridge as bridge_module
     from workbenches import kakao_open_api
@@ -587,7 +591,7 @@ def test_local_cancel_http_500_retries_then_accepts_remote_success(monkeypatch):
     assert result["cancellation"]["message"] == "renewal cancelled"
 
 
-def test_expired_remote_job_keeps_waiting_for_at_plus(monkeypatch):
+def legacy_expired_remote_job_keeps_waiting_for_at_plus(monkeypatch):
     from application import workbench_pipeline as pipeline
     from services import legacy_engine_bridge as bridge_module
     from workbenches import kakao_open_api
@@ -683,7 +687,7 @@ def test_expired_remote_job_keeps_waiting_for_at_plus(monkeypatch):
     assert queries == 2
 
 
-def test_kakao_waits_for_explicit_terminal_callback_without_total_timeout(monkeypatch):
+def legacy_kakao_waits_for_explicit_terminal_callback_without_total_timeout(monkeypatch):
     from application import workbench_pipeline as pipeline
     from workbenches import kakao_open_api
 

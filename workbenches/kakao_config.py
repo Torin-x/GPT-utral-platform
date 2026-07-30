@@ -37,18 +37,15 @@ def _normalized_cdk_usage_records(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
     records: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for raw in reversed(value):
+    for raw in value:
         if not isinstance(raw, dict):
             continue
         code = str(raw.get("code") or "").strip().upper()
-        if not code or code in seen:
+        if not code:
             continue
-        seen.add(code)
         record = dict(raw)
         record["code"] = code
         records.append(record)
-    records.reverse()
     return records[-5000:]
 
 
@@ -94,10 +91,8 @@ def canonical_kakao_config(config: dict[str, Any]) -> dict[str, Any]:
     api_payment["cdk_usage_records"] = _normalized_cdk_usage_records(
         api_payment.get("cdk_usage_records")
     )
-    api_payment["api_key"] = str(api_payment.get("api_key") or "").strip()
-    api_payment["base_url"] = str(
-        api_payment.get("base_url") or "http://kakao.sunny1023.tech"
-    ).strip().rstrip("/")
+    api_payment["base_url"] = "https://upi.i7wap.xyz"
+    api_payment.pop("payment_method", None)
     api_payment["submit_timeout"] = _bounded_int(
         api_payment.get("submit_timeout"), 75, 5, 300
     )
@@ -107,9 +102,8 @@ def canonical_kakao_config(config: dict[str, Any]) -> dict[str, Any]:
     api_payment["poll_interval"] = _bounded_int(
         api_payment.get("poll_interval"), 15, 1, 60
     )
-    api_payment["at_verify_interval"] = _bounded_int(
-        api_payment.get("at_verify_interval"), 15, 1, 60
-    )
+    api_payment.pop("api_key", None)
+    api_payment.pop("at_verify_interval", None)
     api_payment.pop("codes", None)
     api_payment.pop("code", None)
     api_payment.pop("cancel_timeout", None)

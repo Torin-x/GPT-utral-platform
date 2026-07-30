@@ -469,6 +469,237 @@ def _kakao_cdk_codes(config: dict[str, Any]) -> list[str]:
     ]
 
 
+def _kakao_order_plus_confirmed(order: dict[str, Any]) -> bool:
+    subscription = (
+        dict(order.get("subscription") or {})
+        if isinstance(order.get("subscription"), dict)
+        else {}
+    )
+    plan = str(
+        subscription.get("plan")
+        or subscription.get("planType")
+        or subscription.get("plan_type")
+        or ""
+    ).strip().lower()
+    subscription_status = str(subscription.get("status") or "").strip().upper()
+    order_status = str(order.get("status") or "").strip().upper()
+    return (
+        plan in {"plus", "team", "pro"}
+        or subscription_status
+        in {"PLUS", "ACTIVE", "SUBSCRIBED", "CONFIRMED", "SUCCEEDED", "SUCCESS"}
+        or order_status in {"COMPLETED", "SUCCEEDED", "SUCCESS"}
+    )
+
+
+def _run_kakao_customer_api_flow(
+    *,
+    profile_id: int,
+    run_item_id: int,
+    account_id: int | None,
+    token: str,
+    link: str,
+    config: dict[str, Any],
+    final_result: dict[str, Any],
+    repository: WorkbenchesRepository,
+    logger,
+    run_id: str = "",
+    email: str = "",
+    claim_cdk: Callable[[], str | None] | None = None,
+    release_cdk: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    from workbenches.kakao_open_api import KakaoOpenApiError, get_order, submit_order
+
+    payment = dict(config.get("api_payment") or {})
+    cdk = claim_cdk() if claim_cdk is not None else next(iter(_kakao_cdk_codes(config)), None)
+    while not cdk and claim_cdk is not None and not logger.is_cancel_requested():
+        time.sleep(0.25)
+        cdk = claim_cdk()
+    if not cdk:
+        raise RuntimeError("韩国支付 CDK 池中没有可用 CDK")
+
+    def release() -> None:
+        if release_cdk is not None:
+            release_cdk(cdk)
+
+    def record(outcome: str, *, message: str = "", order_id: str = "") -> None:
+        recorder = getattr(repository, "record_kakao_cdk_usage", None)
+        if not callable(recorder):
+            return
+        try:
+            recorder(
+                profile_id,
+                cdk,
+                outcome=outcome,
+                run_id=run_id,
+                run_item_id=run_item_id,
+                account_id=account_id,
+                email=email,
+                provider_job_id=order_id,
+                message=message,
+            )
+        except Exception as exc:
+            logger.log(
+                f"CDK 使用记录保存失败：{type(exc).__name__}",
+                level="warning",
+                event_type="state",
+                detail={"stage": "api_payment", "run_item_id": run_item_id},
+            )
+
+    repository.update_item(run_item_id, stage="api_payment")
+    logger.log(
+        "正在把本地 NicePay 长链提交到 Customer API 支付",
+        event_type="state",
+        detail={"stage": "api_payment", "run_item_id": run_item_id},
+    )
+    try:
+        submitted = submit_order(
+            token,
+            link,
+            cdk_key=cdk,
+            api_base=str(payment.get("base_url") or ""),
+            timeout=float(payment.get("submit_timeout") or 75.0),
+        )
+    except KakaoOpenApiError as exc:
+        if exc.status_code == 401:
+            retired = repository.consume_kakao_cdks(profile_id, [cdk])
+            record("cdk_rejected", message=str(exc))
+            logger.log(
+                "Customer API 已拒绝该 CDK，已移入不可用池",
+                level="warning",
+                detail={
+                    "stage": "api_payment",
+                    "run_item_id": run_item_id,
+                    "cdk_pool": retired,
+                },
+            )
+        else:
+            if not exc.uncertain:
+                release()
+            record(
+                "submit_uncertain" if exc.uncertain else "submit_failed",
+                message=str(exc),
+            )
+        raise
+
+    order_id = str(submitted.get("order_id") or "")
+    customer_token = str(submitted.get("customer_token") or "")
+    poll_url = str(submitted.get("poll_url") or "")
+    state: dict[str, Any] = {
+        "provider": "i7wap_customer_api",
+        "channel": "KAKAO_KK",
+        "mode": "READY_LINK",
+        "order_id": order_id,
+        "order_no": str(submitted.get("order_no") or ""),
+        "status": str(submitted.get("status") or "PENDING"),
+        "plus_confirmed": False,
+        "link": link,
+    }
+    final_result["payment"] = state
+    repository.update_item(run_item_id, result=final_result, stage="api_payment")
+    record("accepted", message="Customer API order created", order_id=order_id)
+
+    last_status = ""
+    failure_statuses = {
+        "FAILED",
+        "ERROR",
+        "EXPIRED",
+        "CANCELLED",
+        "CANCELED",
+        "REJECTED",
+    }
+    while True:
+        if logger.is_cancel_requested():
+            release()
+            raise LegacyBridgeError("任务已取消")
+        try:
+            order = get_order(
+                order_id,
+                customer_token=customer_token,
+                poll_url=poll_url,
+                api_base=str(payment.get("base_url") or ""),
+                timeout=float(payment.get("status_timeout") or 30.0),
+            )
+        except KakaoOpenApiError as exc:
+            if not exc.uncertain:
+                release()
+                record("status_failed", message=str(exc), order_id=order_id)
+                raise
+            logger.log(
+                f"韩国支付订单状态暂时不可用：{exc}",
+                level="warning",
+                event_type="state",
+                detail={"stage": "api_payment", "run_item_id": run_item_id},
+            )
+            time.sleep(max(0.1, float(payment.get("poll_interval") or 15.0)))
+            continue
+
+        status = str(order.get("status") or "PENDING").strip().upper()
+        state.update(
+            {
+                "status": status,
+                "qualification": dict(order.get("qualification") or {}),
+                "extraction": dict(order.get("extraction") or {}),
+                "payment": dict(order.get("payment") or {}),
+                "subscription": dict(order.get("subscription") or {}),
+                "problem_reason": order.get("problemReason"),
+                "link": link,
+                "updated_at": order.get("updatedAt"),
+            }
+        )
+        final_result["payment"] = state
+        repository.update_item(run_item_id, result=final_result, stage="plus_recheck")
+        if status != last_status:
+            last_status = status
+            logger.log(
+                f"韩国支付订单状态：{status}",
+                event_type="state",
+                detail={
+                    "stage": "plus_recheck",
+                    "run_item_id": run_item_id,
+                    "status": status,
+                },
+            )
+
+        if _kakao_order_plus_confirmed(order):
+            state["plus_confirmed"] = True
+            state["status"] = status or "COMPLETED"
+            checked_at = _utcnow().isoformat().replace("+00:00", "Z")
+            state["confirmed_at"] = checked_at
+            _mark_account_plus(
+                account_id,
+                {
+                    "plan": "plus",
+                    "source": "i7wap_customer_api",
+                    "checked_at": checked_at,
+                },
+            )
+            release()
+            record(
+                "plus_confirmed",
+                message="Customer API confirmed Plus",
+                order_id=order_id,
+            )
+            final_result["payment"] = state
+            repository.update_item(
+                run_item_id,
+                result=final_result,
+                stage="plus_confirmed",
+            )
+            logger.log(
+                "Customer API 已确认 Plus，韩国支付流程完成",
+                event_type="state",
+                detail={"stage": "plus_confirmed", "run_item_id": run_item_id},
+            )
+            return state
+
+        if status in failure_statuses:
+            release()
+            message = str(order.get("problemReason") or f"韩国支付订单结束：{status}")
+            record("failed", message=message, order_id=order_id)
+            raise RuntimeError(message)
+        time.sleep(max(0.1, float(payment.get("poll_interval") or 15.0)))
+
+
 def _kakao_at_verification_config(
     config: dict[str, Any],
     *,
@@ -1684,8 +1915,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     if module_key == "kakao":
                         payment_config = dict(item_config.get("api_payment") or {})
                         if payment_config.get("enabled"):
-                            _run_kakao_open_api_flow(
-                                item_index=index,
+                            _run_kakao_customer_api_flow(
                                 profile_id=int(payload.get("profile_id") or 0),
                                 run_id=run_id,
                                 run_item_id=item_id,
@@ -1694,11 +1924,6 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                 token=token,
                                 link=link,
                                 config=item_config,
-                                registration=(
-                                    final_result.get("registration")
-                                    if isinstance(final_result.get("registration"), dict)
-                                    else None
-                                ),
                                 final_result=final_result,
                                 repository=repository,
                                 logger=logger,

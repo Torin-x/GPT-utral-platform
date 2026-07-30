@@ -292,7 +292,10 @@ def resolve_outer_proxy() -> str:
 
 
 def start_chained_proxy_bridge(proxy: str, outer_proxy: str) -> tuple[Any, str]:
-    from core.kakao_proxy_bridge import BridgeHandler, ThreadingTCPServer, UpstreamProxy
+    try:
+        from .kakao_proxy_bridge import BridgeHandler, ThreadingTCPServer, UpstreamProxy
+    except ImportError:
+        from core.kakao_proxy_bridge import BridgeHandler, ThreadingTCPServer, UpstreamProxy
 
     upstream = UpstreamProxy.parse(proxy)
 

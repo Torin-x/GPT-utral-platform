@@ -161,8 +161,8 @@ const MODULE_META: Record<WorkbenchKey, {
   kakao: {
     titleZh: '韩国提链工作台',
     titleEn: 'Kakao/Nicepay link workbench',
-    descriptionZh: 'KR/VN 提链后可提交 CDK，双源确认 Plus、自动取消续订并补跑 Codex',
-    descriptionEn: 'Extract through KR/VN, submit a CDK, confirm Plus, cancel renewal, and follow up with Codex',
+    descriptionZh: 'KR/VN 本地提链后通过 Customer API 支付，确认 Plus 并补跑 Codex',
+    descriptionEn: 'Extract locally through KR/VN, pay through Customer API, confirm Plus, and follow up with Codex',
     actionZh: '开始韩国支付流程',
     actionEn: 'Start Kakao payment flow',
   },
@@ -244,12 +244,10 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
       enabled: false,
       cdk_pool: '',
       used_cdk_pool: '',
-      api_key: '',
-      base_url: 'http://kakao.sunny1023.tech',
+      base_url: 'https://upi.i7wap.xyz',
       submit_timeout: 75,
       status_timeout: 30,
       poll_interval: 15,
-      at_verify_interval: 15,
     },
     codex_followup: {
       enabled: false,
@@ -513,7 +511,7 @@ function kakaoItemProgressMeta(
     codexStatus: model.codexStatus,
     stageResults,
     paymentStatus: String(payment.status || '-'),
-    paymentTaskId: String(payment.cancel_job_id || payment.job_id || '-'),
+    paymentTaskId: String(payment.order_id || payment.cancel_job_id || payment.job_id || '-'),
   }
 }
 
@@ -569,7 +567,7 @@ function getStages(moduleKey: WorkbenchKey, mode: WorkbenchEntryMode) {
     return [...UPI_PROGRESS_STAGES]
   }
   if (moduleKey === 'kakao') {
-    return [...KAKAO_PROGRESS_STAGES]
+    return KAKAO_PROGRESS_STAGES.filter((stage) => stage !== 'kakao_subscription_cancel')
   }
   if (mode === 'manual_token') {
     return moduleKey === 'register'
@@ -653,6 +651,7 @@ function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
       saving: 'kakao_generate_link',
       api_payment: 'kakao_api_payment',
       plus_recheck: 'kakao_plus_recheck',
+      plus_confirmed: 'kakao_plus_recheck',
       subscription_cancel: 'kakao_subscription_cancel',
       codex_followup: 'kakao_codex_followup',
       completed: 'kakao_complete',
@@ -924,6 +923,7 @@ function CompactProxyPoolRow({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [testing, setTesting] = useState(false)
+  const [cleaning, setCleaning] = useState(false)
   const [testState, setTestState] = useState<'idle' | 'success' | 'failed'>('idle')
   const [testResult, setTestResult] = useState<any>(null)
   const stats = proxyLineStats(value)
@@ -932,7 +932,7 @@ function CompactProxyPoolRow({
   const needsAttention = stats.invalid > 0
 
   const handleOpenChange = (next: boolean) => {
-    if (saving) return
+    if (saving || cleaning) return
     setOpen(next)
     if (next) {
       setDraft(value)
@@ -982,11 +982,43 @@ function CompactProxyPoolRow({
     }
   }
 
+  const supportsBulkPreflight = testKind === 'kakao_kr' || testKind === 'kakao_vn'
+  const cleanPool = async () => {
+    if (!supportsBulkPreflight || !draft.trim()) return
+    setCleaning(true)
+    setError('')
+    setTestState('idle')
+    setTestResult(null)
+    try {
+      const response = await apiFetch('/workbenches/upi/proxy-test', {
+        method: 'POST',
+        body: JSON.stringify({
+          proxy_pool: draft,
+          kind: testKind,
+          full_scan: true,
+          concurrency: 8,
+        }),
+      })
+      if (typeof response?.cleaned_proxy_pool === 'string') setDraft(response.cleaned_proxy_pool)
+      setTestState(Number(response?.failure_count || 0) > 0 ? 'failed' : 'success')
+      setTestResult(response)
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : String(caught)
+      setError(message)
+      setTestState('failed')
+      setTestResult({ total: 0, success_count: 0, failure_count: 0, error: message, results: [] })
+    } finally {
+      setCleaning(false)
+    }
+  }
+
   const testTotal = Number(testResult?.total || 0)
   const testSuccess = Number(testResult?.success_count || 0)
   const testFailure = Number(testResult?.failure_count ?? Math.max(0, testTotal - testSuccess))
   const testSummary = testResult
-    ? text(language, `抽测 ${testTotal}，通过 ${testSuccess}，失败 ${testFailure}`, `Tested ${testTotal}, passed ${testSuccess}, failed ${testFailure}`)
+    ? testResult?.full_scan
+      ? text(language, `预检 ${testTotal}，保留 ${testSuccess}，移除 ${testFailure}`, `Checked ${testTotal}, kept ${testSuccess}, removed ${testFailure}`)
+      : text(language, `抽测 ${testTotal}，通过 ${testSuccess}，失败 ${testFailure}`, `Tested ${testTotal}, passed ${testSuccess}, failed ${testFailure}`)
     : ''
 
   return (
@@ -1095,6 +1127,8 @@ function CompactProxyPoolRow({
                 <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--bg-input)] px-3 py-2">
                   <span className="text-xs font-semibold text-[var(--text-primary)]">{text(language, '最近抽测结果', 'Latest proxy test')}</span>
                   <Badge variant={testFailure > 0 ? 'danger' : 'success'}>{testSummary}</Badge>
+                  {testResult.token_account ? <span className="text-[10px] text-[var(--text-muted)]">AT · {String(testResult.token_account)}</span> : null}
+                  {testResult.full_scan ? <span className="ml-auto font-mono text-[10px] text-[var(--text-muted)]">{Number(testResult.concurrency || 1)}× · {Math.max(0, Number(testResult.elapsed_ms || 0) / 1000).toFixed(1)}s</span> : null}
                 </div>
                 {testResult.error ? <div className="px-3 py-2 text-xs text-red-500">{String(testResult.error)}</div> : null}
                 {Array.isArray(testResult.results) && testResult.results.length > 0 ? (
@@ -1109,13 +1143,14 @@ function CompactProxyPoolRow({
             ) : null}
             {error ? <div className="mt-3 rounded-lg border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-500">{error}</div> : null}
           </div>
-          <div className="flex items-center justify-between gap-3 border-t border-[var(--border)] bg-[var(--bg-pane)]/55 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border)] bg-[var(--bg-pane)]/55 px-4 py-3">
             <span className="text-[10px] text-[var(--text-muted)]">
               {savedAt ? `${text(language, '上次保存', 'Last saved')} ${formatTime(savedAt)}` : text(language, '首次保存后将跨模式复用', 'The saved pool is shared across modes')}
             </span>
-            <div className="flex items-center gap-2">
-              <Dialog.Close asChild><Button type="button" variant="outline" size="sm" disabled={saving}>{text(language, '取消', 'Cancel')}</Button></Dialog.Close>
-              <Button type="button" size="sm" onClick={save} disabled={saving}>
+            <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+              {supportsBulkPreflight ? <Button type="button" variant="outline" size="sm" onClick={cleanPool} disabled={saving || cleaning || !draft.trim()}>{cleaning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}{text(language, '并发预检并清理', 'Preflight and clean')}</Button> : null}
+              <Dialog.Close asChild><Button type="button" variant="outline" size="sm" disabled={saving || cleaning}>{text(language, '取消', 'Cancel')}</Button></Dialog.Close>
+              <Button type="button" size="sm" onClick={save} disabled={saving || cleaning}>
                 {saving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1.5 h-3.5 w-3.5" />}
                 {text(language, '保存代理池', 'Save pool')}
               </Button>
@@ -1152,12 +1187,12 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
   const title = isFoarge
     ? 'Foarge API'
     : isKakao
-      ? text(language, 'Kakao CDK 支付 API', 'Kakao CDK payment API')
+      ? text(language, '韩国 Kakao Customer API（新版）', 'Korea Kakao Customer API (new)')
       : text(language, 'Plus 后补跑 Codex', 'Post-Plus Codex follow-up')
   const description = isFoarge
     ? text(language, '提链后等待远端支付与回调终态', 'Wait for remote payment and callback state')
     : isKakao
-      ? text(language, '提交 CDK，双源确认 Plus，等待取消续订完成', 'Submit a CDK, confirm Plus from either source, and wait for cancellation')
+      ? text(language, '提交本地 NicePay 长链，通过新版 Customer API 完成 Kakao Pay 并确认 Plus', 'Submit a local NicePay link through the new Customer API, complete Kakao Pay, and confirm Plus')
     : text(language, 'Plus 确认后进入独立 Codex OAuth 队列', 'Queue Codex OAuth independently after Plus is confirmed')
   const Icon = isPaymentApi ? CreditCard : FileKey2
   const recordedCdkUsage = Array.isArray(draft.cdk_usage_records) ? draft.cdk_usage_records.filter((item: any) => item && typeof item === 'object') : []
@@ -1168,12 +1203,12 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
   const filteredCdkUsage = cdkUsageRecords.filter((item: any) => !normalizedCdkSearch || [item?.code, item?.email, item?.account_id, item?.run_id].some((value) => String(value || '').toLowerCase().includes(normalizedCdkSearch)))
   const cdkOutcome = (value: unknown) => {
     const outcome = String(value || '').toLowerCase()
-    if (outcome === 'completed') return { label: text(language, '已开通并取消续订', 'Completed'), variant: 'success' as const }
     if (outcome === 'plus_confirmed') return { label: text(language, '已确认 Plus', 'Plus confirmed'), variant: 'success' as const }
     if (outcome === 'accepted') return { label: text(language, 'API 已受理', 'API accepted'), variant: 'default' as const }
-    if (outcome === 'already_used') return { label: text(language, 'API 判定已使用', 'Already used'), variant: 'danger' as const }
-    if (outcome === 'remote_job_expired_waiting_at') return { label: text(language, '远端失效，等待 AT', 'Waiting for AT'), variant: 'warning' as const }
-    return { label: text(language, '历史已使用，未映射', 'Legacy unmapped'), variant: 'secondary' as const }
+    if (outcome === 'cdk_rejected') return { label: text(language, 'CDK 已被拒绝', 'CDK rejected'), variant: 'danger' as const }
+    if (outcome === 'submit_uncertain') return { label: text(language, '提交结果待确认', 'Submit uncertain'), variant: 'warning' as const }
+    if (['submit_failed', 'status_failed', 'failed'].includes(outcome)) return { label: text(language, '订单失败', 'Order failed'), variant: 'danger' as const }
+    return { label: text(language, '历史记录', 'History'), variant: 'secondary' as const }
   }
 
   const update = (key: string, next: any) => setDraft((current) => ({ ...current, [key]: next }))
@@ -1264,7 +1299,7 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
         <Dialog.Content className="fixed left-1/2 top-1/2 z-50 flex max-h-[calc(100dvh-32px)] w-[min(680px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-card)] shadow-2xl outline-none max-sm:bottom-0 max-sm:left-0 max-sm:top-auto max-sm:max-h-[88dvh] max-sm:w-full max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:rounded-t-xl">
           <div className="flex items-start gap-3 border-b border-[var(--border)] px-4 py-3.5"><span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]"><Icon className="h-4 w-4" /></span><span className="min-w-0 flex-1"><Dialog.Title className="text-sm font-semibold text-[var(--text-primary)]">{title}</Dialog.Title><Dialog.Description className="mt-0.5 text-[11px] text-[var(--text-muted)]">{description}</Dialog.Description></span><Dialog.Close asChild><button type="button" className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X className="h-4 w-4" /></button></Dialog.Close></div>
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
-            <Checkbox checked={Boolean(draft.enabled)} onChange={(checked) => update('enabled', checked)} label={isFoarge ? text(language, '启用 Foarge API 支付和回调等待', 'Enable Foarge payment and callback wait') : isKakao ? text(language, '启用 Kakao CDK 支付、Plus 双检和自动取消', 'Enable Kakao CDK payment, dual Plus checks, and auto-cancel') : text(language, '启用 Plus 后自动补跑 Codex OAuth', 'Enable automatic post-Plus Codex OAuth')} />
+            <Checkbox checked={Boolean(draft.enabled)} onChange={(checked) => update('enabled', checked)} label={isFoarge ? text(language, '启用 Foarge API 支付和回调等待', 'Enable Foarge payment and callback wait') : isKakao ? text(language, '启用新版 Kakao Customer API 支付与 Plus 确认', 'Enable new Kakao Customer API payment and Plus confirmation') : text(language, '启用 Plus 后自动补跑 Codex OAuth', 'Enable automatic post-Plus Codex OAuth')} />
             {isFoarge ? (
               <div className="space-y-3">
                 <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-3">
@@ -1297,24 +1332,35 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
               </div>
             ) : isKakao ? (
               <div className="space-y-3">
+                <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--border)] sm:grid-cols-4">
+                  {[
+                    [text(language, '接口版本', 'API version'), 'Customer API v1.3'],
+                    [text(language, '渠道', 'Channel'), 'KAKAO_KK'],
+                    [text(language, '模式', 'Mode'), 'READY_LINK'],
+                    [text(language, '支付方式', 'Payment method'), 'kakao_pay'],
+                  ].map(([label, protocolValue]) => (
+                    <div key={protocolValue} className="min-w-0 bg-[var(--bg-input)] px-3 py-2.5">
+                      <div className="text-[10px] text-[var(--text-muted)]">{label}</div>
+                      <div className="mt-1 truncate font-mono text-xs font-semibold text-[var(--text-primary)]" title={protocolValue}>{protocolValue}</div>
+                    </div>
+                  ))}
+                </div>
                 <div><FieldLabel>{text(language, '可用 CDK 池（每行一个，按账号顺序使用）', 'Available CDK pool (one per line, assigned in account order)')}</FieldLabel><textarea rows={5} value={draft.cdk_pool || ''} onChange={(event) => update('cdk_pool', event.target.value)} className="control-surface min-h-28 font-mono" placeholder="XXXX-XXXX-XXXX-XXXX" /></div>
-                <div><FieldLabel>{text(language, '不可再用 CDK 池（API 受理或明确返回已使用后移入）', 'Unavailable CDK pool (moved after API acceptance or an already-used response)')}</FieldLabel><textarea rows={4} value={draft.used_cdk_pool || ''} readOnly className="control-surface min-h-24 font-mono opacity-75" placeholder={text(language, '暂无不可再用 CDK', 'No unavailable CDKs yet')} /></div>
+                <div><FieldLabel>{text(language, '不可再用 CDK 池（仅 Customer API 明确拒绝后移入）', 'Unavailable CDK pool (only Customer API rejection retires a CDK)')}</FieldLabel><textarea rows={4} value={draft.used_cdk_pool || ''} readOnly className="control-surface min-h-24 font-mono opacity-75" placeholder={text(language, '暂无不可再用 CDK', 'No unavailable CDKs yet')} /></div>
                 <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-3">
                   <div className="flex flex-wrap items-center gap-2"><div className="min-w-0 flex-1"><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, 'CDK 使用记录查询', 'CDK usage lookup')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '按完整/部分 CDK、账号邮箱或账号 ID 查找。', 'Search by full/partial CDK, account email, or account ID.')}</div></div><Badge variant="secondary">{filteredCdkUsage.length}/{cdkUsageRecords.length}</Badge></div>
                   <label className="relative mt-2 block"><Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" /><input value={cdkSearch} onChange={(event) => setCdkSearch(event.target.value)} className="control-surface h-9 pl-8 font-mono text-xs" placeholder={text(language, '输入 CDK 或账号…', 'Enter a CDK or account…')} /></label>
                   <div className="mt-2 max-h-52 overflow-auto rounded-md border border-[var(--border)] bg-[var(--bg-base)]/50">
-                    {filteredCdkUsage.length === 0 ? <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)]">{text(language, '没有匹配的 CDK 记录', 'No matching CDK records')}</div> : filteredCdkUsage.map((item: any) => { const meta = cdkOutcome(item?.outcome); return <div key={String(item?.code)} className="grid gap-1 border-b border-[var(--border)]/60 px-3 py-2.5 last:border-0 sm:grid-cols-[190px_minmax(0,1fr)_auto]"><div className="font-mono text-xs font-semibold text-[var(--text-primary)]">{item?.code}</div><div className="min-w-0"><div className="truncate text-xs text-[var(--text-secondary)]" title={String(item?.email || '')}>{item?.email || text(language, '历史记录没有账号映射', 'No account mapping in legacy record')}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{item?.account_id ? `ID ${item.account_id}` : item?.run_item_id ? `Item ${item.run_item_id}` : '-'}</div></div><div className="flex items-start justify-end"><Badge variant={meta.variant}>{meta.label}</Badge></div></div> })}
+                    {filteredCdkUsage.length === 0 ? <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)]">{text(language, '没有匹配的 CDK 记录', 'No matching CDK records')}</div> : filteredCdkUsage.map((item: any, index: number) => { const meta = cdkOutcome(item?.outcome); return <div key={`${String(item?.code)}:${String(item?.run_item_id || '')}:${String(item?.updated_at || index)}`} className="grid gap-1 border-b border-[var(--border)]/60 px-3 py-2.5 last:border-0 sm:grid-cols-[190px_minmax(0,1fr)_auto]"><div className="font-mono text-xs font-semibold text-[var(--text-primary)]">{item?.code}</div><div className="min-w-0"><div className="truncate text-xs text-[var(--text-secondary)]" title={String(item?.email || '')}>{item?.email || text(language, '历史记录没有账号映射', 'No account mapping in legacy record')}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{item?.account_id ? `ID ${item.account_id}` : item?.run_item_id ? `Item ${item.run_item_id}` : '-'}</div></div><div className="flex items-start justify-end"><Badge variant={meta.variant}>{meta.label}</Badge></div></div> })}
                   </div>
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <div><FieldLabel>{text(language, 'API 认证密钥', 'API authentication key')}</FieldLabel><input type="password" value={draft.api_key || ''} onChange={(event) => update('api_key', event.target.value)} className="control-surface" autoComplete="off" placeholder="X-Api-Key" /></div>
-                  <div><FieldLabel>{text(language, 'API 地址', 'API base URL')}</FieldLabel><input value={draft.base_url || 'http://kakao.sunny1023.tech'} onChange={(event) => update('base_url', event.target.value)} className="control-surface" /></div>
+                  <div><FieldLabel>{text(language, 'API 地址', 'API base URL')}</FieldLabel><input value="https://upi.i7wap.xyz" readOnly className="control-surface opacity-75" /></div>
                   <div><FieldLabel>{text(language, '提交超时（秒）', 'Submit timeout (s)')}</FieldLabel><input type="number" min="5" max="300" value={draft.submit_timeout || 75} onChange={(event) => update('submit_timeout', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '状态轮询间隔（秒）', 'Status poll interval (s)')}</FieldLabel><input type="number" min="1" max="60" value={draft.poll_interval || 15} onChange={(event) => update('poll_interval', Number(event.target.value))} className="control-surface" /></div>
-                  <div><FieldLabel>{text(language, 'AT 复验间隔（秒）', 'AT verify interval (s)')}</FieldLabel><input type="number" min="1" max="60" value={draft.at_verify_interval || 15} onChange={(event) => update('at_verify_interval', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '单次状态请求超时（秒）', 'Status request timeout (s)')}</FieldLabel><input type="number" min="5" max="120" value={draft.status_timeout || 30} onChange={(event) => update('status_timeout', Number(event.target.value))} className="control-surface" /></div>
                 </div>
-                <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, 'AT 复验和本地订阅访问强制使用注册代理池；任一来源确认 Plus 即标记。提交成功后不设总超时，会持续等待远端明确返回 done/error，确认取消续订完成后才补跑 Codex。', 'AT verification and local subscription access are forced through the registration proxy pool. Either Plus signal marks the account. After submission, polling has no overall timeout and waits for an explicit done/error result before Codex follow-up.')}</div>
+                <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, '本地 NicePay 长链 → KAKAO_KK / READY_LINK → Kakao Pay → Plus 确认。成功后释放本地 CDK 占用供后续订单复用；只有 Customer API 明确拒绝 CDK 时才移入不可用池。新版 API 不提供客户取消。', 'Local NicePay link → KAKAO_KK / READY_LINK → Kakao Pay → Plus confirmation. The local CDK reservation is released after success for reuse; only Customer API rejection retires the CDK. Customer cancellation is unavailable in the new API.')}</div>
               </div>
             ) : <><div className="grid gap-3 sm:grid-cols-2"><div><FieldLabel>{text(language, '执行流程', 'Execution flow')}</FieldLabel><select value={draft.browser_mode || 'legacy_cloak'} onChange={(event) => update('browser_mode', event.target.value)} className="control-surface"><option value="legacy_cloak">{text(language, '旧项目原流程（Cloak）', 'Legacy source flow (Cloak)')}</option><option value="camoufox_headed">Camoufox 前台</option><option value="camoufox_headless">Camoufox 后台</option><option value="bitbrowser_headed">BitBrowser 前台</option><option value="bitbrowser_hidden">BitBrowser 隐藏</option><option value="bitbrowser_headless">BitBrowser 后台</option></select></div><div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={draft.concurrency || 1} onChange={(event) => update('concurrency', Number(event.target.value))} className="control-surface" /></div></div><div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, '默认直接复用旧项目 .env 中的 Cloak、邮箱 OTP、接码平台和国家配置。', 'By default this reuses the source project .env for Cloak, email OTP, SMS provider, and country settings.')}</div></>}
             {testMessage ? <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">{testMessage}</div> : null}
@@ -3572,8 +3618,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 <UpiServiceDialogRow compact kind="foarge" value={config.api_payment || {}} savedAt={proxySavedAt.api_payment || profile?.updated_at} disabled={runActive} language={language} foargePool={foargePool} onFoargePoolChange={setFoargePool} onSave={(value) => saveSettingsSection('api_payment', value)} />
                 <UpiServiceDialogRow compact kind="codex" value={config.codex_followup || {}} savedAt={proxySavedAt.codex_followup || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('codex_followup', value)} />
               </> : <>
-                <CompactProxyPoolRow compact label={text(language, '韩国 KR 代理池', 'Korea KR proxy pool')} description={text(language, 'Checkout、Provider、Approve 共用', 'Shared by checkout, provider, and approve')} routeLabel="KR Checkout / Provider / Approve" value={String(config.kakao_kr_proxy_pool || '')} savedAt={proxySavedAt.kakao_kr_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@kr-host:port" language={language} testKind="kakao" onSave={(value) => saveProxyPool('kakao_kr_proxy_pool', value)} />
-                <CompactProxyPoolRow compact label={text(language, '越南 VN 代理池', 'Vietnam VN proxy pool')} description={text(language, 'Promotion 中间段使用', 'Used for the promotion stage')} routeLabel="VN Promotion" value={String(config.kakao_vn_proxy_pool || '')} savedAt={proxySavedAt.kakao_vn_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@vn-host:port" language={language} testKind="kakao" onSave={(value) => saveProxyPool('kakao_vn_proxy_pool', value)} />
+                <CompactProxyPoolRow compact label={text(language, '韩国 KR 代理池', 'Korea KR proxy pool')} description={text(language, 'Checkout、Provider、Approve 共用', 'Shared by checkout, provider, and approve')} routeLabel="KR 出口 + ChatGPT /me" value={String(config.kakao_kr_proxy_pool || '')} savedAt={proxySavedAt.kakao_kr_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@kr-host:port" language={language} testKind="kakao_kr" onSave={(value) => saveProxyPool('kakao_kr_proxy_pool', value)} />
+                <CompactProxyPoolRow compact label={text(language, '越南 VN 代理池', 'Vietnam VN proxy pool')} description={text(language, 'Promotion 中间段使用', 'Used for the promotion stage')} routeLabel="VN Promotion 出口" value={String(config.kakao_vn_proxy_pool || '')} savedAt={proxySavedAt.kakao_vn_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@vn-host:port" language={language} testKind="kakao_vn" onSave={(value) => saveProxyPool('kakao_vn_proxy_pool', value)} />
                 <UpiServiceDialogRow compact kind="kakao" value={config.api_payment || {}} savedAt={proxySavedAt.api_payment || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('api_payment', value)} />
                 <UpiServiceDialogRow compact kind="codex" value={config.codex_followup || {}} savedAt={proxySavedAt.codex_followup || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('codex_followup', value)} />
               </>}
@@ -3595,7 +3641,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5">
                 <div className="min-w-0 flex-1">
                   <div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, '订阅管理', 'Subscription management')}</div>
-                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '自动流程会等待取消续订完成；这里仍保留手动验证和取消入口用于补救。', 'The automatic flow waits for renewal cancellation; manual verify/cancel remains available for recovery.')}</div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '新版 Customer API 不执行自动取消；这里保留手动验证和取消入口用于需要时处理。', 'The new Customer API does not cancel automatically; manual verification and cancellation remain available when needed.')}</div>
                 </div>
                 <SubscriptionCancelDialog disabled={runActive} language={language} />
               </div>
@@ -3695,25 +3741,25 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     <CompactProxyPoolRow
                       label={text(language, '韩国 KR 代理池', 'Korea KR proxy pool')}
                       description={text(language, 'Checkout、Provider、Approve 共用；每账号按游标领取独立起始窗口', 'Shared by checkout, provider, and approve with a per-account cursor window')}
-                      routeLabel="KR Checkout / Provider / Approve"
+                      routeLabel="KR 出口 + ChatGPT /me"
                       value={String(config.kakao_kr_proxy_pool || '')}
                       savedAt={proxySavedAt.kakao_kr_proxy_pool || profile?.updated_at}
                       disabled={runActive}
                       placeholder="http://user:pass@kr-host:port"
                       language={language}
-                      testKind="kakao"
+                      testKind="kakao_kr"
                       onSave={(value) => saveProxyPool('kakao_kr_proxy_pool', value)}
                     />
                     <CompactProxyPoolRow
                       label={text(language, '越南 VN 代理池', 'Vietnam VN proxy pool')}
                       description={text(language, '仅用于 checkout/update Promotion 中间段', 'Used only for the checkout/update promotion stage')}
-                      routeLabel="VN Promotion"
+                      routeLabel="VN Promotion 出口"
                       value={String(config.kakao_vn_proxy_pool || '')}
                       savedAt={proxySavedAt.kakao_vn_proxy_pool || profile?.updated_at}
                       disabled={runActive}
                       placeholder="http://user:pass@vn-host:port"
                       language={language}
-                      testKind="kakao"
+                      testKind="kakao_vn"
                       onSave={(value) => saveProxyPool('kakao_vn_proxy_pool', value)}
                     />
                     <UpiServiceDialogRow kind="kakao" value={config.api_payment || {}} savedAt={proxySavedAt.api_payment || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('api_payment', value)} />

@@ -48,6 +48,8 @@ class ProxyPoolTestRequest(BaseModel):
     local_proxy: str = ""
     kind: str = "upi"
     sample_size: int = 10
+    full_scan: bool = False
+    concurrency: int = 32
 
 
 class FoargeTestRequest(BaseModel):

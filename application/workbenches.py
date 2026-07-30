@@ -1259,13 +1259,92 @@ class WorkbenchesService:
         if not proxy_pool:
             raise ValueError("代理池不能为空")
         kind = str(data.get("kind") or "upi").strip().lower()
-        if kind not in {"registration", "upi", "inout", "promotion", "kakao"}:
-            raise ValueError("代理测试类型必须是 registration / inout / promotion / upi / kakao")
+        if kind not in {
+            "registration",
+            "upi",
+            "inout",
+            "promotion",
+            "kakao",
+            "kakao_kr",
+            "kakao_vn",
+        }:
+            raise ValueError("代理测试类型无效")
         local_proxy = str(data.get("local_proxy") or "").strip()
         if not local_proxy:
             from application.workbench_pipeline import _resolve_local_proxy
 
             local_proxy = _resolve_local_proxy({})
+        if kind in {"kakao_kr", "kakao_vn"}:
+            from application.workbench_pipeline import _resolve_local_proxy
+            from workbenches.kakao_proxy_preflight import preflight_kakao_proxy_pool
+
+            profile = self.repository.get_profile("kakao") or {}
+            config = canonical_kakao_config(dict(profile.get("config") or {}))
+            outer_proxy = str(
+                config.get("kakao_outer_proxy")
+                or local_proxy
+                or _resolve_local_proxy(config)
+                or ""
+            ).strip()
+            access_token = ""
+            token_account = ""
+            access_tokens: list[tuple[str, str]] = []
+            if kind == "kakao_kr":
+                with Session(engine) as session:
+                    credentials = session.exec(
+                        select(AccountCredentialModel, AccountModel)
+                        .join(
+                            AccountModel,
+                            AccountCredentialModel.account_id == AccountModel.id,
+                        )
+                        .where(AccountModel.platform == "chatgpt")
+                        .where(AccountCredentialModel.scope == "platform")
+                        .where(
+                            AccountCredentialModel.key.in_(
+                                ["access_token", "accessToken", "legacy_token"]
+                            )
+                        )
+                        .where(AccountCredentialModel.value != "")
+                        .order_by(
+                            AccountCredentialModel.is_primary.desc(),
+                            AccountModel.created_at.desc(),
+                            AccountCredentialModel.id.desc(),
+                        )
+                        .limit(100)
+                    ).all()
+                for credential, account in credentials:
+                    candidate = str(credential.value or "").strip()
+                    if not candidate or any(item[0] == candidate for item in access_tokens):
+                        continue
+                    access_tokens.append((candidate, str(account.email or account.id or "")))
+                if access_tokens:
+                    access_token, token_account = access_tokens[0]
+                if not access_token:
+                    raise ValueError(
+                        "KR /me 预检需要账号库中至少有一个 ChatGPT Access Token"
+                    )
+            try:
+                requested_concurrency = int(data.get("concurrency") or 3)
+                runtime_concurrency = max(
+                    1,
+                    min(int(config.get("kakao_preflight_workers") or 3), 8),
+                )
+                concurrency = max(1, min(requested_concurrency, runtime_concurrency))
+                sample_size = max(1, min(int(data.get("sample_size") or 10), 100))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("代理预检并发数或抽样数必须是数字") from exc
+            result = preflight_kakao_proxy_pool(
+                proxy_pool,
+                role="checkout" if kind == "kakao_kr" else "promotion",
+                access_token=access_token,
+                access_tokens=access_tokens,
+                outer_proxy=outer_proxy,
+                concurrency=concurrency,
+                sample_size=None if bool(data.get("full_scan")) else sample_size,
+            )
+            result["token_account"] = str(result.get("token_account") or token_account)
+            result["full_scan"] = bool(data.get("full_scan"))
+            return result
         try:
             sample_size = max(1, min(int(data.get("sample_size") or 10), 10))
         except (TypeError, ValueError) as exc:
