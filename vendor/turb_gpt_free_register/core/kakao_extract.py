@@ -53,6 +53,38 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
 )
 
+
+def chatgpt_browser_headers(
+    token: str,
+    *,
+    target_path: str = "",
+    device_id: str = "",
+) -> dict[str, str]:
+    """Build the browser context used by the UPI ChatGPT API requests."""
+    did = str(device_id or uuid.uuid4())
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Origin": "https://chatgpt.com",
+        "Referer": "https://chatgpt.com/",
+        "Oai-Language": "en-US",
+        "User-Agent": USER_AGENT,
+        "sec-ch-ua": '"Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+        "oai-device-id": did,
+        "Cookie": f"oai-did={did}",
+    }
+    if target_path:
+        headers["X-OpenAI-Target-Path"] = target_path
+        headers["X-OpenAI-Target-Route"] = target_path
+    return headers
+
+
 def configured_country(name: str, default: str) -> str:
     value = str(os.environ.get(name, default) or default).strip().upper()
     if not re.fullmatch(r"[A-Z]{2}", value):
@@ -906,6 +938,7 @@ def preflight_checkout_access(
     proxy: str,
     *,
     outer_proxy: str,
+    device_id: str = "",
 ) -> tuple[bool, str]:
     """Verify KR geo and ChatGPT edge access without creating a Checkout Session."""
     bridge_server = None
@@ -919,7 +952,11 @@ def preflight_checkout_access(
         session = new_session(runtime_proxy)
         response = session.get(
             "https://chatgpt.com/backend-api/me",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT},
+            headers=chatgpt_browser_headers(
+                token,
+                target_path="/backend-api/me",
+                device_id=device_id,
+            ),
             timeout=min(TIMEOUT, max(5, PREFLIGHT_TIMEOUT)),
         )
         if response.status_code != 200:
@@ -937,6 +974,7 @@ def verify_candidate_pair(
     promotion_proxy: str,
     *,
     outer_proxy: str,
+    device_id: str = "",
     stop_event: Event | None = None,
 ) -> tuple[bool, str]:
     """Verify one KR/VN pair concurrently; this never creates a Checkout Session."""
@@ -947,6 +985,7 @@ def verify_candidate_pair(
             token,
             checkout_proxy,
             outer_proxy=outer_proxy,
+            device_id=device_id,
         )
         promotion_future = pool.submit(
             preflight_proxy,
@@ -1991,6 +2030,8 @@ def run_split_proxy_mode(
     )
     approve_workers = env_int("KAKAO_APPROVE_WORKERS", 6, minimum=1, maximum=12)
     stop_event = stop_event or Event()
+    # Reuse one synthetic browser identity across this task's /me preflight probes.
+    device_id = str(uuid.uuid4())
     last_error = ""
 
     try:
@@ -2064,6 +2105,7 @@ def run_split_proxy_mode(
                         checkout_proxy,
                         promotion_proxy,
                         outer_proxy=outer_proxy,
+                        device_id=device_id,
                         stop_event=stop_event,
                     ): (attempt_index, checkout_proxy, promotion_proxy, approve_slice, kr_start)
                     for attempt_index, checkout_proxy, promotion_proxy, approve_slice, kr_start in batch

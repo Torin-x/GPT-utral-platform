@@ -305,3 +305,63 @@ def test_kr_preflight_distributes_proxies_across_account_tokens():
         "one@example.com",
         "two@example.com",
     ]
+
+
+def test_kakao_me_preflight_uses_upi_browser_context(monkeypatch):
+    captured = {}
+
+    class Response:
+        status_code = 200
+
+    class Session:
+        def get(self, url, **kwargs):
+            captured["url"] = url
+            captured.update(kwargs)
+            return Response()
+
+    monkeypatch.setattr(kakao_extract, "ip_info", lambda _proxy: {"country": "KR"})
+    monkeypatch.setattr(kakao_extract, "new_session", lambda _proxy: Session())
+
+    ok, country = kakao_extract.preflight_checkout_access(
+        "access-token",
+        "http://kr-proxy.example:8080",
+        outer_proxy="",
+        device_id="task-device-id",
+    )
+
+    assert (ok, country) == (True, "KR")
+    headers = captured["headers"]
+    assert captured["url"] == "https://chatgpt.com/backend-api/me"
+    assert headers["Origin"] == "https://chatgpt.com"
+    assert headers["Referer"] == "https://chatgpt.com/"
+    assert headers["sec-ch-ua"] == '"Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147"'
+    assert headers["sec-fetch-site"] == "same-origin"
+    assert headers["oai-device-id"] == "task-device-id"
+    assert headers["Cookie"] == "oai-did=task-device-id"
+    assert headers["X-OpenAI-Target-Path"] == "/backend-api/me"
+    assert headers["X-OpenAI-Target-Route"] == "/backend-api/me"
+
+
+def test_kakao_split_mode_reuses_one_device_id_for_all_me_preflights(monkeypatch):
+    device_ids = []
+
+    def fake_candidate_pair(*_args, device_id, **_kwargs):
+        device_ids.append(device_id)
+        return False, "ChatGPT /me failed 403: edge block"
+
+    monkeypatch.setenv("KAKAO_SEEDS_PER_ROUND", "2")
+    monkeypatch.setenv("KAKAO_MAX_RETRY", "1")
+    monkeypatch.setenv("KAKAO_PREFLIGHT_WORKERS", "2")
+    monkeypatch.setattr(kakao_extract, "resolve_outer_proxy", lambda: "")
+    monkeypatch.setattr(kakao_extract, "verify_candidate_pair", fake_candidate_pair)
+
+    result = kakao_extract.run_split_proxy_mode(
+        "access-token",
+        ["kr-1", "kr-2"],
+        ["vn-1", "vn-2"],
+    )
+
+    assert result == 1
+    assert len(device_ids) == 2
+    assert device_ids[0]
+    assert device_ids[0] == device_ids[1]
