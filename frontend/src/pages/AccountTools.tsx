@@ -100,8 +100,8 @@ const MODE_META = {
     icon: MailPlus,
     titleZh: '邮箱导入',
     titleEn: 'Mailbox import',
-    descriptionZh: '按原项目格式导入 Outlook 或通用 API 邮箱，统一进入未使用邮箱池。',
-    descriptionEn: 'Import Outlook or generic API mailboxes into the unused mailbox pool.',
+    descriptionZh: '按原项目格式导入 Outlook 或通用 API 邮箱，可进入未使用邮箱池或直接标记为已注册账号。',
+    descriptionEn: 'Import Outlook or generic API mailboxes into the unused pool or directly as registered accounts.',
   },
   codex: {
     icon: Archive,
@@ -360,6 +360,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
 
   const [mailSource, setMailSource] = useState<'outlook' | 'generic_api'>(() => (localStorage.getItem('account-tools-mail-source') === 'generic_api' ? 'generic_api' : 'outlook'))
   const [mailStatus, setMailStatus] = useState<MailStatus>('available')
+  const [asRegistered, setAsRegistered] = useState(false)
   const [importText, setImportText] = useState('')
   const [importResult, setImportResult] = useState<Record<string, any> | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
@@ -840,7 +841,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     try {
       const response = await apiFetch('/account-tools/email-import', {
         method: 'POST',
-        body: JSON.stringify({ source: mailSource, text: importText, as_registered: false }),
+        body: JSON.stringify({ source: mailSource, text: importText, as_registered: asRegistered }),
       })
       setImportResult(response || {})
       const parsed = countValue(response?.parsed)
@@ -1089,7 +1090,15 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           <div className="grid gap-3 lg:grid-cols-3">
             <button type="button" onClick={() => { setMailSource('outlook'); localStorage.setItem('account-tools-mail-source', 'outlook') }} className={cn('rounded-xl border p-4 text-left transition-colors', mailSource === 'outlook' ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)] hover:bg-[var(--bg-hover)]')}><div className="flex items-center justify-between gap-2"><span className="font-semibold text-[var(--text-primary)]">Outlook</span><div className="flex items-center gap-2"><Badge variant="secondary">4~6 {text(language, '段', 'fields')}</Badge>{mailSource === 'outlook' ? <CheckCircle2 className="h-4 w-4 text-[var(--accent)]" /> : null}</div></div><div className="mt-2 font-mono text-xs leading-5 text-[var(--text-muted)]">email----password----clientId----refreshToken<br />[----accessToken----totpSecret]</div><div className="mt-2 text-xs text-[var(--text-muted)]">{text(language, '分隔符：---- 或 ====', 'Separator: ---- or ====')}</div></button>
             <button type="button" onClick={() => { setMailSource('generic_api'); localStorage.setItem('account-tools-mail-source', 'generic_api') }} className={cn('rounded-xl border p-4 text-left transition-colors', mailSource === 'generic_api' ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)] hover:bg-[var(--bg-hover)]')}><div className="flex items-center justify-between gap-2"><span className="font-semibold text-[var(--text-primary)]">{text(language, '通用 API 邮箱', 'Generic API mailbox')}</span><div className="flex items-center gap-2"><Badge variant="secondary">2~4 {text(language, '段', 'fields')}</Badge>{mailSource === 'generic_api' ? <CheckCircle2 className="h-4 w-4 text-[var(--accent)]" /> : null}</div></div><div className="mt-2 font-mono text-xs leading-5 text-[var(--text-muted)]">email----code_url<br />[----access_token----totp_secret]</div><div className="mt-2 text-xs text-[var(--text-muted)]">{text(language, '分隔符：---- 或 ====', 'Separator: ---- or ====')}</div></button>
-            <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4"><div className="flex items-center justify-between"><span className="font-semibold text-[var(--text-primary)]">{text(language, '导入到未使用邮箱池', 'Import as unused mailboxes')}</span><CheckCircle2 className="h-4 w-4 text-emerald-500" /></div><p className="mt-2 text-sm leading-5 text-[var(--text-muted)]">{text(language, '导入后由注册工作台按顺序领取；已使用邮箱不会在这里显示。', 'The registration workbench claims these in order; used mailboxes stay hidden here.')}</p></div>
+            <label className={cn('cursor-pointer rounded-xl border p-4 transition-colors', asRegistered ? 'border-emerald-500/50 bg-emerald-500/10' : 'border-[var(--border)] bg-[var(--bg-input)] hover:bg-[var(--bg-hover)]')}>
+              <div className="flex items-start gap-3">
+                <input type="checkbox" checked={asRegistered} onChange={(event) => setAsRegistered(event.target.checked)} className="mt-1 h-4 w-4 shrink-0 accent-[var(--accent)]" />
+                <span className="min-w-0">
+                  <span className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">{text(language, '导入后默认视为“注册成功账号”', 'Import as registered accounts')}{asRegistered ? <CheckCircle2 className="h-4 w-4 text-emerald-500" /> : null}</span>
+                  <span className="mt-2 block text-sm leading-5 text-[var(--text-muted)]">{asRegistered ? text(language, '邮箱池标记为已用，并直接出现在账号页，可批量补跑 Codex。', 'Mailboxes are marked used and appear directly in Accounts for Codex follow-up.') : text(language, '未勾选时导入未使用邮箱池，由注册工作台按顺序领取。', 'When unchecked, mailboxes enter the unused pool for registration jobs.')}</span>
+                </span>
+              </div>
+            </label>
           </div>
           <div className="grid gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(360px,0.8fr)]">
             <label className="block"><span className="mb-2 block text-sm font-medium text-[var(--text-secondary)]">{text(language, '邮箱素材（一行一个，兼容 ---- 和 ==== ）', 'Mailbox material (one per line; supports ---- and ====)')}</span><textarea value={importText} onChange={(event) => setImportText(event.target.value)} className="control-surface control-surface-mono min-h-64 resize-y text-sm leading-6" spellCheck={false} placeholder={mailSource === 'outlook' ? 'EMAIL----PASSWORD----CLIENT_ID----REFRESH_TOKEN' : 'EMAIL----CODE_URL'} /></label>
