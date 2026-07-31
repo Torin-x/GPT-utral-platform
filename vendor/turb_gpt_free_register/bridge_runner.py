@@ -2402,24 +2402,26 @@ def run_email_pool_status(request: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("too many email status updates")
 
     normalized: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, int, str]] = set()
     for raw in raw_items:
         item = dict(raw) if isinstance(raw, dict) else {"email": raw}
         email = str(item.get("email") or "").strip()
         source = str(item.get("source") or default_source).strip().lower()
         status = str(item.get("status") or default_status).strip().lower()
+        mailbox_id = int(item.get("id") or 0)
         if not email:
             raise ValueError("email must not be empty")
         if source not in {"outlook", "generic_api", "icloud"}:
             raise ValueError("source must be outlook, generic_api or icloud")
         if status not in {"available", "used", "failed", "disabled"}:
             raise ValueError("unsupported email pool status")
-        key = f"{source}:{email.casefold()}"
+        key = (source, mailbox_id, email.casefold())
         if key in seen:
             continue
         seen.add(key)
         normalized.append(
             {
+                "id": mailbox_id,
                 "email": email,
                 "source": source,
                 "status": status,
@@ -2430,47 +2432,69 @@ def run_email_pool_status(request: dict[str, Any]) -> dict[str, Any]:
     runtime = configure_legacy_runtime(dict(request.get("config") or {}))
     from core import db as legacy_db
 
-    updated: list[dict[str, str]] = []
+    updated: list[dict[str, Any]] = []
     with legacy_email_pool_lock(runtime):
-        for source in ("outlook", "generic_api", "icloud"):
-            source_items = [item for item in normalized if item["source"] == source]
-            if not source_items:
-                continue
-            rows = (
-                legacy_db._load_outlook()
-                if source == "outlook"
-                else legacy_db._load_generic_api_emails()
+        outlook_rows = legacy_db._load_outlook()
+        generic_rows = legacy_db._load_generic_api_emails()
+        resolved: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for item in normalized:
+            rows = outlook_rows if item["source"] == "outlook" else generic_rows
+            row = (
+                next(
+                    (entry for entry in rows if int(entry.get("id") or 0) == item["id"]),
+                    None,
+                )
+                if item["id"] > 0
+                else legacy_db._find_by_email(rows, item["email"])
             )
-            changed = False
-            for item in source_items:
-                row = legacy_db._find_by_email(rows, item["email"])
-                if row is None:
-                    continue
-                row["status"] = item["status"]
-                if item["status"] == "available":
-                    row["used_at"] = None
-                elif item["status"] in {"used", "failed", "disabled"}:
-                    row["used_at"] = row.get("used_at") or legacy_db._now()
-                if item["note"] is not None:
-                    row["note"] = item["note"]
-                row["copy_line"] = (
-                    legacy_db._outlook_line(row)
-                    if source == "outlook"
-                    else legacy_db._generic_api_email_line(row)
-                )
-                changed = True
-                updated.append(
-                    {
-                        "email": item["email"],
-                        "source": source,
-                        "status": item["status"],
-                    }
-                )
-            if changed:
-                if source == "outlook":
-                    legacy_db._save_outlook(rows)
-                else:
-                    legacy_db._save_generic_api_emails(rows)
+            logical_source = (
+                "outlook"
+                if item["source"] == "outlook"
+                else "icloud"
+                if row is not None and _is_icloud_pool_row(row)
+                else "generic_api"
+            )
+            valid = (
+                row is not None
+                and logical_source == item["source"]
+                and str(row.get("email") or "").strip().casefold() == item["email"].casefold()
+            )
+            if not valid:
+                if item["id"] > 0:
+                    raise RuntimeError(f"邮箱库存记录已变化，请刷新后重试: {item['email']}")
+                continue
+            resolved.append((item, row))
+
+        outlook_changed = False
+        generic_changed = False
+        for item, row in resolved:
+            row["status"] = item["status"]
+            if item["status"] == "available":
+                row["used_at"] = None
+            else:
+                row["used_at"] = row.get("used_at") or legacy_db._now()
+            if item["note"] is not None:
+                row["note"] = item["note"]
+            row["copy_line"] = (
+                legacy_db._outlook_line(row)
+                if item["source"] == "outlook"
+                else legacy_db._generic_api_email_line(row)
+            )
+            outlook_changed = outlook_changed or item["source"] == "outlook"
+            generic_changed = generic_changed or item["source"] != "outlook"
+            updated.append(
+                {
+                    "id": int(row.get("id") or 0),
+                    "email": item["email"],
+                    "source": item["source"],
+                    "status": item["status"],
+                    "note": item["note"],
+                }
+            )
+        if outlook_changed:
+            legacy_db._save_outlook(outlook_rows)
+        if generic_changed:
+            legacy_db._save_generic_api_emails(generic_rows)
     return {"ok": True, "updated": updated, "updated_count": len(updated)}
 
 
