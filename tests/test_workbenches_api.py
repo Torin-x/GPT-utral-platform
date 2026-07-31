@@ -195,6 +195,45 @@ def test_terminal_workbench_records_have_stable_finished_times():
     assert repository.list_items(run.id)[0]["finished_at"] == expected_legacy_finished_at
 
 
+def test_workbench_api_serializes_naive_database_timestamps_as_utc(client):
+    repository = WorkbenchesRepository()
+    recorded_at = datetime(2026, 7, 31, 8, 13, 34, tzinfo=timezone.utc)
+    run = WorkbenchRunModel(
+        id="run_utc_api_timestamp",
+        task_id="task_utc_api_timestamp",
+        module_key="kakao",
+        entry_mode="existing_accounts",
+        status="succeeded",
+        stage="completed",
+        total=1,
+        success_count=1,
+        created_at=recorded_at,
+        started_at=recorded_at,
+        finished_at=recorded_at,
+        updated_at=recorded_at,
+    )
+    item = WorkbenchRunItemModel(
+        run_id=run.id,
+        sequence=1,
+        status="succeeded",
+        stage="completed",
+        started_at=recorded_at,
+        finished_at=recorded_at,
+        updated_at=recorded_at,
+    )
+    repository.create_run(run, [item])
+
+    response = client.get(f"/api/workbenches/runs/{run.id}")
+
+    assert response.status_code == 200
+    payload = response.json()
+    for field in ("created_at", "started_at", "finished_at", "updated_at"):
+        assert payload["run"][field].endswith("Z")
+    for field in ("started_at", "finished_at", "updated_at"):
+        assert payload["items"][0][field].endswith("Z")
+    assert payload["run"]["created_at"] == "2026-07-31T08:13:34Z"
+
+
 def test_upi_inventory_preparation_reuses_safe_failures_before_registration():
     service = WorkbenchesService()
     selected = _save_chatgpt_account("selected@example.com")

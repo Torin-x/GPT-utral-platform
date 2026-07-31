@@ -28,6 +28,8 @@ def test_add_blacklist_creates_record(client):
     assert item["relay_host"] == "mail-api.yuecheng.shop"
     assert item["reason"] == "oas_error"
     assert item["fail_count"] == 1
+    assert item["created_at"].endswith("Z")
+    assert item["last_attempted_at"].endswith("Z")
 
 
 def test_add_blacklist_increments_fail_count(client):

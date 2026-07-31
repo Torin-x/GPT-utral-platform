@@ -1,6 +1,7 @@
 import os
 import sys
 from contextlib import asynccontextmanager
+from datetime import datetime
 
 # 把 stdout/stderr 强制成 utf-8（Windows 中文版默认是 gbk，碰到 ✗ ✓ 等
 # 非 GBK 字符会抛 UnicodeEncodeError 让进程崩溃）。errors="replace" 双保险，
@@ -46,9 +47,18 @@ from core.server_guard import guard_duplicate_start
 guard_duplicate_start()
 
 from fastapi import FastAPI
+from fastapi.encoders import ENCODERS_BY_TYPE
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+
+from core.datetime_utils import serialize_datetime
+
+
+# SQLite drops timezone metadata from UTC datetimes. FastAPI's default encoder
+# would serialize those values without an offset, causing browsers to treat UTC
+# as local time. Keep one API-wide contract: every datetime is emitted as UTC Z.
+ENCODERS_BY_TYPE[datetime] = serialize_datetime
 
 # PyInstaller 静态分析钩子 — 让 modulefinder 跟踪到 Solver 子进程依赖（quart 等）
 # 不会在运行时执行，只是给 PyInstaller 看

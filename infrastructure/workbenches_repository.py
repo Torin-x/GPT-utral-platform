@@ -541,14 +541,14 @@ def _persist_cleared_link_failure(
         ),
         "error_code": str(item.error_code or "workflow_failed")[:200],
         "error": str(item.error_message or "提链失败")[:1000],
-        "failed_at": failed_at.isoformat(),
+        "failed_at": serialize_datetime(failed_at),
     }
     summary.update(
         {
             "link_workbench_failures": failures,
             "link_workbench_status": "failed",
             "link_workbench_failed_module": module_key,
-            "link_workbench_failed_at": failed_at.isoformat(),
+            "link_workbench_failed_at": serialize_datetime(failed_at),
         }
     )
     overview.set_summary(summary)

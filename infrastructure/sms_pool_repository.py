@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from sqlmodel import Session, select
 
 from core.db import SmsPoolBlacklistModel, engine
+from core.datetime_utils import serialize_datetime
 
 
 def _utcnow() -> datetime:
@@ -66,10 +67,8 @@ class SmsBlacklistRecord:
             "task_id": self.task_id,
             "fail_count": self.fail_count,
             "last_error_message": self.last_error_message,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "last_attempted_at": (
-                self.last_attempted_at.isoformat() if self.last_attempted_at else None
-            ),
+            "created_at": serialize_datetime(self.created_at),
+            "last_attempted_at": serialize_datetime(self.last_attempted_at),
         }
 
 
