@@ -210,6 +210,53 @@ def test_fetch_inbox_verification_code_uses_pickup_endpoint_and_latest_message()
     assert result["code"] == "222222"
 
 
+def test_fetch_inbox_verification_code_extracts_code_from_openai_message_body():
+    class Client:
+        def get(self, _url, **_kwargs):
+            return _Response(
+                200,
+                {
+                    "messages": [
+                        {
+                            "subject": "ChatGPT verification code",
+                            "from": "ChatGPT <noreply@openai.com>",
+                            "body": "Your verification code is 197882. Do not share it.",
+                            "verification_code": "",
+                            "received_at": "2026-07-31T12:00:02+00:00",
+                        }
+                    ]
+                },
+            )
+
+    result = fetch_inbox_verification_code("private-key", session=Client())
+
+    assert result["status"] == "received"
+    assert result["code"] == "197882"
+
+
+def test_fetch_inbox_verification_code_ignores_body_digits_from_non_openai_message():
+    class Client:
+        def get(self, _url, **_kwargs):
+            return _Response(
+                200,
+                {
+                    "messages": [
+                        {
+                            "subject": "Your order is ready",
+                            "from": "Store <noreply@example.test>",
+                            "body": "Order number 197882 is ready.",
+                            "received_at": "2026-07-31T12:00:02+00:00",
+                        }
+                    ]
+                },
+            )
+
+    result = fetch_inbox_verification_code("private-key", session=Client())
+
+    assert result["status"] == "pending"
+    assert result["code"] == ""
+
+
 def test_wait_for_verification_code_uses_fresh_inbox_code_when_latest_is_stale(
     monkeypatch,
 ):
