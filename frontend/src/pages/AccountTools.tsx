@@ -36,6 +36,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { useI18n } from '@/lib/i18n-context'
+import { MAX_CODEX_OAUTH_CONCURRENCY } from '@/lib/task-limits'
 import { API_BASE, apiDownload, apiFetch, cn, getAuthToken, triggerBrowserDownload } from '@/lib/utils'
 
 export type AccountToolMode = 'filter' | 'import' | 'codex'
@@ -169,7 +170,20 @@ function errorMessage(error: unknown) {
   if (!(error instanceof Error)) return String(error)
   try {
     const parsed = JSON.parse(error.message)
-    return String(parsed?.detail || parsed?.message || error.message)
+    const detail = parsed?.detail
+    if (Array.isArray(detail)) {
+      const messages = detail
+        .map((item: unknown) => {
+          if (!item || typeof item !== 'object') return String(item || '')
+          const entry = item as { msg?: unknown; message?: unknown }
+          return String(entry.msg || entry.message || '')
+        })
+        .filter(Boolean)
+      if (messages.length > 0) return messages.join('; ')
+    }
+    if (typeof detail === 'string') return detail
+    if (typeof parsed?.message === 'string') return parsed.message
+    return error.message
   } catch {
     return error.message
   }
@@ -290,7 +304,7 @@ function CodexSettingsDialog({
           </label>
           <label className="block">
             <span className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">{text(language, '补跑并发', 'Follow-up concurrency')}</span>
-            <input type="number" min={1} max={10} value={Math.max(1, Math.min(10, Number(draft.concurrency || 1)))} onChange={(event) => setDraft((current) => ({ ...current, concurrency: Math.max(1, Math.min(10, Number(event.target.value || 1))) }))} className="control-surface" />
+            <input type="number" min={1} max={MAX_CODEX_OAUTH_CONCURRENCY} value={Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(draft.concurrency || 1)))} onChange={(event) => setDraft((current) => ({ ...current, concurrency: Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(event.target.value || 1))) }))} className="control-surface" />
           </label>
           <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-3 text-sm leading-5 text-[var(--text-muted)]">
             {text(language, '接码参数留空时使用全局设置；只有需要为本次补跑覆盖全局值时才填写。', 'Blank SMS fields use global settings. Fill them only to override global values for this follow-up.')}
@@ -358,7 +372,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       .then((response) => {
         setCodexSettings((current) => ({
           ...current,
-          concurrency: Math.max(1, Math.min(10, Number(response?.codex_oauth_concurrency || current.concurrency || 1))),
+          concurrency: Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(response?.codex_oauth_concurrency || current.concurrency || 1))),
         }))
       })
       .catch(() => {})
@@ -752,7 +766,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           ids: normalizedIds,
           browser_mode: String(codexSettings.browser_mode || 'legacy_cloak'),
           bit_profile_id: String(codexSettings.bit_profile_id || ''),
-          concurrency: Math.max(1, Number(codexSettings.concurrency || 1)),
+          concurrency: Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(codexSettings.concurrency || 1))),
           sms_provider: String(codexSettings.sms_provider || ''),
           sms_service: String(codexSettings.sms_service || ''),
           sms_country: String(codexSettings.sms_country || ''),
@@ -1008,7 +1022,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     const normalized = {
       browser_mode: String(value.browser_mode || 'legacy_cloak'),
       bit_profile_id: String(value.bit_profile_id || ''),
-      concurrency: Math.max(1, Math.min(10, Number(value.concurrency || 1))),
+      concurrency: Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(value.concurrency || 1))),
       sms_provider: String(value.sms_provider || ''),
       sms_service: String(value.sms_service || ''),
       sms_country: String(value.sms_country || ''),

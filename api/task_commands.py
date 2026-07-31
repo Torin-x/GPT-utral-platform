@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from application.task_commands import TaskCommandsService
 from application.tasks_query import TasksQueryService
+from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY
 
 router = APIRouter(prefix="/tasks", tags=["task-commands"])
 command_service = TaskCommandsService()
@@ -42,7 +43,11 @@ class CodexOAuthTaskRequest(BaseModel):
     ids: list[int] = Field(default_factory=list)
     browser_mode: str = "legacy_cloak"
     bit_profile_id: str = ""
-    concurrency: int = Field(default=1, ge=1, le=10)
+    concurrency: int = Field(
+        default=1,
+        ge=1,
+        le=MAX_CODEX_OAUTH_CONCURRENCY,
+    )
     sms_provider: str = ""
     sms_service: str = ""
     sms_country: str = ""

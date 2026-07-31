@@ -14,6 +14,7 @@ from application.account_exports import AccountExportsService, ExportArtifact
 from core.account_graph import normalize_codex_status
 from core.db import AccountCredentialModel, AccountModel, AccountOverviewModel, ProviderAccountModel, TaskEventModel, TaskModel, WorkbenchRunItemModel, WorkbenchRunModel, engine
 from core.platform_accounts import build_platform_account
+from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY
 from domain.accounts import AccountExportSelection
 from infrastructure.workbenches_repository import (
     WorkbenchesRepository,
@@ -334,7 +335,11 @@ def _canonical_followup_config(config: dict[str, Any]) -> dict[str, Any]:
         normalized = dict(followup)
         normalized.pop("phone_lines", None)
         normalized["concurrency"] = max(
-            1, min(int(normalized.get("concurrency") or 1), 10)
+            1,
+            min(
+                int(normalized.get("concurrency") or 1),
+                MAX_CODEX_OAUTH_CONCURRENCY,
+            ),
         )
         data["codex_followup"] = normalized
     for legacy_key in (

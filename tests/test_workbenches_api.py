@@ -1869,6 +1869,7 @@ def test_profile_migrates_legacy_sms_followup_to_canonical_codex_followup():
                 "enabled": True,
                 "phone_lines": "legacy-value",
                 "browser_mode": "bitbrowser_hidden",
+                "concurrency": 99,
             },
         },
         expected_revision=0,
@@ -1878,7 +1879,7 @@ def test_profile_migrates_legacy_sms_followup_to_canonical_codex_followup():
     assert config["codex_followup"] == {
         "enabled": True,
         "browser_mode": "bitbrowser_hidden",
-        "concurrency": 1,
+        "concurrency": 20,
     }
 
 

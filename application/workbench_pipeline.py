@@ -16,6 +16,7 @@ from sqlmodel import Session, select
 
 from core.base_platform import Account, AccountStatus
 from core.db import AccountModel, AccountOverviewModel, TaskModel, engine, save_account
+from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY
 from infrastructure.config_repository import ConfigRepository
 from infrastructure.workbenches_repository import (
     WorkbenchesRepository,
@@ -1578,10 +1579,18 @@ def _schedule_codex_oauth_followup(
                 "bit_profile_id": str(followup.get("bit_profile_id") or ""),
                 "local_proxy": str(config.get("local_proxy") or "").strip(),
                 "concurrency": max(
-                    1, min(int(followup.get("concurrency") or 1), 10)
+                    1,
+                    min(
+                        int(followup.get("concurrency") or 1),
+                        MAX_CODEX_OAUTH_CONCURRENCY,
+                    ),
                 ),
                 "queue_concurrency": max(
-                    1, min(int(followup.get("concurrency") or 1), 10)
+                    1,
+                    min(
+                        int(followup.get("concurrency") or 1),
+                        MAX_CODEX_OAUTH_CONCURRENCY,
+                    ),
                 ),
             }
         )

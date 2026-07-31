@@ -31,6 +31,7 @@ from core.db import (
 )
 from core.platform_accounts import build_platform_account
 from core.registry import get
+from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY
 from infrastructure.platform_runtime import PlatformRuntime
 from application.ctf_plus import CtfPlusAccountsService
 from application.phone_binding import PhoneBindingService
@@ -222,14 +223,14 @@ def task_runtime_lane(
                 int(
                     payload.get("concurrency") or 1
                 ),
-                10,
+                MAX_CODEX_OAUTH_CONCURRENCY,
             ),
         )
         explicit_queue_concurrency = payload.get("queue_concurrency")
         if explicit_queue_concurrency not in (None, ""):
             lane_capacity = max(
                 1,
-                min(int(explicit_queue_concurrency or 1), 10),
+                min(int(explicit_queue_concurrency or 1), MAX_CODEX_OAUTH_CONCURRENCY),
             )
         else:
             try:
@@ -245,7 +246,7 @@ def task_runtime_lane(
                             )
                             or 1
                         ),
-                        10,
+                        MAX_CODEX_OAUTH_CONCURRENCY,
                     ),
                 )
             except (TypeError, ValueError):
@@ -431,15 +432,22 @@ def create_phone_bind_task(payload: dict[str, Any]) -> dict[str, Any]:
 def create_codex_oauth_task(payload: dict[str, Any]) -> dict[str, Any]:
     normalized_payload = dict(payload or {})
     normalized_payload["concurrency"] = max(
-        1, min(int(normalized_payload.get("concurrency") or 1), 10)
+        1,
+        min(
+            int(normalized_payload.get("concurrency") or 1),
+            MAX_CODEX_OAUTH_CONCURRENCY,
+        ),
     )
-    if normalized_payload.get("queue_concurrency") not in (None, ""):
-        normalized_payload["queue_concurrency"] = max(
-            1,
-            min(int(normalized_payload["queue_concurrency"]), 10),
-        )
-    else:
-        normalized_payload.pop("queue_concurrency", None)
+    normalized_payload["queue_concurrency"] = max(
+        1,
+        min(
+            int(
+                normalized_payload.get("queue_concurrency")
+                or normalized_payload["concurrency"]
+            ),
+            MAX_CODEX_OAUTH_CONCURRENCY,
+        ),
+    )
     ids: list[int] = []
     seen: set[int] = set()
     for raw in normalized_payload.get("ids") or []:
@@ -653,6 +661,7 @@ def claim_next_runnable_task(
     running_lane_usage: dict[str, int] | None = None,
     busy_account_keys: set[str] | None = None,
     max_parallel_per_platform: int = 1,
+    required_lane: str | None = None,
 ) -> Optional[dict[str, Any]]:
     running_lane_usage = dict(running_lane_usage or {})
     busy_account_keys = set(busy_account_keys or set())
@@ -673,6 +682,8 @@ def claim_next_runnable_task(
                 default_capacity=max_parallel_per_platform,
             )
             lane = str(lane_info["lane"])
+            if required_lane and lane != required_lane:
+                continue
             lane_weight = int(lane_info["weight"])
             if running_lane_usage.get(lane, 0) + lane_weight > int(
                 lane_info["capacity"]
@@ -1874,7 +1885,11 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
         logger.finish(TASK_STATUS_FAILED, error="缺少 account_id")
         return
     total = len(ids)
-    concurrency = min(max(int(payload.get("concurrency") or 1), 1), total)
+    concurrency = min(
+        max(int(payload.get("concurrency") or 1), 1),
+        MAX_CODEX_OAUTH_CONCURRENCY,
+        total,
+    )
     browser_mode = str(payload.get("browser_mode") or "legacy_cloak")
     bit_profile_id = str(payload.get("bit_profile_id") or "")
     sms_provider = str(payload.get("sms_provider") or "").strip()
