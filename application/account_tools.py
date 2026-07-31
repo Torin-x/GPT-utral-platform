@@ -18,6 +18,10 @@ from core.db import (
     engine,
 )
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
+from workbenches.icloud_mailbox import (
+    build_icloud_verification_code_url,
+    normalize_icloud_base_url,
+)
 
 
 EMAIL_IMPORT_SOURCES = {"outlook", "generic_api", "icloud"}
@@ -27,9 +31,6 @@ _ICLOUD_LINE_RE = re.compile(
     r"^(?P<email>[^\s@]+@icloud\.com)\s*-\s*(?P<access_key>\S+)\s*$",
     re.IGNORECASE,
 )
-_ICLOUD_CODE_URL = "https://mail.98104.cn/api/v1/verification-code"
-
-
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -46,17 +47,26 @@ def _is_email(value: str) -> bool:
     return bool(local and domain and "." in domain)
 
 
-def _parse_line(source: str, raw: str) -> tuple[dict[str, str] | None, str, str]:
+def _parse_line(
+    source: str,
+    raw: str,
+    *,
+    icloud_base_url: str | None = None,
+) -> tuple[dict[str, str] | None, str, str]:
     icloud_match = _ICLOUD_LINE_RE.fullmatch(raw)
     if icloud_match:
         email = icloud_match.group("email").strip()
         access_key = icloud_match.group("access_key").strip()
         if not _is_email(email):
             return None, "email_invalid", "邮箱格式无效"
+        if not str(icloud_base_url or "").strip():
+            raise ValueError("导入 iCloud 邮箱必须填写 Base URL")
+        resolved_base_url = normalize_icloud_base_url(icloud_base_url)
         return {
             "email": email,
             "access_key": access_key,
-            "code_url": _ICLOUD_CODE_URL,
+            "base_url": resolved_base_url,
+            "code_url": build_icloud_verification_code_url(resolved_base_url),
             "provider_type": "icloud",
             "delimiter": "-",
             "original_line": raw,
@@ -106,7 +116,7 @@ def _provider_credentials(source: str, record: dict[str, str]) -> dict[str, str]
     keys = (
         ("password", "client_id", "refresh_token", "access_token", "totp_secret")
         if source == "outlook"
-        else ("code_url", "access_key")
+        else ("base_url", "code_url", "access_key")
         if source == "icloud"
         else ("code_url", "access_token", "totp_secret")
     )
@@ -138,7 +148,7 @@ def _platform_credentials(
     keys = (
         ("client_id", "refresh_token", "access_token", "totp_secret")
         if source == "outlook"
-        else ("code_url", "access_key")
+        else ("base_url", "code_url", "access_key")
         if source == "icloud"
         else ("code_url", "access_token", "totp_secret")
     )
@@ -499,11 +509,28 @@ class AccountToolsService:
         errors: list[dict[str, Any]] = []
         skipped = 0
         seen: set[str] = set()
+        contains_icloud = source == "icloud" or any(
+            _ICLOUD_LINE_RE.fullmatch(value.strip())
+            for value in source_lines
+            if value.strip() and not value.strip().startswith("#")
+        )
+        raw_icloud_base_url = str(data.get("icloud_base_url") or "").strip()
+        if contains_icloud and not raw_icloud_base_url:
+            raise ValueError("导入 iCloud 邮箱必须填写 Base URL")
+        icloud_base_url = (
+            normalize_icloud_base_url(raw_icloud_base_url)
+            if contains_icloud
+            else None
+        )
         for line_number, value in enumerate(source_lines, start=1):
             raw = value.strip()
             if not raw or raw.startswith("#"):
                 continue
-            record, code, message = _parse_line(source, raw)
+            record, code, message = _parse_line(
+                source,
+                raw,
+                icloud_base_url=icloud_base_url,
+            )
             if not record:
                 errors.append({"line": line_number, "code": code, "message": message})
                 continue

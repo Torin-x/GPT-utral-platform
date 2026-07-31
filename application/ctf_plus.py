@@ -11,9 +11,11 @@ from domain.accounts import AccountUpdateCommand
 from infrastructure.accounts_repository import AccountsRepository
 from platforms.chatgpt.constants import CODEX_CLIENT_ID, CODEX_REDIRECT_URI, CODEX_SCOPE, OAUTH_TOKEN_URL
 from platforms.chatgpt.oauth import generate_oauth_url, submit_callback_url
-
-
-_ICLOUD_CODE_URL = "https://mail.98104.cn/api/v1/verification-code"
+from workbenches.icloud_mailbox import (
+    ICLOUD_API_BASE,
+    build_icloud_verification_code_url,
+    icloud_base_url_from_code_url,
+)
 
 
 def _codex_mailbox_material(account: Any) -> dict[str, str]:
@@ -39,7 +41,7 @@ def _codex_mailbox_material(account: Any) -> dict[str, str]:
         keys = (
             ("password", "client_id", "refresh_token")
             if source == "outlook"
-            else ("code_url", "access_key")
+            else ("base_url", "code_url", "access_key")
             if source == "icloud"
             else ("code_url",)
         )
@@ -48,7 +50,15 @@ def _codex_mailbox_material(account: Any) -> dict[str, str]:
             if value:
                 material[key] = value
         if source == "icloud":
-            material.setdefault("code_url", _ICLOUD_CODE_URL)
+            base_url = str(material.get("base_url") or "").strip()
+            if not base_url:
+                base_url = (
+                    icloud_base_url_from_code_url(material.get("code_url"))
+                    if material.get("code_url")
+                    else ICLOUD_API_BASE
+                )
+                material["base_url"] = base_url
+            material.setdefault("code_url", build_icloud_verification_code_url(base_url))
             if not material.get("access_key"):
                 continue
         elif source == "generic_api" and not material.get("code_url"):

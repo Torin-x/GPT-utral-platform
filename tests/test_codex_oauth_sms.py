@@ -69,6 +69,7 @@ def test_codex_mailbox_auto_detects_legacy_generic_icloud_material():
     assert _codex_mailbox_material(account) == {
         "source": "icloud",
         "email": "legacy-pickup@icloud.com",
+        "base_url": "https://legacy.example.test",
         "code_url": "https://legacy.example.test/plain-code",
         "access_key": "legacy-icloud-key",
     }
@@ -163,6 +164,7 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
             "source": "icloud",
             "email": account.email,
             "access_key": "icloud-secret",
+            "base_url": "https://mail.98104.cn",
             "code_url": "https://mail.98104.cn/api/v1/verification-code",
         },
     }

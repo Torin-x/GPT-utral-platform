@@ -387,6 +387,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const [bulkMailStatus, setBulkMailStatus] = useState<Exclude<MailStatus, 'all'>>('available')
   const [asRegistered, setAsRegistered] = useState(false)
   const [importText, setImportText] = useState('')
+  const [icloudBaseUrl, setIcloudBaseUrl] = useState('')
   const [importResult, setImportResult] = useState<Record<string, any> | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const loadRequestRef = useRef(0)
@@ -871,6 +872,13 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     return { line: index + 1, email: parts[0] || '-', fields: parts.length, valid: parts.length >= minimum && parts[0]?.includes('@') }
   }).filter(Boolean) as Array<{ line: number; email: string; fields: number; valid: boolean }>, [importText, mailSource])
 
+  const containsIcloudImport = useMemo(
+    () => mailSource === 'icloud' || importText.split(/\r?\n/).some((line) => (
+      /^([^\s@]+@icloud\.com)\s*-\s*(\S+)$/i.test(line.trim())
+    )),
+    [importText, mailSource],
+  )
+
   const handleFile = async (file: File | undefined) => {
     if (!file) return
     try {
@@ -926,12 +934,21 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       addActivity(text(language, '请粘贴邮箱素材或先选择文件。', 'Paste mailbox material or choose a file first.'), 'warning')
       return
     }
+    if (containsIcloudImport && !icloudBaseUrl.trim()) {
+      addActivity(text(language, '导入 iCloud 邮箱必须填写 Base URL。', 'Base URL is required for iCloud imports.'), 'warning')
+      return
+    }
     setBusyAction('import')
     setImportResult(null)
     try {
       const response = await apiFetch('/account-tools/email-import', {
         method: 'POST',
-        body: JSON.stringify({ source: mailSource, text: importText, as_registered: asRegistered }),
+        body: JSON.stringify({
+          source: mailSource,
+          text: importText,
+          as_registered: asRegistered,
+          icloud_base_url: containsIcloudImport ? icloudBaseUrl.trim() : '',
+        }),
       })
       setImportResult(response || {})
       const parsed = countValue(response?.parsed)
@@ -1304,6 +1321,20 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
               </div>
             </label>
           </div>
+          {containsIcloudImport ? (
+            <label className="block">
+              <span className="mb-2 block text-sm font-medium text-[var(--text-secondary)]">iCloud Base URL</span>
+              <input
+                type="url"
+                required
+                value={icloudBaseUrl}
+                onChange={(event) => setIcloudBaseUrl(event.target.value)}
+                className="control-surface"
+                placeholder="https://mail.example.com"
+                aria-required="true"
+              />
+            </label>
+          ) : null}
           <div className="grid gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(360px,0.8fr)]">
             <label className="block"><span className="mb-2 block text-sm font-medium text-[var(--text-secondary)]">{text(language, '邮箱素材（一行一个）', 'Mailbox material (one per line)')}</span><textarea value={importText} onChange={(event) => setImportText(event.target.value)} className="control-surface control-surface-mono min-h-64 resize-y text-sm leading-6" spellCheck={false} placeholder={mailSource === 'outlook' ? 'EMAIL----PASSWORD----CLIENT_ID----REFRESH_TOKEN' : mailSource === 'icloud' ? 'EMAIL@ICLOUD.COM-ACCESS_KEY' : 'EMAIL----CODE_URL'} /></label>
             <div><div className="mb-2 flex items-center justify-between"><span className="text-sm font-medium text-[var(--text-secondary)]">{text(language, '本地预检', 'Local preflight')}</span><Badge variant={previewLines.some((line) => !line.valid) ? 'warning' : previewLines.length ? 'success' : 'secondary'}>{text(language, `${previewLines.filter((line) => line.valid).length}/${previewLines.length} 格式正常`, `${previewLines.filter((line) => line.valid).length}/${previewLines.length} valid`)}</Badge></div><div className="max-h-64 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--bg-input)]">{previewLines.length === 0 ? <div className="flex min-h-40 items-center justify-center px-4 text-sm text-[var(--text-muted)]">{text(language, '粘贴后在这里检查行数和格式。', 'Paste content to preview rows and formatting.')}</div> : previewLines.slice(0, 100).map((line) => <div key={line.line} className="flex items-center gap-3 border-b border-[var(--border)]/60 px-3 py-2.5 text-sm last:border-0"><span className="w-8 shrink-0 font-mono text-xs text-[var(--text-muted)]">#{line.line}</span>{line.valid ? <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" /> : <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" />}<span className="min-w-0 flex-1 truncate text-[var(--text-secondary)]">{line.email}</span><Badge variant={line.valid ? 'secondary' : 'warning'}>{line.fields} fields</Badge></div>)}</div></div>

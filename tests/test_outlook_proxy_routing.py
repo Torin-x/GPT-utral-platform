@@ -249,6 +249,7 @@ from core import outlook_client
 
 icloud_mailbox.wait_for_verification_code = lambda key, **kwargs: (
     "icloud:" + key + ":" + str(kwargs.get("after_ts"))
+    + ":" + str(kwargs.get("base_url")) + ":" + str(kwargs.get("code_url"))
 )
 outlook_client.fetch_latest_otp = lambda email, **kwargs: (
     "outlook:" + email + ":" + str(kwargs.get("after_ts"))
@@ -259,6 +260,8 @@ icloud = bridge_runner._explicit_mailbox_otp_provider(
         "source": "icloud",
         "email": "same@example.com",
         "access_key": "icloud-key",
+        "base_url": "https://account.example.test/mail",
+        "code_url": "https://account.example.test/mail/custom-code",
     },
     "same@example.com",
 )
@@ -279,7 +282,10 @@ print(json.dumps({
 
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout.strip()) == {
-        "icloud": "icloud:icloud-key:1",
+        "icloud": (
+            "icloud:icloud-key:1:https://account.example.test/mail:"
+            "https://account.example.test/mail/custom-code"
+        ),
         "outlook": "outlook:same@example.com:2",
     }
 

@@ -239,6 +239,7 @@ def _ensure_account_mailbox_material(account_id: int, email: str) -> dict[str, A
             [resolved_email, str(material.get("access_key") or "").strip()]
         )
         credentials = {
+            "base_url": str(material.get("base_url") or "").strip(),
             "code_url": str(material.get("code_url") or "").strip(),
             "access_key": str(material.get("access_key") or "").strip(),
         }

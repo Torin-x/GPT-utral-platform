@@ -5,7 +5,10 @@ import pytest
 from workbenches.icloud_mailbox import (
     ICLOUD_VERIFICATION_CODE_URL,
     ICloudMailboxError,
+    build_icloud_pickup_url,
+    build_icloud_verification_code_url,
     fetch_verification_code,
+    icloud_base_url_from_code_url,
     wait_for_verification_code,
 )
 
@@ -42,6 +45,41 @@ def test_fetch_verification_code_uses_documented_access_key_header():
     assert captured["headers"]["X-Access-Key"] == "private-key"
     assert result["status"] == "received"
     assert result["code"] == "123456"
+
+
+def test_custom_base_url_builds_account_specific_endpoints():
+    base_url = "https://custom.example.test/mail/"
+
+    assert build_icloud_verification_code_url(base_url) == (
+        "https://custom.example.test/mail/api/v1/verification-code"
+    )
+    assert build_icloud_pickup_url(base_url) == "https://custom.example.test/mail/pickup"
+
+
+def test_fetch_verification_code_prefers_account_specific_code_url():
+    captured = {}
+
+    class Client:
+        def get(self, url, **_kwargs):
+            captured["url"] = url
+            return _Response(200, {"status": "pending"})
+
+    result = fetch_verification_code(
+        "private-key",
+        base_url="https://global.example.test",
+        code_url="https://account.example.test/custom-code",
+        session=Client(),
+    )
+
+    assert captured["url"] == "https://account.example.test/custom-code"
+    assert result["status"] == "pending"
+
+
+def test_legacy_code_url_recovers_the_original_base_url():
+    code_url = "https://legacy.example.test/mail/api/v1/verification-code"
+
+    assert icloud_base_url_from_code_url(code_url) == "https://legacy.example.test/mail"
+    assert build_icloud_pickup_url(code_url=code_url) == "https://legacy.example.test/mail/pickup"
 
 
 def test_wait_for_verification_code_polls_pending_until_received(monkeypatch):

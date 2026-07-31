@@ -84,6 +84,7 @@ async def import_email_materials(request: Request):
             "source": str(body.get("source") or ""),
             "text": str(body.get("text") or ""),
             "as_registered": _request_bool(body.get("as_registered"), default=False),
+            "icloud_base_url": str(body.get("icloud_base_url") or ""),
         }
         return await run_in_threadpool(service.import_email_materials, payload)
     except ValueError as exc:

@@ -22,6 +22,7 @@ from infrastructure.workbenches_repository import (
 )
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 from workbenches.credential_parser import ParsedCredential, parse_credentials
+from workbenches.icloud_mailbox import build_icloud_pickup_url
 from workbenches.kakao_account_pool import classify_kakao_account_pool_state
 from workbenches.kakao_config import canonical_kakao_config
 from workbenches.kakao_workflow_status import classify_kakao_workflow_status
@@ -79,7 +80,6 @@ CODEX_STATUS_ALIASES = {
     "stopped": "cancelled",
     "canceled": "cancelled",
 }
-ICLOUD_PICKUP_URL = "https://mail.98104.cn/pickup"
 _WORKBENCH_INVENTORY_CREATE_LOCK = threading.Lock()
 _ACTIVE_WORKBENCH_STATUSES = {"pending", "claimed", "running", "cancel_requested"}
 _TASK_TO_WORKBENCH_TERMINAL = {
@@ -1148,7 +1148,11 @@ class WorkbenchesService:
             access_key = str(material.get("access_key") or "").strip()
             if not access_key:
                 raise ValueError("iCloud 邮箱凭证不完整，缺少取件密钥")
-            parts = [email, access_key, ICLOUD_PICKUP_URL]
+            pickup_url = build_icloud_pickup_url(
+                material.get("base_url"),
+                code_url=material.get("code_url"),
+            )
+            parts = [email, access_key, pickup_url]
             line = "---".join(parts)
         elif source == "outlook":
             if not token:

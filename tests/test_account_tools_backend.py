@@ -241,10 +241,16 @@ def test_email_import_auto_detects_icloud_account_key_format_and_hides_key(clien
     email = "icloud-pool-user@icloud.com"
     access_key = "PRIVATE_ICLOUD_ACCESS_KEY"
     line = f"{email}-{access_key}"
+    base_url = "https://custom.example.test/icloud"
 
     response = client.post(
         "/api/account-tools/email-import",
-        json={"source": "outlook", "text": line, "as_registered": False},
+        json={
+            "source": "outlook",
+            "text": line,
+            "as_registered": False,
+            "icloud_base_url": f"{base_url}/",
+        },
     )
 
     assert response.status_code == 200
@@ -266,13 +272,15 @@ def test_email_import_auto_detects_icloud_account_key_format_and_hides_key(clien
             .where(AccountModel.platform == "mailbox")
             .where(AccountModel.email == email)
         ).one()
-        graph = load_account_graphs(session, [int(model.id or 0)])[int(model.id or 0)]
+        mailbox_id = int(model.id or 0)
+        graph = load_account_graphs(session, [mailbox_id])[mailbox_id]
 
     provider = graph["provider_accounts"][0]
     assert provider["provider_name"] == "icloud"
     assert provider["credentials"]["access_key"] == access_key
+    assert provider["credentials"]["base_url"] == base_url
     assert provider["credentials"]["code_url"] == (
-        "https://mail.98104.cn/api/v1/verification-code"
+        f"{base_url}/api/v1/verification-code"
     )
     assert provider["credentials"]["original_line"] == line
 
@@ -284,14 +292,34 @@ def test_email_import_auto_detects_icloud_account_key_format_and_hides_key(clien
     ).json()["items"]
     assert email in {item["email"] for item in icloud_rows}
     assert email not in {item["email"] for item in generic_rows}
+    legacy_row = next(row for row in _legacy_email_rows(email) if row.get("email") == email)
+    assert legacy_row["base_url"] == base_url
+    assert legacy_row["code_url"] == f"{base_url}/api/v1/verification-code"
+
+
+def test_icloud_import_requires_a_valid_base_url(client):
+    payload = {
+        "source": "icloud",
+        "text": "required-base@icloud.com-PRIVATE_KEY",
+        "as_registered": False,
+    }
+
+    missing = client.post("/api/account-tools/email-import", json=payload)
+    assert missing.status_code == 400
+    assert "Base URL" in missing.json()["detail"]
+
+    invalid = client.post(
+        "/api/account-tools/email-import",
+        json={**payload, "icloud_base_url": "ftp://custom.example.test"},
+    )
+    assert invalid.status_code == 400
+    assert "HTTP(S)" in invalid.json()["detail"]
 
 
 def test_unpicked_icloud_account_exports_key_and_pickup_url_without_token(client):
     email = "unpicked-export@icloud.com"
     access_key = "ICLOUD_PICKUP_KEY_123"
-    expected_line = (
-        f"{email}---{access_key}---https://mail.98104.cn/pickup"
-    )
+    expected_line = f"{email}---{access_key}---https://custom.example.test/mail/pickup"
     with Session(engine) as session:
         model = AccountModel(platform="chatgpt", email=email, password="")
         session.add(model)
@@ -308,7 +336,8 @@ def test_unpicked_icloud_account_exports_key_and_pickup_url_without_token(client
                     "login_identifier": email,
                     "credentials": {
                         "access_key": access_key,
-                        "code_url": "https://mail.98104.cn/api/v1/verification-code",
+                        "base_url": "https://custom.example.test/mail",
+                        "code_url": "https://custom.example.test/mail/api/v1/verification-code",
                     },
                 }
             ],

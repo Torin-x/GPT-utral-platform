@@ -160,6 +160,7 @@ def _apply_generic_record_metadata(legacy_db: Any, records: list[dict[str, Any]]
         if row is None:
             continue
         for key in (
+            "base_url",
             "access_key",
             "provider_type",
             "access_token",
@@ -203,6 +204,8 @@ def _install_icloud_mailbox_adapter() -> None:
         access_key = str((row or {}).get("access_key") or "").strip()
         return wait_for_verification_code(
             access_key,
+            base_url=str((row or {}).get("base_url") or "").strip() or None,
+            code_url=str((row or {}).get("code_url") or "").strip() or None,
             max_wait=float(max_wait or generic_api_mail_client._email_cfg.OTP_MAX_WAIT),
             poll_interval=float(poll_interval or 20),
             after_ts=after_ts,
@@ -239,6 +242,8 @@ def _explicit_mailbox_otp_provider(
 
         return lambda requested_email, *, after_ts: wait_for_verification_code(
             access_key,
+            base_url=str(mailbox.get("base_url") or "").strip() or None,
+            code_url=str(mailbox.get("code_url") or "").strip() or None,
             after_ts=after_ts,
             log=lambda message: log(message, stage="codex_oauth_mailbox"),
         )
@@ -2064,6 +2069,7 @@ def _upsert_registered_email_accounts(
         else:
             assign(pool, "code_url", raw.get("code_url") or raw.get("url"))
             if source == "icloud":
+                assign(pool, "base_url", raw.get("base_url"))
                 assign(pool, "access_key", raw.get("access_key"))
                 assign(pool, "provider_type", "icloud")
             original_line = legacy_db._generic_api_email_line(
@@ -2151,7 +2157,7 @@ def _upsert_email_pool_records(
         keys = (
             ("password", "client_id", "refresh_token", "access_token", "totp_secret")
             if source == "outlook"
-            else ("code_url", "access_key", "provider_type")
+            else ("base_url", "code_url", "access_key", "provider_type")
             if source == "icloud"
             else ("code_url", "access_token", "totp_secret")
         )
@@ -2368,11 +2374,19 @@ def run_email_pool_material(request: dict[str, Any]) -> dict[str, Any]:
         generic = legacy_db._find_by_email(legacy_db._load_generic_api_emails(), email)
         if generic is not None:
             logical_source = "icloud" if _is_icloud_pool_row(generic) else "generic_api"
+            base_url = str(generic.get("base_url") or "").strip()
+            if logical_source == "icloud" and not base_url:
+                from workbenches.icloud_mailbox import icloud_base_url_from_code_url
+
+                base_url = icloud_base_url_from_code_url(
+                    str(generic.get("code_url") or generic.get("url") or "")
+                )
             return {
                 "ok": True,
                 "material": {
                     "source": logical_source,
                     "email": email,
+                    "base_url": base_url,
                     "code_url": str(generic.get("code_url") or generic.get("url") or ""),
                     "access_key": str(generic.get("access_key") or ""),
                 },

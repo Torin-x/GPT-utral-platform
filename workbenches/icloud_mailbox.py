@@ -4,12 +4,67 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import requests
 
 
 ICLOUD_API_BASE = "https://mail.98104.cn"
-ICLOUD_VERIFICATION_CODE_URL = f"{ICLOUD_API_BASE}/api/v1/verification-code"
+_VERIFICATION_CODE_PATH = "/api/v1/verification-code"
+_PICKUP_PATH = "/pickup"
+
+
+def normalize_icloud_base_url(value: str | None) -> str:
+    raw = str(value or ICLOUD_API_BASE).strip().rstrip("/")
+    parsed = urlparse(raw)
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("iCloud Base URL 包含无效端口") from exc
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not parsed.netloc
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or any(character.isspace() for character in raw)
+    ):
+        raise ValueError("iCloud Base URL 必须是有效的 HTTP(S) 地址，且不能包含认证信息、查询参数或片段")
+    return raw
+
+
+def icloud_base_url_from_code_url(code_url: str | None) -> str:
+    target = str(code_url or "").strip().rstrip("/")
+    if not target:
+        return ICLOUD_API_BASE
+    parsed = urlparse(target)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("iCloud 取码地址必须是有效的 HTTP(S) URL")
+    if target.endswith(_VERIFICATION_CODE_PATH):
+        return normalize_icloud_base_url(target[: -len(_VERIFICATION_CODE_PATH)])
+    return normalize_icloud_base_url(f"{parsed.scheme}://{parsed.netloc}")
+
+
+def build_icloud_verification_code_url(base_url: str | None = None) -> str:
+    return f"{normalize_icloud_base_url(base_url or ICLOUD_API_BASE)}{_VERIFICATION_CODE_PATH}"
+
+
+def build_icloud_pickup_url(
+    base_url: str | None = None,
+    *,
+    code_url: str | None = None,
+) -> str:
+    resolved_base = (
+        normalize_icloud_base_url(base_url)
+        if str(base_url or "").strip()
+        else icloud_base_url_from_code_url(code_url)
+    )
+    return f"{resolved_base}{_PICKUP_PATH}"
+
+
+ICLOUD_VERIFICATION_CODE_URL = f"{ICLOUD_API_BASE}{_VERIFICATION_CODE_PATH}"
 
 
 @dataclass(slots=True)
@@ -34,6 +89,8 @@ def _json_body(response: requests.Response) -> dict[str, Any]:
 def fetch_verification_code(
     access_key: str,
     *,
+    base_url: str | None = None,
+    code_url: str | None = None,
     timeout: float = 20.0,
     session: requests.Session | None = None,
 ) -> dict[str, Any]:
@@ -42,9 +99,16 @@ def fetch_verification_code(
         raise ICloudMailboxError("access_key_required", "iCloud 取件密钥为空")
 
     client = session or requests.Session()
+    target_url = (
+        str(code_url or "").strip()
+        or build_icloud_verification_code_url(base_url)
+    )
+    parsed_target = urlparse(target_url)
+    if parsed_target.scheme.lower() not in {"http", "https"} or not parsed_target.netloc:
+        raise ICloudMailboxError("code_url_invalid", "iCloud 取码地址无效")
     try:
         response = client.get(
-            ICLOUD_VERIFICATION_CODE_URL,
+            target_url,
             headers={
                 "Accept": "application/json",
                 "X-Access-Key": key,
@@ -118,6 +182,8 @@ def fetch_verification_code(
 def wait_for_verification_code(
     access_key: str,
     *,
+    base_url: str | None = None,
+    code_url: str | None = None,
     max_wait: float = 180.0,
     poll_interval: float = 20.0,
     request_timeout: float = 20.0,
@@ -134,6 +200,8 @@ def wait_for_verification_code(
         try:
             result = fetch_verification_code(
                 access_key,
+                base_url=base_url,
+                code_url=code_url,
                 timeout=request_timeout,
                 session=session,
             )
