@@ -25,10 +25,16 @@ def _codex_mailbox_material(account: Any) -> dict[str, str]:
         login = str(item.get("login_identifier") or email).strip()
         if login and login.casefold() != expected:
             continue
+        credentials = dict(item.get("credentials") or {})
         source = str(item.get("provider_name") or "").strip().lower()
+        access_key = str(credentials.get("access_key") or "").strip()
+        # Older imports stored iCloud mailboxes in the generic API provider.
+        # Promote them by their address and pickup key so Codex uses the
+        # X-Access-Key mailbox client instead of the plain code_url client.
+        if email.casefold().endswith("@icloud.com") and access_key:
+            source = "icloud"
         if source not in {"outlook", "generic_api", "icloud"}:
             continue
-        credentials = dict(item.get("credentials") or {})
         material = {"source": source, "email": email}
         keys = (
             ("password", "client_id", "refresh_token")

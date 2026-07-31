@@ -197,7 +197,7 @@ core = types.ModuleType("core")
 core.__path__ = []
 core.db = types.ModuleType("core.db")
 codex = types.ModuleType("core.codex_oauth")
-codex.run_codex_oauth = lambda email, force, cancel_event: {
+codex.run_codex_oauth = lambda email, force, cancel_event, **kwargs: {
     "ok": False,
     "status": "failed",
     "email": email,
@@ -236,6 +236,51 @@ print(json.dumps({"calls": calls, "status": response["status"]}))
             {"event": "adapter"},
         ],
         "status": "failed",
+    }
+
+
+def test_bridge_explicit_mailbox_material_selects_icloud_and_preserves_outlook(tmp_path):
+    result = _run_legacy(
+        """
+import json
+import bridge_runner
+from workbenches import icloud_mailbox
+from core import outlook_client
+
+icloud_mailbox.wait_for_verification_code = lambda key, **kwargs: (
+    "icloud:" + key + ":" + str(kwargs.get("after_ts"))
+)
+outlook_client.fetch_latest_otp = lambda email, **kwargs: (
+    "outlook:" + email + ":" + str(kwargs.get("after_ts"))
+)
+
+icloud = bridge_runner._explicit_mailbox_otp_provider(
+    {
+        "source": "icloud",
+        "email": "same@example.com",
+        "access_key": "icloud-key",
+    },
+    "same@example.com",
+)
+outlook = bridge_runner._explicit_mailbox_otp_provider(
+    {
+        "source": "outlook",
+        "email": "same@example.com",
+    },
+    "same@example.com",
+)
+print(json.dumps({
+    "icloud": icloud("same@example.com", after_ts=1),
+    "outlook": outlook("same@example.com", after_ts=2),
+}))
+""",
+        APP_DATA_DIR=str(tmp_path),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "icloud": "icloud:icloud-key:1",
+        "outlook": "outlook:same@example.com:2",
     }
 
 
