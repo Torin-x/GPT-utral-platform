@@ -644,6 +644,45 @@ def test_kakao_inventory_uses_the_same_account_library_dispatch_as_upi(client):
     assert body["dynamic_refill"] is True
 
 
+def test_kakao_history_selection_allows_safe_link_only_account_marked_invalid():
+    service = WorkbenchesService()
+    account = _save_chatgpt_account(
+        "kakao-history-invalid@example.com",
+        status=AccountStatus.INVALID,
+    )
+    _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix="history-invalid",
+        result={"link": "https://pay.example/kakao-history-invalid"},
+    )
+
+    pool_state = WorkbenchesRepository().get_kakao_account_pool_state(account["id"])
+    assert pool_state["status"] == "blocked"
+    assert pool_state["reason"] == "account_ineligible"
+    assert pool_state["selectable"] is True
+    assert account["id"] not in {
+        item["account_id"]
+        for item in WorkbenchesRepository().list_never_run_workbench_accounts(
+            "kakao",
+            scan_limit=200,
+            limit=100,
+        )
+    }
+
+    prepared = service._prepare_inputs(
+        "kakao",
+        "existing_accounts",
+        {
+            "account_ids": [account["id"]],
+            "count": 1,
+            "options": {"account_batch_target": 1, "smart_account_refill": False},
+        },
+    )
+
+    assert [item["account_id"] for item in prepared] == [account["id"]]
+
+
 def test_account_list_can_sort_by_latest_workbench_activity():
     older = _save_chatgpt_account("recently-active@example.com")
     _record_workbench_attempt(older, module_key="kakao", suffix="recent-activity")

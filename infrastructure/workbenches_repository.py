@@ -2297,9 +2297,16 @@ class WorkbenchesRepository:
                     "plus",
                     "team",
                 }
+                # An invalid subscription probe excludes the account from
+                # automatic inventory, but must not erase the separate
+                # history-selection decision. Explicit selections remain safe
+                # when the workflow classifier found no payment side effect.
+                manual_selectable = not completed and bool(
+                    states.get(account_id, {}).get("selectable")
+                )
                 states[account_id] = {
                     "status": KAKAO_POOL_COMPLETED if completed else KAKAO_POOL_BLOCKED,
-                    "selectable": False,
+                    "selectable": manual_selectable,
                     "workflow_status": states.get(account_id, {}).get("workflow_status", "not_run"),
                     "reason": "account_subscribed" if completed else "account_ineligible",
                     "payment_risk": "none",

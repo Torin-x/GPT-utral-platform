@@ -2555,7 +2555,9 @@ class WorkbenchesService:
                 error_message=item.error_message,
                 updated_at=item.updated_at,
             )
-        if not pool_state.get("selectable"):
+        # Batch selection can explicitly reuse link-only accounts, while the
+        # per-item retry endpoint retains its stricter no-link policy.
+        if pool_state.get("status") != "available":
             raise ValueError(
                 "The account has a generated link or payment side effect and cannot be retried: "
                 f"{pool_state.get('status')} ({pool_state.get('reason')})"
