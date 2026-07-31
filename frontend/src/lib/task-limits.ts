@@ -1,0 +1,1 @@
+export const MAX_CODEX_OAUTH_CONCURRENCY = 20

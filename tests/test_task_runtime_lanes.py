@@ -14,7 +14,8 @@ from application.tasks import (
     task_runtime_account_keys,
     task_runtime_lane,
 )
-from core.db import WorkbenchRunItemModel, WorkbenchRunModel, engine
+from core.db import TaskModel, WorkbenchRunItemModel, WorkbenchRunModel, engine
+from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY
 
 
 def test_runtime_retries_after_transient_database_pool_timeout(monkeypatch):
@@ -77,6 +78,60 @@ def test_codex_and_link_payment_use_independent_runtime_lanes(monkeypatch):
 
     assert codex == {"lane": "codex_oauth", "capacity": 3, "weight": 1}
     assert link == {"lane": "link_payment", "capacity": 1, "weight": 1}
+
+
+def test_codex_lane_and_task_payload_clamp_to_twenty(monkeypatch):
+    from core.config_store import config_store
+
+    monkeypatch.setattr(config_store, "get", lambda *_args, **_kwargs: "99")
+    account_ids = list(range(100, 125))
+
+    lane = task_runtime_lane(
+        TASK_TYPE_CODEX_OAUTH,
+        {"ids": account_ids, "concurrency": 99},
+        "chatgpt",
+    )
+    task = create_codex_oauth_task(
+        {"platform": "chatgpt", "ids": account_ids, "concurrency": 99}
+    )
+
+    assert lane == {
+        "lane": "codex_oauth",
+        "capacity": MAX_CODEX_OAUTH_CONCURRENCY,
+        "weight": MAX_CODEX_OAUTH_CONCURRENCY,
+    }
+    with Session(engine) as session:
+        stored = session.get(TaskModel, task["task_id"])
+        assert stored is not None
+        payload = stored.get_payload()
+    assert payload["concurrency"] == MAX_CODEX_OAUTH_CONCURRENCY
+    assert payload["queue_concurrency"] == MAX_CODEX_OAUTH_CONCURRENCY
+
+
+def test_codex_dedicated_lane_runs_when_general_pool_is_full(monkeypatch):
+    from core.config_store import config_store
+    from services import task_runtime as runtime_module
+
+    monkeypatch.setattr(config_store, "get", lambda *_args, **_kwargs: "20")
+    codex = create_codex_oauth_task(
+        {"platform": "chatgpt", "ids": [199], "concurrency": 20}
+    )
+    runtime = runtime_module.TaskRuntime(max_parallel_tasks=1)
+    runtime._running = True
+    runtime._workers["general-task"] = runtime_module.TaskWorkerState(
+        thread=threading.current_thread(),
+        lane="link_payment",
+        account_keys={"account:198"},
+    )
+    release = threading.Event()
+    monkeypatch.setattr(runtime, "_run_task", lambda _task_id: release.wait(2))
+
+    runtime._dispatch_available_tasks()
+
+    assert codex["task_id"] in runtime._workers
+    assert runtime._workers[codex["task_id"]].lane == "codex_oauth"
+    release.set()
+    runtime._workers[codex["task_id"]].thread.join(timeout=2)
 
 
 def test_link_payment_can_be_claimed_while_codex_lane_is_busy(monkeypatch):

@@ -145,8 +145,10 @@ class TaskRuntime:
     def _dispatch_available_tasks(self) -> None:
         self._reap_workers()
         with self._lock:
-            available_slots = self.max_parallel_tasks - len(self._workers)
             workers = list(self._workers.items())
+            available_general_slots = self.max_parallel_tasks - sum(
+                1 for state in self._workers.values() if state.lane != "codex_oauth"
+            )
 
         # Refresh item-level locks outside the runtime mutex. Workbench item
         # completion is persisted by its worker, so this observes terminal
@@ -169,11 +171,18 @@ class TaskRuntime:
                     )
                 busy_account_keys.update(state.account_keys)
 
-        while available_slots > 0 and self._running:
+        while self._running:
+            # Codex has its own lane capacity and must remain runnable even when
+            # the general task pool is full. Other lanes still share the
+            # max_parallel_tasks budget.
+            required_lane = (
+                "codex_oauth" if available_general_slots <= 0 else None
+            )
             task_info = claim_next_runnable_task(
                 running_lane_usage=running_lane_usage,
                 busy_account_keys=busy_account_keys,
                 max_parallel_per_platform=self.max_parallel_per_platform,
+                required_lane=required_lane,
             )
             if not task_info:
                 break
@@ -200,7 +209,8 @@ class TaskRuntime:
                     )
                 busy_account_keys.update(set(task_info.get("account_keys") or []))
             worker.start()
-            available_slots -= 1
+            if str(task_info.get("lane") or "") != "codex_oauth":
+                available_general_slots -= 1
 
     def _record_dispatch_error(self, exc: Exception) -> None:
         message = f"{type(exc).__name__}: {exc}"
