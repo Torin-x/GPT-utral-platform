@@ -972,32 +972,12 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
 
 
 def _apply_codex_sms_safety_defaults(config: dict[str, Any]) -> None:
-    """Avoid legacy SMSBower settings that only expose WhatsApp countries."""
+    """Apply non-routing SMS defaults without changing the configured country pool."""
     from config import codex as codex_config
     import config as legacy_config
 
     if str(getattr(codex_config, "SMS_PROVIDER", "") or "").strip().lower() != "smsbower":
         return
-    explicit_country = any(
-        key in config and config.get(key) not in (None, "", [])
-        for key in ("legacy_sms_country", "legacy_sms_country_pool")
-    )
-    if not explicit_country:
-        pool = [
-            str(value or "").strip()
-            for value in (getattr(codex_config, "SMS_COUNTRY_POOL", []) or [])
-            if str(value or "").strip()
-        ]
-        # Thailand (SMSBower country 52) is the known OpenAI SMS route. The
-        # older pool contains low-cost WhatsApp-only countries instead.
-        if pool != ["52"]:
-            codex_config.SMS_COUNTRY = "52"
-            codex_config.SMS_COUNTRY_POOL = ["52"]
-            legacy_config.SMS_COUNTRY = "52"
-            legacy_config.SMS_COUNTRY_POOL = ["52"]
-            logging.getLogger(__name__).warning(
-                "[Codex] legacy SMSBower 国家池不适合 OpenAI SMS，自动切换到 Thailand (52)"
-            )
     if "legacy_sms_max_price" not in config:
         raw_max = str(getattr(codex_config, "SMS_MAX_PRICE", "") or "").strip()
         try:

@@ -170,8 +170,8 @@ print(json.dumps({"country": codex.SMS_COUNTRY, "pool": codex.SMS_COUNTRY_POOL, 
 
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout.strip()) == {
-        "country": "52",
-        "pool": ["52"],
+        "country": "48",
+        "pool": ["48", "95", "143"],
         "max_price": "0.25",
     }
 
