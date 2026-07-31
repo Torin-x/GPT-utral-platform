@@ -5,7 +5,7 @@ import { formatDateTime } from '@/lib/i18n'
 import { useI18n } from '@/lib/i18n-context'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { getTaskStatusText, isCancellableTaskStatus, isTerminalTaskStatus, TASK_STATUS_VARIANTS } from '@/lib/tasks'
+import { getTaskCurrentEmails, getTaskStatusText, isCancellableTaskStatus, isTerminalTaskStatus, TASK_STATUS_VARIANTS } from '@/lib/tasks'
 import { RefreshCw, Activity, CheckCircle2, AlertTriangle, Clock3, ChevronDown, CircleStop } from 'lucide-react'
 
 function shortId(id: string) {
@@ -180,6 +180,7 @@ export default function TaskHistory() {
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-[var(--text-muted)]">{t('common.date')}</th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-[var(--text-muted)]">{t('taskHistory.taskId')}</th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-[var(--text-muted)]">{t('common.platform')}</th>
+                <th className="px-4 py-2.5 text-left text-xs font-medium text-[var(--text-muted)]">{t('common.email')}</th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-[var(--text-muted)]">{t('common.status')}</th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-[var(--text-muted)]">{t('common.progress')}</th>
                 <th className="px-4 py-2.5 text-left text-xs font-medium text-[var(--text-muted)]">{t('taskHistory.successFailure')}</th>
@@ -190,7 +191,7 @@ export default function TaskHistory() {
             <tbody>
               {tasks.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="px-4 py-12 text-center text-sm text-[var(--text-muted)]">
+                  <td colSpan={9} className="px-4 py-12 text-center text-sm text-[var(--text-muted)]">
                     {t('taskHistory.empty')}
                   </td>
                 </tr>
@@ -203,6 +204,7 @@ export default function TaskHistory() {
                 const taskId = String(task.id || task.task_id || '')
                 const terminating = taskId ? terminatingTaskIds.has(taskId) : false
                 const statusText = String(task.status || '')
+                const currentEmails = getTaskCurrentEmails(task)
                 const canTerminate = Boolean(
                   taskId &&
                   statusText !== 'cancel_requested' &&
@@ -235,6 +237,11 @@ export default function TaskHistory() {
                     </td>
                     <td className="px-4 py-3">
                       <Badge variant="secondary">{task.platform || '-'}</Badge>
+                    </td>
+                    <td className="max-w-[260px] px-4 py-3">
+                      <span className="block truncate font-mono text-xs text-[var(--text-secondary)]" title={currentEmails.join(', ')}>
+                        {currentEmails.join(', ') || '-'}
+                      </span>
                     </td>
                     <td className="px-4 py-3">
                       <Badge variant={TASK_STATUS_VARIANTS[task.status] || 'secondary'}>

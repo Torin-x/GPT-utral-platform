@@ -42,6 +42,9 @@ type KakaoAccountResultsProps = {
   onCodexStatusesChange?: (statuses: Record<string, any>) => void
   onHistoryChanged?: () => void | Promise<void>
   onRunCreated?: (response: any) => void
+  selectedAccountIds?: ReadonlySet<string>
+  onSelectedAccountIdsChange?: (selected: Set<string>) => void
+  selectionDisabled?: boolean
 }
 
 type ViewMode = 'current' | 'history'
@@ -109,6 +112,8 @@ type AccountMeta = {
   codex: any
   subscriptionCancelled: boolean
   progressModel: KakaoProgressModel
+  selectable: boolean
+  selectionReason: string
 }
 
 const ACTIVE_STATUSES = new Set(['pending', 'claimed', 'queued', 'running', 'registering', 'extracting', 'cancel_requested'])
@@ -117,6 +122,7 @@ const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'interrup
 const PAYMENT_ERROR_STATUSES = new Set(['error', 'failed', 'cancelled', 'expired'])
 const CODEX_ACTIVE_STATUSES = new Set(['queued', 'running'])
 const CODEX_ERROR_STATUSES = new Set(['failed', 'interrupted', 'deactivated'])
+const EMPTY_SELECTED_ACCOUNT_IDS = new Set<string>()
 
 const KAKAO_STATUS_LABELS: Record<KakaoWorkflowStatus, [string, string]> = {
   not_run: ['未运行', 'Not run'],
@@ -400,9 +406,11 @@ function buildAccountMeta(
     codex,
   })
   const workflowStatus = progressModel.status
+  const accountPool = item?.account_pool && typeof item.account_pool === 'object' ? item.account_pool : {}
 
   const paymentStatus = String(payment.status || '').trim().toLowerCase()
   const paymentFailed = PAYMENT_ERROR_STATUSES.has(paymentStatus)
+    || workflowStatus === 'payment_failed'
     || (failedStage === 'api_payment' && FAILURE_STATUSES.has(rawStatus))
     || (payment.remote_result && typeof payment.remote_result === 'object' && payment.remote_result.ok === false && paymentStatus === 'error')
   const paymentSucceeded = !paymentFailed && Boolean(payment.plus_confirmed || ['completed', 'succeeded', 'success'].includes(paymentStatus))
@@ -421,15 +429,16 @@ function buildAccountMeta(
   const plusConfirmed = ['plus', 'subscribed'].includes(rawPlan) || payment.plus_confirmed === true
   const plusFailed = !plusConfirmed && failedStage === 'plus_recheck' && FAILURE_STATUSES.has(rawStatus)
   const plusActive = active && currentStage === 'plus_recheck'
+  const plusReached = progressModel.plusRecheckReached || paymentSucceeded
   const plusState: PostState = plusConfirmed
     ? { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '已确认', valueEn: 'Confirmed', tone: 'success', pending: false }
     : plusFailed
       ? { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '确认失败', valueEn: 'Verification failed', tone: 'error', pending: false }
       : plusActive
         ? { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '复检中', valueEn: 'Verifying', tone: 'active', pending: true }
-        : url
+        : plusReached
           ? { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '待确认', valueEn: 'Pending', tone: 'warning', pending: true }
-          : { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '未执行', valueEn: 'Not run', tone: 'neutral', pending: true }
+          : { key: 'plus', zh: 'Plus', en: 'Plus', valueZh: '未执行', valueEn: 'Not run', tone: 'neutral', pending: false }
 
   const codexSucceeded = codexStatus === 'succeeded'
   const codexFailed = CODEX_ERROR_STATUSES.has(codexStatus)
@@ -458,6 +467,15 @@ function buildAccountMeta(
   const extractStatus = statusForStage({ reached: preflightSuccess, active: extractActive, failed: extractFailed, success: Boolean(url), successZh: '已提链', successEn: 'Linked' })
 
   const codexDuration = codexElapsed(codex, now)
+  const poolStateKnown = Object.keys(accountPool).length > 0
+  const selectable = Boolean(accountId)
+    && !active
+    && (poolStateKnown ? accountPool.selectable !== false : !plusConfirmed)
+  const selectionReason = !accountId
+    ? t(language, '账号未入库', 'Account is not in the library')
+    : active
+      ? t(language, '账号正在运行', 'Account is currently running')
+      : String(accountPool.reason || '')
   const stages: StageState[] = [
     { key: 'setup', zh: '账号准备', en: 'Account setup', ...setupStatus, tone: stageTone(progressModel.stageStates.kakao_account_setup), elapsed: stageElapsed(result, setupKeys, now, setupActive), timingKeys: setupKeys, active: setupActive },
     { key: 'preflight', zh: '运行预检', en: 'Preflight', ...preflightStatus, tone: stageTone(progressModel.stageStates.kakao_preflight), elapsed: stageElapsed(result, ['preflight'], now, preflightActive), timingKeys: ['preflight'], active: preflightActive },
@@ -515,6 +533,8 @@ function buildAccountMeta(
     codex,
     subscriptionCancelled,
     progressModel,
+    selectable,
+    selectionReason,
   }
 }
 
@@ -589,6 +609,35 @@ function getPrimaryToken(account: any) {
   return String(primary?.value || '')
 }
 
+function historyItemTime(item: any) {
+  const value = item?.updated_at || item?.finished_at || item?.run_created_at || item?.created_at
+  const parsed = value ? Date.parse(String(value)) : 0
+  return Number.isFinite(parsed) ? parsed : 0
+}
+
+function dedupeHistoryByEmail(items: any[]) {
+  const merged = new Map<string, any>()
+  items.forEach((item, index) => {
+    const result = runItemResult(item)
+    const email = String(item?.email || item?.account_email || result.email || '').trim().toLowerCase()
+    const accountId = String(item?.account_id || result.account_id || '').trim()
+    const key = email ? `email:${email}` : accountId ? `account:${accountId}` : `row:${item?.id || item?.run_item_id || index}`
+    const previous = merged.get(key)
+    if (!previous) {
+      merged.set(key, { ...item })
+      return
+    }
+    const latest = historyItemTime(item) >= historyItemTime(previous) ? item : previous
+    const older = latest === item ? previous : item
+    merged.set(key, {
+      ...latest,
+      account_id: latest?.account_id || runItemResult(latest).account_id || older?.account_id || runItemResult(older).account_id || null,
+      account_pool: Object.keys(latest?.account_pool || {}).length > 0 ? latest.account_pool : older?.account_pool || {},
+    })
+  })
+  return Array.from(merged.values()).sort((left, right) => historyItemTime(right) - historyItemTime(left))
+}
+
 export function KakaoAccountResults({
   items,
   loading,
@@ -601,6 +650,9 @@ export function KakaoAccountResults({
   onCodexStatusesChange,
   onHistoryChanged,
   onRunCreated,
+  selectedAccountIds,
+  onSelectedAccountIdsChange,
+  selectionDisabled = false,
 }: KakaoAccountResultsProps) {
   const [view, setView] = useState<ViewMode>('current')
   const [search, setSearch] = useState('')
@@ -641,10 +693,7 @@ export function KakaoAccountResults({
     [currentRunId, items],
   )
   const historySourceItems = useMemo(() => {
-    const merged = new Map<string, any>()
-    historyItems.forEach((item) => merged.set(String(item?.id || item?.run_item_id || `${item?.run_id || ''}-${item?.sequence || ''}-${item?.email || ''}`), item))
-    currentSourceItems.forEach((item) => merged.set(String(item?.id || item?.run_item_id || `${item?.run_id || ''}-${item?.sequence || ''}-${item?.email || ''}`), item))
-    return Array.from(merged.values())
+    return dedupeHistoryByEmail([...historyItems, ...currentSourceItems])
   }, [currentSourceItems, historyItems])
 
   const accountIds = useMemo(() => Array.from(new Set(historySourceItems.map((item) => Number(item?.account_id || runItemResult(item).account_id || 0)).filter((id) => Number.isFinite(id) && id > 0))), [historySourceItems])
@@ -703,6 +752,10 @@ export function KakaoAccountResults({
     const searchMatches = !normalizedSearch || meta.email.toLowerCase().includes(normalizedSearch) || meta.accountId.includes(normalizedSearch) || meta.id.includes(normalizedSearch)
     return searchMatches && matchesFilter(meta, filter)
   })
+  const effectiveSelectedAccountIds = selectedAccountIds || EMPTY_SELECTED_ACCOUNT_IDS
+  const selectableVisibleMetas = view === 'history' ? visibleMetas.filter((meta) => meta.selectable) : []
+  const allVisibleSelected = selectableVisibleMetas.length > 0
+    && selectableVisibleMetas.every((meta) => effectiveSelectedAccountIds.has(meta.accountId))
   const runningCount = viewMetas.filter((meta) => meta.active).length
   const linkedCount = viewMetas.filter((meta) => Boolean(meta.url)).length
   const attentionCount = viewMetas.filter((meta) => meta.needsAttention).length
@@ -720,6 +773,22 @@ export function KakaoAccountResults({
     setFilter('all')
     setSearch('')
     setExpandedId('')
+  }
+
+  const toggleHistoryAccount = (meta: AccountMeta) => {
+    if (!meta.selectable || selectionDisabled || !onSelectedAccountIdsChange) return
+    const next = new Set(effectiveSelectedAccountIds)
+    if (next.has(meta.accountId)) next.delete(meta.accountId)
+    else next.add(meta.accountId)
+    onSelectedAccountIdsChange(next)
+  }
+
+  const toggleVisibleHistoryAccounts = () => {
+    if (selectionDisabled || !onSelectedAccountIdsChange || selectableVisibleMetas.length === 0) return
+    const next = new Set(effectiveSelectedAccountIds)
+    if (allVisibleSelected) selectableVisibleMetas.forEach((meta) => next.delete(meta.accountId))
+    else selectableVisibleMetas.forEach((meta) => next.add(meta.accountId))
+    onSelectedAccountIdsChange(next)
   }
 
   const refresh = async () => {
@@ -889,6 +958,12 @@ export function KakaoAccountResults({
           ))}
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
+          {view === 'history' && onSelectedAccountIdsChange ? (
+            <>
+              <Badge variant={effectiveSelectedAccountIds.size > 0 ? 'default' : 'secondary'}>{t(language, `已选 ${effectiveSelectedAccountIds.size}`, `${effectiveSelectedAccountIds.size} selected`)}</Badge>
+              {effectiveSelectedAccountIds.size > 0 ? <Button type="button" variant="outline" size="sm" onClick={() => onSelectedAccountIdsChange(new Set())} disabled={selectionDisabled}>{t(language, '清空选择', 'Clear selection')}</Button> : null}
+            </>
+          ) : null}
           <Button type="button" variant="outline" size="sm" onClick={clearFailedHistory} disabled={clearingFailed || failedOrCancelledCount === 0} className="border-red-500/25 text-red-500 hover:bg-red-500/10">
             {clearingFailed ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1.5 h-3.5 w-3.5" />}
             {t(language, `清空失败/取消 ${failedOrCancelledCount}`, `Clear failed/cancelled ${failedOrCancelledCount}`)}
@@ -941,6 +1016,7 @@ export function KakaoAccountResults({
         <table className="w-full min-w-[1120px] text-xs">
           <thead>
             <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]">
+              {view === 'history' ? <th className="w-12 px-4 py-2.5 text-left font-medium text-[var(--text-muted)]"><input type="checkbox" checked={allVisibleSelected} disabled={selectionDisabled || selectableVisibleMetas.length === 0} onChange={toggleVisibleHistoryAccounts} className="checkbox-accent" aria-label={allVisibleSelected ? t(language, '取消选择当前筛选账号', 'Clear visible accounts') : t(language, '选择当前筛选账号', 'Select visible accounts')} /></th> : null}
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '账号', 'Account')}</th>
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '套餐', 'Plan')}</th>
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '主流程', 'Main flow')}</th>
@@ -951,7 +1027,7 @@ export function KakaoAccountResults({
           </thead>
           <tbody>
             {visibleMetas.length === 0 ? (
-              <tr><td colSpan={6} className="px-4 py-14 text-center text-sm text-[var(--text-muted)]">{loadingForView
+              <tr><td colSpan={view === 'history' ? 7 : 6} className="px-4 py-14 text-center text-sm text-[var(--text-muted)]">{loadingForView
                 ? t(language, '载入结果…', 'Loading results…')
                 : view === 'history' && historyError
                   ? t(language, `账号历史加载失败：${historyError}`, `Failed to load account history: ${historyError}`)
@@ -974,6 +1050,7 @@ export function KakaoAccountResults({
                     aria-selected={rowSelected}
                     className={cn('cursor-pointer border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]', rowSelected && 'bg-[var(--accent-soft)]')}
                   >
+                    {view === 'history' ? <td onClick={(event) => event.stopPropagation()} className="px-4 py-3"><input type="checkbox" checked={effectiveSelectedAccountIds.has(meta.accountId)} disabled={selectionDisabled || !meta.selectable} onChange={() => toggleHistoryAccount(meta)} className="checkbox-accent" title={meta.selectionReason || undefined} aria-label={t(language, `选择 ${meta.email}`, `Select ${meta.email}`)} /></td> : null}
                     <td className="px-4 py-3">
                       <div className="max-w-64 truncate font-medium text-[var(--text-primary)]" title={meta.email}>{meta.email}</div>
                       <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">#{meta.accountId || meta.id}</div>
@@ -1019,7 +1096,7 @@ export function KakaoAccountResults({
                   </tr>
                   {expanded ? (
                     <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]/35">
-                      <td colSpan={6} className="px-4 py-3">
+                      <td colSpan={view === 'history' ? 7 : 6} className="px-4 py-3">
                         <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-3">
                           <div className="flex flex-wrap items-start justify-between gap-3">
                             <div className="min-w-0"><div className="truncate text-sm font-semibold text-[var(--text-primary)]">{meta.email}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{t(language, '每个并发账号独立记录阶段；缺少历史计时的数据明确显示 —。', 'Each concurrent account has an independent timeline; unavailable legacy timings show —.')}</div></div>

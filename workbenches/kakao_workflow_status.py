@@ -153,6 +153,10 @@ def classify_kakao_workflow_status(
         or payload.get("long_link")
     )
     payment_present = bool(payment)
+    stage_timings = _dict(payload.get("stage_timings"))
+    api_payment_attempted = failed_stage == "api_payment" or bool(
+        _dict(stage_timings.get("api_payment"))
+    )
     customer_ready_link = (
         _normalized(payment.get("provider")) == "i7wap_customer_api"
         or _normalized(payment.get("mode")) == "ready_link"
@@ -222,6 +226,10 @@ def classify_kakao_workflow_status(
     if status in {"failed", "interrupted"}:
         if plus_confirmed and payment_present:
             return "cancellation_failed"
+        if failed_stage == "plus_recheck":
+            return "plus_recheck_failed"
+        if api_payment_attempted:
+            return "payment_failed"
         if payment_present:
             if payment.get("payment_callback_received") or failed_stage == "plus_recheck":
                 return "plus_recheck_failed"

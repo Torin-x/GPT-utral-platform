@@ -10,7 +10,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Play, CheckCircle, XCircle, Loader2, Orbit, Mail, ScanText, ShieldCheck, Workflow } from 'lucide-react'
-import { getTaskStatusText, isTerminalTaskStatus, TASK_STATUS_VARIANTS } from '@/lib/tasks'
+import { getTaskCurrentEmails, getTaskStatusText, isTerminalTaskStatus, TASK_STATUS_VARIANTS } from '@/lib/tasks'
 
 const DEFAULT_FORM: Record<string, any> = {
   platform: '',
@@ -357,9 +357,11 @@ export default function Register() {
   const summaryRegistration = registrationOptions.find(option => option.identityProvider === form.identity_provider && option.oauthProvider === form.oauth_provider)?.label || '-'
   const summaryExecutor = executorOptions.find(option => option.value === form.executor_type)?.label || '-'
   const summaryVerification = getCaptchaStrategyLabel(form.executor_type, configOptions.captcha_policy, configOptions.captcha_providers, language)
+  const currentEmails = getTaskCurrentEmails(task)
   const activeTaskStats = task ? [
     { label: t('common.status'), value: getTaskStatusText(task.status, language), icon: Orbit },
     { label: t('common.progress'), value: task.progress || '0/0', icon: Workflow },
+    { label: t('register.currentEmail'), value: currentEmails.join(', ') || t('register.waitingForEmail'), icon: Mail },
     { label: t('common.success'), value: String(task.success ?? 0), icon: CheckCircle },
     { label: t('common.failure'), value: String(task.error_count ?? task.errors?.length ?? 0), icon: XCircle },
   ] : []
@@ -545,7 +547,7 @@ export default function Register() {
                           <Icon className="h-3.5 w-3.5" />
                           {label}
                         </div>
-                        <div className="mt-2 text-sm font-medium text-[var(--text-primary)]">{value}</div>
+                        <div className="mt-2 break-all text-sm font-medium text-[var(--text-primary)]">{value}</div>
                       </div>
                     ))}
                   </div>

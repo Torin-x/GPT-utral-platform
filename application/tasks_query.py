@@ -42,6 +42,7 @@ class TasksQueryService:
 
     @staticmethod
     def _serialize(item) -> dict:
+        current_emails = list(item.result.get("current_emails") or [])
         return {
             "id": item.id,
             "task_id": item.id,
@@ -63,5 +64,7 @@ class TasksQueryService:
             "started_at": serialize_datetime(item.started_at),
             "finished_at": serialize_datetime(item.finished_at),
             "updated_at": serialize_datetime(item.updated_at),
+            "current_email": str(item.result.get("current_email") or (current_emails[0].get("email") if current_emails else "")),
+            "current_emails": current_emails,
             "result": item.result,
         }

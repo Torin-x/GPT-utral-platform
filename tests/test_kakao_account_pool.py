@@ -22,11 +22,11 @@ def test_kakao_pre_link_failure_returns_to_inventory() -> None:
     assert state["payment_risk"] == "none"
 
 
-def test_kakao_generated_link_is_never_returned_automatically() -> None:
+def test_kakao_generated_link_can_be_manually_selected_but_is_not_automatic_inventory() -> None:
     state = _classify(result={"link": "https://pay.example/kakao-held"})
 
     assert state["status"] == "holding_link"
-    assert state["selectable"] is False
+    assert state["selectable"] is True
     assert state["payment_risk"] == "link_only"
 
 

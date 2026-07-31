@@ -62,6 +62,7 @@ class BasePlatform(ABC):
         self.config = config or RegisterConfig()
         self._log_fn = print
         self._cancel_check_fn: Callable[[], bool] = lambda: False
+        self._runtime_email_callback: Callable[[str], None] | None = None
         capabilities = get_platform_capabilities(self.name) if self.name else {}
         self.supported_executors = list(capabilities.get("supported_executors", [])) or list(self.supported_executors)
         self.supported_identity_modes = list(capabilities.get("supported_identity_modes", [])) or list(self.supported_identity_modes)
@@ -77,6 +78,9 @@ class BasePlatform(ABC):
 
     def set_logger(self, logger):
         self._log_fn = logger or print
+
+    def set_runtime_email_callback(self, callback):
+        self._runtime_email_callback = callback if callable(callback) else None
 
     def set_cancel_checker(self, checker):
         self._cancel_check_fn = checker if callable(checker) else (lambda: False)
@@ -485,6 +489,9 @@ class BasePlatform(ABC):
     def _resolve_identity(self, email: str = None, *, require_email: bool = True):
         identity = self._get_identity_provider().resolve(email)
         self._last_identity = identity
+        callback = self._runtime_email_callback
+        if callable(callback) and getattr(identity, "email", ""):
+            callback(identity.email)
         if require_email and not identity.email:
             raise ValueError(
                 f"{self.display_name} 注册流程未获取到可用邮箱，"

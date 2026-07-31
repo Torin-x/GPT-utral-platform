@@ -2609,11 +2609,11 @@ function ResultActionMenuItem({ icon, title, description, tone, disabled = false
   )
 }
 
-type ResultsTableProps = { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; currentRunId?: string; selectedItemId?: string; paymentEnabled?: boolean; codexEnabled?: boolean; onSelectItem?: (item: any | null, itemId?: string) => void; onCodexStatusesChange?: (statuses: Record<string, any>) => void; onHistoryChanged?: () => void | Promise<void>; onRunCreated?: (response: any) => void }
+type ResultsTableProps = { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; currentRunId?: string; selectedItemId?: string; paymentEnabled?: boolean; codexEnabled?: boolean; onSelectItem?: (item: any | null, itemId?: string) => void; onCodexStatusesChange?: (statuses: Record<string, any>) => void; onHistoryChanged?: () => void | Promise<void>; onRunCreated?: (response: any) => void; selectedAccountIds?: ReadonlySet<string>; onSelectedAccountIdsChange?: (selected: Set<string>) => void; selectionDisabled?: boolean }
 
 function ResultsTable(props: ResultsTableProps) {
   if (props.moduleKey === 'kakao') {
-    return <KakaoAccountResults items={props.items} loading={props.loading} language={props.language} currentRunId={props.currentRunId} selectedItemId={props.selectedItemId} paymentEnabled={props.paymentEnabled} codexEnabled={props.codexEnabled} onSelectItem={props.onSelectItem} onCodexStatusesChange={props.onCodexStatusesChange} onHistoryChanged={props.onHistoryChanged} onRunCreated={props.onRunCreated} />
+    return <KakaoAccountResults items={props.items} loading={props.loading} language={props.language} currentRunId={props.currentRunId} selectedItemId={props.selectedItemId} paymentEnabled={props.paymentEnabled} codexEnabled={props.codexEnabled} onSelectItem={props.onSelectItem} onCodexStatusesChange={props.onCodexStatusesChange} onHistoryChanged={props.onHistoryChanged} onRunCreated={props.onRunCreated} selectedAccountIds={props.selectedAccountIds} onSelectedAccountIdsChange={props.onSelectedAccountIdsChange} selectionDisabled={props.selectionDisabled} />
   }
   if (props.moduleKey === 'upi') {
     return <UpiAccountResults items={props.items} loading={props.loading} language={props.language} currentRunId={props.currentRunId} selectedItemId={props.selectedItemId} paymentEnabled={props.paymentEnabled} codexEnabled={props.codexEnabled} onSelectItem={props.onSelectItem} onCodexStatusesChange={props.onCodexStatusesChange} onHistoryChanged={props.onHistoryChanged} onRunCreated={props.onRunCreated} />
@@ -3181,6 +3181,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const isInventoryWorkbench = ['upi', 'kakao'].includes(moduleKey)
   const smartAccountRefill = Boolean(config.smart_account_refill ?? true)
   const accountScanLimit = Math.max(1, Number(config.account_scan_limit || 200))
+  const effectiveAccountBatchTarget = Math.max(Number(config.account_batch_target || 10), selectedAccounts.size)
   const scannedAccountTotal = Number(workbenchInventory?.accounts?.scanned_total || 0)
   const eligibleAccountTotal = Number(workbenchInventory?.accounts?.eligible_in_window || 0)
   const upiReadiness = useMemo(() => {
@@ -3484,6 +3485,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     try {
       const savedProfile = await saveProfile(true)
       const selectedParsed = parsedCredentials.filter((item) => selectedCredentials.has(item.key))
+      const inventoryTarget = Math.max(
+        Number(config.account_batch_target || 10),
+        isInventoryWorkbench && mode === 'existing_accounts' ? selectedAccounts.size : 0,
+      )
       const response = await apiFetch(`/workbenches/${moduleKey}/runs`, {
         method: 'POST',
         body: JSON.stringify({
@@ -3491,9 +3496,9 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
           profile_id: savedProfile?.id || profile?.id,
           client_request_id: crypto.randomUUID(),
           concurrency: Number(config.concurrency || 1),
-          count: Number(isInventoryWorkbench && mode === 'existing_accounts' ? config.account_batch_target || 10 : config.count || 1),
-          account_ids: mode === 'existing_accounts' ? isInventoryWorkbench ? [] : Array.from(selectedAccounts) : undefined,
-          account_batch_target: isInventoryWorkbench && mode === 'existing_accounts' ? Number(config.account_batch_target || 10) : undefined,
+          count: Number(isInventoryWorkbench && mode === 'existing_accounts' ? inventoryTarget : config.count || 1),
+          account_ids: mode === 'existing_accounts' ? Array.from(selectedAccounts) : undefined,
+          account_batch_target: isInventoryWorkbench && mode === 'existing_accounts' ? inventoryTarget : undefined,
           account_scan_limit: isInventoryWorkbench ? accountScanLimit : undefined,
           smart_account_refill: isInventoryWorkbench ? smartAccountRefill : undefined,
           credential_text: mode === 'manual_token' ? selectedParsed.map((item) => item.raw).join('\n') : undefined,
@@ -3762,7 +3767,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               <>
                 <div className="mt-4 grid items-end gap-3 lg:grid-cols-[minmax(260px,1.4fr)_110px_130px_150px_minmax(190px,1fr)_auto]">
                   <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5">
-                    <div className="flex flex-wrap items-center gap-1.5"><Badge variant="success">{text(language, '最新优先', 'Newest first')}</Badge><Badge variant="secondary">{text(language, `最多检查 ${accountScanLimit}`, `Scan at most ${accountScanLimit}`)}</Badge><Badge variant={eligibleAccountTotal > 0 ? 'default' : 'warning'}>{text(language, `范围内候选 ${eligibleAccountTotal}`, `${eligibleAccountTotal} in window`)}</Badge><Badge variant={smartAccountRefill ? 'default' : 'secondary'}>{smartAccountRefill ? text(language, '不足时动态补号', 'Refill shortages') : text(language, '不补号', 'No refill')}</Badge></div>
+                    <div className="flex flex-wrap items-center gap-1.5"><Badge variant="success">{text(language, '最新优先', 'Newest first')}</Badge>{moduleKey === 'kakao' && selectedAccounts.size > 0 ? <Badge variant="default">{text(language, `历史优先 ${selectedAccounts.size}`, `${selectedAccounts.size} history first`)}</Badge> : null}<Badge variant="secondary">{text(language, `最多检查 ${accountScanLimit}`, `Scan at most ${accountScanLimit}`)}</Badge><Badge variant={eligibleAccountTotal > 0 ? 'default' : 'warning'}>{text(language, `范围内候选 ${eligibleAccountTotal}`, `${eligibleAccountTotal} in window`)}</Badge><Badge variant={smartAccountRefill ? 'default' : 'secondary'}>{smartAccountRefill ? text(language, '不足时动态补号', 'Refill shortages') : text(language, '不补号', 'No refill')}</Badge></div>
                     <div className="mt-1 text-[11px] text-[var(--text-muted)]">{text(language, `已查看最新 ${scannedAccountTotal} 个：可用 ${eligibleAccountTotal}；失效标记 ${Number(workbenchInventory?.accounts?.invalid_in_window || 0)}（其中 Free ${Number(workbenchInventory?.accounts?.invalid_free_in_window || 0)}）；Plus/订阅标记 ${Number(workbenchInventory?.accounts?.subscribed_in_window || 0)}`, `Newest ${scannedAccountTotal}: ${eligibleAccountTotal} eligible; ${Number(workbenchInventory?.accounts?.invalid_in_window || 0)} marked invalid (${Number(workbenchInventory?.accounts?.invalid_free_in_window || 0)} Free); ${Number(workbenchInventory?.accounts?.subscribed_in_window || 0)} marked Plus/subscribed`)}</div>
                   </div>
                   <div><FieldLabel>{text(language, '并发', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={config.concurrency || 1} disabled={runActive} onChange={(event) => updateInventoryConcurrency(Number(event.target.value))} className="control-surface" /></div>
@@ -3774,7 +3779,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">
                   <Route className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
                   <span className="font-semibold text-[var(--text-primary)]">{text(language, '调度规则', 'Scheduling rule')}</span>
-                  <span>{text(language, `检查最新 ${accountScanLimit} 个账号 → 按新到旧预检 → Plus/失效跳过 → 收集 ${Number(config.account_batch_target || 10)} 个 Free → ${smartAccountRefill ? '缺口动态注册补齐' : '不足即停止'}；并发 ${Number(config.concurrency || 1)}`, `Inspect newest ${accountScanLimit} → preflight newest-first → skip Plus/invalid → collect ${Number(config.account_batch_target || 10)} Free → ${smartAccountRefill ? 'register to fill shortages' : 'stop when short'}; concurrency ${Number(config.concurrency || 1)}`)}</span>
+                  <span>{text(language, `${selectedAccounts.size > 0 ? `历史勾选 ${selectedAccounts.size} 个优先 → ` : ''}账号库按新到旧补足 → Plus/失效跳过 → 收集 ${effectiveAccountBatchTarget} 个 Free → ${smartAccountRefill ? '缺口动态注册补齐' : '不足即停止'}；并发 ${Number(config.concurrency || 1)}`, `${selectedAccounts.size > 0 ? `${selectedAccounts.size} history selections first → ` : ''}fill from the account library newest-first → skip Plus/invalid → collect ${effectiveAccountBatchTarget} Free → ${smartAccountRefill ? 'register to fill shortages' : 'stop when short'}; concurrency ${Number(config.concurrency || 1)}`)}</span>
                 </div>
               </>
             )}
@@ -4096,7 +4101,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
       {moduleKey === 'register'
         ? <RecentRegistrationSuccesses language={language} refreshKey={`${runStatus}-${success}-${run?.updated_at || ''}`} />
-        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={(item, itemId) => { const nextId = String(itemId || item?.id || item?.run_item_id || ''); if (nextId) { setSelectedProgressItemId(nextId); if (['upi', 'kakao'].includes(moduleKey)) setSelectedExternalProgressItem(item); setLogAccountScope('selected') } else if (moduleKey !== 'upi') { setSelectedProgressItemId(''); setLogAccountScope('all') } }} onCodexStatusesChange={['upi', 'kakao'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : moduleKey === 'upi' && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} />}
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={(item, itemId) => { const nextId = String(itemId || item?.id || item?.run_item_id || ''); if (nextId) { setSelectedProgressItemId(nextId); if (['upi', 'kakao'].includes(moduleKey)) setSelectedExternalProgressItem(item); setLogAccountScope('selected') } else if (moduleKey !== 'upi') { setSelectedProgressItemId(''); setLogAccountScope('all') } }} onCodexStatusesChange={['upi', 'kakao'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : moduleKey === 'upi' && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={moduleKey === 'kakao' ? selectedAccounts : undefined} onSelectedAccountIdsChange={moduleKey === 'kakao' ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
 
       {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' ? null : (
         <Card className="overflow-hidden p-0">

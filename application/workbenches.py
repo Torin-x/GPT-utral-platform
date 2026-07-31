@@ -755,15 +755,26 @@ class WorkbenchesService:
                 raise ValueError("账号不存在")
             overview = session.get(AccountOverviewModel, normalized_account_id)
             summary = overview.get_summary() if overview else {}
+            account_email = str(account.email or "").strip()
+            account_match = WorkbenchRunItemModel.account_id == normalized_account_id
+            if account_email:
+                account_match = account_match | (
+                    func.lower(WorkbenchRunItemModel.email) == account_email.casefold()
+                )
             rows = session.exec(
                 select(WorkbenchRunItemModel, WorkbenchRunModel)
                 .join(
                     WorkbenchRunModel,
                     WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
                 )
-                .where(WorkbenchRunItemModel.account_id == normalized_account_id)
+                .where(account_match)
             ).all()
             run_item_ids = {int(item.id or 0) for item, _run in rows if int(item.id or 0) > 0}
+            related_account_ids = {normalized_account_id} | {
+                int(item.account_id or 0)
+                for item, _run in rows
+                if int(item.account_id or 0) > 0
+            }
             run_task_ids = {str(run.task_id or "") for _item, run in rows if str(run.task_id or "")}
             codex_tasks: list[TaskModel] = []
             for task in session.exec(
@@ -775,9 +786,17 @@ class WorkbenchesService:
                     for raw in list(payload.get("ids") or []) + [payload.get("account_id")]
                     if int(raw or 0) > 0
                 }
-                if normalized_account_id in ids:
+                if related_account_ids.intersection(ids):
                     codex_tasks.append(task)
-            all_task_ids = run_task_ids | {str(task.id) for task in codex_tasks}
+            stored_log_task_ids = summary.get("workbench_log_task_ids")
+            if not isinstance(stored_log_task_ids, list):
+                stored_log_task_ids = []
+            archived_task_ids = {
+                str(value)
+                for value in stored_log_task_ids
+                if str(value or "").strip()
+            }
+            all_task_ids = run_task_ids | archived_task_ids | {str(task.id) for task in codex_tasks}
             task_events = (
                 session.exec(
                     select(TaskEventModel)
@@ -798,7 +817,7 @@ class WorkbenchesService:
             message = str(event.message or "")
             belongs = (
                 event_run_item_id in run_item_ids
-                or event_account_id == normalized_account_id
+                or event_account_id in related_account_ids
                 or (email and label.casefold() == email.casefold())
                 or (
                     event.task_id in {str(task.id) for task in codex_tasks}
@@ -2201,6 +2220,20 @@ class WorkbenchesService:
             page=page,
             page_size=page_size,
         )
+        if key in {"upi", "kakao"}:
+            account_ids = [
+                int(item.get("account_id") or 0)
+                for item in items
+                if int(item.get("account_id") or 0) > 0
+            ]
+            pool_states = (
+                self.repository.get_upi_account_pool_states(account_ids)
+                if key == "upi"
+                else self.repository.get_kakao_account_pool_states(account_ids)
+            )
+            for item in items:
+                account_id = int(item.get("account_id") or 0)
+                item["account_pool"] = dict(pool_states.get(account_id) or {})
         return {"total": total, "page": max(1, int(page or 1)), "items": items}
 
     def clear_module_failed_results(self, module_key: str) -> dict[str, Any]:

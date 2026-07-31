@@ -1985,6 +1985,12 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     if module_key == "kakao":
                         payment_config = dict(item_config.get("api_payment") or {})
                         if payment_config.get("enabled"):
+                            final_result["last_stage"] = "api_payment"
+                            repository.update_item(
+                                item_id,
+                                result=final_result,
+                                stage="api_payment",
+                            )
                             _run_kakao_customer_api_flow(
                                 profile_id=int(payload.get("profile_id") or 0),
                                 run_id=run_id,

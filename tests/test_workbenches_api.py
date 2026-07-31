@@ -16,6 +16,7 @@ from core.db import (
     AccountModel,
     AccountOverviewModel,
     ExtractedLinkModel,
+    TaskEventModel,
     TaskModel,
     WorkbenchRunItemModel,
     WorkbenchRunModel,
@@ -629,6 +630,11 @@ def test_kakao_inventory_uses_the_same_account_library_dispatch_as_upi(client):
         "returned",
         "registration",
     ]
+    history = service.list_module_results("kakao", page=1, page_size=100)
+    selected_history = next(
+        item for item in history["items"] if item["account_id"] == selected["id"]
+    )
+    assert selected_history["account_pool"]["selectable"] is True
 
     response = client.get("/api/workbenches/kakao/inventory?scan_limit=200")
     assert response.status_code == 200
@@ -964,6 +970,9 @@ def test_clear_kakao_failed_results_removes_an_empty_failed_run(client):
         failure = overview.get_summary()["link_workbench_failures"]["kakao"]
         assert failure["failed"] is True
         assert failure["error_code"] == "test_failure"
+        assert overview.get_summary()["workbench_log_task_ids"] == [
+            "task_kakao_inventory_clear-only-failed"
+        ]
     selectable = WorkbenchesRepository().list_never_run_workbench_accounts(
         "kakao",
         scan_limit=200,
@@ -974,6 +983,91 @@ def test_clear_kakao_failed_results_removes_an_empty_failed_run(client):
     assert returned[int(account["id"])]["inventory_source"] == "not_run"
 
 
+def test_cleared_kakao_failure_keeps_persistent_account_logs():
+    account = _save_chatgpt_account("persistent-kakao-log@example.com")
+    item_id = _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix="persistent-log",
+        error_message="payment precheck failed",
+    )
+    with Session(engine) as session:
+        event = TaskEventModel(
+            task_id="task_kakao_inventory_persistent-log",
+            type="log",
+            level="error",
+            message="persistent Kakao failure detail",
+        )
+        event.set_detail(
+            {
+                "run_item_id": item_id,
+                "account_id": int(account["id"]),
+                "email": account["email"],
+            }
+        )
+        session.add(event)
+        session.commit()
+
+    cleared = WorkbenchesRepository().clear_module_failed_results("kakao")
+    assert cleared["deleted_items"] == 1
+
+    activity = WorkbenchesService().get_account_activity(int(account["id"]))
+    assert any(
+        item["message"] == "persistent Kakao failure detail"
+        for item in activity["items"]
+    )
+
+
+def test_account_activity_appends_runs_with_the_same_email():
+    account = _save_chatgpt_account("same-email-history@example.com")
+    _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix="account-run",
+    )
+    with Session(engine) as session:
+        manual_run = WorkbenchRunModel(
+            id="run_kakao_same_email_manual",
+            task_id="task_kakao_same_email_manual",
+            module_key="kakao",
+            entry_mode="manual_token",
+            status="failed",
+            stage="completed",
+            total=1,
+            error_count=1,
+        )
+        manual_item = WorkbenchRunItemModel(
+            run_id=manual_run.id,
+            sequence=1,
+            account_id=None,
+            email=account["email"],
+            status="failed",
+            stage="completed",
+        )
+        session.add(manual_run)
+        session.add(manual_item)
+        session.commit()
+        session.refresh(manual_item)
+        event = TaskEventModel(
+            task_id=manual_run.task_id,
+            type="log",
+            level="error",
+            message="same email manual retry detail",
+        )
+        event.set_detail(
+            {
+                "run_item_id": int(manual_item.id or 0),
+                "subtask_label": account["email"],
+            }
+        )
+        session.add(event)
+        session.commit()
+
+    activity = WorkbenchesService().get_account_activity(int(account["id"]))
+    assert any(
+        item["message"] == "same email manual retry detail"
+        for item in activity["items"]
+    )
 def test_manifest_profile_and_credential_parse_api(client):
     response = client.get("/api/workbenches")
     assert response.status_code == 200

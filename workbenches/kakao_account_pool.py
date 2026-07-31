@@ -36,7 +36,10 @@ def _pool_result(
 ) -> dict[str, Any]:
     return {
         "status": status,
-        "selectable": status == KAKAO_POOL_AVAILABLE,
+        # A generated checkout link has not itself charged the account. Keep it
+        # out of automatic inventory reuse, but allow an explicit history
+        # selection to retry it. Payment reconciliation remains blocked.
+        "selectable": status in {KAKAO_POOL_AVAILABLE, KAKAO_POOL_HOLDING_LINK},
         "workflow_status": workflow_status,
         "reason": reason,
         "payment_risk": payment_risk,

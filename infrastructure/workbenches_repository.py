@@ -451,6 +451,34 @@ def _kakao_pool_states_for_accounts(
     }
 
 
+def _persist_workbench_log_task_id(
+    session: Session,
+    item: WorkbenchRunItemModel,
+) -> None:
+    account_id = int(item.account_id or 0)
+    if account_id <= 0:
+        return
+    overview = session.get(AccountOverviewModel, account_id)
+    if overview is None:
+        overview = AccountOverviewModel(account_id=account_id)
+    summary = overview.get_summary()
+    run = session.get(WorkbenchRunModel, str(item.run_id or ""))
+    stored_log_task_ids = summary.get("workbench_log_task_ids")
+    if not isinstance(stored_log_task_ids, list):
+        stored_log_task_ids = []
+    log_task_ids = [
+        str(value)
+        for value in stored_log_task_ids
+        if str(value or "").strip()
+    ]
+    if run and str(run.task_id or "").strip() and str(run.task_id) not in log_task_ids:
+        log_task_ids.append(str(run.task_id))
+    summary["workbench_log_task_ids"] = log_task_ids[-500:]
+    overview.set_summary(summary)
+    overview.updated_at = _utcnow()
+    session.add(overview)
+
+
 def _persist_cleared_link_failure(
     session: Session,
     module_key: str,
@@ -1600,6 +1628,7 @@ class WorkbenchesRepository:
                 return result
 
             for item, run in failed_rows:
+                _persist_workbench_log_task_id(session, item)
                 item_status = str(item.status or "").strip().lower()
                 run_status = str(run.status or "").strip().lower()
                 if item_status == "failed" or (

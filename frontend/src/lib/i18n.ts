@@ -242,6 +242,8 @@ const ZH_MESSAGES = {
   "register.start": "开始注册",
   "register.running": "注册中...",
   "register.executionStatus": "执行状态",
+  "register.currentEmail": "正在注册邮箱",
+  "register.waitingForEmail": "等待领取邮箱",
   "register.taskInterrupted": "任务在服务重启后被中断",
   "register.taskCancelled": "任务已取消",
   "register.liveLogs": "实时日志",
@@ -698,6 +700,8 @@ const EN_MESSAGES: Record<TranslationKey, string> = {
   "register.start": "Start Registration",
   "register.running": "Registering...",
   "register.executionStatus": "Execution Status",
+  "register.currentEmail": "Registering Email",
+  "register.waitingForEmail": "Waiting for mailbox",
   "register.taskInterrupted":
     "The task was interrupted after the service restarted",
   "register.taskCancelled": "The task was cancelled",

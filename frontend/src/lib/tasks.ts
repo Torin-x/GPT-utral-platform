@@ -32,6 +32,26 @@ export function isCancellableTaskStatus(status: string) {
   return ACTIVE_CANCELLABLE_TASK_STATUSES.has(status)
 }
 
+export function getTaskCurrentEmails(task: unknown): string[] {
+  const record = task && typeof task === 'object' ? task as Record<string, unknown> : {}
+  const result = record.result && typeof record.result === 'object'
+    ? record.result as Record<string, unknown>
+    : {}
+  const entries = Array.isArray(record.current_emails)
+    ? record.current_emails
+    : Array.isArray(result.current_emails)
+      ? result.current_emails
+      : []
+  const emails = entries
+    .map(item => item && typeof item === 'object'
+      ? String((item as Record<string, unknown>).email || '').trim()
+      : '')
+    .filter(Boolean)
+  const fallback = String(record.current_email || result.current_email || '').trim()
+  if (fallback) emails.unshift(fallback)
+  return Array.from(new Set(emails))
+}
+
 export function getTaskStatusText(status: string, language?: Language) {
   switch (status) {
     case 'succeeded':

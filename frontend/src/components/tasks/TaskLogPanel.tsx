@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 
 import { API_BASE, apiFetch } from "@/lib/utils";
-import { getTaskStatusText, isTerminalTaskStatus } from "@/lib/tasks";
+import { getTaskCurrentEmails, getTaskStatusText, isTerminalTaskStatus } from "@/lib/tasks";
 import { useI18n } from "@/lib/i18n-context";
 
 /**
@@ -201,6 +201,7 @@ export function TaskLogPanel({
   };
 
   const currentStatus = doneStatus || task?.status || "running";
+  const currentEmails = getTaskCurrentEmails(task);
   const progress = task?.progress_detail || {};
   const progressTotal = Number(progress.total || 0);
   const progressCurrent = Number(progress.current || 0);
@@ -232,7 +233,7 @@ export function TaskLogPanel({
 
   return (
     <div className="flex h-full flex-col gap-4">
-      <div className="grid gap-3 md:grid-cols-3">
+      <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
         <div className={`rounded-2xl border px-4 py-3 ${statusTone}`}>
           <div className="text-[11px] uppercase tracking-[0.18em] opacity-70">
             {t("taskLog.status")}
@@ -255,6 +256,14 @@ export function TaskLogPanel({
           </div>
           <div className="mt-1 text-sm font-semibold text-[var(--text-primary)]">
             {t("taskLog.logCount", { count: events.length })}
+          </div>
+        </div>
+        <div className="rounded-2xl border border-[var(--border)] bg-[var(--bg-hover)] px-4 py-3">
+          <div className="text-[11px] uppercase tracking-[0.18em] text-[var(--text-muted)]">
+            {t("register.currentEmail")}
+          </div>
+          <div className="mt-1 break-all text-sm font-semibold text-[var(--text-primary)]">
+            {currentEmails.join(", ") || t("register.waitingForEmail")}
           </div>
         </div>
       </div>

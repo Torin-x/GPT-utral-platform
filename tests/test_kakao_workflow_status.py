@@ -63,6 +63,24 @@ def test_kakao_payment_side_effect_failure_is_uncertain() -> None:
     ) == "uncertain"
 
 
+def test_kakao_failed_api_attempt_is_not_reported_as_plus_pending() -> None:
+    assert classify_kakao_workflow_status(
+        item_status="failed",
+        item_stage="completed",
+        result={
+            "link": "https://pay.example/kakao-api-failed",
+            "failed_stage": "extracting",
+            "stage_timings": {
+                "api_payment": {
+                    "started_at": "2026-07-31T02:30:00Z",
+                    "finished_at": "2026-07-31T02:30:01Z",
+                }
+            },
+        },
+        error_code="KakaoOpenApiError",
+    ) == "payment_failed"
+
+
 def test_kakao_completed_requires_confirmed_post_processing() -> None:
     assert classify_kakao_workflow_status(
         item_status="succeeded",

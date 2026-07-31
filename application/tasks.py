@@ -216,6 +216,7 @@ def task_runtime_lane(
 
 def serialize_task(task: TaskModel) -> dict[str, Any]:
     result = task.get_result()
+    current_emails = list(result.get("current_emails") or [])
     progress_total = int(task.progress_total or 0)
     progress_current = int(task.progress_current or 0)
     return {
@@ -237,6 +238,8 @@ def serialize_task(task: TaskModel) -> dict[str, Any]:
         "errors": list(result.get("errors", [])),
         "cashier_urls": list(result.get("cashier_urls", [])),
         "data": result.get("data"),
+        "current_email": str(result.get("current_email") or (current_emails[0].get("email") if current_emails else "")),
+        "current_emails": current_emails,
         "result": result,
         "error": task.error,
         "created_at": _serialize_datetime(task.created_at),
@@ -659,6 +662,32 @@ class TaskLogger:
         self._tlocal.subtask_id = str(subtask_id or "")
         self._tlocal.subtask_label = str(label or "")
 
+    def set_current_email(self, email: str) -> None:
+        """Expose the mailbox currently being used by this worker to the UI."""
+        normalized = str(email or "").strip()
+        subtask_id, subtask_label = self._current_subtask()
+
+        def _update(task: TaskModel) -> None:
+            result = task.get_result()
+            active = [
+                item for item in list(result.get("current_emails") or [])
+                if str(item.get("subtask_id") or "") != subtask_id
+            ]
+            if normalized:
+                active.append({
+                    "email": normalized,
+                    "subtask_id": subtask_id,
+                    "subtask_label": subtask_label,
+                })
+            result["current_emails"] = active
+            result["current_email"] = str(active[0].get("email") or "") if active else ""
+            task.set_result(result)
+
+        _mutate_task(self.task_id, _update)
+
+    def clear_current_email(self) -> None:
+        self.set_current_email("")
+
     def clear_subtask(self) -> None:
         try:
             del self._tlocal.subtask_id
@@ -838,6 +867,8 @@ def _build_platform_instance(platform_name: str, payload: dict[str, Any], logger
 
     platform_cls = get(platform_name)
     platform = platform_cls(config=config, mailbox=mailbox)
+    if hasattr(platform, "set_runtime_email_callback"):
+        platform.set_runtime_email_callback(logger.set_current_email)
     if hasattr(platform, "set_logger"):
         platform.set_logger(logger.log)
     else:
@@ -1487,6 +1518,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                         sms_pool_exhausted.set()
             # 解除 thread-local subtask 绑定，避免 ThreadPool 复用线程时
             # 把上一个任务的标签泄露到下一个任务。
+            logger.clear_current_email()
             logger.clear_subtask()
 
     try:
