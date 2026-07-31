@@ -79,6 +79,20 @@ def test_codex_and_link_payment_use_independent_runtime_lanes(monkeypatch):
     assert link == {"lane": "link_payment", "capacity": 1, "weight": 1}
 
 
+def test_explicit_codex_queue_concurrency_overrides_saved_capacity(monkeypatch):
+    from core.config_store import config_store
+
+    monkeypatch.setattr(config_store, "get", lambda *_args, **_kwargs: "3")
+
+    codex = task_runtime_lane(
+        TASK_TYPE_CODEX_OAUTH,
+        {"ids": [111], "concurrency": 1, "queue_concurrency": 4},
+        "chatgpt",
+    )
+
+    assert codex == {"lane": "codex_oauth", "capacity": 4, "weight": 1}
+
+
 def test_link_payment_can_be_claimed_while_codex_lane_is_busy(monkeypatch):
     from core.config_store import config_store
 

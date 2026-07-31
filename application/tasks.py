@@ -225,24 +225,31 @@ def task_runtime_lane(
                 10,
             ),
         )
-        try:
-            from core.config_store import config_store
-
+        explicit_queue_concurrency = payload.get("queue_concurrency")
+        if explicit_queue_concurrency not in (None, ""):
             lane_capacity = max(
                 1,
-                min(
-                    int(
-                        config_store.get(
-                            "codex_oauth_concurrency",
-                            str(payload.get("queue_concurrency") or payload_concurrency),
-                        )
-                        or 1
-                    ),
-                    10,
-                ),
+                min(int(explicit_queue_concurrency or 1), 10),
             )
-        except (TypeError, ValueError):
-            lane_capacity = payload_concurrency
+        else:
+            try:
+                from core.config_store import config_store
+
+                lane_capacity = max(
+                    1,
+                    min(
+                        int(
+                            config_store.get(
+                                "codex_oauth_concurrency",
+                                str(payload_concurrency),
+                            )
+                            or 1
+                        ),
+                        10,
+                    ),
+                )
+            except (TypeError, ValueError):
+                lane_capacity = payload_concurrency
         account_count = max(1, len(_task_account_keys(task_type, payload)))
         return {
             "lane": "codex_oauth",
@@ -426,16 +433,13 @@ def create_codex_oauth_task(payload: dict[str, Any]) -> dict[str, Any]:
     normalized_payload["concurrency"] = max(
         1, min(int(normalized_payload.get("concurrency") or 1), 10)
     )
-    normalized_payload["queue_concurrency"] = max(
-        1,
-        min(
-            int(
-                normalized_payload.get("queue_concurrency")
-                or normalized_payload["concurrency"]
-            ),
-            10,
-        ),
-    )
+    if normalized_payload.get("queue_concurrency") not in (None, ""):
+        normalized_payload["queue_concurrency"] = max(
+            1,
+            min(int(normalized_payload["queue_concurrency"]), 10),
+        )
+    else:
+        normalized_payload.pop("queue_concurrency", None)
     ids: list[int] = []
     seen: set[int] = set()
     for raw in normalized_payload.get("ids") or []:
