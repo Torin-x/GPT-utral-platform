@@ -978,7 +978,9 @@ def _apply_codex_sms_safety_defaults(config: dict[str, Any]) -> None:
 
     if str(getattr(codex_config, "SMS_PROVIDER", "") or "").strip().lower() != "smsbower":
         return
-    if "legacy_sms_max_price" not in config:
+    if "legacy_sms_max_price" not in config and not str(
+        os.environ.get("SMS_MAX_PRICE", "") or ""
+    ).strip():
         raw_max = str(getattr(codex_config, "SMS_MAX_PRICE", "") or "").strip()
         try:
             max_price = float(raw_max) if raw_max else 0.0
