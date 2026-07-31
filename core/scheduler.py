@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from sqlmodel import Session, select
 
 from .account_graph import load_account_graphs, patch_account_graph
+from .account_validity import run_validity_check
 from .base_platform import AccountStatus, RegisterConfig
 from .db import engine, AccountModel
 from .platform_accounts import build_platform_account
@@ -87,12 +88,23 @@ class Scheduler:
                     if not current:
                         continue
                     account_obj = build_platform_account(s, current)
-                valid = plugin.check_valid(account_obj)
+                check_result = run_validity_check(plugin, account_obj, allow_direct=False)
+                outcome = check_result.get("outcome")
                 with Session(engine) as s:
                     a = s.get(AccountModel, acc.id)
                     if a:
                         a.updated_at = datetime.now(timezone.utc)
-                        summary_updates = {"checked_at": _utcnow_iso(), "valid": valid}
+                        summary_updates = {
+                            "checked_at": _utcnow_iso(),
+                            "last_check_outcome": outcome,
+                            "last_check_error_code": check_result.get("error_code", ""),
+                            "last_check_http_status": check_result.get("http_status"),
+                            "last_check_error": check_result.get("error", ""),
+                        }
+                        if outcome == "valid":
+                            summary_updates["valid"] = True
+                        elif outcome == "invalid_confirmed":
+                            summary_updates["valid"] = False
                         if hasattr(plugin, "get_last_check_overview"):
                             summary_updates.update(plugin.get_last_check_overview() or {})
                         patch_account_graph(
@@ -102,10 +114,12 @@ class Scheduler:
                         )
                         s.add(a)
                         s.commit()
-                if valid:
+                if outcome == "valid":
                     results["valid"] += 1
-                else:
+                elif outcome == "invalid_confirmed":
                     results["invalid"] += 1
+                else:
+                    results["error"] += 1
             except Exception:
                 results["error"] += 1
         return results
