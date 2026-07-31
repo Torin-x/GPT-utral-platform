@@ -813,6 +813,28 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     }
   }
 
+  const exportSelectedIcloud = async () => {
+    const ids = Array.from(selected).map(Number).filter((id) => Number.isFinite(id) && id > 0)
+    if (ids.length === 0) {
+      addActivity(text(language, '请先选择要导出的 iCloud 账号。', 'Select iCloud accounts to export first.'), 'warning')
+      return
+    }
+    setBusyAction('export-icloud')
+    try {
+      const { blob, filename } = await apiDownload('/workbenches/accounts/icloud-export', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      })
+      triggerBrowserDownload(blob, filename)
+      addActivity(text(language, `iCloud 邮箱导出完成：${filename}`, `iCloud mailbox export finished: ${filename}`), 'success')
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
   const previewLines = useMemo(() => importText.split(/\r?\n/).map((line, index) => {
     const value = line.trim()
     if (!value) return null
@@ -1034,6 +1056,8 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 const rowBusy = busyAction.endsWith(`-${id}`)
                 const retryLabel = ['failed', 'cancelled', 'interrupted'].includes(codexState.value)
                 const accountExported = codex.export_status === 'exported' || countValue(codex.exported_count) > 0
+                const mailboxSource = String(item.mailbox_source || '').toLowerCase()
+                const canCopyFullRow = item.mailbox_exportable === undefined ? Boolean(item.has_token) : Boolean(item.mailbox_exportable)
                 return (
                   <tr key={id} className="border-b border-[var(--border)]/60 align-top hover:bg-[var(--bg-hover)]">
                     <td className="px-4 py-3.5"><input type="checkbox" checked={selected.has(id)} onChange={() => toggleOne(id)} className="checkbox-accent h-4 w-4" aria-label={text(language, `选择 ${item.email || id}`, `Select ${item.email || id}`)} /></td>
@@ -1052,7 +1076,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                       <div className="mt-1 flex flex-wrap gap-x-2 font-mono text-[11px] text-[var(--text-muted)]"><span>{formatTime(codexTime)}</span>{codex.attempt_count ? <span>{text(language, `尝试 ${codex.attempt_count}`, `Attempt ${codex.attempt_count}`)}</span> : null}{codex.task_id ? <span title={String(codex.task_id)}>Task {shortId(codex.task_id)}</span> : null}</div>
                     </td>
                     <td className="px-4 py-3.5">
-                      <div className="flex flex-wrap gap-1.5"><Badge variant={item.has_token ? 'success' : 'danger'}>{item.has_token ? 'Token OK' : 'No token'}</Badge>{codex.export_status === 'exported' ? <Badge variant="success">{text(language, '已导出', 'Exported')}</Badge> : codex.export_status === 'unexported' ? <Badge variant="warning">{text(language, '未导出', 'Unexported')}</Badge> : codex.export_status === 'incomplete' ? <Badge variant="warning">{text(language, '凭证不完整', 'Incomplete')}</Badge> : <Badge variant="secondary">{text(language, '未就绪', 'Not ready')}</Badge>}</div>
+                      <div className="flex flex-wrap gap-1.5"><Badge variant={item.has_token ? 'success' : mailboxSource === 'icloud' ? 'secondary' : 'danger'}>{item.has_token ? 'Token OK' : 'No token'}</Badge>{mailboxSource === 'icloud' && canCopyFullRow ? <Badge variant="success">iCloud Key OK</Badge> : null}{codex.export_status === 'exported' ? <Badge variant="success">{text(language, '已导出', 'Exported')}</Badge> : codex.export_status === 'unexported' ? <Badge variant="warning">{text(language, '未导出', 'Unexported')}</Badge> : codex.export_status === 'incomplete' ? <Badge variant="warning">{text(language, '凭证不完整', 'Incomplete')}</Badge> : <Badge variant="secondary">{text(language, '未就绪', 'Not ready')}</Badge>}</div>
                       {countValue(codex.exported_count) > 0 ? <div className="mt-1.5 text-xs text-[var(--text-muted)]">{text(language, `累计导出 ${countValue(codex.exported_count)} 次`, `Exported ${countValue(codex.exported_count)} times`)}</div> : null}
                       {codex.exported_at ? <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(codex.exported_at)}</div> : null}
                     </td>
@@ -1073,7 +1097,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                             <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '复制与导出', 'Copy and export')}</DropdownMenu.Label>
                             <AccountActionMenuItem icon={<Mail className="h-4 w-4" />} title={text(language, '复制邮箱', 'Copy email')} description={text(language, '只复制账号邮箱地址', 'Copy only the account email')} tone="neutral" disabled={!item.email || Boolean(busyAction)} onSelect={() => { void copyAccountMaterial(item, 'email') }} />
                             <AccountActionMenuItem icon={<FileKey2 className="h-4 w-4" />} title={text(language, '复制 Token', 'Copy token')} description={text(language, '复制 ChatGPT Access Token', 'Copy the ChatGPT access token')} tone="amber" disabled={!item.has_token || Boolean(busyAction)} onSelect={() => { void copyAccountMaterial(item, 'token') }} />
-                            <AccountActionMenuItem icon={<Clipboard className="h-4 w-4" />} title={text(language, '复制整行', 'Copy full row')} description={text(language, '复制邮箱管理器格式的完整凭证', 'Copy the mailbox-manager credential row')} tone="emerald" disabled={!item.has_token || Boolean(busyAction)} onSelect={() => { void copyAccountMaterial(item, 'line') }} />
+                            <AccountActionMenuItem icon={<Clipboard className="h-4 w-4" />} title={mailboxSource === 'icloud' ? text(language, '复制 iCloud 导出行', 'Copy iCloud export row') : text(language, '复制整行', 'Copy full row')} description={mailboxSource === 'icloud' ? text(language, '复制邮箱、取件密钥和接码地址', 'Copy the email, pickup key, and pickup URL') : text(language, '复制邮箱管理器格式的完整凭证', 'Copy the mailbox-manager credential row')} tone="emerald" disabled={!canCopyFullRow || Boolean(busyAction)} onSelect={() => { void copyAccountMaterial(item, 'line') }} />
                             <AccountActionMenuItem icon={busyAction === `confirm-export-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />} title={accountExported ? text(language, '已确认导出', 'Export confirmed') : text(language, '确认已导出', 'Confirm exported')} description={accountExported ? text(language, '该账号不会再次进入未导出列表', 'This account will not appear in the unexported list again') : text(language, '确认整行凭证已复制，并排除后续重复导出', 'Confirm the full row was copied and prevent duplicate export')} tone="emerald" disabled={accountExported || Boolean(busyAction)} onSelect={() => { void confirmAccountExported(item) }} />
                           </DropdownMenu.Content>
                         </DropdownMenu.Portal>
@@ -1172,6 +1196,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
             <div className="flex flex-wrap items-center gap-2">
               <Button type="button" variant="outline" size="sm" onClick={() => submitCodex(Array.from(selected).map(Number).filter(Number.isFinite))} disabled={busyAction === 'run-codex' || selected.size === 0}>{busyAction === 'run-codex' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <FileKey2 className="mr-1.5 h-4 w-4" />}{text(language, '选中账号补跑', 'Run selected')}</Button>
               <Button type="button" variant="outline" size="sm" onClick={() => submitCodex(selectedFailedIds, true)} disabled={busyAction === 'retry-codex' || selectedFailedIds.length === 0}>{busyAction === 'retry-codex' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <RotateCcw className="mr-1.5 h-4 w-4" />}{text(language, `重跑选中失败 ${selectedFailedIds.length}`, `Retry failures ${selectedFailedIds.length}`)}</Button>
+              {mode === 'filter' ? <Button type="button" variant="outline" size="sm" onClick={exportSelectedIcloud} disabled={Boolean(busyAction) || selected.size === 0}>{busyAction === 'export-icloud' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Download className="mr-1.5 h-4 w-4" />}{text(language, `导出所选 iCloud ${selected.size}`, `Export selected iCloud ${selected.size}`)}</Button> : null}
               {mode === 'codex' ? <><div className="flex overflow-hidden rounded-lg border border-[var(--border)]">{(['cpa', 'sub2api', 'json'] as const).map((format) => <button key={format} type="button" onClick={() => setExportFormat(format)} className={cn('px-3 py-2 text-xs font-semibold transition-colors', exportFormat === format ? 'bg-[var(--accent)] text-white' : 'bg-[var(--bg-input)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{format === 'sub2api' ? 'Sub2API' : format.toUpperCase()}</button>)}</div><Button type="button" variant="outline" size="sm" onClick={() => exportCodex('selected')} disabled={busyAction.startsWith('export') || selectedExportableCount === 0}>{busyAction === 'export-selected' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Download className="mr-1.5 h-4 w-4" />}{text(language, `导出已选 ${selectedExportableCount}`, `Export selected ${selectedExportableCount}`)}</Button><Button type="button" variant="outline" size="sm" onClick={() => exportCodex('unexported')} disabled={busyAction.startsWith('export') || countValue(summary.codex_unexported) === 0}>{busyAction === 'export-unexported' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Download className="mr-1.5 h-4 w-4" />}{text(language, `一键导出未导出 ${countValue(summary.codex_unexported)}`, `Export unexported ${countValue(summary.codex_unexported)}`)}</Button><Button type="button" size="sm" onClick={() => exportCodex('filtered')} disabled={busyAction.startsWith('export') || readiness === 'incomplete'}>{busyAction === 'export-filtered' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : exportFormat === 'json' ? <FileJson2 className="mr-1.5 h-4 w-4" /> : <Download className="mr-1.5 h-4 w-4" />}{text(language, '导出全部筛选可用', 'Export all filtered ready')}</Button></> : null}
             </div>
           </div>
