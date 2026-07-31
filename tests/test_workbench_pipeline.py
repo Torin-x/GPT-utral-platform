@@ -1133,6 +1133,44 @@ def test_global_local_proxy_port_overrides_url_port(monkeypatch):
     assert _resolve_local_proxy({}) == "socks5h://user:pass@127.0.0.1:8899"
 
 
+def test_registration_mailbox_status_requires_persisted_chatgpt_account(monkeypatch):
+    from application import account_tools
+    from application.workbench_pipeline import _sync_registration_mailbox_status
+
+    updates = []
+    monkeypatch.setattr(
+        account_tools.AccountToolsService,
+        "update_email_pool_status",
+        lambda _self, payload: updates.append(dict(payload)) or {"ok": True},
+    )
+    item = {
+        "email": "registration-status@example.com",
+        "credential": {"mailbox_source": "icloud"},
+    }
+
+    assert (
+        _sync_registration_mailbox_status(
+            item,
+            item["email"],
+            error="browser failed",
+        )
+        == "failed"
+    )
+
+    with Session(engine) as session:
+        session.add(
+            AccountModel(
+                platform="chatgpt",
+                email=item["email"],
+                password="",
+            )
+        )
+        session.commit()
+
+    assert _sync_registration_mailbox_status(item, item["email"]) == "used"
+    assert [update["status"] for update in updates] == ["failed", "used"]
+
+
 def test_auto_register_followup_queues_codex_oauth_not_phone_bind(monkeypatch):
     from application.workbench_pipeline import _schedule_codex_oauth_followup
     from application import tasks as tasks_module
@@ -1172,6 +1210,7 @@ def test_auto_register_followup_queues_codex_oauth_not_phone_bind(monkeypatch):
         "bit_profile_id": "profile-1",
         "local_proxy": "http://127.0.0.1:7890",
         "concurrency": 20,
+        "queue_concurrency": 20,
     }
     assert queued["woke"] is True
     assert followup == {"queued": True, "task_id": "oauth-1", "reused": False}

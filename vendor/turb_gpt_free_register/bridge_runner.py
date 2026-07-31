@@ -151,6 +151,51 @@ def _update_selected_mailbox(
         legacy_db._save_generic_api_emails(rows)
 
 
+def _mark_claimed_mailbox_failed(
+    legacy_db: Any,
+    *,
+    email: str,
+    source: str = "",
+    mailbox_id: int = 0,
+    note: str,
+) -> bool:
+    """Move an explicitly selected or automatically claimed mailbox to failed."""
+
+    normalized_email = str(email or "").strip()
+    normalized_source = str(source or "").strip().lower()
+    target_id = int(mailbox_id or 0)
+    if not normalized_email:
+        return False
+
+    if normalized_source not in {"outlook", "generic_api", "icloud"} or target_id <= 0:
+        outlook_row = legacy_db._find_by_email(
+            legacy_db._load_outlook(),
+            normalized_email,
+        )
+        if outlook_row is not None:
+            normalized_source = "outlook"
+            target_id = int(outlook_row.get("id") or 0)
+        else:
+            generic_row = legacy_db._find_by_email(
+                legacy_db._load_generic_api_emails(),
+                normalized_email,
+            )
+            if generic_row is None:
+                return False
+            normalized_source = "icloud" if _is_icloud_pool_row(generic_row) else "generic_api"
+            target_id = int(generic_row.get("id") or 0)
+
+    _update_selected_mailbox(
+        legacy_db,
+        source=normalized_source,
+        mailbox_id=target_id,
+        email=normalized_email,
+        status="failed",
+        note=note,
+    )
+    return True
+
+
 def _apply_generic_record_metadata(legacy_db: Any, records: list[dict[str, Any]]) -> None:
     rows = legacy_db._load_generic_api_emails()
     changed = False
@@ -1948,18 +1993,16 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
                     proxy=resolved_registration_proxy or None,
                 )
         except Exception as exc:
-            if selected_mailbox_claimed:
-                from core import db as legacy_db
+            from core import db as legacy_db
 
-                with legacy_email_pool_lock(runtime):
-                    _update_selected_mailbox(
-                        legacy_db,
-                        source=mailbox_source,
-                        mailbox_id=mailbox_id,
-                        email=email,
-                        status="failed",
-                        note=f"注册失败，已移出自动队列: {str(exc)[:180]}",
-                    )
+            with legacy_email_pool_lock(runtime):
+                _mark_claimed_mailbox_failed(
+                    legacy_db,
+                    email=email,
+                    source=mailbox_source if selected_mailbox_claimed else "",
+                    mailbox_id=mailbox_id if selected_mailbox_claimed else 0,
+                    note=f"注册失败，已移出自动队列: {str(exc)[:180]}",
+                )
             raise
         finally:
             reporter.close()
@@ -1975,18 +2018,16 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         if attempt < attempts:
             log(str(result.get("error") or "registration failed"), stage="registering", level="warning")
     if not result.get("success"):
-        if selected_mailbox_claimed:
-            from core import db as legacy_db
+        from core import db as legacy_db
 
-            with legacy_email_pool_lock(runtime):
-                _update_selected_mailbox(
-                    legacy_db,
-                    source=mailbox_source,
-                    mailbox_id=mailbox_id,
-                    email=email,
-                    status="failed",
-                    note=f"注册失败，已移出自动队列: {str(result.get('error') or '')[:180]}",
-                )
+        with legacy_email_pool_lock(runtime):
+            _mark_claimed_mailbox_failed(
+                legacy_db,
+                email=email,
+                source=mailbox_source if selected_mailbox_claimed else "",
+                mailbox_id=mailbox_id if selected_mailbox_claimed else 0,
+                note=f"注册失败，已移出自动队列: {str(result.get('error') or '')[:180]}",
+            )
         raise RuntimeError(str(result.get("error") or "registration failed"))
     headless_registration._browser_session = original_browser_session
     registration = {**captured, **result}

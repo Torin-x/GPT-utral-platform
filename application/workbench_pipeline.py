@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
+from sqlalchemy import func
 from sqlmodel import Session, select
 
 from core.base_platform import Account, AccountStatus
@@ -107,6 +108,46 @@ def _masked_proxy(value: str) -> str:
 def _credential_from_payload(item: dict[str, Any]) -> dict[str, Any]:
     nested = item.get("credential") if isinstance(item.get("credential"), dict) else {}
     return {**nested, **item}
+
+
+def _sync_registration_mailbox_status(
+    item: dict[str, Any],
+    email: str,
+    *,
+    error: str = "",
+) -> str:
+    """Set used only after a matching ChatGPT account exists in the main DB."""
+
+    credential = _credential_from_payload(item)
+    source = str(credential.get("mailbox_source") or "").strip().lower()
+    resolved_email = str(email or credential.get("email") or "").strip()
+    if source not in {"outlook", "generic_api", "icloud"} or not resolved_email:
+        return ""
+
+    with Session(engine) as session:
+        registered = session.exec(
+            select(AccountModel.id)
+            .where(AccountModel.platform == "chatgpt")
+            .where(func.lower(AccountModel.email) == resolved_email.lower())
+        ).first()
+    status = "used" if registered is not None else "failed"
+    note = (
+        "ChatGPT account persisted successfully"
+        if status == "used"
+        else f"Registration did not persist a ChatGPT account: {str(error or 'unknown error')[:180]}"
+    )
+
+    from application.account_tools import AccountToolsService
+
+    AccountToolsService().update_email_pool_status(
+        {
+            "email": resolved_email,
+            "source": source,
+            "status": status,
+            "note": note,
+        }
+    )
+    return status
 
 
 def _token_from_payload(item: dict[str, Any]) -> str:
@@ -1545,6 +1586,13 @@ def _schedule_codex_oauth_followup(
                         MAX_CODEX_OAUTH_CONCURRENCY,
                     ),
                 ),
+                "queue_concurrency": max(
+                    1,
+                    min(
+                        int(followup.get("concurrency") or 1),
+                        MAX_CODEX_OAUTH_CONCURRENCY,
+                    ),
+                ),
             }
         )
         task_runtime.wake_up()
@@ -1746,6 +1794,14 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             credential=credential,
             stage="credential_ready",
         )
+        try:
+            _sync_registration_mailbox_status(item, email)
+        except Exception as mailbox_exc:
+            logger.log(
+                f"Mailbox status reconciliation failed: {type(mailbox_exc).__name__}: {mailbox_exc}",
+                level="warning",
+                detail={"stage": "credential_ready", "run_item_id": item_id},
+            )
         return registration, token, email, account_id
 
     def prepare_registered_item(index: int, item: dict[str, Any]) -> dict[str, Any]:
@@ -1788,6 +1844,18 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             cancelled = logger.is_cancel_requested() or "取消" in str(exc)
             status = "cancelled" if cancelled else "failed"
             error_text = str(exc)[:1000]
+            try:
+                _sync_registration_mailbox_status(
+                    item,
+                    str(item.get("email") or ""),
+                    error=error_text,
+                )
+            except Exception as mailbox_exc:
+                logger.log(
+                    f"Mailbox status reconciliation failed: {type(mailbox_exc).__name__}: {mailbox_exc}",
+                    level="warning",
+                    detail={"stage": "registering", "run_item_id": item_id},
+                )
             repository.update_item(
                 item_id,
                 status=status,

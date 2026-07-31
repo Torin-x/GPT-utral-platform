@@ -39,6 +39,17 @@ class _FakeLegacyDb:
     def _save_generic_api_emails(self, rows):
         self.generic = rows
 
+    def _find_by_email(self, rows, email):
+        normalized = str(email or "").casefold()
+        return next(
+            (
+                row
+                for row in rows
+                if str(row.get("email") or "").casefold() == normalized
+            ),
+            None,
+        )
+
     def _now(self):
         return "2026-07-31T12:00:00"
 
@@ -55,6 +66,16 @@ def _selected_mailbox_updater():
         from vendor.turb_gpt_free_register.bridge_runner import _update_selected_mailbox
 
         return _update_selected_mailbox
+    finally:
+        sys.path[:] = original_path
+
+
+def _claimed_mailbox_failure_marker():
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register.bridge_runner import _mark_claimed_mailbox_failed
+
+        return _mark_claimed_mailbox_failed
     finally:
         sys.path[:] = original_path
 
@@ -173,3 +194,25 @@ def test_selected_mailbox_claim_rejects_logical_source_mismatch():
         )
 
     assert legacy_db.generic[0]["status"] == "available"
+
+
+@pytest.mark.parametrize(
+    "email, expected_source",
+    [
+        ("selected@example.com", "outlook"),
+        ("selected@icloud.com", "icloud"),
+    ],
+)
+def test_automatically_claimed_mailbox_moves_to_failed(email, expected_source):
+    mark_failed = _claimed_mailbox_failure_marker()
+    legacy_db = _FakeLegacyDb()
+
+    assert mark_failed(
+        legacy_db,
+        email=email,
+        note="registration failed",
+    ) is True
+
+    rows = legacy_db.outlook if expected_source == "outlook" else legacy_db.generic
+    assert rows[0]["status"] == "failed"
+    assert rows[0]["note"] == "registration failed"
