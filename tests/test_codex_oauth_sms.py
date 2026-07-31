@@ -461,6 +461,20 @@ def test_codex_task_request_accepts_sms_overrides():
     assert payload["sms_country"] == "187"
 
 
+def test_codex_task_request_accepts_twenty_and_rejects_twenty_one():
+    from api.task_commands import CodexOAuthTaskRequest
+    from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY
+
+    body = CodexOAuthTaskRequest(
+        ids=[1],
+        concurrency=MAX_CODEX_OAUTH_CONCURRENCY,
+    )
+
+    assert body.concurrency == 20
+    with pytest.raises(ValueError):
+        CodexOAuthTaskRequest(ids=[1], concurrency=21)
+
+
 def test_codex_task_creation_deduplicates_ids_and_keeps_sms_overrides():
     task = tasks_module.create_codex_oauth_task(
         {

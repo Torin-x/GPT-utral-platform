@@ -170,7 +170,20 @@ function errorMessage(error: unknown) {
   if (!(error instanceof Error)) return String(error)
   try {
     const parsed = JSON.parse(error.message)
-    return String(parsed?.detail || parsed?.message || error.message)
+    const detail = parsed?.detail
+    if (Array.isArray(detail)) {
+      const messages = detail
+        .map((item: unknown) => {
+          if (!item || typeof item !== 'object') return String(item || '')
+          const entry = item as { msg?: unknown; message?: unknown }
+          return String(entry.msg || entry.message || '')
+        })
+        .filter(Boolean)
+      if (messages.length > 0) return messages.join('; ')
+    }
+    if (typeof detail === 'string') return detail
+    if (typeof parsed?.message === 'string') return parsed.message
+    return error.message
   } catch {
     return error.message
   }
