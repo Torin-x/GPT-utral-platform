@@ -1143,6 +1143,36 @@ def response_error(response: Any, limit: int = 800) -> str:
         return ""
 
 
+def response_diagnostic(response: Any, limit: int = 320) -> str:
+    """Return a compact, redacted HTTP failure summary without sensitive headers."""
+    headers = getattr(response, "headers", {}) or {}
+    parts: list[str] = []
+    for label, name in (
+        ("content_type", "content-type"),
+        ("server", "server"),
+        ("cf_ray", "cf-ray"),
+    ):
+        try:
+            value = str(headers.get(name) or "").strip()
+            if not value and hasattr(headers, "items"):
+                value = next(
+                    (
+                        str(candidate_value).strip()
+                        for candidate_name, candidate_value in headers.items()
+                        if str(candidate_name).lower() == name
+                    ),
+                    "",
+                )
+        except Exception:
+            value = ""
+        if value:
+            parts.append(f"{label}={value[:120]}")
+    body = " ".join(response_error(response, limit).split())
+    if body:
+        parts.append(f"body={body[:limit]}")
+    return "; ".join(parts)[:limit]
+
+
 def stripe_headers(publishable_key: str, referer: str) -> dict[str, str]:
     origin = "https://checkout.stripe.com" if "checkout.stripe.com" in referer else "https://pay.openai.com"
     return {
@@ -1176,7 +1206,12 @@ def elements_params(stripe_js_id: str, session_id: str = "") -> dict[str, str]:
     return params
 
 
-def create_checkout(session: Any, token: str) -> tuple[str, str, dict[str, Any]]:
+def create_checkout(
+    session: Any,
+    token: str,
+    *,
+    device_id: str = "",
+) -> tuple[str, str, dict[str, Any]]:
     payload: dict[str, Any] = {
         "plan_name": "chatgptplusplan",
         "billing_details": {"country": CHECKOUT_COUNTRY, "currency": "KRW"},
@@ -1190,14 +1225,15 @@ def create_checkout(session: Any, token: str) -> tuple[str, str, dict[str, Any]]
             "promo_campaign_id": promo_id,
             "is_coupon_from_query_param": False,
         }
+    target_path = "/backend-api/payments/checkout"
     response = session.post(
-        "https://chatgpt.com/backend-api/payments/checkout",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "oai-language": "ko-KR",
-            "User-Agent": USER_AGENT,
-        },
+        f"https://chatgpt.com{target_path}",
+        headers=checkout_api_headers(
+            token,
+            "https://chatgpt.com/",
+            target_path,
+            device_id=device_id,
+        ),
         json=payload,
         timeout=TIMEOUT,
     )
@@ -1219,19 +1255,36 @@ def checkout_page_url(checkout_id: str, checkout: dict[str, Any]) -> str:
     return f"https://chatgpt.com/checkout/{checkout_processor_entity(checkout)}/{checkout_id}"
 
 
-def checkout_api_headers(token: str, referer: str, target_path: str) -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-        "oai-language": "ko-KR",
-        "User-Agent": USER_AGENT,
-        "Referer": referer,
-        "x-openai-target-path": target_path,
-        "x-openai-target-route": target_path,
-    }
+def checkout_api_headers(
+    token: str,
+    referer: str,
+    target_path: str,
+    *,
+    device_id: str = "",
+) -> dict[str, str]:
+    headers = chatgpt_browser_headers(
+        token,
+        target_path=target_path,
+        device_id=device_id,
+    )
+    headers.update(
+        {
+            "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8",
+            "Oai-Language": "ko-KR",
+            "Referer": referer,
+        }
+    )
+    return headers
 
 
-def update_checkout_promotion(session: Any, token: str, checkout_id: str, checkout: dict[str, Any]) -> None:
+def update_checkout_promotion(
+    session: Any,
+    token: str,
+    checkout_id: str,
+    checkout: dict[str, Any],
+    *,
+    device_id: str = "",
+) -> None:
     promo_mode = os.environ.get("KAKAO_PROMO_MODE", "campaign").strip().lower()
     promo_id = os.environ.get("KAKAO_PROMO_ID", "plus-1-month-free").strip()
     body: dict[str, Any] = {
@@ -1249,7 +1302,12 @@ def update_checkout_promotion(session: Any, token: str, checkout_id: str, checko
     target_path = "/backend-api/payments/checkout/update"
     response = session.post(
         f"https://chatgpt.com{target_path}",
-        headers=checkout_api_headers(token, checkout_page_url(checkout_id, checkout), target_path),
+        headers=checkout_api_headers(
+            token,
+            checkout_page_url(checkout_id, checkout),
+            target_path,
+            device_id=device_id,
+        ),
         json=body,
         timeout=TIMEOUT,
     )
@@ -1270,6 +1328,8 @@ def update_kakao_checkout_taxes(
     checkout_id: str,
     checkout: dict[str, Any],
     billing: dict[str, str],
+    *,
+    device_id: str = "",
 ) -> None:
     target_path = "/backend-api/payments/checkout/taxes"
     body = {
@@ -1290,7 +1350,12 @@ def update_kakao_checkout_taxes(
     }
     response = session.post(
         f"https://chatgpt.com{target_path}",
-        headers=checkout_api_headers(token, checkout_page_url(checkout_id, checkout), target_path),
+        headers=checkout_api_headers(
+            token,
+            checkout_page_url(checkout_id, checkout),
+            target_path,
+            device_id=device_id,
+        ),
         json=body,
         timeout=TIMEOUT,
     )
@@ -1460,24 +1525,46 @@ def approve_checkout_once(
     outer_proxy: str,
     stop_event: Event | None,
     label: str,
+    device_id: str = "",
+    session: Any | None = None,
+    preflight: bool = False,
 ) -> dict[str, Any]:
-    """Fire one approve request through its own proxy session and optional bridge."""
+    """Fire one approve request with a stable browser identity and optional shared session."""
     ensure_running(stop_event)
     bridge_server = None
     runtime_proxy = proxy
     try:
-        if outer_proxy:
+        if session is None and outer_proxy:
             bridge_server, runtime_proxy = start_chained_proxy_bridge(proxy, outer_proxy)
-        session = new_session(runtime_proxy)
-        response = session.post(
-            "https://chatgpt.com/backend-api/payments/checkout/approve",
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-                "oai-language": "ko-KR",
-                "User-Agent": USER_AGENT,
-                "Referer": f"https://chatgpt.com/checkout/{processor_entity}/{checkout_id}",
-            },
+        request_session = session or new_session(runtime_proxy)
+        referer = f"https://chatgpt.com/checkout/{processor_entity}/{checkout_id}"
+        if preflight:
+            me_response = request_session.get(
+                "https://chatgpt.com/backend-api/me",
+                headers=checkout_api_headers(
+                    token,
+                    "https://chatgpt.com/",
+                    "/backend-api/me",
+                    device_id=device_id,
+                ),
+                timeout=min(TIMEOUT, max(5, PREFLIGHT_TIMEOUT)),
+            )
+            if me_response.status_code != 200:
+                return {
+                    "label": label,
+                    "state": f"preflight_http_{me_response.status_code}",
+                    "status_code": int(me_response.status_code),
+                    "error": response_diagnostic(me_response),
+                }
+        target_path = "/backend-api/payments/checkout/approve"
+        response = request_session.post(
+            f"https://chatgpt.com{target_path}",
+            headers=checkout_api_headers(
+                token,
+                referer,
+                target_path,
+                device_id=device_id,
+            ),
             json={"checkout_session_id": checkout_id, "processor_entity": processor_entity},
             timeout=TIMEOUT,
         )
@@ -1496,7 +1583,7 @@ def approve_checkout_once(
             "label": label,
             "state": outcome,
             "status_code": int(response.status_code),
-            "error": "" if outcome == "approved" else response_error(response, 500),
+            "error": "" if outcome == "approved" else response_diagnostic(response, 500),
         }
     except TaskStopped:
         raise
@@ -1505,7 +1592,7 @@ def approve_checkout_once(
             "label": label,
             "state": "error",
             "status_code": 0,
-            "error": str(exc)[:500],
+            "error": redact_log_text(str(exc))[:500],
         }
     finally:
         close_proxy_bridge(bridge_server)
@@ -1521,12 +1608,18 @@ def kakao_link(
     approve_proxies: list[str] | None = None,
     approve_outer_proxy: str = "",
     token_prechecked: bool = False,
+    device_id: str = "",
 ) -> dict[str, Any]:
     """Run checkout, promotion update, and payment-provider stages through the supplied proxies."""
     ensure_running(stop_event)
+    device_id = str(device_id or uuid.uuid4())
     checkout_session = new_session(checkout_proxy)
     promotion_session = new_session(promotion_proxy)
-    provider_session = new_session(provider_proxy)
+    provider_session = (
+        checkout_session
+        if normalize_proxy_url(provider_proxy) == normalize_proxy_url(checkout_proxy)
+        else new_session(provider_proxy)
+    )
 
     if token_prechecked:
         log("ChatGPT Token / KR 边缘预检已通过")
@@ -1534,7 +1627,12 @@ def kakao_link(
         log("校验 ChatGPT Token")
         me = checkout_session.get(
             "https://chatgpt.com/backend-api/me",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT},
+            headers=checkout_api_headers(
+                token,
+                "https://chatgpt.com/",
+                "/backend-api/me",
+                device_id=device_id,
+            ),
             timeout=TIMEOUT,
         )
         if me.status_code != 200:
@@ -1542,7 +1640,11 @@ def kakao_link(
 
     ensure_running(stop_event)
     log(f"{CHECKOUT_COUNTRY} 创建 KRW Kakao trial checkout")
-    checkout_id, publishable_key, checkout = create_checkout(checkout_session, token)
+    checkout_id, publishable_key, checkout = create_checkout(
+        checkout_session,
+        token,
+        device_id=device_id,
+    )
     checkout_page = activate_stripe_checkout(checkout_session, checkout_id)
 
     log(f"{CHECKOUT_COUNTRY} Bootstrap Stripe init")
@@ -1551,7 +1653,13 @@ def kakao_link(
 
     ensure_running(stop_event)
     log(f"{PROMOTION_COUNTRY} checkout/update")
-    update_checkout_promotion(promotion_session, token, checkout_id, checkout)
+    update_checkout_promotion(
+        promotion_session,
+        token,
+        checkout_id,
+        checkout,
+        device_id=device_id,
+    )
 
     ensure_running(stop_event)
     log(f"{PROMOTION_COUNTRY} checkout/update 后通过 {PROVIDER_COUNTRY} 刷新 Stripe")
@@ -1564,7 +1672,14 @@ def kakao_link(
     tax_elements_session_id = f"elements_session_{uuid.uuid4().hex[:11]}"
     ensure_running(stop_event)
     log(f"同步 {PROVIDER_COUNTRY} checkout/taxes 与 Stripe tax_region")
-    update_kakao_checkout_taxes(provider_session, token, checkout_id, checkout, billing)
+    update_kakao_checkout_taxes(
+        provider_session,
+        token,
+        checkout_id,
+        checkout,
+        billing,
+        device_id=device_id,
+    )
     stripe_update_kakao_tax_region(
         provider_session,
         checkout_id,
@@ -1716,104 +1831,104 @@ def kakao_link(
     approve_finished = Event()
     redirect_found = Event()
 
-    if requires_approval and approve_proxies:
-        approve_limit = min(
-            len(approve_proxies),
-            env_int("KAKAO_APPROVE_WORKERS", 6, minimum=1, maximum=12),
+    if requires_approval:
+        log(f"{PROVIDER_COUNTRY} OpenAI approve：先复用主 Checkout Session")
+        primary_item = approve_checkout_once(
+            token,
+            checkout_id,
+            processor_entity,
+            provider_proxy,
+            outer_proxy="",
+            stop_event=stop_event,
+            label="primary",
+            device_id=device_id,
+            session=provider_session,
         )
-        candidates: list[str] = []
-        seen_candidates: set[str] = set()
-        for proxy in approve_proxies:
-            key = normalize_proxy_url(proxy)
-            if not key or key in seen_candidates:
-                continue
-            seen_candidates.add(key)
-            candidates.append(proxy)
-            if len(candidates) >= approve_limit:
-                break
-        if not candidates:
-            candidates = [provider_proxy]
-        remaining = [len(candidates)]
-        parent_tag = str(getattr(_log_context, "tag", "") or "")
+        approve_results.append(primary_item)
+        primary_state = str(primary_item.get("state") or "unknown")
+        primary_error = str(primary_item.get("error") or "")
         log(
-            f"{PROVIDER_COUNTRY} OpenAI approve 并发："
-            f"workers={len(candidates)}，独立代理/Session；Stripe 同时轮询"
+            f"approve result={primary_state}"
+            + (f" detail={primary_error[:260]}" if primary_error else "")
         )
+        if primary_state == "approved":
+            approve_done.set()
+            approve_finished.set()
+        elif primary_state == "blocked":
+            approve_finished.set()
+        else:
+            approve_limit = min(
+                len(approve_proxies or []),
+                env_int("KAKAO_APPROVE_WORKERS", 6, minimum=1, maximum=12),
+            )
+            candidates: list[str] = []
+            seen_candidates: set[str] = {normalize_proxy_url(provider_proxy)}
+            for proxy in approve_proxies or []:
+                key = normalize_proxy_url(proxy)
+                if not key or key in seen_candidates:
+                    continue
+                seen_candidates.add(key)
+                candidates.append(proxy)
+                if len(candidates) >= approve_limit:
+                    break
+            if not candidates:
+                approve_finished.set()
+            else:
+                remaining = [len(candidates)]
+                parent_tag = str(getattr(_log_context, "tag", "") or "")
+                log(
+                    f"{PROVIDER_COUNTRY} 主 Session approve 未通过；"
+                    f"启用已配置备用出口 workers={len(candidates)}，每条先校验 /me"
+                )
 
-        def approve_worker(index: int, candidate_proxy: str) -> None:
-            _log_context.tag = f"{parent_tag}[p{index}] "
-            try:
-                if approve_done.is_set() or redirect_found.is_set():
-                    item = {"label": f"p{index}", "state": "skipped", "error": ""}
-                else:
+                def approve_worker(index: int, candidate_proxy: str) -> None:
+                    _log_context.tag = f"{parent_tag}[p{index}] "
                     try:
-                        item = approve_checkout_once(
-                            token,
-                            checkout_id,
-                            processor_entity,
-                            candidate_proxy,
-                            outer_proxy=approve_outer_proxy,
-                            stop_event=stop_event,
-                            label=f"p{index}",
+                        if approve_done.is_set() or redirect_found.is_set():
+                            item = {"label": f"p{index}", "state": "skipped", "error": ""}
+                        else:
+                            try:
+                                item = approve_checkout_once(
+                                    token,
+                                    checkout_id,
+                                    processor_entity,
+                                    candidate_proxy,
+                                    outer_proxy=approve_outer_proxy,
+                                    stop_event=stop_event,
+                                    label=f"p{index}",
+                                    device_id=device_id,
+                                    preflight=True,
+                                )
+                            except TaskStopped:
+                                item = {"label": f"p{index}", "state": "stopped", "error": ""}
+                        state = str(item.get("state") or "unknown")
+                        error = str(item.get("error") or "")
+                        with approve_lock:
+                            approve_results.append(item)
+                        log(
+                            f"approve result={state}"
+                            + (f" detail={error[:260]}" if error else "")
                         )
-                    except TaskStopped:
-                        item = {"label": f"p{index}", "state": "stopped", "error": ""}
-                state = str(item.get("state") or "unknown")
-                with approve_lock:
-                    approve_results.append(item)
-                log(f"approve result={state}")
-                if state == "approved":
-                    approve_done.set()
-            finally:
-                with approve_lock:
-                    remaining[0] -= 1
-                    if remaining[0] <= 0:
-                        approve_finished.set()
-                _log_context.tag = ""
+                        if state == "approved":
+                            approve_done.set()
+                    finally:
+                        with approve_lock:
+                            remaining[0] -= 1
+                            if remaining[0] <= 0:
+                                approve_finished.set()
+                        _log_context.tag = ""
 
-        for index, candidate_proxy in enumerate(candidates, start=1):
-            thread = threading.Thread(
-                target=approve_worker,
-                args=(index, candidate_proxy),
-                daemon=True,
-                name=f"kakao-approve-{index}",
-            )
-            approve_threads.append(thread)
-            thread.start()
-            if index < len(candidates) and not approve_done.is_set():
-                time.sleep(0.05)
-    elif requires_approval:
-        log(f"{PROVIDER_COUNTRY} OpenAI approve（兼容串行，最多 {APPROVE_RETRY_MAX} 次）")
-        last_error = ""
-        for index in range(1, APPROVE_RETRY_MAX + 1):
-            ensure_running(stop_event)
-            approval_response = provider_session.post(
-                "https://chatgpt.com/backend-api/payments/checkout/approve",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                    "oai-language": "ko-KR",
-                    "User-Agent": USER_AGENT,
-                    "Referer": f"https://chatgpt.com/checkout/{processor_entity}/{checkout_id}",
-                },
-                json={"checkout_session_id": checkout_id, "processor_entity": processor_entity},
-                timeout=TIMEOUT,
-            )
-            if approval_response.status_code == 200:
-                try:
-                    if (approval_response.json() or {}).get("result") == "approved":
-                        log(f"{PROVIDER_COUNTRY} approve 第 {index} 次成功")
-                        last_error = ""
-                        approve_done.set()
-                        break
-                except (TypeError, ValueError):
-                    pass
-            last_error = f"approve failed {approval_response.status_code}: {response_error(approval_response, 500)}"
-            if index < APPROVE_RETRY_MAX:
-                time.sleep(1)
-        approve_finished.set()
-        if last_error:
-            raise RuntimeError(last_error)
+                for index, candidate_proxy in enumerate(candidates, start=1):
+                    thread = threading.Thread(
+                        target=approve_worker,
+                        args=(index, candidate_proxy),
+                        daemon=True,
+                        name=f"kakao-approve-{index}",
+                    )
+                    approve_threads.append(thread)
+                    thread.start()
+                    if index < len(candidates) and not approve_done.is_set():
+                        time.sleep(0.05)
 
     log(f"{PROVIDER_COUNTRY} 轮询 Stripe redirect（最长 {POLL_TIMEOUT}s）")
     poll_params = {"key": publishable_key, **elements_params(stripe_js_id, elements_session_id)}
@@ -1873,7 +1988,14 @@ def kakao_link(
     if not redirect:
         states = [str(item.get("state") or "unknown") for item in approve_results]
         if requires_approval and states and "approved" not in states:
-            raise RuntimeError(f"approve failed: states={','.join(states)}")
+            details = [
+                f"{item.get('label') or '?'}:{item.get('state') or 'unknown'}:"
+                f"{str(item.get('error') or '')[:180]}"
+                for item in approve_results
+                if item.get("error")
+            ]
+            detail_suffix = f" details={' | '.join(details)[:700]}" if details else ""
+            raise RuntimeError(f"approve failed: states={','.join(states)}{detail_suffix}")
         suffix = f" last_redirect={last_redirect[:180]}" if last_redirect else ""
         raise RuntimeError(f"redirect url timeout{suffix}")
 
@@ -2166,6 +2288,7 @@ def run_split_proxy_mode(
                 approve_proxies=approve_slice,
                 approve_outer_proxy=outer_proxy,
                 token_prechecked=True,
+                device_id=device_id,
             )
             final_url = str(result.get("provider_redirect_url") or "")
             if not is_kakao_provider_url(final_url):
