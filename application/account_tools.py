@@ -9,7 +9,14 @@ from sqlalchemy import func
 from sqlmodel import Session, select
 
 from core.account_graph import load_account_graphs, patch_account_graph
-from core.db import AccountModel, engine
+from core.db import (
+    AccountCredentialModel,
+    AccountModel,
+    AccountOverviewModel,
+    ProviderAccountModel,
+    ProviderResourceModel,
+    engine,
+)
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 
 
@@ -330,6 +337,75 @@ class AccountToolsService:
         except Exception:
             pass
         return dict(result or {})
+
+    def delete_email_pool_items(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_items = (payload or {}).get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValueError("请选择至少一个要删除的邮箱")
+        if len(raw_items) > 5000:
+            raise ValueError("单次最多删除 5000 个邮箱")
+
+        normalized: list[dict[str, Any]] = []
+        seen: set[tuple[str, int, str]] = set()
+        for raw in raw_items:
+            item = dict(raw) if isinstance(raw, dict) else {}
+            source = str(item.get("source") or "").strip().lower()
+            mailbox_id = int(item.get("id") or 0)
+            email = str(item.get("email") or "").strip()
+            if source not in EMAIL_IMPORT_SOURCES:
+                raise ValueError("邮箱来源无效")
+            if mailbox_id <= 0 or not _is_email(email):
+                raise ValueError("邮箱库存记录不完整，请刷新后重试")
+            key = (source, mailbox_id, email.casefold())
+            if key not in seen:
+                seen.add(key)
+                normalized.append({"source": source, "id": mailbox_id, "email": email})
+
+        result = legacy_engine_bridge.run(
+            "email.pool-delete",
+            run_item_id=0,
+            input_data={"items": normalized},
+            config={},
+            timeout=30,
+        )
+        deleted = [dict(item) for item in result.get("deleted") or [] if isinstance(item, dict)]
+        deleted_emails = {str(item.get("email") or "").casefold() for item in deleted}
+        mirror_deleted = 0
+        if deleted_emails:
+            with Session(engine) as session:
+                models = session.exec(select(AccountModel).where(AccountModel.platform == "mailbox")).all()
+                for model in models:
+                    if str(model.email or "").casefold() not in deleted_emails:
+                        continue
+                    account_id = int(model.id or 0)
+                    for child_model in (
+                        AccountCredentialModel,
+                        ProviderAccountModel,
+                        ProviderResourceModel,
+                    ):
+                        children = session.exec(
+                            select(child_model).where(child_model.account_id == account_id)
+                        ).all()
+                        for child in children:
+                            session.delete(child)
+                    overview = session.get(AccountOverviewModel, account_id)
+                    if overview is not None:
+                        session.delete(overview)
+                    session.delete(model)
+                    mirror_deleted += 1
+                session.commit()
+        try:
+            from services.workbench_backup import workbench_backup
+
+            workbench_backup.request_snapshot("email_pool_items_deleted")
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "deleted": deleted,
+            "deleted_count": len(deleted),
+            "mirror_deleted_count": mirror_deleted,
+        }
 
     def import_email_materials(self, payload: dict[str, Any]) -> dict[str, Any]:
         with _EMAIL_IMPORT_LOCK:

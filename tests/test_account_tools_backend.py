@@ -388,6 +388,109 @@ def test_email_pool_status_can_filter_and_restore_mailbox(client):
     assert graph["provider_resources"][0]["metadata"]["status"] == "available"
 
 
+def test_email_pool_delete_removes_exact_mailbox_and_mirror(client):
+    email = "delete-exact-pool@example.com"
+    imported = client.post(
+        "/api/account-tools/email-import",
+        json={
+            "source": "outlook",
+            "text": f"{email}----PW----CLIENT----REFRESH",
+            "as_registered": False,
+        },
+    )
+    assert imported.status_code == 200
+    rows = client.get(
+        "/api/account-tools/email-pool?source=outlook&status_filter=available&limit=500"
+    ).json()["items"]
+    target = next(item for item in rows if item["email"] == email)
+
+    deleted = client.post(
+        "/api/account-tools/email-pool/delete",
+        json={"items": [{
+            "id": target["id"],
+            "source": target["source"],
+            "email": target["email"],
+        }]},
+    )
+
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted_count"] == 1
+    assert deleted.json()["mirror_deleted_count"] == 1
+    remaining = client.get(
+        "/api/account-tools/email-pool?source=outlook&status_filter=&limit=500"
+    ).json()["items"]
+    assert email not in {item["email"] for item in remaining}
+    with Session(engine) as session:
+        mirrors = session.exec(
+            select(AccountModel)
+            .where(AccountModel.platform == "mailbox")
+            .where(AccountModel.email == email)
+        ).all()
+    assert mirrors == []
+
+
+def test_email_pool_delete_preserves_registered_chatgpt_account(client):
+    email = "delete-pool-keep-chatgpt@example.com"
+    imported = client.post(
+        "/api/account-tools/email-import",
+        json={
+            "source": "generic_api",
+            "text": f"{email}----https://mail.example.test/code",
+            "as_registered": False,
+        },
+    )
+    assert imported.status_code == 200
+    chatgpt_id = _make_codex_account(email)
+    rows = client.get(
+        "/api/account-tools/email-pool?source=generic_api&status_filter=available&limit=500"
+    ).json()["items"]
+    target = next(item for item in rows if item["email"] == email)
+
+    deleted = client.post(
+        "/api/account-tools/email-pool/delete",
+        json={"items": [target]},
+    )
+
+    assert deleted.status_code == 200
+    with Session(engine) as session:
+        preserved = session.get(AccountModel, chatgpt_id)
+        mailbox_rows = session.exec(
+            select(AccountModel)
+            .where(AccountModel.platform == "mailbox")
+            .where(AccountModel.email == email)
+        ).all()
+    assert preserved is not None
+    assert preserved.platform == "chatgpt"
+    assert mailbox_rows == []
+
+
+def test_email_pool_delete_rejects_stale_identity_without_deleting(client):
+    email = "delete-stale-pool@example.com"
+    assert client.post(
+        "/api/account-tools/email-import",
+        json={
+            "source": "outlook",
+            "text": f"{email}----PW----CLIENT----REFRESH",
+            "as_registered": False,
+        },
+    ).status_code == 200
+    rows = client.get(
+        "/api/account-tools/email-pool?source=outlook&status_filter=available&limit=500"
+    ).json()["items"]
+    target = next(item for item in rows if item["email"] == email)
+
+    rejected = client.post(
+        "/api/account-tools/email-pool/delete",
+        json={"items": [{**target, "id": int(target["id"]) + 1_000_000}]},
+    )
+
+    assert rejected.status_code == 400
+    remaining = client.get(
+        "/api/account-tools/email-pool?source=outlook&status_filter=available&limit=500"
+    ).json()["items"]
+    assert email in {item["email"] for item in remaining}
+
+
 def test_email_import_worker_does_not_block_health_requests(client, monkeypatch):
     def slow_import(_payload):
         time.sleep(1.0)

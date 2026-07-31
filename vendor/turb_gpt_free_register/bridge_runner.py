@@ -2364,6 +2364,68 @@ def run_email_pool_status(request: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "updated": updated, "updated_count": len(updated)}
 
 
+def run_email_pool_delete(request: dict[str, Any]) -> dict[str, Any]:
+    """Precisely delete selected mailbox rows after validating source, id and email."""
+    data = dict(request.get("input") or {})
+    raw_items = data.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("items must not be empty")
+    if len(raw_items) > 5000:
+        raise ValueError("too many mailboxes to delete")
+
+    normalized: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, str]] = set()
+    for raw in raw_items:
+        item = dict(raw) if isinstance(raw, dict) else {}
+        source = str(item.get("source") or "").strip().lower()
+        mailbox_id = int(item.get("id") or 0)
+        email = str(item.get("email") or "").strip()
+        if source not in {"outlook", "generic_api", "icloud"}:
+            raise ValueError("source must be outlook, generic_api or icloud")
+        if mailbox_id <= 0 or not email:
+            raise ValueError("mailbox id and email are required")
+        key = (source, mailbox_id, email.casefold())
+        if key not in seen:
+            seen.add(key)
+            normalized.append({"source": source, "id": mailbox_id, "email": email})
+
+    runtime = configure_legacy_runtime(dict(request.get("config") or {}))
+    from core import db as legacy_db
+
+    deleted: list[dict[str, Any]] = []
+    with legacy_email_pool_lock(runtime):
+        outlook_rows = legacy_db._load_outlook()
+        generic_rows = legacy_db._load_generic_api_emails()
+        resolved: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for item in normalized:
+            rows = outlook_rows if item["source"] == "outlook" else generic_rows
+            row = next((entry for entry in rows if int(entry.get("id") or 0) == item["id"]), None)
+            logical_source = (
+                "outlook"
+                if item["source"] == "outlook"
+                else "icloud"
+                if row is not None and _is_icloud_pool_row(row)
+                else "generic_api"
+            )
+            if (
+                row is None
+                or logical_source != item["source"]
+                or str(row.get("email") or "").strip().casefold() != item["email"].casefold()
+            ):
+                raise RuntimeError(f"邮箱库存记录已变化，请刷新后重试: {item['email']}")
+            resolved.append((item, row))
+
+        outlook_ids = {item["id"] for item, _row in resolved if item["source"] == "outlook"}
+        generic_ids = {item["id"] for item, _row in resolved if item["source"] != "outlook"}
+        if outlook_ids:
+            legacy_db._save_outlook([row for row in outlook_rows if int(row.get("id") or 0) not in outlook_ids])
+        if generic_ids:
+            legacy_db._save_generic_api_emails([row for row in generic_rows if int(row.get("id") or 0) not in generic_ids])
+        deleted = [dict(item) for item, _row in resolved]
+
+    return {"ok": True, "deleted": deleted, "deleted_count": len(deleted)}
+
+
 class _BridgeLoggingHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -2444,6 +2506,7 @@ OPERATIONS = {
     "email.pool-list": run_email_pool_list,
     "email.pool-material": run_email_pool_material,
     "email.pool-status": run_email_pool_status,
+    "email.pool-delete": run_email_pool_delete,
     "codex.oauth": run_codex_oauth,
     "upi.extract": run_upi,
     "upi.subscription": run_subscription,

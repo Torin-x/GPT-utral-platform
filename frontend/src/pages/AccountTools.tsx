@@ -25,6 +25,7 @@ import {
   Search,
   Settings2,
   ShieldCheck,
+  Trash2,
   Upload,
   Users,
   X,
@@ -56,10 +57,15 @@ type ActivityItem = {
   time: string
 }
 type MailStatus = 'all' | 'available' | 'used' | 'failed' | 'disabled'
+type MailPoolSource = 'all' | 'outlook' | 'generic_api' | 'icloud'
 type CodexExportStatus = 'all' | 'exported' | 'unexported'
 
 const PAGE_SIZE = 100
 const ACCOUNT_SORT_STORAGE_KEY = 'account-tools-sort-by'
+
+function mailboxItemKey(item: any): string {
+  return `${String(item?.source || '')}:${String(item?.id || '')}:${String(item?.email || '').toLowerCase()}`
+}
 
 const EMPTY_FILTERS: AccountFilters = {
   search: '',
@@ -363,6 +369,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     return saved === 'generic_api' || saved === 'icloud' ? saved : 'outlook'
   })
   const [mailStatus, setMailStatus] = useState<MailStatus>('available')
+  const [mailPoolSource, setMailPoolSource] = useState<MailPoolSource>('all')
   const [asRegistered, setAsRegistered] = useState(false)
   const [importText, setImportText] = useState('')
   const [importResult, setImportResult] = useState<Record<string, any> | null>(null)
@@ -379,6 +386,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     setReadiness('all')
     setCodexExportStatus('all')
     setMailStatus('available')
+    setMailPoolSource('all')
     setPage(1)
     setSelected(new Set())
     setLoadError('')
@@ -411,7 +419,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     try {
       if (mode === 'import') {
         const params = new URLSearchParams({
-          source: 'all',
+          source: mailPoolSource,
           status_filter: mailStatus === 'all' ? '' : mailStatus,
           limit: '5000',
         })
@@ -506,7 +514,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     } finally {
       if (requestId === loadRequestRef.current) setLoading(false)
     }
-  }, [codexExportStatus, filters, mailStatus, mode, requestPage])
+  }, [codexExportStatus, filters, mailPoolSource, mailStatus, mode, requestPage])
 
   useEffect(() => {
     const timer = window.setTimeout(() => loadAccounts(), 220)
@@ -542,11 +550,14 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     return readiness === 'exportable' ? ready : normalizeCodexStatus(item?.latest_codex?.status) === 'succeeded' && !ready
   }), [filters.search, items, mode, readiness])
 
-  const directoryItems = useMemo(() => mode === 'codex'
+  const directoryItems = useMemo(() => mode === 'codex' || mode === 'import'
     ? displayItems.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
     : displayItems, [displayItems, mode, page])
 
-  const visibleIds = useMemo(() => directoryItems.map((item) => String(item.id)), [directoryItems])
+  const visibleIds = useMemo(
+    () => directoryItems.map((item) => mode === 'import' ? mailboxItemKey(item) : String(item.id)),
+    [directoryItems, mode],
+  )
   const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id))
   const visibleSelectedCount = visibleIds.filter((id) => selected.has(id)).length
   const selectedFailedIds = Array.from(selected).filter((id) => ['failed', 'cancelled', 'interrupted'].includes(codexStatusById.current.get(id) || '')).map(Number).filter(Number.isFinite)
@@ -928,6 +939,49 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     }
   }
 
+  const deleteMailboxes = async (targets: any[]) => {
+    const normalized = targets.filter((item) => item?.id && item?.email && item?.source)
+    if (normalized.length === 0) return
+    const subject = normalized.length === 1
+      ? String(normalized[0].email)
+      : text(language, `${normalized.length} 个邮箱`, `${normalized.length} mailboxes`)
+    const confirmed = window.confirm(text(
+      language,
+      `确定永久删除 ${subject} 吗？\n\n此操作会删除邮箱池素材，但不会删除已生成的 ChatGPT 注册账号。`,
+      `Permanently delete ${subject}?\n\nThis removes the mailbox-pool material, but does not delete any generated ChatGPT account.`,
+    ))
+    if (!confirmed) return
+
+    const action = normalized.length === 1 ? `mail-delete-${mailboxItemKey(normalized[0])}` : 'mail-delete-selected'
+    setBusyAction(action)
+    try {
+      const response = await apiFetch('/account-tools/email-pool/delete', {
+        method: 'POST',
+        body: JSON.stringify({
+          items: normalized.map((item) => ({
+            id: Number(item.id),
+            email: String(item.email),
+            source: String(item.source),
+          })),
+        }),
+      })
+      const deletedCount = countValue(response?.deleted_count)
+      const deletedKeys = new Set(normalized.map(mailboxItemKey))
+      setSelected((current) => new Set(Array.from(current).filter((key) => !deletedKeys.has(key))))
+      setPage((current) => Math.min(current, Math.max(1, Math.ceil(Math.max(0, directoryTotal - deletedCount) / PAGE_SIZE))))
+      addActivity(text(language, `已删除 ${deletedCount} 个邮箱库存素材。`, `Deleted ${deletedCount} mailbox inventory item(s).`), 'success')
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const selectedMailboxItems = mode === 'import'
+    ? items.filter((item) => selected.has(mailboxItemKey(item)))
+    : []
+
   const saveCodexSettings = async (value: Record<string, any>) => {
     const normalized = {
       browser_mode: String(value.browser_mode || 'legacy_cloak'),
@@ -1099,9 +1153,13 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2 text-lg font-semibold text-[var(--text-primary)]"><Inbox className="h-5 w-5 text-[var(--accent)]" />{text(language, '邮箱库存', 'Mailbox inventory')}</div>
-            <div className="mt-1 text-sm text-[var(--text-muted)]">{text(language, `当前显示 ${directoryTotal} 个，未使用 ${summary.available ?? 0} 个。`, `${directoryTotal} shown; ${summary.available ?? 0} available.`)}</div>
+            <div className="mt-1 text-sm text-[var(--text-muted)]">{text(language, `匹配 ${directoryTotal} 个 · 已选择 ${selectedMailboxItems.length} 个`, `${directoryTotal} matches · ${selectedMailboxItems.length} selected`)}</div>
           </div>
-          <Button type="button" variant="outline" size="sm" onClick={() => loadAccounts()} disabled={loading}><RefreshCw className={cn('mr-1.5 h-4 w-4', loading && 'animate-spin')} />{text(language, '刷新库存', 'Refresh inventory')}</Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={toggleVisible} disabled={directoryItems.length === 0 || Boolean(busyAction)}>{allVisibleSelected ? text(language, '取消当前页', 'Clear page') : text(language, '选择当前页', 'Select page')}</Button>
+            <Button type="button" variant="destructive" size="sm" onClick={() => deleteMailboxes(selectedMailboxItems)} disabled={selectedMailboxItems.length === 0 || Boolean(busyAction)}>{busyAction === 'mail-delete-selected' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Trash2 className="mr-1.5 h-4 w-4" />}{text(language, `删除选中 (${selectedMailboxItems.length})`, `Delete selected (${selectedMailboxItems.length})`)}</Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => loadAccounts()} disabled={loading || Boolean(busyAction)}><RefreshCw className={cn('mr-1.5 h-4 w-4', loading && 'animate-spin')} />{text(language, '刷新库存', 'Refresh inventory')}</Button>
+          </div>
         </div>
         <div className="flex flex-wrap gap-2">
           {([
@@ -1110,12 +1168,24 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
             ['used', text(language, '已使用', 'Used'), summary.used ?? 0],
             ['failed', text(language, '失败', 'Failed'), summary.failed ?? 0],
             ['disabled', text(language, '已停用', 'Disabled'), summary.disabled ?? 0],
-          ] as const).map(([value, label, count]) => <button key={value} type="button" onClick={() => { setPage(1); setMailStatus(value) }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', mailStatus === value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{label} {count}</button>)}
+          ] as const).map(([value, label, count]) => <button key={value} type="button" onClick={() => { setPage(1); setSelected(new Set()); setMailStatus(value) }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', mailStatus === value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{label} {count}</button>)}
         </div>
-        <label className="relative block"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" /><input value={filters.search} onChange={(event) => updateFilter('search', event.target.value)} className="control-surface h-10 pl-10 text-sm" placeholder={text(language, '搜索邮箱', 'Search mailboxes')} /></label>
+        <div className="grid gap-3 md:grid-cols-[220px_minmax(0,1fr)]">
+          <select value={mailPoolSource} onChange={(event) => { setPage(1); setSelected(new Set()); setMailPoolSource(event.target.value as MailPoolSource) }} className="control-surface h-10 text-sm" aria-label={text(language, '筛选邮箱来源', 'Filter mailbox source')}><option value="all">{text(language, '全部来源', 'All sources')}</option><option value="outlook">Outlook</option><option value="generic_api">{text(language, '通用 API', 'Generic API')}</option><option value="icloud">iCloud</option></select>
+          <label className="relative block"><Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" /><input value={filters.search} onChange={(event) => { setSelected(new Set()); updateFilter('search', event.target.value) }} className="control-surface h-10 pl-10 text-sm" placeholder={text(language, '搜索邮箱', 'Search mailboxes')} /></label>
+        </div>
       </div>
       <div className="max-h-[460px] overflow-auto">
-        {loadError ? <div className="flex min-h-32 items-center justify-center gap-2 p-6 text-sm text-red-500"><AlertCircle className="h-4 w-4" />{loadError}</div> : loading && items.length === 0 ? <div className="flex min-h-32 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Loader2 className="h-4 w-4 animate-spin" />{text(language, '正在读取邮箱库存…', 'Loading mailbox inventory…')}</div> : directoryItems.length === 0 ? <div className="flex min-h-32 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Inbox className="h-4 w-4" />{text(language, '当前状态下没有邮箱。', 'No mailboxes match this status.')}</div> : <table className="w-full min-w-[760px] text-sm"><thead className="sticky top-0 z-10 bg-[var(--bg-pane)]"><tr className="border-b border-[var(--border)] text-left"><th className="px-5 py-3">{text(language, '邮箱', 'Mailbox')}</th><th className="px-5 py-3">{text(language, '来源', 'Source')}</th><th className="px-5 py-3">{text(language, '状态 / 操作', 'Status / action')}</th><th className="px-5 py-3">{text(language, '导入时间', 'Imported')}</th></tr></thead><tbody>{directoryItems.map((item) => <tr key={`${item.source}-${item.id}-${item.email}`} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-hover)]"><td className="px-5 py-3.5 font-medium text-[var(--text-primary)]">{item.email}</td><td className="px-5 py-3.5"><Badge variant="secondary">{item.source === 'icloud' ? 'iCloud' : item.source === 'generic_api' ? text(language, '通用 API', 'Generic API') : 'Outlook'}</Badge></td><td className="px-5 py-3.5"><select value={String(item.status || 'available')} disabled={busyAction === `mail-status-${item.email}`} onChange={(event) => updateMailboxStatus(item, event.target.value as Exclude<MailStatus, 'all'>)} className="control-surface h-9 min-w-28 text-sm"><option value="available">{text(language, '未使用', 'Available')}</option><option value="used">{text(language, '已使用', 'Used')}</option><option value="failed">{text(language, '失败', 'Failed')}</option><option value="disabled">{text(language, '已停用', 'Disabled')}</option></select></td><td className="px-5 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(item.imported_at)}</td></tr>)}</tbody></table>}
+        {loadError ? <div className="flex min-h-32 items-center justify-center gap-2 p-6 text-sm text-red-500"><AlertCircle className="h-4 w-4" />{loadError}</div> : loading && items.length === 0 ? <div className="flex min-h-32 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Loader2 className="h-4 w-4 animate-spin" />{text(language, '正在读取邮箱库存…', 'Loading mailbox inventory…')}</div> : directoryItems.length === 0 ? <div className="flex min-h-32 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Inbox className="h-4 w-4" />{text(language, '没有符合当前筛选的邮箱。', 'No mailboxes match the current filters.')}</div> : (
+          <table className="w-full min-w-[900px] text-sm">
+            <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]"><tr className="border-b border-[var(--border)] text-left"><th className="w-12 px-5 py-3"><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisible} aria-label={text(language, '选择当前页', 'Select current page')} /></th><th className="px-5 py-3">{text(language, '邮箱', 'Mailbox')}</th><th className="px-5 py-3">{text(language, '来源', 'Source')}</th><th className="px-5 py-3">{text(language, '状态', 'Status')}</th><th className="px-5 py-3">{text(language, '导入时间', 'Imported')}</th><th className="px-5 py-3 text-right">{text(language, '操作', 'Action')}</th></tr></thead>
+            <tbody>{directoryItems.map((item) => {
+              const key = mailboxItemKey(item)
+              const deleting = busyAction === `mail-delete-${key}`
+              return <tr key={key} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-hover)]"><td className="px-5 py-3.5"><input type="checkbox" checked={selected.has(key)} onChange={() => toggleOne(key)} aria-label={text(language, `选择 ${item.email}`, `Select ${item.email}`)} /></td><td className="px-5 py-3.5 font-medium text-[var(--text-primary)]">{item.email}</td><td className="px-5 py-3.5"><Badge variant="secondary">{item.source === 'icloud' ? 'iCloud' : item.source === 'generic_api' ? text(language, '通用 API', 'Generic API') : 'Outlook'}</Badge></td><td className="px-5 py-3.5"><select value={String(item.status || 'available')} disabled={Boolean(busyAction)} onChange={(event) => updateMailboxStatus(item, event.target.value as Exclude<MailStatus, 'all'>)} className="control-surface h-9 min-w-28 text-sm"><option value="available">{text(language, '未使用', 'Available')}</option><option value="used">{text(language, '已使用', 'Used')}</option><option value="failed">{text(language, '失败', 'Failed')}</option><option value="disabled">{text(language, '已停用', 'Disabled')}</option></select></td><td className="px-5 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(item.imported_at)}</td><td className="px-5 py-3.5 text-right"><Button type="button" variant="ghost" size="sm" className="text-red-600 hover:text-red-700" onClick={() => deleteMailboxes([item])} disabled={Boolean(busyAction)}>{deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}<span className="sr-only">{text(language, `删除 ${item.email}`, `Delete ${item.email}`)}</span></Button></td></tr>
+            })}</tbody>
+          </table>
+        )}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] px-5 py-3"><div className="text-sm text-[var(--text-muted)]">{text(language, `第 ${page}/${totalPages} 页 · 共 ${directoryTotal} 个`, `Page ${page}/${totalPages} · ${directoryTotal} total`)}</div><div className="flex items-center gap-2"><Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.max(1, current - 1))} disabled={page <= 1 || loading}><ChevronLeft className="mr-1 h-4 w-4" />{text(language, '上一页', 'Previous')}</Button><Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.min(totalPages, current + 1))} disabled={page >= totalPages || loading}>{text(language, '下一页', 'Next')}<ChevronRight className="ml-1 h-4 w-4" /></Button></div></div>
     </Card>

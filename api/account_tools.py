@@ -57,6 +57,20 @@ async def update_email_pool_status(request: Request):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
 
 
+@router.post("/email-pool/delete")
+async def delete_email_pool_items(request: Request):
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "请求正文必须是 JSON 对象") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "请求正文必须是 JSON 对象")
+    try:
+        return await run_in_threadpool(service.delete_email_pool_items, body)
+    except (ValueError, LegacyBridgeError) as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+
+
 @router.post("/email-import")
 async def import_email_materials(request: Request):
     try:
