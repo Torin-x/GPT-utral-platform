@@ -308,12 +308,46 @@ def _is_claimable_upi_overview(
     plan_state = str(overview.plan_state or "").strip().lower()
     plan_name = str(overview.plan_name or "").strip().lower()
     if validity == "invalid":
-        legacy_free = (
-            plan_state == "free"
-            and str(summary.get("plan_check_source") or "").strip().lower()
-            == "legacy_migration"
+        # A stale validity check must not hide every known-Free account. The
+        # actual workbench pool classifier still rejects historical 401,
+        # blocked, and not-eligible attempts; overview-level hard blocks are
+        # kept here for accounts without a run history yet.
+        if plan_state != "free":
+            return False
+        failure = _link_workbench_failure(overview, normalized_module)
+        subscription_check = summary.get("subscription_check")
+        subscription_check = (
+            dict(subscription_check) if isinstance(subscription_check, dict) else {}
         )
-        if not legacy_free:
+        error_code = str(
+            failure.get("error_code")
+            or subscription_check.get("error_code")
+            or summary.get("link_workbench_block_code")
+            or ""
+        ).strip().lower()
+        error_text = str(
+            failure.get("error")
+            or subscription_check.get("error")
+            or summary.get("link_workbench_block_reason")
+            or ""
+        ).strip().lower()
+        try:
+            ban_status_code = int(summary.get("ban_status_code") or 0)
+        except (TypeError, ValueError):
+            ban_status_code = 0
+        hard_blocked = bool(
+            summary.get("link_workbench_retry_blocked")
+            or summary.get(f"{normalized_module}_banned")
+            or ban_status_code == 401
+            or error_code in {"account_banned_401", "unauthorized", "http_401", "account_blocked"}
+            or "401" in error_code
+            or "unauthorized" in error_code
+            or "account banned" in error_text
+            or "account blocked" in error_text
+            or "unauthorized" in error_text
+            or "http 401" in error_text
+        )
+        if hard_blocked:
             return False
     if lifecycle in {"invalid", "expired", "subscribed", "trial"}:
         return False
