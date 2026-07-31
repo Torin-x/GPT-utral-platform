@@ -94,6 +94,139 @@ def test_customer_api_polls_with_customer_token():
     assert result["subscription"]["status"] == "PLUS"
 
 
+def test_customer_api_retries_502_after_confirming_no_order(monkeypatch):
+    from workbenches import kakao_open_api
+
+    class Response:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class Client:
+        def __init__(self):
+            self.posts = 0
+
+        def post(self, *_args, **_kwargs):
+            self.posts += 1
+            if self.posts == 1:
+                return Response(502, {})
+            return Response(
+                201,
+                {
+                    "data": {
+                        "order": {"id": "order-retried", "status": "PENDING"},
+                        "customerToken": "customer-token",
+                    }
+                },
+            )
+
+        def get(self, *_args, **_kwargs):
+            return Response(200, {"data": {"items": []}})
+
+    client = Client()
+    monkeypatch.setattr(kakao_open_api.time, "sleep", lambda _seconds: None)
+    result = kakao_open_api.submit_order(
+        '{"accessToken":"AT"}',
+        "https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
+        cdk_key="AAAA-BBBB-CCCC-DDDD",
+        account_email="retry@example.com",
+        session=client,
+    )
+
+    assert client.posts == 2
+    assert result["order_id"] == "order-retried"
+    assert result["recovered"] is False
+
+
+def test_customer_api_recovers_order_created_behind_502(monkeypatch):
+    from workbenches import kakao_open_api
+
+    class Response:
+        def __init__(self, status_code, body):
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class Client:
+        def post(self, *_args, **_kwargs):
+            return Response(502, {})
+
+        def get(self, *_args, **_kwargs):
+            return Response(
+                200,
+                {
+                    "data": {
+                        "items": [
+                            {
+                                "id": "order-recovered",
+                                "orderNo": "KK-RECOVERED",
+                                "status": "ASSIGNED",
+                                "channel": "KAKAO_KK",
+                                "mode": "READY_LINK",
+                                "email": "recover@example.com",
+                                "createdAt": "2099-01-01T00:00:00.000Z",
+                            }
+                        ]
+                    }
+                },
+            )
+
+    monkeypatch.setattr(kakao_open_api.time, "sleep", lambda _seconds: None)
+    result = kakao_open_api.submit_order(
+        '{"accessToken":"AT"}',
+        "https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
+        cdk_key="AAAA-BBBB-CCCC-DDDD",
+        account_email="recover@example.com",
+        session=Client(),
+    )
+
+    assert result["order_id"] == "order-recovered"
+    assert result["customer_token"] == ""
+    assert result["recovered"] is True
+
+
+def test_customer_api_polls_recovered_order_with_cdk():
+    from workbenches.kakao_open_api import get_order_by_cdk
+
+    captured = {}
+
+    class Response:
+        status_code = 200
+
+        def json(self):
+            return {
+                "data": {
+                    "items": [
+                        {
+                            "id": "order-recovered",
+                            "status": "COMPLETED",
+                            "subscription": {"status": "VERIFIED", "plan": "plus"},
+                        }
+                    ]
+                }
+            }
+
+    class Client:
+        def get(self, url, **kwargs):
+            captured["url"] = url
+            captured.update(kwargs)
+            return Response()
+
+    result = get_order_by_cdk(
+        "order-recovered",
+        cdk_key="AAAA-BBBB-CCCC-DDDD",
+        session=Client(),
+    )
+
+    assert captured["headers"]["X-CDK-Key"] == "AAAA-BBBB-CCCC-DDDD"
+    assert result["subscription"] == {"status": "VERIFIED", "plan": "plus"}
+
+
 def test_cdk_usage_keeps_separate_records_for_reused_key():
     repository = WorkbenchesRepository()
     profile = repository.save_profile(

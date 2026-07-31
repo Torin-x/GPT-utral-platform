@@ -543,7 +543,13 @@ def _run_kakao_customer_api_flow(
     claim_cdk: Callable[[], str | None] | None = None,
     release_cdk: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    from workbenches.kakao_open_api import KakaoOpenApiError, get_order, submit_order
+    from workbenches.kakao_open_api import (
+        KakaoOpenApiError,
+        describe_session_credential,
+        get_order,
+        get_order_by_cdk,
+        submit_order,
+    )
 
     payment = dict(config.get("api_payment") or {})
     cdk = claim_cdk() if claim_cdk is not None else next(iter(_kakao_cdk_codes(config)), None)
@@ -579,10 +585,16 @@ def _run_kakao_customer_api_flow(
             )
 
     repository.update_item(run_item_id, stage="api_payment")
+    session_description = describe_session_credential(session_cookie)
     logger.log(
         "正在把本地 NicePay 长链提交到 Customer API 支付",
         event_type="state",
-        detail={"stage": "api_payment", "run_item_id": run_item_id},
+        detail={
+            "stage": "api_payment",
+            "run_item_id": run_item_id,
+            "session_kind": session_description["kind"],
+            "session_length": session_description["length"],
+        },
     )
     try:
         submitted = submit_order(
@@ -591,6 +603,9 @@ def _run_kakao_customer_api_flow(
             cdk_key=cdk,
             api_base=str(payment.get("base_url") or ""),
             timeout=float(payment.get("submit_timeout") or 75.0),
+            account_email=email,
+            max_attempts=int(payment.get("submit_attempts") or 2),
+            retry_delay=float(payment.get("submit_retry_delay") or 3.0),
         )
     except KakaoOpenApiError as exc:
         if exc.status_code == 401:
@@ -645,13 +660,21 @@ def _run_kakao_customer_api_flow(
             release()
             raise LegacyBridgeError("任务已取消")
         try:
-            order = get_order(
-                order_id,
-                customer_token=customer_token,
-                poll_url=poll_url,
-                api_base=str(payment.get("base_url") or ""),
-                timeout=float(payment.get("status_timeout") or 30.0),
-            )
+            if customer_token:
+                order = get_order(
+                    order_id,
+                    customer_token=customer_token,
+                    poll_url=poll_url,
+                    api_base=str(payment.get("base_url") or ""),
+                    timeout=float(payment.get("status_timeout") or 30.0),
+                )
+            else:
+                order = get_order_by_cdk(
+                    order_id,
+                    cdk_key=cdk,
+                    api_base=str(payment.get("base_url") or ""),
+                    timeout=float(payment.get("status_timeout") or 30.0),
+                )
         except KakaoOpenApiError as exc:
             if not exc.uncertain:
                 release()
