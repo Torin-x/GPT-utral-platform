@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import html
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -128,6 +130,35 @@ def _fresh_code(result: dict[str, Any], after_ts: float | None) -> str:
     freshness_floor = int(float(after_ts))
     received_epoch = _received_epoch(result.get("received_at"))
     return code if received_epoch and received_epoch >= freshness_floor else ""
+
+
+_MESSAGE_CODE_RE = re.compile(r"(?<!\d)(\d{6})(?!\d)")
+
+
+def _message_verification_code(message: dict[str, Any]) -> str:
+    """Read an explicit OTP or extract it from an OpenAI message body."""
+
+    explicit = str(message.get("verification_code") or "").strip()
+    if explicit:
+        return explicit
+
+    fields = [
+        str(message.get("subject") or ""),
+        str(message.get("body") or ""),
+        str(message.get("body_html") or ""),
+    ]
+    identity = " ".join([str(message.get("from") or ""), *fields]).lower()
+    if "openai" not in identity and "chatgpt" not in identity:
+        return ""
+
+    for value in fields:
+        text = html.unescape(value)
+        text = re.sub(r"<style[^>]*>.*?</style>", " ", text, flags=re.I | re.S)
+        text = re.sub(r"<[^>]+>", " ", text)
+        match = _MESSAGE_CODE_RE.search(text)
+        if match:
+            return match.group(1)
+    return ""
 
 
 def fetch_verification_code(
@@ -266,7 +297,7 @@ def fetch_inbox_verification_code(
             for index, message in enumerate(messages):
                 if not isinstance(message, dict):
                     continue
-                code = str(message.get("verification_code") or "").strip()
+                code = _message_verification_code(message)
                 if not code:
                     continue
                 received_at = message.get("received_at")
