@@ -213,6 +213,52 @@ def _install_icloud_mailbox_adapter() -> None:
     generic_api_mail_client._icloud_adapter_installed = True
 
 
+def _explicit_mailbox_otp_provider(
+    mailbox: dict[str, Any],
+    email: str,
+):
+    """Build an OTP callback from the mailbox material supplied by the host.
+
+    The legacy source resolver remains the fallback when no material is
+    supplied. When it is supplied, prefer its source so a stale duplicate
+    mailbox row cannot route Outlook through Generic API (or vice versa).
+    """
+
+    source = str(mailbox.get("source") or "").strip().lower()
+    mailbox_email = str(mailbox.get("email") or email).strip()
+    if source not in {"outlook", "generic_api", "icloud"}:
+        return None
+    if not mailbox_email or mailbox_email.casefold() != str(email or "").strip().casefold():
+        return None
+
+    if source == "icloud":
+        access_key = str(mailbox.get("access_key") or "").strip()
+        if not access_key:
+            return None
+        from workbenches.icloud_mailbox import wait_for_verification_code
+
+        return lambda requested_email, *, after_ts: wait_for_verification_code(
+            access_key,
+            after_ts=after_ts,
+            log=lambda message: log(message, stage="codex_oauth_mailbox"),
+        )
+
+    if source == "outlook":
+        from core.outlook_client import fetch_latest_otp
+
+        return lambda requested_email, *, after_ts: fetch_latest_otp(
+            requested_email,
+            after_ts=after_ts,
+        )
+
+    from core.generic_api_mail_client import fetch_latest_otp
+
+    return lambda requested_email, *, after_ts: fetch_latest_otp(
+        requested_email,
+        after_ts=after_ts,
+    )
+
+
 def _registration_session_material(
     session_payload: dict[str, Any],
     captured: dict[str, Any],
@@ -2446,6 +2492,22 @@ def run_codex_oauth(request: dict[str, Any]) -> dict[str, Any]:
     if not email:
         raise ValueError("email is required")
 
+    mailbox = dict(data.get("mailbox") or {})
+    source = str(mailbox.get("source") or "").strip().lower()
+    mailbox_email = str(mailbox.get("email") or email).strip()
+    if (
+        source in {"outlook", "generic_api", "icloud"}
+        and mailbox_email.casefold() == email.casefold()
+    ):
+        from core import db as legacy_db
+
+        mailbox["email"] = email
+        with legacy_email_pool_lock(runtime):
+            _upsert_email_pool_records(legacy_db, [mailbox], source=source)
+    _apply_codex_sms_safety_defaults(config)
+    _install_icloud_mailbox_adapter()
+    explicit_otp_provider = _explicit_mailbox_otp_provider(mailbox, email)
+
     from core.codex_oauth import run_codex_oauth as source_run_codex_oauth
 
     handler = _BridgeLoggingHandler()
@@ -2456,11 +2518,13 @@ def run_codex_oauth(request: dict[str, Any]) -> dict[str, Any]:
     if previous_level > logging.INFO:
         root_logger.setLevel(logging.INFO)
     try:
-        result = source_run_codex_oauth(
-            email,
-            force=True,
-            cancel_event=_CANCEL_REQUESTED,
-        )
+        oauth_kwargs = {
+            "force": True,
+            "cancel_event": _CANCEL_REQUESTED,
+        }
+        if explicit_otp_provider is not None:
+            oauth_kwargs["otp_provider"] = explicit_otp_provider
+        result = source_run_codex_oauth(email, **oauth_kwargs)
     finally:
         root_logger.removeHandler(handler)
         root_logger.setLevel(previous_level)

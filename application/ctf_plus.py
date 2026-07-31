@@ -13,6 +13,147 @@ from platforms.chatgpt.constants import CODEX_CLIENT_ID, CODEX_REDIRECT_URI, COD
 from platforms.chatgpt.oauth import generate_oauth_url, submit_callback_url
 
 
+_ICLOUD_CODE_URL = "https://icloud.rangertalking.com/api/v1/verification-code"
+
+
+def _codex_mailbox_material(account: Any) -> dict[str, str]:
+    email = str(getattr(account, "email", "") or "").strip()
+    expected = email.casefold()
+    for item in list(getattr(account, "provider_accounts", None) or []):
+        if str(item.get("provider_type") or "").strip().lower() != "mailbox":
+            continue
+        login = str(item.get("login_identifier") or email).strip()
+        if login and login.casefold() != expected:
+            continue
+        credentials = dict(item.get("credentials") or {})
+        source = str(item.get("provider_name") or "").strip().lower()
+        access_key = str(credentials.get("access_key") or "").strip()
+        # Older imports stored iCloud mailboxes in the generic API provider.
+        # Promote them by their address and pickup key so Codex uses the
+        # X-Access-Key mailbox client instead of the plain code_url client.
+        if email.casefold().endswith("@icloud.com") and access_key:
+            source = "icloud"
+        if source not in {"outlook", "generic_api", "icloud"}:
+            continue
+        material = {"source": source, "email": email}
+        keys = (
+            ("password", "client_id", "refresh_token")
+            if source == "outlook"
+            else ("code_url", "access_key")
+            if source == "icloud"
+            else ("code_url",)
+        )
+        for key in keys:
+            value = str(credentials.get(key) or "").strip()
+            if value:
+                material[key] = value
+        if source == "icloud":
+            material.setdefault("code_url", _ICLOUD_CODE_URL)
+            if not material.get("access_key"):
+                continue
+        elif source == "generic_api" and not material.get("code_url"):
+            continue
+        return material
+    return {}
+
+
+def _legacy_sms_bridge_config(
+    *,
+    sms_provider: str,
+    sms_service: str,
+    sms_country: str,
+) -> dict[str, Any]:
+    provider_key = str(sms_provider or "").strip().lower()
+    if not provider_key:
+        return {}
+
+    from infrastructure.provider_settings_repository import ProviderSettingsRepository
+
+    settings = ProviderSettingsRepository().resolve_runtime_settings(
+        "sms",
+        provider_key,
+        {},
+    )
+    aliases = {
+        "smsbower_api": "smsbower",
+        "herosms_api": "herosms",
+        "sms_activate_api": "sms_activate",
+    }
+    normalized = aliases.get(provider_key, provider_key)
+    bridge: dict[str, Any] = {}
+
+    if normalized == "smsbower":
+        bridge["legacy_sms_provider"] = "smsbower"
+        bridge["legacy_smsbower_api_base"] = str(
+            settings.get("smsbower_api_base")
+            or "https://smsbower.page/stubs/handler_api.php"
+        )
+        api_key = settings.get("smsbower_api_key") or settings.get("sms_api_key")
+    elif normalized == "herosms":
+        # The vendored client uses its handler-compatible path for HeroSMS.
+        bridge["legacy_sms_provider"] = "grizzly"
+        bridge["legacy_sms_api_base"] = str(
+            settings.get("herosms_api_base")
+            or "https://hero-sms.com/stubs/handler_api.php"
+        )
+        api_key = settings.get("herosms_api_key") or settings.get("sms_api_key")
+    elif normalized in {"sms_activate", "grizzly"}:
+        bridge["legacy_sms_provider"] = "grizzly"
+        bridge["legacy_sms_api_base"] = str(
+            settings.get("sms_activate_api_base")
+            or settings.get("sms_api_base")
+            or "https://api.sms-activate.guru/stubs/handler_api.php"
+        )
+        api_key = (
+            settings.get("sms_activate_api_key")
+            or settings.get("sms_api_key")
+        )
+    elif normalized == "l":
+        bridge["legacy_sms_provider"] = "l"
+        api_key = ""
+    else:
+        # Unknown/new providers should not silently replace a working legacy
+        # runtime configuration.
+        return {}
+
+    if str(api_key or "").strip():
+        bridge["legacy_sms_api_key"] = str(api_key).strip()
+
+    service = str(
+        sms_service
+        or settings.get("sms_service")
+        or settings.get(f"{normalized}_service")
+        or settings.get(f"{normalized}_default_service")
+        or ""
+    ).strip()
+    country = str(
+        sms_country
+        or settings.get("sms_country")
+        or settings.get(f"{normalized}_country")
+        or settings.get(f"{normalized}_default_country")
+        or ""
+    ).strip()
+    if service:
+        bridge["legacy_sms_service"] = service
+    if country:
+        bridge["legacy_sms_country"] = country
+        bridge["legacy_sms_country_pool"] = [country]
+
+    for source_key, target_key in (
+        (f"{normalized}_min_price", "legacy_sms_min_price"),
+        (f"{normalized}_max_price", "legacy_sms_max_price"),
+        ("sms_min_price", "legacy_sms_min_price"),
+        ("sms_max_price", "legacy_sms_max_price"),
+        ("sms_max_retries", "legacy_sms_max_retries"),
+        ("sms_code_wait", "legacy_sms_code_wait"),
+        ("sms_poll_interval", "legacy_sms_poll_interval"),
+    ):
+        value = settings.get(source_key)
+        if value not in (None, "") and target_key not in bridge:
+            bridge[target_key] = value
+    return bridge
+
+
 def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 

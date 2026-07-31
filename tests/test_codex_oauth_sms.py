@@ -6,7 +6,7 @@ import pytest
 from sqlmodel import Session
 
 from application import tasks as tasks_module
-from application.ctf_plus import CtfPlusAccountsService
+from application.ctf_plus import CtfPlusAccountsService, _codex_mailbox_material
 from core.account_graph import load_account_graphs
 from core.db import AccountModel, AccountOverviewModel, engine
 from domain.accounts import AccountRecord
@@ -45,6 +45,62 @@ class FakeLogger:
 
     def finish(self, status, *, error=""):
         self.finished = (status, error)
+
+
+def test_codex_mailbox_auto_detects_legacy_generic_icloud_material():
+    account = AccountRecord(
+        id=6,
+        platform="chatgpt",
+        email="legacy-pickup@icloud.com",
+        password="",
+        provider_accounts=[
+            {
+                "provider_type": "mailbox",
+                "provider_name": "generic_api",
+                "login_identifier": "legacy-pickup@icloud.com",
+                "credentials": {
+                    "access_key": "legacy-icloud-key",
+                    "code_url": "https://legacy.example.test/plain-code",
+                },
+            }
+        ],
+    )
+
+    assert _codex_mailbox_material(account) == {
+        "source": "icloud",
+        "email": "legacy-pickup@icloud.com",
+        "code_url": "https://legacy.example.test/plain-code",
+        "access_key": "legacy-icloud-key",
+    }
+
+
+def test_codex_mailbox_preserves_legacy_outlook_material():
+    account = AccountRecord(
+        id=7,
+        platform="chatgpt",
+        email="legacy-outlook@example.com",
+        password="",
+        provider_accounts=[
+            {
+                "provider_type": "mailbox",
+                "provider_name": "outlook",
+                "login_identifier": "legacy-outlook@example.com",
+                "credentials": {
+                    "password": "mail-password",
+                    "client_id": "client-id",
+                    "refresh_token": "refresh-token",
+                },
+            }
+        ],
+    )
+
+    assert _codex_mailbox_material(account) == {
+        "source": "outlook",
+        "email": "legacy-outlook@example.com",
+        "password": "mail-password",
+        "client_id": "client-id",
+        "refresh_token": "refresh-token",
+    }
 
 
 def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):

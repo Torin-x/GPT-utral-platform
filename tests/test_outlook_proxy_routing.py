@@ -94,6 +94,196 @@ print(json.dumps({"proxy": codex.SMS_PROXY}))
     }
 
 
+def test_bridge_applies_codex_sms_overrides(tmp_path):
+    result = _run_legacy(
+        """
+import json
+import bridge_runner
+from config import codex
+bridge_runner.configure_legacy_runtime({
+    "legacy_sms_provider": "smsbower",
+    "legacy_smsbower_api_base": "https://sms.example.test/handler",
+    "legacy_sms_api_key": "secret",
+    "legacy_sms_country": "48",
+    "legacy_sms_country_pool": ["48"],
+    "legacy_sms_service": "dr",
+    "legacy_sms_min_price": "0.03",
+    "legacy_sms_max_price": "0.12",
+    "legacy_sms_max_retries": 18,
+})
+print(json.dumps({
+    "provider": codex.SMS_PROVIDER,
+    "base": codex.SMSBOWER_API_BASE,
+    "key": codex.SMS_API_KEY,
+    "country": codex.SMS_COUNTRY,
+    "pool": codex.SMS_COUNTRY_POOL,
+    "service": codex.SMS_SERVICE,
+    "min_price": codex.SMS_MIN_PRICE,
+    "max_price": codex.SMS_MAX_PRICE,
+    "retries": codex.SMS_MAX_RETRIES,
+}))
+""",
+        APP_DATA_DIR=str(tmp_path),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "provider": "smsbower",
+        "base": "https://sms.example.test/handler",
+        "key": "secret",
+        "country": "48",
+        "pool": ["48"],
+        "service": "dr",
+        "min_price": "0.03",
+        "max_price": "0.12",
+        "retries": 18,
+    }
+
+
+def test_bridge_normalizes_legacy_smsbower_codex_defaults(tmp_path):
+    runtime = tmp_path / "legacy" / "turb-gpt-free-register"
+    runtime.mkdir(parents=True)
+    (runtime / ".env").write_text(
+        '\n'.join([
+            'SMS_PROVIDER="smsbower"',
+            'SMS_COUNTRY_POOL="48\\n95\\n143"',
+            'SMS_COUNTRY="48"',
+            'SMS_MAX_PRICE="0.06"',
+        ]) + '\n',
+        encoding="utf-8",
+    )
+    result = _run_legacy(
+        """
+import json
+import bridge_runner
+bridge_runner.configure_legacy_runtime({})
+bridge_runner._apply_codex_sms_safety_defaults({})
+from config import codex
+print(json.dumps({"country": codex.SMS_COUNTRY, "pool": codex.SMS_COUNTRY_POOL, "max_price": codex.SMS_MAX_PRICE}))
+""",
+        APP_DATA_DIR=str(tmp_path),
+        SMS_PROVIDER="",
+        SMS_COUNTRY_POOL="",
+        SMS_COUNTRY="",
+        SMS_MAX_PRICE="",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "country": "52",
+        "pool": ["52"],
+        "max_price": "0.25",
+    }
+
+
+def test_codex_bridge_syncs_mailbox_and_installs_icloud_adapter(tmp_path):
+    result = _run_legacy(
+        """
+import contextlib
+import json
+import sys
+import types
+import bridge_runner
+
+calls = []
+bridge_runner.configure_legacy_runtime = lambda _config: __import__("pathlib").Path(".")
+bridge_runner.legacy_email_pool_lock = lambda _runtime: contextlib.nullcontext()
+bridge_runner._upsert_email_pool_records = lambda _db, records, source: calls.append(
+    {"event": "upsert", "source": source, "email": records[0]["email"], "has_key": bool(records[0].get("access_key"))}
+) or (1, 0, 0)
+bridge_runner._install_icloud_mailbox_adapter = lambda: calls.append({"event": "adapter"})
+
+core = types.ModuleType("core")
+core.__path__ = []
+core.db = types.ModuleType("core.db")
+codex = types.ModuleType("core.codex_oauth")
+codex.run_codex_oauth = lambda email, force, cancel_event, **kwargs: {
+    "ok": False,
+    "status": "failed",
+    "email": email,
+    "message": "fixture",
+}
+sys.modules["core"] = core
+sys.modules["core.db"] = core.db
+sys.modules["core.codex_oauth"] = codex
+
+response = bridge_runner.run_codex_oauth({
+    "input": {
+        "email": "mail@icloud.com",
+        "mailbox": {
+            "source": "icloud",
+            "email": "mail@icloud.com",
+            "access_key": "secret",
+            "code_url": "https://icloud.example.test/code",
+        },
+    },
+    "config": {},
+})
+print(json.dumps({"calls": calls, "status": response["status"]}))
+""",
+        APP_DATA_DIR=str(tmp_path),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "calls": [
+            {
+                "event": "upsert",
+                "source": "icloud",
+                "email": "mail@icloud.com",
+                "has_key": True,
+            },
+            {"event": "adapter"},
+        ],
+        "status": "failed",
+    }
+
+
+def test_bridge_explicit_mailbox_material_selects_icloud_and_preserves_outlook(tmp_path):
+    result = _run_legacy(
+        """
+import json
+import bridge_runner
+from workbenches import icloud_mailbox
+from core import outlook_client
+
+icloud_mailbox.wait_for_verification_code = lambda key, **kwargs: (
+    "icloud:" + key + ":" + str(kwargs.get("after_ts"))
+)
+outlook_client.fetch_latest_otp = lambda email, **kwargs: (
+    "outlook:" + email + ":" + str(kwargs.get("after_ts"))
+)
+
+icloud = bridge_runner._explicit_mailbox_otp_provider(
+    {
+        "source": "icloud",
+        "email": "same@example.com",
+        "access_key": "icloud-key",
+    },
+    "same@example.com",
+)
+outlook = bridge_runner._explicit_mailbox_otp_provider(
+    {
+        "source": "outlook",
+        "email": "same@example.com",
+    },
+    "same@example.com",
+)
+print(json.dumps({
+    "icloud": icloud("same@example.com", after_ts=1),
+    "outlook": outlook("same@example.com", after_ts=2),
+}))
+""",
+        APP_DATA_DIR=str(tmp_path),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "icloud": "icloud:icloud-key:1",
+        "outlook": "outlook:same@example.com:2",
+    }
+
+
 def test_bridge_loads_local_codex_auth_source_before_importing_config(tmp_path):
     runtime = tmp_path / "legacy" / "turb-gpt-free-register"
     runtime.mkdir(parents=True)
