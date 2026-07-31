@@ -491,6 +491,66 @@ def test_legacy_migrated_free_account_is_rechecked_instead_of_forcing_registrati
     assert prepared[0]["credential"]["needs_registration"] is False
 
 
+def test_invalid_free_without_hard_block_is_available_for_recheck():
+    from core.account_graph import patch_account_graph
+
+    account = _save_chatgpt_account("invalid-free-recheck@example.com")
+    with Session(engine) as session:
+        model = session.get(AccountModel, account["id"])
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={
+                "valid": False,
+                "plan_state": "free",
+                "plan_name": "Free",
+                "plan_check_source": "account_check",
+            },
+        )
+        session.commit()
+
+    summary = WorkbenchesRepository().get_upi_inventory_summary()
+
+    assert summary["eligible_in_window"] == 1
+    assert summary["unused_free"] == 1
+
+
+@pytest.mark.parametrize(
+    "summary_updates",
+    [
+        {
+            "valid": False,
+            "plan_state": "free",
+            "plan_name": "Free",
+            "subscription_check": {
+                "status": "failed",
+                "error_code": "unauthorized",
+            },
+        },
+        {
+            "valid": False,
+            "plan_state": "free",
+            "plan_name": "Free",
+            "link_workbench_retry_blocked": True,
+            "link_workbench_block_code": "account_blocked",
+        },
+    ],
+)
+def test_invalid_free_with_hard_block_stays_out_of_inventory(summary_updates):
+    from core.account_graph import patch_account_graph
+
+    account = _save_chatgpt_account("blocked-invalid-free@example.com")
+    with Session(engine) as session:
+        model = session.get(AccountModel, account["id"])
+        patch_account_graph(session, model, summary_updates=summary_updates)
+        session.commit()
+
+    summary = WorkbenchesRepository().get_upi_inventory_summary()
+
+    assert summary["eligible_in_window"] == 0
+    assert summary["unused_free"] == 0
+
+
 def test_upi_401_history_is_reported_as_banned_and_cannot_be_selected():
     account = _save_chatgpt_account("banned-401@example.com")
     with Session(engine) as session:
