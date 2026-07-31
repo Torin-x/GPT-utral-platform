@@ -683,6 +683,50 @@ def test_kakao_history_selection_allows_safe_link_only_account_marked_invalid():
     assert [item["account_id"] for item in prepared] == [account["id"]]
 
 
+def test_kakao_payment_failure_allows_manual_selection_but_not_auto_inventory():
+    service = WorkbenchesService()
+    account = _save_chatgpt_account("kakao-payment-failed-manual@example.com")
+    _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix="payment-failed-manual",
+        result={
+            "link": "https://pay.example/kakao-payment-failed-manual",
+            "failed_stage": "api_payment",
+            "payment": {
+                "provider": "i7wap_customer_api",
+                "status": "EXPIRED",
+                "plus_confirmed": False,
+            },
+        },
+        error_message="韩国支付订单结束",
+    )
+
+    repository = WorkbenchesRepository()
+    pool_state = repository.get_kakao_account_pool_state(account["id"])
+    assert pool_state["status"] == "reconciling"
+    assert pool_state["selectable"] is True
+    assert account["id"] not in {
+        item["account_id"]
+        for item in repository.list_never_run_workbench_accounts(
+            "kakao",
+            scan_limit=200,
+            limit=100,
+        )
+    }
+
+    prepared = service._prepare_inputs(
+        "kakao",
+        "existing_accounts",
+        {
+            "account_ids": [account["id"]],
+            "count": 1,
+            "options": {"account_batch_target": 1, "smart_account_refill": False},
+        },
+    )
+    assert [item["account_id"] for item in prepared] == [account["id"]]
+
+
 def test_account_list_can_sort_by_latest_workbench_activity():
     older = _save_chatgpt_account("recently-active@example.com")
     _record_workbench_attempt(older, module_key="kakao", suffix="recent-activity")

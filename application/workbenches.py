@@ -12,7 +12,7 @@ from sqlmodel import Session, func, select
 
 from application.account_exports import AccountExportsService, ExportArtifact
 from core.account_graph import normalize_codex_status
-from core.db import AccountCredentialModel, AccountModel, AccountOverviewModel, TaskEventModel, TaskModel, WorkbenchRunItemModel, WorkbenchRunModel, engine
+from core.db import AccountCredentialModel, AccountModel, AccountOverviewModel, ProviderAccountModel, TaskEventModel, TaskModel, WorkbenchRunItemModel, WorkbenchRunModel, engine
 from core.platform_accounts import build_platform_account
 from domain.accounts import AccountExportSelection
 from infrastructure.workbenches_repository import (
@@ -78,6 +78,7 @@ CODEX_STATUS_ALIASES = {
     "stopped": "cancelled",
     "canceled": "cancelled",
 }
+ICLOUD_PICKUP_URL = "https://icloud.rangertalking.com/pickup"
 _WORKBENCH_INVENTORY_CREATE_LOCK = threading.Lock()
 _ACTIVE_WORKBENCH_STATUSES = {"pending", "claimed", "running", "cancel_requested"}
 _TASK_TO_WORKBENCH_TERMINAL = {
@@ -1130,8 +1131,6 @@ class WorkbenchesService:
             account = build_platform_account(session, model)
             token = str(account.token or "").strip()
             email = str(model.email or "").strip()
-        if not token:
-            raise ValueError(f"账号缺少 Access Token: {email}")
 
         from application.workbench_pipeline import _ensure_account_mailbox_material
 
@@ -1140,7 +1139,15 @@ class WorkbenchesService:
         except (LegacyBridgeError, ValueError) as exc:
             raise ValueError(f"读取邮箱凭证失败：{exc}") from exc
         source = str(material.get("source") or "").strip().lower()
-        if source == "outlook":
+        if source == "icloud":
+            access_key = str(material.get("access_key") or "").strip()
+            if not access_key:
+                raise ValueError("iCloud 邮箱凭证不完整，缺少取件密钥")
+            parts = [email, access_key, ICLOUD_PICKUP_URL]
+            line = "---".join(parts)
+        elif source == "outlook":
+            if not token:
+                raise ValueError(f"账号缺少 Access Token: {email}")
             parts = [
                 email,
                 str(material.get("password") or "").strip(),
@@ -1150,10 +1157,14 @@ class WorkbenchesService:
             ]
             if not all(parts):
                 raise ValueError("Outlook 邮箱凭证不完整，缺少密码、Client ID 或 Refresh Token")
+            line = "----".join(parts)
         elif source == "generic_api":
+            if not token:
+                raise ValueError(f"账号缺少 Access Token: {email}")
             parts = [email, str(material.get("code_url") or "").strip(), token]
             if not all(parts):
                 raise ValueError("通用 API 邮箱凭证不完整，缺少取码地址")
+            line = "----".join(parts)
         else:
             raise ValueError("未找到该账号对应的邮箱管理器凭证")
         return {
@@ -1161,10 +1172,52 @@ class WorkbenchesService:
             "account_id": normalized_account_id,
             "source": source,
             "field_count": len(parts),
-            "line": "----".join(parts),
+            "line": line,
         }
 
-    def confirm_account_exported(self, account_id: int) -> dict[str, Any]:
+    def export_icloud_accounts(self, account_ids: list[int]) -> ExportArtifact:
+        normalized_ids: list[int] = []
+        seen: set[int] = set()
+        for raw in account_ids or []:
+            account_id = int(raw or 0)
+            if account_id > 0 and account_id not in seen:
+                seen.add(account_id)
+                normalized_ids.append(account_id)
+        if not normalized_ids:
+            raise ValueError("请先选择要导出的 iCloud 账号")
+
+        lines: list[str] = []
+        exported_ids: list[int] = []
+        for account_id in normalized_ids:
+            try:
+                result = self.get_account_export_line(account_id)
+            except ValueError:
+                continue
+            if result.get("source") != "icloud":
+                continue
+            line = str(result.get("line") or "").strip()
+            if line:
+                lines.append(line)
+                exported_ids.append(account_id)
+        if not lines:
+            raise ValueError("所选账号中没有包含取件密钥的 iCloud 邮箱")
+
+        for account_id in exported_ids:
+            self.confirm_account_exported(account_id, export_format="icloud_mailbox_txt")
+        timestamp = _utcnow().strftime("%Y%m%d-%H%M%S")
+        return ExportArtifact(
+            filename=f"icloud-mailboxes-{timestamp}.txt",
+            media_type="text/plain; charset=utf-8",
+            content="\r\n".join(lines) + "\r\n",
+            exported_ids=exported_ids,
+        )
+
+    def confirm_account_exported(
+        self,
+        account_id: int,
+        *,
+        export_format: str = "manual_mailbox_line",
+    ) -> dict[str, Any]:
         normalized_account_id = int(account_id or 0)
         if normalized_account_id <= 0:
             raise ValueError("账号 ID 无效")
@@ -1186,7 +1239,7 @@ class WorkbenchesService:
             if not already_exported:
                 codex["exported_at"] = now_iso
                 codex["exported_count"] = 1
-                codex["export_format"] = "manual_mailbox_line"
+                codex["export_format"] = str(export_format or "manual_mailbox_line")
                 codex["manual_export_confirmed"] = True
                 codex["manual_export_confirmed_at"] = now_iso
                 patch_account_graph(
@@ -1203,7 +1256,10 @@ class WorkbenchesService:
             action="manual_export_confirmed",
             status="succeeded",
             message="账号已手动确认导出，后续不再进入未导出列表",
-            details={"already_exported": already_exported, "export_format": "manual_mailbox_line"},
+            details={
+                "already_exported": already_exported,
+                "export_format": str(export_format or "manual_mailbox_line"),
+            },
         )
         try:
             from services.workbench_backup import workbench_backup
@@ -1810,6 +1866,37 @@ class WorkbenchesService:
                     )
                     if credential.is_primary or credential.credential_type == "token":
                         has_token_by_id.add(int(credential.account_id))
+            mailbox_by_id: dict[int, tuple[str, bool]] = {}
+            if page_account_ids:
+                mailbox_rows = session.exec(
+                    select(ProviderAccountModel)
+                    .where(ProviderAccountModel.account_id.in_(page_account_ids))
+                    .where(ProviderAccountModel.provider_type == "mailbox")
+                    .order_by(
+                        ProviderAccountModel.updated_at.desc(),
+                        ProviderAccountModel.id.desc(),
+                    )
+                ).all()
+                for mailbox in mailbox_rows:
+                    account_id = int(mailbox.account_id)
+                    if account_id in mailbox_by_id:
+                        continue
+                    source = str(mailbox.provider_name or "").strip().lower()
+                    credentials = mailbox.get_credentials()
+                    if source == "icloud":
+                        exportable = bool(str(credentials.get("access_key") or "").strip())
+                    elif source == "outlook":
+                        exportable = account_id in has_token_by_id and all(
+                            str(credentials.get(key) or "").strip()
+                            for key in ("password", "client_id", "refresh_token")
+                        )
+                    elif source == "generic_api":
+                        exportable = account_id in has_token_by_id and bool(
+                            str(credentials.get("code_url") or "").strip()
+                        )
+                    else:
+                        exportable = False
+                    mailbox_by_id[account_id] = (source, exportable)
             required_export_keys = {"access_token", "id_token", "account_id"}
             summary["total"] = len(
                 {
@@ -1889,6 +1976,8 @@ class WorkbenchesService:
                         "checked_at": getattr(overview, "checked_at", None),
                         "plus_confirmed_at": plus_confirmed_at or None,
                         "has_token": int(model.id or 0) in has_token_by_id,
+                        "mailbox_source": mailbox_by_id.get(int(model.id or 0), ("", False))[0],
+                        "mailbox_exportable": mailbox_by_id.get(int(model.id or 0), ("", False))[1],
                         "latest_workflow": workflow_by_id.get(
                             int(model.id or 0),
                             _serialize_latest_upi_workflow(None),

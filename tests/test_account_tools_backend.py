@@ -286,6 +286,94 @@ def test_email_import_auto_detects_icloud_account_key_format_and_hides_key(clien
     assert email not in {item["email"] for item in generic_rows}
 
 
+def test_unpicked_icloud_account_exports_key_and_pickup_url_without_token(client):
+    email = "unpicked-export@icloud.com"
+    access_key = "ICLOUD_PICKUP_KEY_123"
+    expected_line = (
+        f"{email}---{access_key}---https://icloud.rangertalking.com/pickup"
+    )
+    with Session(engine) as session:
+        model = AccountModel(platform="chatgpt", email=email, password="")
+        session.add(model)
+        session.commit()
+        session.refresh(model)
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={"codex_oauth": {"status": "not_run"}},
+            provider_accounts=[
+                {
+                    "provider_type": "mailbox",
+                    "provider_name": "icloud",
+                    "login_identifier": email,
+                    "credentials": {
+                        "access_key": access_key,
+                        "code_url": "https://icloud.rangertalking.com/api/v1/verification-code",
+                    },
+                }
+            ],
+        )
+        session.commit()
+        account_id = int(model.id or 0)
+
+    directory = client.get(
+        "/api/workbenches/accounts?codex_status=not_run&page_size=50"
+    )
+    assert directory.status_code == 200
+    item = next(row for row in directory.json()["items"] if row["id"] == account_id)
+    assert item["latest_codex"]["status"] == "not_run"
+    assert item["has_token"] is False
+    assert item["mailbox_source"] == "icloud"
+    assert item["mailbox_exportable"] is True
+    assert access_key not in directory.text
+
+    single = client.get(f"/api/workbenches/accounts/{account_id}/export-line")
+    assert single.status_code == 200
+    assert single.json()["source"] == "icloud"
+    assert single.json()["field_count"] == 3
+    assert single.json()["line"] == expected_line
+
+    second_email = "unpicked-export-2@icloud.com"
+    second_key = "ICLOUD_PICKUP_KEY_456"
+    second_line = (
+        f"{second_email}---{second_key}---https://icloud.rangertalking.com/pickup"
+    )
+    with Session(engine) as session:
+        second_model = AccountModel(platform="chatgpt", email=second_email, password="")
+        session.add(second_model)
+        session.commit()
+        session.refresh(second_model)
+        patch_account_graph(
+            session,
+            second_model,
+            summary_updates={"codex_oauth": {"status": "not_run"}},
+            provider_accounts=[
+                {
+                    "provider_type": "mailbox",
+                    "provider_name": "icloud",
+                    "login_identifier": second_email,
+                    "credentials": {"access_key": second_key},
+                }
+            ],
+        )
+        session.commit()
+        second_id = int(second_model.id or 0)
+
+    batch = client.post(
+        "/api/workbenches/accounts/icloud-export",
+        json={"ids": [account_id, second_id]},
+    )
+    assert batch.status_code == 200
+    assert "icloud-mailboxes-" in batch.headers["content-disposition"]
+    assert batch.text == f"{expected_line}\r\n{second_line}\r\n"
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        codex = overview.get_summary()["codex_oauth"]
+    assert codex["exported_count"] == 1
+    assert codex["export_format"] == "icloud_mailbox_txt"
+
+
 @pytest.mark.parametrize(
     "body",
     [

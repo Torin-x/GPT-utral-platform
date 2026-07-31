@@ -77,6 +77,10 @@ class CodexAccountExportRequest(BaseModel):
     codex_export_status: str = ""
 
 
+class IcloudAccountExportRequest(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+
+
 class CodexAccountStatusRequest(BaseModel):
     ids: list[int] = Field(default_factory=list)
 
@@ -148,6 +152,19 @@ def export_codex_accounts(body: CodexAccountExportRequest):
         body_stream = iter([content])
     return StreamingResponse(
         body_stream,
+        media_type=artifact.media_type,
+        headers={"Content-Disposition": f'attachment; filename="{artifact.filename}"'},
+    )
+
+
+@router.post("/accounts/icloud-export")
+def export_icloud_accounts(body: IcloudAccountExportRequest):
+    try:
+        artifact = service.export_icloud_accounts(body.ids)
+    except ValueError as exc:
+        _raise_validation(exc)
+    return StreamingResponse(
+        iter([artifact.content]),
         media_type=artifact.media_type,
         headers={"Content-Disposition": f'attachment; filename="{artifact.filename}"'},
     )

@@ -22,6 +22,31 @@ def test_kakao_pre_link_failure_returns_to_inventory() -> None:
     assert state["payment_risk"] == "none"
 
 
+def test_nonzero_krw_trial_failure_is_permanently_blocked() -> None:
+    state = _classify(
+        error_message=(
+            "checkout_not_kakao_trial: stage=VN 更新后 KR amount=26364 "
+            "currency=krw methods=['card', 'kakao_pay']"
+        )
+    )
+
+    assert state["status"] == "blocked"
+    assert state["selectable"] is False
+    assert state["reason"] == "kakao_trial_unavailable"
+
+
+def test_zero_krw_checkout_shape_failure_stays_available() -> None:
+    state = _classify(
+        error_message=(
+            "checkout_not_kakao_trial: stage=provider amount=0 "
+            "currency=krw methods=['card']"
+        )
+    )
+
+    assert state["status"] == "available"
+    assert state["selectable"] is True
+
+
 def test_kakao_generated_link_can_be_manually_selected_but_is_not_automatic_inventory() -> None:
     state = _classify(result={"link": "https://pay.example/kakao-held"})
 
@@ -30,7 +55,7 @@ def test_kakao_generated_link_can_be_manually_selected_but_is_not_automatic_inve
     assert state["payment_risk"] == "link_only"
 
 
-def test_kakao_payment_submission_requires_reconciliation() -> None:
+def test_kakao_payment_submission_can_be_manually_selected() -> None:
     state = _classify(
         result={
             "link": "https://pay.example/kakao-payment",
@@ -44,7 +69,7 @@ def test_kakao_payment_submission_requires_reconciliation() -> None:
     )
 
     assert state["status"] == "reconciling"
-    assert state["selectable"] is False
+    assert state["selectable"] is True
     assert state["payment_risk"] == "payment_started"
 
 

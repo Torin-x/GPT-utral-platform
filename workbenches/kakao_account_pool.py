@@ -5,6 +5,7 @@ from typing import Any, Iterable
 from workbenches.kakao_workflow_status import (
     classify_kakao_workflow_status,
     is_kakao_blocked_failure,
+    is_kakao_trial_unavailable_failure,
     is_kakao_unauthorized_failure,
 )
 
@@ -36,10 +37,14 @@ def _pool_result(
 ) -> dict[str, Any]:
     return {
         "status": status,
-        # A generated checkout link has not itself charged the account. Keep it
-        # out of automatic inventory reuse, but allow an explicit history
-        # selection to retry it. Payment reconciliation remains blocked.
-        "selectable": status in {KAKAO_POOL_AVAILABLE, KAKAO_POOL_HOLDING_LINK},
+        # Automatic inventory still accepts only AVAILABLE. Explicit history
+        # selection may also override an old link or payment-side failure.
+        "selectable": status
+        in {
+            KAKAO_POOL_AVAILABLE,
+            KAKAO_POOL_HOLDING_LINK,
+            KAKAO_POOL_RECONCILING,
+        },
         "workflow_status": workflow_status,
         "reason": reason,
         "payment_risk": payment_risk,
@@ -89,6 +94,16 @@ def classify_kakao_account_pool_state(
             KAKAO_POOL_BLOCKED,
             workflow_status=workflow_status,
             reason="account_blocked",
+        )
+    if is_kakao_trial_unavailable_failure(
+        error_code=error_code,
+        error_message=error_message,
+        result=payload,
+    ):
+        return _pool_result(
+            KAKAO_POOL_BLOCKED,
+            workflow_status=workflow_status,
+            reason="kakao_trial_unavailable",
         )
     if workflow_status == "not_eligible":
         return _pool_result(
