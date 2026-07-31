@@ -18,6 +18,7 @@ from core.account_graph import (
     patch_account_graph,
     recover_lifecycle_status_for_valid_account,
 )
+from core.account_validity import run_validity_check
 from core.base_platform import AccountStatus, RegisterConfig
 from core.datetime_utils import format_local_clock, serialize_datetime
 from core.db import (
@@ -939,17 +940,28 @@ def _run_single_account_check(account_id: int, logger: TaskLogger | None = None)
         plugin = get(model.platform)(config=RegisterConfig())
         account = build_platform_account(session, model)
 
-    valid = plugin.check_valid(account)
+    check_result = run_validity_check(plugin, account, allow_direct=False)
+    outcome = check_result.get("outcome")
     with Session(engine) as session:
         model = session.get(AccountModel, account_id)
         if model:
             model.updated_at = _utcnow()
             current_graph = load_account_graphs(session, [account_id]).get(account_id, {})
-            summary_updates = {"checked_at": _utcnow_iso(), "valid": bool(valid)}
+            summary_updates = {
+                "checked_at": _utcnow_iso(),
+                "last_check_outcome": outcome,
+                "last_check_error_code": check_result.get("error_code", ""),
+                "last_check_http_status": check_result.get("http_status"),
+                "last_check_error": check_result.get("error", ""),
+            }
+            if outcome == "valid":
+                summary_updates["valid"] = True
+            elif outcome == "invalid_confirmed":
+                summary_updates["valid"] = False
             if hasattr(plugin, "get_last_check_overview"):
                 summary_updates.update(plugin.get_last_check_overview() or {})
             lifecycle_status = None
-            if valid:
+            if outcome == "valid":
                 # **bug 修复**：原实现 ``recover_lifecycle_status_for_valid_account``
                 # 直接读 ``current_graph`` 老快照——但 plugin 刚拉到的新
                 # ``plan_state`` 在 ``summary_updates`` 里、还没写回 graph，
@@ -969,9 +981,18 @@ def _run_single_account_check(account_id: int, logger: TaskLogger | None = None)
             session.add(model)
             session.commit()
 
-    result = {"account_id": account_id, "valid": bool(valid), "platform": account.platform, "email": account.email}
+    valid = outcome == "valid"
+    result = {
+        "account_id": account_id,
+        "valid": valid,
+        "outcome": outcome,
+        "error_code": check_result.get("error_code", ""),
+        "http_status": check_result.get("http_status"),
+        "platform": account.platform,
+        "email": account.email,
+    }
     if logger:
-        logger.log(f"{account.email}: {'有效' if valid else '失效'}")
+        logger.log(f"{account.email}: {outcome}")
     return valid, result
 
 
@@ -2348,11 +2369,13 @@ def _execute_account_check_all_task(payload: dict[str, Any], logger: TaskLogger)
             logger.finish(TASK_STATUS_CANCELLED, error="任务已取消")
             return
         try:
-            valid, _ = _run_single_account_check(int(model.id or 0), logger)
-            if valid:
+            valid, item = _run_single_account_check(int(model.id or 0), logger)
+            if item.get("outcome") == "valid":
                 results["valid"] += 1
-            else:
+            elif item.get("outcome") == "invalid_confirmed":
                 results["invalid"] += 1
+            else:
+                results["error"] += 1
         except Exception as exc:
             results["error"] += 1
             logger.record_error(str(exc))

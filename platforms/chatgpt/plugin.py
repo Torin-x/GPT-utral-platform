@@ -176,7 +176,41 @@ class ChatGPTPlatform(BasePlatform):
         super().__init__(config)
         self.mailbox = mailbox
 
-    def check_valid(self, account: Account) -> bool:
+    @staticmethod
+    def _check_error_details(exc: Exception) -> dict:
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        if status_code is None:
+            match = re.search(r"\b([45]\d{2})\b", str(exc))
+            status_code = int(match.group(1)) if match else None
+        try:
+            status_code = int(status_code) if status_code is not None else None
+        except (TypeError, ValueError):
+            status_code = None
+        if status_code == 401:
+            error_code = "unauthorized"
+        elif status_code == 429:
+            error_code = "rate_limited"
+        elif status_code in {403, 407}:
+            error_code = "access_blocked"
+        elif status_code is not None and status_code >= 500:
+            error_code = "upstream_error"
+        else:
+            error_code = "transport_error"
+        return {
+            "outcome": "invalid_confirmed" if status_code == 401 else "check_error",
+            "error_code": error_code,
+            "http_status": status_code,
+            "error": str(exc)[:500],
+        }
+
+    def check_valid_result(self, account: Account, *, allow_direct: bool = False) -> dict:
+        """Return a tri-state validity result.
+
+        A failed request is not evidence that the account is invalid. Direct
+        connections are disabled for lifecycle checks to avoid batch failures
+        through one shared server IP.
+        """
         self._last_check_overview = {}
         try:
             from platforms.chatgpt.payment import fetch_subscription_status_details
@@ -198,8 +232,13 @@ class ChatGPTPlatform(BasePlatform):
                 pooled_proxy = proxy_pool.get_next(region=region)
                 if pooled_proxy:
                     proxy_candidates.append((pooled_proxy, True))
-            proxy_candidates.append((None, False))
+            if allow_direct:
+                proxy_candidates.append((None, False))
 
+            last_error = {
+                "outcome": "check_error",
+                "error_code": "proxy_unavailable",
+            }
             for proxy, should_report in proxy_candidates:
                 try:
                     details = fetch_subscription_status_details(a, proxy=proxy)
@@ -233,14 +272,27 @@ class ChatGPTPlatform(BasePlatform):
                     if isinstance(details.get("usage"), dict):
                         overview["chatgpt_usage"] = details["usage"]
                     self._last_check_overview = overview
-                    return status not in ("expired", "invalid", "banned", None)
-                except Exception:
+                    if status in ("expired", "invalid", "banned"):
+                        return {"outcome": "invalid_confirmed", "overview": overview}
+                    if status in ("plus", "team", "free"):
+                        return {"outcome": "valid", "overview": overview}
+                    return {
+                        "outcome": "check_error",
+                        "error_code": "unknown_plan",
+                        "overview": overview,
+                    }
+                except Exception as exc:
                     if should_report and proxy:
                         proxy_pool.report_fail(proxy)
+                    last_error = self._check_error_details(exc)
                     continue
-        except Exception:
-            return False
-        return False
+        except Exception as exc:
+            return self._check_error_details(exc)
+        return last_error
+
+    def check_valid(self, account: Account) -> bool:
+        """Backward-compatible boolean adapter for legacy callers."""
+        return self.check_valid_result(account, allow_direct=True).get("outcome") == "valid"
 
     def get_last_check_overview(self) -> dict:
         return dict(getattr(self, "_last_check_overview", {}) or {})

@@ -30,6 +30,19 @@ class _AlwaysInvalidPlatform:
         return False
 
 
+class _TransientFailurePlatform:
+    def __init__(self, config: RegisterConfig | None = None):
+        self.config = config
+
+    def check_valid_result(self, account, *, allow_direct=False):
+        assert allow_direct is False
+        return {
+            "outcome": "check_error",
+            "error_code": "rate_limited",
+            "http_status": 429,
+        }
+
+
 def _create_account(*, platform: str = "chatgpt", lifecycle_status: str = "registered") -> int:
     with Session(engine) as session:
         model = AccountModel(platform=platform, email=f"{platform}@example.com", password="secret")
@@ -80,6 +93,22 @@ def test_lifecycle_validity_check_does_not_overwrite_lifecycle_status(monkeypatc
     assert overview.validity_status == "invalid"
     assert overview.display_status == "invalid"
     assert overview.checked_at
+
+
+def test_lifecycle_transient_failure_preserves_validity(monkeypatch):
+    account_id = _create_account(lifecycle_status="registered")
+    monkeypatch.setattr("core.lifecycle.get", lambda _platform: _TransientFailurePlatform)
+
+    results = check_accounts_validity(platform="chatgpt", limit=10)
+
+    assert results["valid"] == 0
+    assert results["invalid"] == 0
+    assert results["error"] == 1
+    overview = _overview(account_id)
+    assert overview.validity_status == "valid"
+    assert overview.display_status == "registered"
+    assert overview.get_summary()["last_check_outcome"] == "check_error"
+    assert overview.get_summary()["last_check_http_status"] == 429
 
 
 def test_chatgpt_subscription_status_falls_back_to_wham_usage(monkeypatch):
@@ -162,3 +191,59 @@ def test_chatgpt_check_valid_uses_proxy_pool_before_direct(monkeypatch):
     assert calls == ["http://127.0.0.1:7890"]
     assert proxy_events == [("success", "http://127.0.0.1:7890")]
     assert plugin.get_last_check_overview()["chatgpt_usage"] == {"plan_type": "free"}
+
+
+def test_chatgpt_check_result_does_not_fall_back_to_direct(monkeypatch):
+    calls: list[str | None] = []
+
+    def _fake_status(account, proxy=None):
+        calls.append(proxy)
+        raise RuntimeError("HTTP 429")
+
+    monkeypatch.setattr(payment, "fetch_subscription_status_details", _fake_status)
+    monkeypatch.setattr(proxy_pool, "get_next", lambda region="": "http://127.0.0.1:7890")
+    monkeypatch.setattr(proxy_pool, "report_fail", lambda url: None)
+
+    plugin = ChatGPTPlatform.__new__(ChatGPTPlatform)
+    plugin.config = RegisterConfig()
+    plugin.mailbox = None
+    account = type(
+        "AccountStub",
+        (),
+        {"token": "token", "region": "", "extra": {"access_token": "token"}},
+    )()
+
+    result = plugin.check_valid_result(account, allow_direct=False)
+
+    assert result["outcome"] == "check_error"
+    assert result["error_code"] == "rate_limited"
+    assert result["http_status"] == 429
+    assert calls == ["http://127.0.0.1:7890"]
+
+
+def test_chatgpt_check_result_marks_only_401_as_confirmed_invalid(monkeypatch):
+    class _UnauthorizedError(Exception):
+        response = type("Response", (), {"status_code": 401})()
+
+    monkeypatch.setattr(
+        payment,
+        "fetch_subscription_status_details",
+        lambda account, proxy=None: (_ for _ in ()).throw(_UnauthorizedError("unauthorized")),
+    )
+    monkeypatch.setattr(proxy_pool, "get_next", lambda region="": "http://127.0.0.1:7890")
+    monkeypatch.setattr(proxy_pool, "report_fail", lambda url: None)
+
+    plugin = ChatGPTPlatform.__new__(ChatGPTPlatform)
+    plugin.config = RegisterConfig()
+    plugin.mailbox = None
+    account = type(
+        "AccountStub",
+        (),
+        {"token": "token", "region": "", "extra": {"access_token": "token"}},
+    )()
+
+    result = plugin.check_valid_result(account, allow_direct=False)
+
+    assert result["outcome"] == "invalid_confirmed"
+    assert result["error_code"] == "unauthorized"
+    assert result["http_status"] == 401

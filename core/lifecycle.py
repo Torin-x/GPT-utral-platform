@@ -10,9 +10,11 @@ from typing import Any
 from sqlmodel import Session, select
 
 from core.account_graph import load_account_graphs, patch_account_graph
+from core.account_validity import run_validity_check
 from core.base_platform import AccountStatus, RegisterConfig
 from core.db import AccountModel, AccountOverviewModel, engine
 from core.platform_accounts import build_platform_account
+from core.proxy_pool import proxy_pool
 from core.registry import get
 
 logger = logging.getLogger(__name__)
@@ -69,12 +71,23 @@ def check_accounts_validity(
                     continue
                 account_obj = build_platform_account(session, current)
 
-            valid = plugin.check_valid(account_obj)
+            check_result = run_validity_check(plugin, account_obj, allow_direct=False)
+            outcome = check_result.get("outcome")
             with Session(engine) as session:
                 model = session.get(AccountModel, acc.id)
                 if model:
                     model.updated_at = _utcnow()
-                    summary_updates = {"checked_at": _utcnow_iso(), "valid": valid}
+                    summary_updates = {
+                        "checked_at": _utcnow_iso(),
+                        "last_check_outcome": outcome,
+                        "last_check_error_code": check_result.get("error_code", ""),
+                        "last_check_http_status": check_result.get("http_status"),
+                        "last_check_error": check_result.get("error", ""),
+                    }
+                    if outcome == "valid":
+                        summary_updates["valid"] = True
+                    elif outcome == "invalid_confirmed":
+                        summary_updates["valid"] = False
                     if hasattr(plugin, "get_last_check_overview"):
                         summary_updates.update(plugin.get_last_check_overview() or {})
                     patch_account_graph(
@@ -83,11 +96,14 @@ def check_accounts_validity(
                     )
                     session.add(model)
                     session.commit()
-            if valid:
+            if outcome == "valid":
                 results["valid"] += 1
-            else:
+            elif outcome == "invalid_confirmed":
                 results["invalid"] += 1
                 log(f"  {acc.email} ({acc.platform}): 失效")
+            else:
+                results["error"] += 1
+                log(f"  {acc.email} ({acc.platform}): check error {check_result.get('error_code', 'unknown')}")
         except Exception as exc:
             results["error"] += 1
             log(f"  {acc.email} ({acc.platform}): 检测异常 {exc}")
@@ -333,6 +349,13 @@ def refresh_and_sync_cpa(
         try:
             # 1. 用 session_token 刷新 access_token
             proxy = credentials.get("proxy", None)
+            if not proxy:
+                region = str((graph.get("overview") or {}).get("region") or "").strip()
+                proxy = proxy_pool.get_next(region=region)
+            if not proxy:
+                results["error"] += 1
+                log(f"  {acc.email}: no proxy available; liveness check skipped")
+                continue
             s = cffi_requests.Session(impersonate="chrome120", proxy=proxy)
             s.cookies.set("__Secure-next-auth.session-token", session_token,
                           domain=".chatgpt.com", path="/")
@@ -387,14 +410,31 @@ def refresh_and_sync_cpa(
                 except Exception:
                     err_detail = check_resp.text[:80]
                 log(f"  ✗ {acc.email}: 已封禁 ({check_resp.status_code}: {err_detail})")
-                results["dead"] += 1
+                confirmed_unauthorized = check_resp.status_code == 401
+                if confirmed_unauthorized:
+                    results["dead"] += 1
+                else:
+                    results["error"] += 1
                 with Session(engine) as sess:
                     model = sess.get(AccountModel, acc.id)
                     if model:
                         patch_account_graph(
                             sess, model,
-                            lifecycle_status=AccountStatus.INVALID.value,
-                            summary_updates={"deactivated_at": _utcnow_iso(), "deactivated_reason": err_detail},
+                            lifecycle_status=AccountStatus.INVALID.value if confirmed_unauthorized else None,
+                            summary_updates={
+                                "last_check_outcome": "invalid_confirmed" if confirmed_unauthorized else "check_error",
+                                "last_check_error_code": "unauthorized" if confirmed_unauthorized else f"http_{check_resp.status_code}",
+                                "last_check_http_status": check_resp.status_code,
+                                "last_check_error": err_detail,
+                                **(
+                                    {
+                                        "deactivated_at": _utcnow_iso(),
+                                        "deactivated_reason": err_detail,
+                                    }
+                                    if confirmed_unauthorized
+                                    else {}
+                                ),
+                            },
                         )
                         sess.add(model)
                         sess.commit()
@@ -455,6 +495,16 @@ def refresh_and_sync_cpa(
 # Lifecycle manager (combines all periodic tasks)
 # ---------------------------------------------------------------------------
 
+def _cpa_sync_configured() -> bool:
+    try:
+        from core.config_store import config_store
+        return bool(
+            str(config_store.get("cpa_api_url", "") or "").strip()
+            and str(config_store.get("cpa_api_key", "") or "").strip()
+        )
+    except Exception:
+        return False
+
 class LifecycleManager:
     """Runs periodic lifecycle tasks in a background thread."""
 
@@ -480,6 +530,11 @@ class LifecycleManager:
         if self._running:
             return
         self._running = True
+        # Do not launch a destructive full scan immediately after every restart.
+        now = time.time()
+        self._last_check = now
+        self._last_refresh = now
+        self._last_cpa_sync = now
         self._thread = threading.Thread(target=self._loop, daemon=True, name="lifecycle-manager")
         self._thread.start()
         print("[LifecycleManager] 已启动")
@@ -509,7 +564,7 @@ class LifecycleManager:
                     self._last_refresh = now
 
                 # CPA sync (刷新 token + 存活检查 + 上传)
-                if now - self._last_cpa_sync >= self.cpa_sync_interval:
+                if now - self._last_cpa_sync >= self.cpa_sync_interval and _cpa_sync_configured():
                     print("[LifecycleManager] 开始 CPA 同步 (刷新+检查+上传)...")
                     refresh_and_sync_cpa()
                     self._last_cpa_sync = now
