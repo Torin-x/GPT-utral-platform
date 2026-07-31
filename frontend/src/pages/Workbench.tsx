@@ -71,6 +71,14 @@ type SaveState = 'loading' | 'saved' | 'dirty' | 'saving' | 'failed'
 type LogConnection = 'idle' | 'connecting' | 'connected' | 'polling' | 'closed'
 type LogAccountScope = 'all' | 'selected'
 
+type MailboxPoolItem = {
+  id: number
+  email: string
+  source: 'outlook' | 'generic_api' | 'icloud'
+  status: string
+  imported_at?: string
+}
+
 type StructuredLog = {
   id: number | string
   time: string
@@ -1583,6 +1591,122 @@ function getUpiWorkflowFallbackMessage(status: string, language: string) {
     return text(language, '提链成功，等待扫码支付或 API 支付入队。', 'Link ready; waiting for QR payment or API payment queueing.')
   }
   return ''
+}
+
+function mailboxSelectionKey(item: Pick<MailboxPoolItem, 'source' | 'id' | 'email'>) {
+  return `${item.source}:${item.id}:${item.email.toLowerCase()}`
+}
+
+const MAX_SELECTED_MAILBOXES = 1000
+
+function MailboxSelector({ selected, onSelectedChange, disabled, language }: {
+  selected: Map<string, MailboxPoolItem>
+  onSelectedChange: (next: Map<string, MailboxPoolItem>) => void
+  disabled: boolean
+  language: string
+}) {
+  const [items, setItems] = useState<MailboxPoolItem[]>([])
+  const [source, setSource] = useState('all')
+  const [search, setSearch] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [selectionError, setSelectionError] = useState('')
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const params = new URLSearchParams({ source, status_filter: 'available', limit: '5000' })
+      const response = await apiFetch(`/account-tools/email-pool?${params}`)
+      setItems(normalizeList(response) as MailboxPoolItem[])
+    } catch (caught) {
+      setItems([])
+      setError(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setLoading(false)
+    }
+  }, [source])
+
+  useEffect(() => { void load() }, [load])
+
+  const normalizedSearch = search.trim().toLowerCase()
+  const visible = items.filter((item) => !normalizedSearch || item.email.toLowerCase().includes(normalizedSearch))
+  const visibleKeys = visible.map(mailboxSelectionKey)
+  const allVisibleSelected = visibleKeys.length > 0 && visibleKeys.every((key) => selected.has(key))
+  const toggle = (item: MailboxPoolItem) => {
+    const next = new Map(selected)
+    const key = mailboxSelectionKey(item)
+    if (next.has(key)) next.delete(key)
+    else if (next.size < MAX_SELECTED_MAILBOXES) next.set(key, item)
+    else {
+      setSelectionError(text(language, `单次最多选择 ${MAX_SELECTED_MAILBOXES} 个邮箱`, `Select up to ${MAX_SELECTED_MAILBOXES} mailboxes per run`))
+      return
+    }
+    setSelectionError('')
+    onSelectedChange(next)
+  }
+  const toggleVisible = () => {
+    const next = new Map(selected)
+    if (allVisibleSelected) visible.forEach((item) => next.delete(mailboxSelectionKey(item)))
+    else visible.forEach((item) => {
+      if (next.size < MAX_SELECTED_MAILBOXES) next.set(mailboxSelectionKey(item), item)
+    })
+    setSelectionError(!allVisibleSelected && visibleKeys.some((key) => !next.has(key))
+      ? text(language, `已达到单次 ${MAX_SELECTED_MAILBOXES} 个邮箱上限`, `The ${MAX_SELECTED_MAILBOXES}-mailbox limit was reached`)
+      : '')
+    onSelectedChange(next)
+  }
+
+  return (
+    <div className="space-y-3 rounded-lg border border-[var(--border)] p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, '筛选邮箱进行注册', 'Filter mailboxes for registration')}</div>
+          <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '可选；未勾选时仍按注册数量从邮箱池自动领取。', 'Optional; without a selection, mailboxes are still claimed automatically by count.')}</div>
+        </div>
+        <div className="flex items-center gap-2">
+          <Badge variant={selected.size ? 'default' : 'secondary'}>{text(language, `已选 ${selected.size}`, `${selected.size} selected`)}</Badge>
+          {selected.size ? <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={() => onSelectedChange(new Map())}>{text(language, '清空', 'Clear')}</Button> : null}
+        </div>
+      </div>
+      <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_160px_auto]">
+        <label className="relative block">
+          <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+          <input value={search} onChange={(event) => setSearch(event.target.value)} disabled={disabled} className="control-surface pl-9" placeholder={text(language, '搜索邮箱', 'Search mailboxes')} />
+        </label>
+        <select value={source} onChange={(event) => setSource(event.target.value)} disabled={disabled} className="control-surface">
+          <option value="all">{text(language, '全部来源', 'All sources')}</option>
+          <option value="outlook">Outlook</option>
+          <option value="generic_api">{text(language, '通用 API', 'Generic API')}</option>
+          <option value="icloud">iCloud</option>
+        </select>
+        <Button type="button" variant="outline" size="sm" onClick={load} disabled={disabled || loading} title={text(language, '刷新邮箱池', 'Refresh mailbox pool')} aria-label={text(language, '刷新邮箱池', 'Refresh mailbox pool')}>
+          <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} />
+        </Button>
+      </div>
+      {error ? <div className="text-xs text-red-500">{error}</div> : null}
+      {selectionError ? <div className="text-xs text-amber-600 dark:text-amber-400">{selectionError}</div> : null}
+      <div className="max-h-64 overflow-auto border-y border-[var(--border)]">
+        <table className="w-full min-w-[560px] text-xs">
+          <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
+            <tr className="border-b border-[var(--border)]">
+              <th className="w-10 px-3 py-2 text-left"><input type="checkbox" checked={allVisibleSelected} disabled={disabled || visible.length === 0} onChange={toggleVisible} aria-label={text(language, '选择当前筛选结果', 'Select filtered results')} /></th>
+              <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '邮箱', 'Mailbox')}</th>
+              <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '来源', 'Source')}</th>
+              <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '导入时间', 'Imported')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {visible.length === 0 ? <tr><td colSpan={4} className="px-3 py-8 text-center text-[var(--text-muted)]">{loading ? text(language, '正在读取邮箱池…', 'Loading mailbox pool…') : text(language, '没有匹配的可用邮箱', 'No available mailboxes match')}</td></tr> : visible.map((item) => {
+              const key = mailboxSelectionKey(item)
+              return <tr key={key} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-hover)]"><td className="px-3 py-2.5"><input type="checkbox" checked={selected.has(key)} disabled={disabled} onChange={() => toggle(item)} aria-label={item.email} /></td><td className="px-3 py-2.5 font-medium text-[var(--text-primary)]">{item.email}</td><td className="px-3 py-2.5"><Badge variant="secondary">{item.source === 'icloud' ? 'iCloud' : item.source === 'generic_api' ? text(language, '通用 API', 'Generic API') : 'Outlook'}</Badge></td><td className="px-3 py-2.5 font-mono text-[10px] text-[var(--text-muted)]">{formatTime(item.imported_at)}</td></tr>
+            })}
+          </tbody>
+        </table>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]"><span>{text(language, `当前显示 ${visible.length} 个可用邮箱`, `${visible.length} available mailboxes shown`)}</span><Button type="button" variant="outline" size="sm" disabled={disabled || visible.length === 0} onClick={toggleVisible}>{allVisibleSelected ? text(language, '取消当前结果', 'Deselect filtered') : text(language, '选择当前结果', 'Select filtered')}</Button></div>
+    </div>
+  )
 }
 
 function AccountSelector({ selected, onSelectedChange, disabled, language, enhanced = false, showUpiWorkflow = false, allowCodexFollowup = false, allowSubscriptionCancel = false, selectable = true, showSort = false, defaultSortBy = 'created_at', activityModule, codexFollowup = {} }: {
@@ -3154,6 +3278,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const [parsedCredentials, setParsedCredentials] = useState<ParsedCredential[]>([])
   const [selectedCredentials, setSelectedCredentials] = useState<Set<string>>(new Set())
   const [selectedAccounts, setSelectedAccounts] = useState<Set<string>>(new Set())
+  const [selectedMailboxes, setSelectedMailboxes] = useState<Map<string, MailboxPoolItem>>(new Map())
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [run, setRun] = useState<any>(null)
   const [task, setTask] = useState<any>(null)
@@ -3469,7 +3594,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       setPageError(upiReadiness.errors.join('；'))
       return
     }
-    if (moduleKey === 'register' && mode === 'auto_register' && Number(config.count || 1) > Number(emailInventory.available || 0)) {
+    const requestedRegistrationCount = selectedMailboxes.size || Number(config.count || 1)
+    if (moduleKey === 'register' && mode === 'auto_register' && requestedRegistrationCount > Number(emailInventory.available || 0)) {
       setPageError(text(language, `未使用邮箱只剩 ${Number(emailInventory.available || 0)} 个，少于本次注册数量。`, `Only ${Number(emailInventory.available || 0)} unused mailboxes remain, fewer than this run requires.`))
       return
     }
@@ -3496,13 +3622,15 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
           profile_id: savedProfile?.id || profile?.id,
           client_request_id: crypto.randomUUID(),
           concurrency: Number(config.concurrency || 1),
-          count: Number(isInventoryWorkbench && mode === 'existing_accounts' ? inventoryTarget : config.count || 1),
+          count: Number(isInventoryWorkbench && mode === 'existing_accounts' ? inventoryTarget : moduleKey === 'register' && mode === 'auto_register' && selectedMailboxes.size ? selectedMailboxes.size : config.count || 1),
           account_ids: mode === 'existing_accounts' ? Array.from(selectedAccounts) : undefined,
           account_batch_target: isInventoryWorkbench && mode === 'existing_accounts' ? inventoryTarget : undefined,
           account_scan_limit: isInventoryWorkbench ? accountScanLimit : undefined,
           smart_account_refill: isInventoryWorkbench ? smartAccountRefill : undefined,
           credential_text: mode === 'manual_token' ? selectedParsed.map((item) => item.raw).join('\n') : undefined,
-          inputs: mode === 'manual_token'
+          inputs: moduleKey === 'register' && mode === 'auto_register' && selectedMailboxes.size
+            ? Array.from(selectedMailboxes.values()).map((item) => ({ email: item.email, mailbox_source: item.source, mailbox_id: item.id }))
+            : mode === 'manual_token'
             ? selectedParsed.map((item) => ({ credential_input_id: item.credentialInputId, fingerprint: item.fingerprint, value: item.raw }))
             : undefined,
           options: config,
@@ -3860,8 +3988,9 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             {mode === 'auto_register' ? (
               <div className="space-y-4">
                 {moduleKey === 'register' || moduleKey === 'kakao' ? <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5"><div><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, '邮箱库存', 'Mailbox inventory')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '注册成功后自动标记已使用；失败按旧项目规则回收或停用。', 'Successful registrations are marked used; failures follow the source recycle/disable rules.')}</div></div><Badge variant={Number(emailInventory.available || 0) >= Number(config.count || 1) ? 'success' : 'warning'}>{text(language, `剩余 ${Number(emailInventory.available || 0)}`, `${Number(emailInventory.available || 0)} remaining`)}</Badge></div> : null}
+                {moduleKey === 'register' ? <MailboxSelector selected={selectedMailboxes} onSelectedChange={setSelectedMailboxes} disabled={runActive} language={language} /> : null}
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <div><FieldLabel>{text(language, '注册数量', 'Registration count')}</FieldLabel><input type="number" min="1" max="1000" value={config.count || 1} disabled={runActive} onChange={(event) => updateConfig('count', Number(event.target.value))} className="control-surface" /></div>
+                  <div><FieldLabel>{selectedMailboxes.size ? text(language, '已选注册数量', 'Selected registration count') : text(language, '注册数量', 'Registration count')}</FieldLabel><input type="number" min="1" max="1000" value={selectedMailboxes.size || config.count || 1} disabled={runActive || selectedMailboxes.size > 0} onChange={(event) => updateConfig('count', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={config.concurrency || 1} disabled={runActive} onChange={(event) => updateConfig('concurrency', Number(event.target.value))} className="control-surface" /></div>
                 </div>
                 <div className="grid gap-2 sm:grid-cols-3">

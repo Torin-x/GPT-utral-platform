@@ -1687,6 +1687,12 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 "name": str(item.get("name") or ""),
                 "birthday": str(item.get("birthday") or ""),
                 "proxy": registration_proxy,
+                "mailbox_source": str(
+                    _credential_from_payload(item).get("mailbox_source") or ""
+                ),
+                "mailbox_id": int(
+                    _credential_from_payload(item).get("mailbox_id") or 0
+                ),
             },
             config=config,
             on_event=lambda event: _handle_bridge_event(repository, item_id, logger, event),

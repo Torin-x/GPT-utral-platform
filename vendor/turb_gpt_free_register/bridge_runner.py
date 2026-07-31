@@ -83,6 +83,74 @@ def _logical_pool_summary(rows: list[dict[str, Any]]) -> dict[str, int]:
     return summary
 
 
+def _update_selected_mailbox(
+    legacy_db: Any,
+    *,
+    source: str,
+    mailbox_id: int,
+    email: str,
+    status: str,
+    note: str | None = None,
+    require_available: bool = False,
+) -> None:
+    """Atomically validate and update one explicitly selected mailbox row."""
+    normalized_source = str(source or "").strip().lower()
+    if normalized_source not in {"outlook", "generic_api", "icloud"}:
+        raise ValueError("selected mailbox source is invalid")
+    if int(mailbox_id or 0) <= 0 or not str(email or "").strip():
+        raise ValueError("selected mailbox identity is incomplete")
+
+    rows = (
+        legacy_db._load_outlook()
+        if normalized_source == "outlook"
+        else legacy_db._load_generic_api_emails()
+    )
+    row = next(
+        (
+            item
+            for item in rows
+            if int(item.get("id") or 0) == int(mailbox_id)
+        ),
+        None,
+    )
+    logical_source = (
+        "outlook"
+        if normalized_source == "outlook"
+        else "icloud"
+        if row is not None and _is_icloud_pool_row(row)
+        else "generic_api"
+    )
+    if (
+        row is None
+        or logical_source != normalized_source
+        or str(row.get("email") or "").strip().casefold()
+        != str(email).strip().casefold()
+    ):
+        raise RuntimeError("所选邮箱已不存在，请刷新邮箱列表后重试")
+    current_status = str(row.get("status") or "available").strip().lower()
+    if require_available and current_status != "available":
+        raise RuntimeError(
+            f"所选邮箱已不可领取（当前状态: {current_status}），请刷新邮箱列表后重试"
+        )
+
+    row["status"] = status
+    if status == "available":
+        row["used_at"] = None
+    else:
+        row["used_at"] = row.get("used_at") or legacy_db._now()
+    if note is not None:
+        row["note"] = note
+    row["copy_line"] = (
+        legacy_db._outlook_line(row)
+        if normalized_source == "outlook"
+        else legacy_db._generic_api_email_line(row)
+    )
+    if normalized_source == "outlook":
+        legacy_db._save_outlook(rows)
+    else:
+        legacy_db._save_generic_api_emails(rows)
+
+
 def _apply_generic_record_metadata(legacy_db: Any, records: list[dict[str, Any]]) -> None:
     rows = legacy_db._load_generic_api_emails()
     changed = False
@@ -1672,6 +1740,25 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     email = str(data.get("email") or "").strip()
     name = str(data.get("name") or "").strip()
     birthday = str(data.get("birthday") or "").strip()
+    mailbox_source = str(data.get("mailbox_source") or "").strip().lower()
+    mailbox_id = int(data.get("mailbox_id") or 0)
+    selected_mailbox_claimed = False
+    if email and mailbox_source and mailbox_id:
+        from core import db as legacy_db
+
+        emit("progress", stage="registration_material", message="正在领取所选注册邮箱")
+        with legacy_email_pool_lock(runtime):
+            _update_selected_mailbox(
+                legacy_db,
+                source=mailbox_source,
+                mailbox_id=mailbox_id,
+                email=email,
+                status="used",
+                note="注册工作台已领取",
+                require_available=True,
+            )
+        selected_mailbox_claimed = True
+        emit("progress", stage="registration_material_ready", message="所选注册邮箱已就绪")
     if not email:
         # Reuse the source project's original material selection rules without
         # copying or rewriting its email-pool and OTP core.
@@ -1745,6 +1832,20 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
                     birthday=birthday or "1995-05-15",
                     proxy=resolved_registration_proxy or None,
                 )
+        except Exception as exc:
+            if selected_mailbox_claimed:
+                from core import db as legacy_db
+
+                with legacy_email_pool_lock(runtime):
+                    _update_selected_mailbox(
+                        legacy_db,
+                        source=mailbox_source,
+                        mailbox_id=mailbox_id,
+                        email=email,
+                        status="failed",
+                        note=f"注册失败，已移出自动队列: {str(exc)[:180]}",
+                    )
+            raise
         finally:
             reporter.close()
             active_reporter = None
@@ -1759,6 +1860,18 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         if attempt < attempts:
             log(str(result.get("error") or "registration failed"), stage="registering", level="warning")
     if not result.get("success"):
+        if selected_mailbox_claimed:
+            from core import db as legacy_db
+
+            with legacy_email_pool_lock(runtime):
+                _update_selected_mailbox(
+                    legacy_db,
+                    source=mailbox_source,
+                    mailbox_id=mailbox_id,
+                    email=email,
+                    status="failed",
+                    note=f"注册失败，已移出自动队列: {str(result.get('error') or '')[:180]}",
+                )
         raise RuntimeError(str(result.get("error") or "registration failed"))
     headless_registration._browser_session = original_browser_session
     registration = {**captured, **result}

@@ -2796,6 +2796,24 @@ class WorkbenchesService:
             return prepared
 
         raw_inputs = [dict(item) for item in payload.get("inputs") or [] if isinstance(item, dict)]
+        if len(raw_inputs) > 1000:
+            raise ValueError("单次最多选择 1000 个邮箱")
+        seen_mailboxes: set[tuple[str, int, str]] = set()
+        for source in raw_inputs:
+            mailbox_source = str(source.get("mailbox_source") or "").strip().lower()
+            mailbox_id = int(source.get("mailbox_id") or 0)
+            mailbox_email = str(source.get("email") or "").strip()
+            has_mailbox_identity = bool(mailbox_source or mailbox_id)
+            if not has_mailbox_identity:
+                continue
+            if mailbox_source not in {"outlook", "generic_api", "icloud"}:
+                raise ValueError("所选邮箱来源无效，请刷新邮箱列表后重试")
+            if mailbox_id <= 0 or not mailbox_email:
+                raise ValueError("所选邮箱信息不完整，请刷新邮箱列表后重试")
+            mailbox_key = (mailbox_source, mailbox_id, mailbox_email.casefold())
+            if mailbox_key in seen_mailboxes:
+                raise ValueError(f"所选邮箱重复: {mailbox_email}")
+            seen_mailboxes.add(mailbox_key)
         count = max(int(payload.get("count") or len(raw_inputs) or 1), 1)
         if raw_inputs and len(raw_inputs) > count:
             count = len(raw_inputs)
