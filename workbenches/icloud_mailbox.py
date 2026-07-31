@@ -327,6 +327,7 @@ def wait_for_verification_code(
 
     while time.monotonic() < deadline:
         result: dict[str, Any] = {}
+        terminal_error: ICloudMailboxError | None = None
         try:
             result = fetch_verification_code(
                 access_key,
@@ -344,7 +345,7 @@ def wait_for_verification_code(
                 last_error = "验证码尚未送达"
         except ICloudMailboxError as exc:
             if not exc.retryable:
-                raise
+                terminal_error = exc
             last_error = str(exc)
 
         # The pickup page reads this endpoint, and it can contain a fresh
@@ -365,6 +366,8 @@ def wait_for_verification_code(
         except ICloudMailboxError as exc:
             if log:
                 log(f"iCloud 收件箱历史兜底暂不可用: {exc}")
+            if terminal_error is not None:
+                raise terminal_error
 
         delay = max(interval, float(result.get("retry_after") or 0.0))
 

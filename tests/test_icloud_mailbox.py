@@ -245,6 +245,65 @@ def test_wait_for_verification_code_uses_fresh_inbox_code_when_latest_is_stale(
     assert messages == ["iCloud latest-code 接口滞后，已从收件箱历史获取新验证码"]
 
 
+def test_wait_for_verification_code_falls_back_to_account_inbox_on_missing_latest():
+    captured = []
+
+    class Client:
+        def get(self, url, **_kwargs):
+            captured.append(url)
+            if url.endswith("/api/v1/verification-code"):
+                return _Response(404, {})
+            return _Response(
+                200,
+                {
+                    "messages": [
+                        {
+                            "verification_code": "456789",
+                            "received_at": "2026-07-31T12:00:00+00:00",
+                        }
+                    ]
+                },
+            )
+
+    code = wait_for_verification_code(
+        "private/key",
+        base_url="https://account.example.test/mail",
+        session=Client(),
+        max_wait=10,
+        sleep=lambda _seconds: None,
+    )
+
+    assert code == "456789"
+    assert captured == [
+        "https://account.example.test/mail/api/v1/verification-code",
+        "https://account.example.test/mail/api/inbox/private%2Fkey",
+    ]
+
+
+def test_wait_for_verification_code_preserves_invalid_key_when_both_endpoints_fail():
+    captured = []
+
+    class Client:
+        def get(self, url, **_kwargs):
+            captured.append(url)
+            return _Response(404, {})
+
+    with pytest.raises(ICloudMailboxError, match="密钥不可用") as raised:
+        wait_for_verification_code(
+            "private-key",
+            base_url="https://account.example.test/mail",
+            session=Client(),
+            max_wait=10,
+            sleep=lambda _seconds: None,
+        )
+
+    assert raised.value.code == "access_key_invalid"
+    assert captured == [
+        "https://account.example.test/mail/api/v1/verification-code",
+        "https://account.example.test/mail/api/inbox/private-key",
+    ]
+
+
 def test_rate_limit_uses_retry_after_and_invalid_key_is_terminal():
     class RateLimitedClient:
         def get(self, *_args, **_kwargs):
