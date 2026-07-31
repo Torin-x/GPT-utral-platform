@@ -13,7 +13,7 @@ from platforms.chatgpt.constants import CODEX_CLIENT_ID, CODEX_REDIRECT_URI, COD
 from platforms.chatgpt.oauth import generate_oauth_url, submit_callback_url
 
 
-_ICLOUD_CODE_URL = "https://icloud.rangertalking.com/api/v1/verification-code"
+_ICLOUD_CODE_URL = "https://mail.98104.cn/api/v1/verification-code"
 
 
 def _codex_mailbox_material(account: Any) -> dict[str, str]:

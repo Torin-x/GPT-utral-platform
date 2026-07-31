@@ -163,7 +163,7 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
             "source": "icloud",
             "email": account.email,
             "access_key": "icloud-secret",
-            "code_url": "https://icloud.rangertalking.com/api/v1/verification-code",
+            "code_url": "https://mail.98104.cn/api/v1/verification-code",
         },
     }
     assert bridge_calls[0][1]["config"] == {

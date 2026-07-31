@@ -79,7 +79,7 @@ CODEX_STATUS_ALIASES = {
     "stopped": "cancelled",
     "canceled": "cancelled",
 }
-ICLOUD_PICKUP_URL = "https://icloud.rangertalking.com/pickup"
+ICLOUD_PICKUP_URL = "https://mail.98104.cn/pickup"
 _WORKBENCH_INVENTORY_CREATE_LOCK = threading.Lock()
 _ACTIVE_WORKBENCH_STATUSES = {"pending", "claimed", "running", "cancel_requested"}
 _TASK_TO_WORKBENCH_TERMINAL = {

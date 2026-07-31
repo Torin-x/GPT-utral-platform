@@ -27,7 +27,7 @@ _ICLOUD_LINE_RE = re.compile(
     r"^(?P<email>[^\s@]+@icloud\.com)\s*-\s*(?P<access_key>\S+)\s*$",
     re.IGNORECASE,
 )
-_ICLOUD_CODE_URL = "https://icloud.rangertalking.com/api/v1/verification-code"
+_ICLOUD_CODE_URL = "https://mail.98104.cn/api/v1/verification-code"
 
 
 def _utcnow() -> datetime:

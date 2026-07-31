@@ -272,7 +272,7 @@ def test_email_import_auto_detects_icloud_account_key_format_and_hides_key(clien
     assert provider["provider_name"] == "icloud"
     assert provider["credentials"]["access_key"] == access_key
     assert provider["credentials"]["code_url"] == (
-        "https://icloud.rangertalking.com/api/v1/verification-code"
+        "https://mail.98104.cn/api/v1/verification-code"
     )
     assert provider["credentials"]["original_line"] == line
 
@@ -290,7 +290,7 @@ def test_unpicked_icloud_account_exports_key_and_pickup_url_without_token(client
     email = "unpicked-export@icloud.com"
     access_key = "ICLOUD_PICKUP_KEY_123"
     expected_line = (
-        f"{email}---{access_key}---https://icloud.rangertalking.com/pickup"
+        f"{email}---{access_key}---https://mail.98104.cn/pickup"
     )
     with Session(engine) as session:
         model = AccountModel(platform="chatgpt", email=email, password="")
@@ -308,7 +308,7 @@ def test_unpicked_icloud_account_exports_key_and_pickup_url_without_token(client
                     "login_identifier": email,
                     "credentials": {
                         "access_key": access_key,
-                        "code_url": "https://icloud.rangertalking.com/api/v1/verification-code",
+                        "code_url": "https://mail.98104.cn/api/v1/verification-code",
                     },
                 }
             ],
@@ -336,7 +336,7 @@ def test_unpicked_icloud_account_exports_key_and_pickup_url_without_token(client
     second_email = "unpicked-export-2@icloud.com"
     second_key = "ICLOUD_PICKUP_KEY_456"
     second_line = (
-        f"{second_email}---{second_key}---https://icloud.rangertalking.com/pickup"
+        f"{second_email}---{second_key}---https://mail.98104.cn/pickup"
     )
     with Session(engine) as session:
         second_model = AccountModel(platform="chatgpt", email=second_email, password="")

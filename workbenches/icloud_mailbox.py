@@ -8,7 +8,7 @@ from typing import Any, Callable
 import requests
 
 
-ICLOUD_API_BASE = "https://icloud.rangertalking.com"
+ICLOUD_API_BASE = "https://mail.98104.cn"
 ICLOUD_VERIFICATION_CODE_URL = f"{ICLOUD_API_BASE}/api/v1/verification-code"
 
 
