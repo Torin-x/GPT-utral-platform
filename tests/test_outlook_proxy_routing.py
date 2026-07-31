@@ -140,7 +140,7 @@ print(json.dumps({
     }
 
 
-def test_bridge_normalizes_legacy_smsbower_codex_defaults(tmp_path):
+def test_bridge_preserves_runtime_smsbower_max_price(tmp_path):
     runtime = tmp_path / "legacy" / "turb-gpt-free-register"
     runtime.mkdir(parents=True)
     (runtime / ".env").write_text(
@@ -172,7 +172,7 @@ print(json.dumps({"country": codex.SMS_COUNTRY, "pool": codex.SMS_COUNTRY_POOL, 
     assert json.loads(result.stdout.strip()) == {
         "country": "48",
         "pool": ["48", "95", "143"],
-        "max_price": "0.25",
+        "max_price": "0.06",
     }
 
 

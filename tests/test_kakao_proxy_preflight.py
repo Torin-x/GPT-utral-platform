@@ -371,3 +371,103 @@ def test_kakao_split_mode_reuses_one_device_id_for_all_me_preflights(monkeypatch
     assert len(device_ids) == 2
     assert device_ids[0]
     assert device_ids[0] == device_ids[1]
+
+
+def test_kakao_checkout_headers_keep_stable_browser_context():
+    headers = kakao_extract.checkout_api_headers(
+        "access-token",
+        "https://chatgpt.com/checkout/openai_llc/cs_test",
+        "/backend-api/payments/checkout/approve",
+        device_id="attempt-device-id",
+    )
+
+    assert headers["Origin"] == "https://chatgpt.com"
+    assert headers["Referer"].endswith("/checkout/openai_llc/cs_test")
+    assert headers["oai-device-id"] == "attempt-device-id"
+    assert headers["Cookie"] == "oai-did=attempt-device-id"
+    assert headers["Oai-Language"] == "ko-KR"
+    assert headers["X-OpenAI-Target-Path"] == "/backend-api/payments/checkout/approve"
+    assert headers["X-OpenAI-Target-Route"] == "/backend-api/payments/checkout/approve"
+
+
+def test_kakao_approve_reuses_supplied_session_and_reports_edge_details(monkeypatch):
+    captured = {}
+
+    class Response:
+        status_code = 403
+        text = "<html>request denied</html>"
+        headers = {
+            "Content-Type": "text/html; charset=UTF-8",
+            "Server": "cloudflare",
+            "CF-Ray": "test-ray-ICN",
+        }
+
+        @staticmethod
+        def json():
+            raise ValueError("not json")
+
+    class Session:
+        def post(self, url, **kwargs):
+            captured["url"] = url
+            captured.update(kwargs)
+            return Response()
+
+    monkeypatch.setattr(
+        kakao_extract,
+        "new_session",
+        lambda _proxy: pytest.fail("shared approve session should be reused"),
+    )
+
+    result = kakao_extract.approve_checkout_once(
+        "access-token",
+        "cs_test",
+        "openai_llc",
+        "http://kr-proxy.example:8080",
+        outer_proxy="",
+        stop_event=None,
+        label="primary",
+        device_id="attempt-device-id",
+        session=Session(),
+    )
+
+    assert result["state"] == "http_403"
+    assert captured["url"].endswith("/backend-api/payments/checkout/approve")
+    assert captured["headers"]["oai-device-id"] == "attempt-device-id"
+    assert captured["headers"]["Cookie"] == "oai-did=attempt-device-id"
+    assert captured["headers"]["X-OpenAI-Target-Route"].endswith("/checkout/approve")
+    assert "content_type=text/html" in result["error"]
+    assert "server=cloudflare" in result["error"]
+    assert "cf_ray=test-ray-ICN" in result["error"]
+    assert "body=<html>request denied</html>" in result["error"]
+
+
+def test_kakao_split_mode_passes_preflight_device_id_to_link(monkeypatch):
+    captured = {}
+
+    def fake_candidate_pair(*_args, device_id, **_kwargs):
+        captured["preflight_device_id"] = device_id
+        return True, "KR/VN ready"
+
+    def fake_kakao_link(*_args, device_id, **_kwargs):
+        captured["link_device_id"] = device_id
+        return {"provider_redirect_url": "https://nicepay.example/redirect"}
+
+    monkeypatch.setenv("KAKAO_SEEDS_PER_ROUND", "1")
+    monkeypatch.setenv("KAKAO_MAX_RETRY", "1")
+    monkeypatch.setenv("KAKAO_PREFLIGHT_WORKERS", "1")
+    monkeypatch.setenv("KAKAO_APPROVE_WORKERS", "1")
+    monkeypatch.setattr(kakao_extract, "resolve_outer_proxy", lambda: "")
+    monkeypatch.setattr(kakao_extract, "verify_candidate_pair", fake_candidate_pair)
+    monkeypatch.setattr(kakao_extract, "kakao_link", fake_kakao_link)
+    monkeypatch.setattr(kakao_extract, "save_final_result", lambda _url: None)
+    monkeypatch.setattr(kakao_extract, "log", lambda *_args, **_kwargs: None)
+
+    result = kakao_extract.run_split_proxy_mode(
+        "access-token",
+        ["kr-main", "kr-approve"],
+        ["vn-main"],
+    )
+
+    assert result == 0
+    assert captured["preflight_device_id"]
+    assert captured["link_device_id"] == captured["preflight_device_id"]
