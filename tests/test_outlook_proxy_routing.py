@@ -329,6 +329,83 @@ finally:
     }
 
 
+def test_phone_region_code_uses_e164_number_metadata():
+    result = _run_legacy(
+        """
+import json
+from core.roxy_codex_oauth import _phone_region_code
+print(json.dumps({
+    "tajikistan": _phone_region_code("+992926109948"),
+    "thailand": _phone_region_code("+66812345678"),
+    "united_states": _phone_region_code("+14155552671"),
+}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "tajikistan": "TJ",
+        "thailand": "TH",
+        "united_states": "US",
+    }
+
+
+def test_smsbower_cancel_does_not_wait_for_grizzly_limit():
+    result = _run_legacy(
+        """
+import json
+import time
+from core import sms_provider
+
+calls = []
+sms_provider._cfg.SMS_PROVIDER = "smsbower"
+sms_provider._ACQUIRED_AT["activation-1"] = time.time()
+sms_provider.time.sleep = lambda seconds: calls.append(["sleep", seconds])
+sms_provider.set_status = lambda activation_id, status, http=None: calls.append(
+    ["set_status", activation_id, status]
+)
+
+class Http:
+    def close(self):
+        calls.append(["close"])
+
+sms_provider._do_cancel_sync("activation-1", Http)
+print(json.dumps(calls))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == [
+        ["set_status", "activation-1", 8],
+        ["close"],
+    ]
+
+
+def test_whatsapp_failure_requires_checked_channel_radio():
+    result = _run_legacy(
+        """
+import json
+from core import roxy_codex_oauth
+roxy_codex_oauth._is_phone_code_state = lambda _state: False
+body_only = roxy_codex_oauth._classify_phone_page_failure({
+    "bodyText": "SMS is the default. WhatsApp may also be available.",
+    "radios": [],
+})
+checked = roxy_codex_oauth._classify_phone_page_failure({
+    "bodyText": "Choose a channel",
+    "radios": [{"value": "whatsapp", "checked": True}],
+})
+print(json.dumps({"body_only": body_only, "checked": checked}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "body_only": "",
+        "checked": "whatsapp_channel",
+    }
+
+
 def test_outlook_transport_failure_is_not_reported_as_otp_timeout():
     result = _run_legacy(
         """

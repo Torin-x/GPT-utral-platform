@@ -11,6 +11,7 @@ from application.tasks import (
     claim_next_runnable_task,
     execute_task,
     mark_incomplete_tasks_interrupted,
+    task_runtime_account_keys,
 )
 
 
@@ -145,6 +146,19 @@ class TaskRuntime:
         self._reap_workers()
         with self._lock:
             available_slots = self.max_parallel_tasks - len(self._workers)
+            workers = list(self._workers.items())
+
+        # Refresh item-level locks outside the runtime mutex. Workbench item
+        # completion is persisted by its worker, so this observes terminal
+        # accounts without blocking worker cleanup on a database round trip.
+        for task_id, state in workers:
+            refreshed_keys = task_runtime_account_keys(task_id, state.account_keys)
+            with self._lock:
+                current = self._workers.get(task_id)
+                if current is state:
+                    current.account_keys = refreshed_keys
+
+        with self._lock:
             running_lane_usage: dict[str, int] = {}
             busy_account_keys: set[str] = set()
             for state in self._workers.values():

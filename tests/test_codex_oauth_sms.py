@@ -109,6 +109,14 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
         platform="chatgpt",
         email="passwordless@example.com",
         password="",
+        provider_accounts=[
+            {
+                "provider_type": "mailbox",
+                "provider_name": "icloud",
+                "login_identifier": "passwordless@example.com",
+                "credentials": {"access_key": "icloud-secret"},
+            }
+        ],
     )
 
     class Repository:
@@ -149,13 +157,77 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
         "email": account.email,
     }
     assert bridge_calls[0][0] == "codex.oauth"
-    assert bridge_calls[0][1]["input_data"] == {"email": account.email}
+    assert bridge_calls[0][1]["input_data"] == {
+        "email": account.email,
+        "mailbox": {
+            "source": "icloud",
+            "email": account.email,
+            "access_key": "icloud-secret",
+            "code_url": "https://icloud.rangertalking.com/api/v1/verification-code",
+        },
+    }
     assert bridge_calls[0][1]["config"] == {
         "local_proxy": "socks5h://127.0.0.1:7898",
         "outlook_proxy": "socks5h://127.0.0.1:7898",
         "sms_proxy": "socks5h://127.0.0.1:7898",
     }
     assert repository.updates
+
+
+def test_legacy_codex_oauth_passes_sms_provider_overrides(monkeypatch):
+    account = AccountRecord(
+        id=18,
+        platform="chatgpt",
+        email="sms-config@example.com",
+        password="",
+    )
+
+    class Repository:
+        def get(self, account_id):
+            return account if int(account_id) == account.id else None
+
+        def update(self, *_args, **_kwargs):
+            return None
+
+    class SettingsRepository:
+        def resolve_runtime_settings(self, provider_type, provider_key, overrides):
+            assert (provider_type, provider_key, overrides) == ("sms", "smsbower", {})
+            return {
+                "smsbower_api_key": "sms-secret",
+                "smsbower_max_price": "0.12",
+            }
+
+    calls = []
+    monkeypatch.setattr(
+        "infrastructure.provider_settings_repository.ProviderSettingsRepository",
+        SettingsRepository,
+    )
+    monkeypatch.setattr(
+        "services.legacy_engine_bridge.legacy_engine_bridge.run",
+        lambda operation, **kwargs: calls.append((operation, kwargs)) or {
+            "ok": True,
+            "status": "succeeded",
+            "credentials": {"access_token": "codex-at"},
+        },
+    )
+
+    CtfPlusAccountsService(repository=Repository()).run_codex_oauth_browser(
+        account_id=account.id,
+        browser_mode="legacy_cloak",
+        sms_provider="smsbower",
+        sms_service="dr",
+        sms_country="48",
+    )
+
+    assert calls[0][1]["config"] == {
+        "legacy_sms_provider": "smsbower",
+        "legacy_smsbower_api_base": "https://smsbower.page/stubs/handler_api.php",
+        "legacy_sms_api_key": "sms-secret",
+        "legacy_sms_service": "dr",
+        "legacy_sms_country": "48",
+        "legacy_sms_country_pool": ["48"],
+        "legacy_sms_max_price": "0.12",
+    }
 
 
 def test_non_legacy_codex_oauth_still_requires_account_password():

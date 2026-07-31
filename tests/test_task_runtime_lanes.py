@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+from sqlmodel import Session
 
 from application.tasks import (
     TASK_TYPE_CODEX_OAUTH,
@@ -10,8 +11,10 @@ from application.tasks import (
     claim_next_runnable_task,
     create_codex_oauth_task,
     create_workbench_pipeline_task,
+    task_runtime_account_keys,
     task_runtime_lane,
 )
+from core.db import WorkbenchRunItemModel, WorkbenchRunModel, engine
 
 
 def test_runtime_retries_after_transient_database_pool_timeout(monkeypatch):
@@ -124,3 +127,51 @@ def test_saved_codex_capacity_allows_multiple_single_account_tasks(monkeypatch):
     )
     assert second is not None
     assert second["lane"] == "codex_oauth"
+
+
+def test_completed_workbench_item_releases_only_that_account_lock(monkeypatch):
+    from core.config_store import config_store
+
+    monkeypatch.setattr(config_store, "get", lambda *_args, **_kwargs: "2")
+    run_id = "run_dynamic_account_locks"
+    workbench = create_workbench_pipeline_task(
+        {
+            "platform": "chatgpt",
+            "module_key": "kakao",
+            "run_id": run_id,
+            "items": [
+                {"run_item_id": 1, "account_id": 501},
+                {"run_item_id": 2, "account_id": 502},
+            ],
+        }
+    )
+    with Session(engine) as session:
+        session.add(
+            WorkbenchRunModel(
+                id=run_id,
+                task_id=workbench["task_id"],
+                module_key="kakao",
+                entry_mode="existing_accounts",
+                total=2,
+            )
+        )
+        session.add_all(
+            [
+                WorkbenchRunItemModel(run_id=run_id, sequence=1, account_id=501, status="succeeded"),
+                WorkbenchRunItemModel(run_id=run_id, sequence=2, account_id=502, status="running"),
+            ]
+        )
+        session.commit()
+
+    assert task_runtime_account_keys(
+        workbench["task_id"], {"account:501", "account:502"}
+    ) == {"account:502"}
+    create_codex_oauth_task(
+        {"platform": "chatgpt", "ids": [501], "concurrency": 1}
+    )
+    claimed = claim_next_runnable_task(
+        running_lane_usage={"link_payment": 1},
+        busy_account_keys={"account:502"},
+    )
+    assert claimed is not None
+    assert claimed["lane"] == "codex_oauth"

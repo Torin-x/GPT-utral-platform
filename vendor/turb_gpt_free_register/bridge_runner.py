@@ -907,6 +907,47 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
     ).strip()
     codex_config.SMS_PROXY = sms_proxy
     legacy_config.SMS_PROXY = sms_proxy
+    sms_keys = {
+        "legacy_sms_provider": "SMS_PROVIDER",
+        "legacy_sms_api_base": "SMS_API_BASE",
+        "legacy_smsbower_api_base": "SMSBOWER_API_BASE",
+        "legacy_sms_api_key": "SMS_API_KEY",
+        "legacy_sms_country": "SMS_COUNTRY",
+        "legacy_sms_service": "SMS_SERVICE",
+        "legacy_sms_min_price": "SMS_MIN_PRICE",
+        "legacy_sms_max_price": "SMS_MAX_PRICE",
+        "legacy_sms_max_retries": "SMS_MAX_RETRIES",
+        "legacy_sms_code_wait": "SMS_CODE_WAIT",
+        "legacy_sms_poll_interval": "SMS_POLL_INTERVAL",
+    }
+    for source_key, target_key in sms_keys.items():
+        if source_key not in config or config.get(source_key) in (None, ""):
+            continue
+        value = config.get(source_key)
+        if target_key in {
+            "SMS_MAX_RETRIES",
+            "SMS_CODE_WAIT",
+            "SMS_POLL_INTERVAL",
+        }:
+            value = int(value)
+        setattr(codex_config, target_key, value)
+        setattr(legacy_config, target_key, value)
+    if "legacy_sms_country_pool" in config:
+        raw_pool = config.get("legacy_sms_country_pool") or []
+        if isinstance(raw_pool, str):
+            country_pool = [
+                value.strip()
+                for value in raw_pool.replace(",", "\n").splitlines()
+                if value.strip()
+            ]
+        else:
+            country_pool = [
+                str(value or "").strip()
+                for value in raw_pool
+                if str(value or "").strip()
+            ]
+        codex_config.SMS_COUNTRY_POOL = country_pool
+        legacy_config.SMS_COUNTRY_POOL = country_pool
     proxy_config._PROXY_STATE_FILE = runtime / "注册代理状态.json"
     registration_pool = str(config.get("registration_proxy_pool") or "").strip()
     if not registration_pool:
@@ -928,6 +969,47 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
             else ""
         )
     return runtime
+
+
+def _apply_codex_sms_safety_defaults(config: dict[str, Any]) -> None:
+    """Avoid legacy SMSBower settings that only expose WhatsApp countries."""
+    from config import codex as codex_config
+    import config as legacy_config
+
+    if str(getattr(codex_config, "SMS_PROVIDER", "") or "").strip().lower() != "smsbower":
+        return
+    explicit_country = any(
+        key in config and config.get(key) not in (None, "", [])
+        for key in ("legacy_sms_country", "legacy_sms_country_pool")
+    )
+    if not explicit_country:
+        pool = [
+            str(value or "").strip()
+            for value in (getattr(codex_config, "SMS_COUNTRY_POOL", []) or [])
+            if str(value or "").strip()
+        ]
+        # Thailand (SMSBower country 52) is the known OpenAI SMS route. The
+        # older pool contains low-cost WhatsApp-only countries instead.
+        if pool != ["52"]:
+            codex_config.SMS_COUNTRY = "52"
+            codex_config.SMS_COUNTRY_POOL = ["52"]
+            legacy_config.SMS_COUNTRY = "52"
+            legacy_config.SMS_COUNTRY_POOL = ["52"]
+            logging.getLogger(__name__).warning(
+                "[Codex] legacy SMSBower 国家池不适合 OpenAI SMS，自动切换到 Thailand (52)"
+            )
+    if "legacy_sms_max_price" not in config:
+        raw_max = str(getattr(codex_config, "SMS_MAX_PRICE", "") or "").strip()
+        try:
+            max_price = float(raw_max) if raw_max else 0.0
+        except (TypeError, ValueError):
+            max_price = 0.0
+        if 0 < max_price < 0.20:
+            codex_config.SMS_MAX_PRICE = "0.25"
+            legacy_config.SMS_MAX_PRICE = "0.25"
+            logging.getLogger(__name__).warning(
+                "[Codex] legacy SMSBower 价格上限过低，自动提升到 0.25 USD"
+            )
 
 
 def run_upi(request: dict[str, Any]) -> dict[str, Any]:

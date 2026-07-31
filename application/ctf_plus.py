@@ -298,13 +298,24 @@ class CtfPlusAccountsService:
                 if resolved_proxy
                 else {}
             )
+            bridge_config.update(
+                _legacy_sms_bridge_config(
+                    sms_provider=sms_provider,
+                    sms_service=sms_service,
+                    sms_country=sms_country,
+                )
+            )
+            input_data: dict[str, Any] = {"email": account.email}
+            mailbox = _codex_mailbox_material(account)
+            if mailbox:
+                input_data["mailbox"] = mailbox
             from services.legacy_engine_bridge import legacy_engine_bridge
 
             log(f"准备为 {account.email} 执行旧项目 Codex OAuth（Cloak）")
             result = legacy_engine_bridge.run(
                 "codex.oauth",
                 run_item_id=int(account_id),
-                input_data={"email": account.email},
+                input_data=input_data,
                 config=bridge_config,
                 on_event=lambda event: log(
                     str(event.get("message") or event.get("line") or "")
