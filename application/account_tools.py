@@ -271,64 +271,110 @@ class AccountToolsService:
 
     def update_email_pool_status(self, payload: dict[str, Any]) -> dict[str, Any]:
         data = dict(payload or {})
-        email = str(data.get("email") or "").strip()
-        source = str(data.get("source") or "outlook").strip().lower()
-        status = str(data.get("status") or "").strip().lower()
-        note = data.get("note")
-        if not email or not _is_email(email):
-            raise ValueError("邮箱格式无效")
-        if source not in EMAIL_IMPORT_SOURCES:
-            raise ValueError("source 必须是 outlook、generic_api 或 icloud")
-        if status not in {"available", "used", "failed", "disabled"}:
-            raise ValueError("邮箱状态无效")
+        default_source = str(data.get("source") or "outlook").strip().lower()
+        default_status = str(data.get("status") or "").strip().lower()
+        default_note = data.get("note")
+        raw_items = data.get("items")
+        is_bulk = raw_items is not None
+        if raw_items is None:
+            raw_items = [{
+                "id": data.get("id"),
+                "email": data.get("email"),
+                "source": default_source,
+                "status": default_status,
+                "note": default_note,
+            }]
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValueError("请选择至少一个要修改状态的邮箱")
+        if len(raw_items) > 5000:
+            raise ValueError("单次最多修改 5000 个邮箱")
+
+        normalized: list[dict[str, Any]] = []
+        seen: set[tuple[str, int, str]] = set()
+        for raw in raw_items:
+            item = dict(raw) if isinstance(raw, dict) else {}
+            email = str(item.get("email") or "").strip()
+            source = str(item.get("source") or default_source).strip().lower()
+            status = str(item.get("status") or default_status).strip().lower()
+            mailbox_id = int(item.get("id") or 0)
+            if not email or not _is_email(email):
+                raise ValueError("邮箱格式无效")
+            if source not in EMAIL_IMPORT_SOURCES:
+                raise ValueError("source 必须是 outlook、generic_api 或 icloud")
+            if status not in {"available", "used", "failed", "disabled"}:
+                raise ValueError("邮箱状态无效")
+            if is_bulk and mailbox_id <= 0:
+                raise ValueError("邮箱库存记录不完整，请刷新后重试")
+            key = (source, mailbox_id, email.casefold())
+            if key in seen:
+                continue
+            seen.add(key)
+            normalized.append({
+                "id": mailbox_id,
+                "email": email,
+                "source": source,
+                "status": status,
+                "note": item.get("note", default_note),
+            })
 
         result = legacy_engine_bridge.run(
             "email.pool-status",
             run_item_id=0,
-            input_data={
-                "email": email,
-                "source": source,
-                "status": status,
-                "note": note,
-            },
+            input_data={"items": normalized},
             config={},
             timeout=30,
         )
 
-        with Session(engine) as session:
-            model = session.exec(
-                select(AccountModel)
-                .where(AccountModel.platform == "mailbox")
-                .where(func.lower(AccountModel.email) == email.lower())
-            ).first()
-            if model is not None:
-                graph = load_account_graphs(session, [int(model.id or 0)]).get(
-                    int(model.id or 0),
-                    {},
-                )
-                resources = list(graph.get("provider_resources") or [])
-                for resource in resources:
-                    if (
-                        str(resource.get("provider_name") or "") == source
-                        and str(resource.get("resource_type") or "") == "mailbox"
-                    ):
-                        metadata = dict(resource.get("metadata") or {})
-                        metadata["status"] = status
-                        if status == "available":
-                            metadata["used_at"] = None
-                        elif not metadata.get("used_at"):
-                            metadata["used_at"] = _iso_z(_utcnow())
-                        if note is not None:
-                            metadata["note"] = note
-                        resource["metadata"] = metadata
-                patch_account_graph(
-                    session,
-                    model,
-                    lifecycle_status=status,
-                    summary_updates={"mailbox_status": status},
-                    provider_resources=resources,
-                    replace_provider_resources=True,
-                )
+        updated = [dict(item) for item in result.get("updated") or [] if isinstance(item, dict)]
+        update_by_key = {
+            (str(item.get("source") or ""), str(item.get("email") or "").casefold()): item
+            for item in updated
+        }
+        if update_by_key:
+            with Session(engine) as session:
+                models = session.exec(select(AccountModel).where(AccountModel.platform == "mailbox")).all()
+                for model in models:
+                    matching = [
+                        item for (source, email), item in update_by_key.items()
+                        if email == str(model.email or "").casefold()
+                    ]
+                    if not matching:
+                        continue
+                    graph = load_account_graphs(session, [int(model.id or 0)]).get(
+                        int(model.id or 0),
+                        {},
+                    )
+                    resources = list(graph.get("provider_resources") or [])
+                    applied_status = ""
+                    for item in matching:
+                        source = str(item.get("source") or "")
+                        status = str(item.get("status") or "")
+                        note = item.get("note")
+                        for resource in resources:
+                            if (
+                                str(resource.get("provider_name") or "") == source
+                                and str(resource.get("resource_type") or "") == "mailbox"
+                            ):
+                                metadata = dict(resource.get("metadata") or {})
+                                metadata["status"] = status
+                                if status == "available":
+                                    metadata["used_at"] = None
+                                elif not metadata.get("used_at"):
+                                    metadata["used_at"] = _iso_z(_utcnow())
+                                if note is not None:
+                                    metadata["note"] = note
+                                resource["metadata"] = metadata
+                                applied_status = status
+                    if not applied_status:
+                        continue
+                    patch_account_graph(
+                        session,
+                        model,
+                        lifecycle_status=applied_status,
+                        summary_updates={"mailbox_status": applied_status},
+                        provider_resources=resources,
+                        replace_provider_resources=True,
+                    )
                 session.commit()
         try:
             from services.workbench_backup import workbench_backup

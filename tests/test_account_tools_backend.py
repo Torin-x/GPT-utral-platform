@@ -476,6 +476,104 @@ def test_email_pool_status_can_filter_and_restore_mailbox(client):
     assert graph["provider_resources"][0]["metadata"]["status"] == "available"
 
 
+def test_email_pool_status_can_update_selected_mailboxes(client):
+    outlook_email = "bulk-status-outlook@example.com"
+    generic_email = "bulk-status-generic@example.com"
+    assert client.post(
+        "/api/account-tools/email-import",
+        json={
+            "source": "outlook",
+            "text": f"{outlook_email}----PW----CLIENT----REFRESH",
+            "as_registered": False,
+        },
+    ).status_code == 200
+    assert client.post(
+        "/api/account-tools/email-import",
+        json={
+            "source": "generic_api",
+            "text": f"{generic_email}----https://mail.example.test/code",
+            "as_registered": False,
+        },
+    ).status_code == 200
+
+    rows = client.get(
+        "/api/account-tools/email-pool?source=all&status_filter=available&limit=500"
+    ).json()["items"]
+    targets = [
+        item for item in rows
+        if item["email"] in {outlook_email, generic_email}
+    ]
+    assert {item["source"] for item in targets} == {"outlook", "generic_api"}
+
+    updated = client.post(
+        "/api/account-tools/email-pool/status",
+        json={
+            "status": "disabled",
+            "items": [
+                {"id": item["id"], "source": item["source"], "email": item["email"]}
+                for item in targets
+            ],
+        },
+    )
+
+    assert updated.status_code == 200
+    assert updated.json()["updated_count"] == 2
+    disabled_rows = client.get(
+        "/api/account-tools/email-pool?source=all&status_filter=disabled&limit=500"
+    ).json()["items"]
+    assert {item["email"] for item in disabled_rows} >= {outlook_email, generic_email}
+    with Session(engine) as session:
+        models = session.exec(
+            select(AccountModel)
+            .where(AccountModel.platform == "mailbox")
+            .where(AccountModel.email.in_([outlook_email, generic_email]))
+        ).all()
+        graphs = load_account_graphs(session, [int(model.id or 0) for model in models])
+    assert {graphs[int(model.id or 0)]["lifecycle_status"] for model in models} == {"disabled"}
+
+
+def test_email_pool_bulk_status_rejects_stale_identity_atomically(client):
+    emails = [
+        "bulk-stale-one@example.com",
+        "bulk-stale-two@example.com",
+    ]
+    for email in emails:
+        assert client.post(
+            "/api/account-tools/email-import",
+            json={
+                "source": "outlook",
+                "text": f"{email}----PW----CLIENT----REFRESH",
+                "as_registered": False,
+            },
+        ).status_code == 200
+    rows = client.get(
+        "/api/account-tools/email-pool?source=outlook&status_filter=available&limit=500"
+    ).json()["items"]
+    targets = [item for item in rows if item["email"] in set(emails)]
+    assert len(targets) == 2
+
+    rejected = client.post(
+        "/api/account-tools/email-pool/status",
+        json={
+            "status": "failed",
+            "items": [
+                {"id": targets[0]["id"], "source": "outlook", "email": targets[0]["email"]},
+                {"id": int(targets[1]["id"]) + 1_000_000, "source": "outlook", "email": targets[1]["email"]},
+            ],
+        },
+    )
+
+    assert rejected.status_code == 400
+    available_rows = client.get(
+        "/api/account-tools/email-pool?source=outlook&status_filter=available&limit=500"
+    ).json()["items"]
+    failed_rows = client.get(
+        "/api/account-tools/email-pool?source=outlook&status_filter=failed&limit=500"
+    ).json()["items"]
+    assert set(emails) <= {item["email"] for item in available_rows}
+    assert not set(emails) & {item["email"] for item in failed_rows}
+
+
 def test_email_pool_delete_removes_exact_mailbox_and_mirror(client):
     email = "delete-exact-pool@example.com"
     imported = client.post(

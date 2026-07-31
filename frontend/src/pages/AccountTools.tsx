@@ -384,6 +384,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   })
   const [mailStatus, setMailStatus] = useState<MailStatus>('available')
   const [mailPoolSource, setMailPoolSource] = useState<MailPoolSource>('all')
+  const [bulkMailStatus, setBulkMailStatus] = useState<Exclude<MailStatus, 'all'>>('available')
   const [asRegistered, setAsRegistered] = useState(false)
   const [importText, setImportText] = useState('')
   const [importResult, setImportResult] = useState<Record<string, any> | null>(null)
@@ -1018,6 +1019,46 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     ? items.filter((item) => selected.has(mailboxItemKey(item)))
     : []
 
+  const updateSelectedMailboxStatus = async () => {
+    if (selectedMailboxItems.length === 0) return
+    const statusLabel = bulkMailStatus === 'available'
+      ? text(language, '未使用', 'Available')
+      : bulkMailStatus === 'used'
+        ? text(language, '已使用', 'Used')
+        : bulkMailStatus === 'failed'
+          ? text(language, '失败', 'Failed')
+          : text(language, '已停用', 'Disabled')
+    const confirmed = window.confirm(text(
+      language,
+      `确定将选中的 ${selectedMailboxItems.length} 个邮箱状态修改为“${statusLabel}”吗？`,
+      `Change the status of ${selectedMailboxItems.length} selected mailboxes to "${statusLabel}"?`,
+    ))
+    if (!confirmed) return
+
+    setBusyAction('mail-status-selected')
+    try {
+      const response = await apiFetch('/account-tools/email-pool/status', {
+        method: 'POST',
+        body: JSON.stringify({
+          status: bulkMailStatus,
+          items: selectedMailboxItems.map((item) => ({
+            id: Number(item.id),
+            email: String(item.email),
+            source: String(item.source),
+          })),
+        }),
+      })
+      const updatedCount = countValue(response?.updated_count)
+      setSelected(new Set())
+      addActivity(text(language, `已将 ${updatedCount} 个邮箱修改为“${statusLabel}”。`, `Updated ${updatedCount} mailboxes to "${statusLabel}".`), 'success')
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
   const saveCodexSettings = async (value: Record<string, any>) => {
     const normalized = {
       browser_mode: String(value.browser_mode || 'legacy_cloak'),
@@ -1195,6 +1236,8 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button type="button" variant="outline" size="sm" onClick={toggleVisible} disabled={directoryItems.length === 0 || Boolean(busyAction)}>{allVisibleSelected ? text(language, '取消当前页', 'Clear page') : text(language, '选择当前页', 'Select page')}</Button>
+            <select value={bulkMailStatus} onChange={(event) => setBulkMailStatus(event.target.value as Exclude<MailStatus, 'all'>)} disabled={Boolean(busyAction)} className="control-surface h-8 min-w-28 text-xs" aria-label={text(language, '选中邮箱的目标状态', 'Target status for selected mailboxes')}><option value="available">{text(language, '未使用', 'Available')}</option><option value="used">{text(language, '已使用', 'Used')}</option><option value="failed">{text(language, '失败', 'Failed')}</option><option value="disabled">{text(language, '已停用', 'Disabled')}</option></select>
+            <Button type="button" size="sm" onClick={updateSelectedMailboxStatus} disabled={selectedMailboxItems.length === 0 || Boolean(busyAction)}>{busyAction === 'mail-status-selected' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <CheckCircle2 className="mr-1.5 h-4 w-4" />}{text(language, `修改状态 (${selectedMailboxItems.length})`, `Update status (${selectedMailboxItems.length})`)}</Button>
             <Button type="button" variant="destructive" size="sm" onClick={() => deleteMailboxes(selectedMailboxItems)} disabled={selectedMailboxItems.length === 0 || Boolean(busyAction)}>{busyAction === 'mail-delete-selected' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Trash2 className="mr-1.5 h-4 w-4" />}{text(language, `删除选中 (${selectedMailboxItems.length})`, `Delete selected (${selectedMailboxItems.length})`)}</Button>
             <Button type="button" variant="outline" size="sm" onClick={() => loadAccounts()} disabled={loading || Boolean(busyAction)}><RefreshCw className={cn('mr-1.5 h-4 w-4', loading && 'animate-spin')} />{text(language, '刷新库存', 'Refresh inventory')}</Button>
           </div>
