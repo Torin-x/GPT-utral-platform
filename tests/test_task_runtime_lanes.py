@@ -119,7 +119,7 @@ def test_codex_lane_and_task_payload_clamp_to_twenty(monkeypatch):
         assert stored is not None
         payload = stored.get_payload()
     assert payload["concurrency"] == MAX_CODEX_OAUTH_CONCURRENCY
-    assert payload["queue_concurrency"] == MAX_CODEX_OAUTH_CONCURRENCY
+    assert "queue_concurrency" not in payload
 
 
 def test_codex_dedicated_lane_runs_when_general_pool_is_full(monkeypatch):

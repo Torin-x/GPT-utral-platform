@@ -438,16 +438,16 @@ def create_codex_oauth_task(payload: dict[str, Any]) -> dict[str, Any]:
             MAX_CODEX_OAUTH_CONCURRENCY,
         ),
     )
-    normalized_payload["queue_concurrency"] = max(
-        1,
-        min(
-            int(
-                normalized_payload.get("queue_concurrency")
-                or normalized_payload["concurrency"]
+    if normalized_payload.get("queue_concurrency") not in (None, ""):
+        normalized_payload["queue_concurrency"] = max(
+            1,
+            min(
+                int(normalized_payload["queue_concurrency"]),
+                MAX_CODEX_OAUTH_CONCURRENCY,
             ),
-            MAX_CODEX_OAUTH_CONCURRENCY,
-        ),
-    )
+        )
+    else:
+        normalized_payload.pop("queue_concurrency", None)
     ids: list[int] = []
     seen: set[int] = set()
     for raw in normalized_payload.get("ids") or []:
