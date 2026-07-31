@@ -4,7 +4,31 @@ from sqlmodel import Session
 
 from core.db import WorkbenchRunItemModel, WorkbenchRunModel, engine
 from infrastructure.workbenches_repository import WorkbenchesRepository
-from workbenches.kakao_workflow_status import classify_kakao_workflow_status
+from workbenches.kakao_workflow_status import (
+    classify_kakao_workflow_status,
+    is_kakao_trial_unavailable_failure,
+)
+
+
+def test_nonzero_krw_kakao_checkout_is_trial_unavailable() -> None:
+    message = (
+        "checkout_not_kakao_trial: stage=VN 更新后 KR amount=26364 "
+        "currency=krw methods=['card', 'kakao_pay']"
+    )
+    assert is_kakao_trial_unavailable_failure(error_message=message) is True
+    assert classify_kakao_workflow_status(
+        item_status="failed",
+        item_stage="completed",
+        error_message=message,
+    ) == "not_eligible"
+
+
+def test_zero_krw_checkout_shape_failure_remains_retryable() -> None:
+    message = (
+        "checkout_not_kakao_trial: stage=provider amount=0 "
+        "currency=krw methods=['card']"
+    )
+    assert is_kakao_trial_unavailable_failure(error_message=message) is False
 
 
 def test_ready_link_plus_confirmation_does_not_wait_for_cancellation():

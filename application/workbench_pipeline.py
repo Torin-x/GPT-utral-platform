@@ -25,6 +25,7 @@ from workbenches.credential_parser import parse_credentials
 from workbenches.kakao_config import canonical_kakao_config
 from workbenches.kakao_workflow_status import (
     is_kakao_blocked_failure,
+    is_kakao_trial_unavailable_failure,
     is_kakao_unauthorized_failure,
 )
 from workbenches.proxy_config import canonical_upi_config, normalize_proxy_lines
@@ -2311,7 +2312,23 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     result=final_result,
                 )
             )
-            retry_blocked = unauthorized or blocked
+            trial_unavailable = bool(
+                account_id
+                and module_key == "kakao"
+                and is_kakao_trial_unavailable_failure(
+                    error_code=error_code,
+                    error_message=error_text,
+                    result=final_result,
+                )
+            )
+            retry_blocked = unauthorized or blocked or trial_unavailable
+            if trial_unavailable:
+                error_code = "kakao_trial_unavailable"
+                final_result["kakao_trial_unavailable"] = {
+                    "unavailable": True,
+                    "reason": "checkout_not_kakao_trial_nonzero_krw",
+                    "detected_at": _utcnow().isoformat().replace("+00:00", "Z"),
+                }
             if unauthorized:
                 error_code = "account_banned_401"
                 error_text = "Account returned HTTP 401; marked banned and excluded from future link runs"

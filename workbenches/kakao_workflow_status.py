@@ -120,6 +120,34 @@ def is_kakao_blocked_failure(
     )
 
 
+def is_kakao_trial_unavailable_failure(
+    *,
+    error_code: str = "",
+    error_message: str = "",
+    result: dict | None = None,
+) -> bool:
+    """Return whether checkout permanently lost the zero-KRW Kakao trial."""
+
+    payload = _dict(result)
+    marker = _dict(payload.get("kakao_trial_unavailable"))
+    if marker.get("unavailable") is True:
+        return True
+    text = " ".join(
+        str(value or "")
+        for value in (error_code, error_message, payload.get("error"))
+    ).lower()
+    if "checkout_not_kakao_trial" not in text:
+        return False
+    amount_match = re.search(r"\bamount\s*=\s*([0-9]+(?:\.[0-9]+)?)", text)
+    currency_match = re.search(r"\bcurrency\s*=\s*([a-z]{3})\b", text)
+    if not amount_match or not currency_match or currency_match.group(1) != "krw":
+        return False
+    try:
+        return float(amount_match.group(1)) > 0
+    except ValueError:
+        return False
+
+
 def classify_kakao_workflow_status(
     *,
     item_status: str = "",
@@ -182,6 +210,12 @@ def classify_kakao_workflow_status(
         result=payload,
     ):
         return "banned"
+    if is_kakao_trial_unavailable_failure(
+        error_code=error_code,
+        error_message=error_message,
+        result=payload,
+    ):
+        return "not_eligible"
     if code in {"at_not_free", "not_eligible", "account_not_eligible"}:
         return "not_eligible"
     if status == "cancelled":
