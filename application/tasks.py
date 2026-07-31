@@ -20,7 +20,15 @@ from core.account_graph import (
 )
 from core.base_platform import AccountStatus, RegisterConfig
 from core.datetime_utils import format_local_clock, serialize_datetime
-from core.db import AccountModel, TaskEventModel, TaskLog, TaskModel, engine, save_account
+from core.db import (
+    AccountModel,
+    TaskEventModel,
+    TaskLog,
+    TaskModel,
+    WorkbenchRunItemModel,
+    engine,
+    save_account,
+)
 from core.platform_accounts import build_platform_account
 from core.registry import get
 from infrastructure.platform_runtime import PlatformRuntime
@@ -157,6 +165,45 @@ def _task_account_keys(task_type: str, payload: dict[str, Any]) -> list[str]:
         }
         return [f"account:{account_id}" for account_id in sorted(ids)]
     return []
+
+
+def task_runtime_account_keys(task_id: str, fallback: set[str] | None = None) -> set[str]:
+    """Return account locks still held by a running task.
+
+    Workbench tasks contain several account items, so their static payload
+    keys would keep completed accounts locked until the whole batch finishes.
+    Re-read item status for active workbench runs and release terminal items
+    while retaining the fallback keys if the run cannot be inspected.
+    """
+
+    fallback_keys = set(fallback or set())
+    try:
+        with Session(engine) as session:
+            task = session.get(TaskModel, str(task_id or ""))
+            if not task:
+                return fallback_keys
+            payload = task.get_payload()
+            if task.type != TASK_TYPE_WORKBENCH_PIPELINE:
+                return set(_task_account_keys(task.type, payload))
+            run_id = str(payload.get("run_id") or "").strip()
+            if not run_id:
+                return fallback_keys
+            items = session.exec(
+                select(WorkbenchRunItemModel).where(WorkbenchRunItemModel.run_id == run_id)
+            ).all()
+            if not items:
+                return fallback_keys
+            terminal_statuses = {"succeeded", "failed", "cancelled", "interrupted"}
+            return {
+                f"account:{int(item.account_id)}"
+                for item in items
+                if item.account_id
+                and str(item.status or "").strip().lower() not in terminal_statuses
+            }
+    except Exception:
+        # A transient database read failure must retain the previous lock set;
+        # dropping it could start a second task against an active account.
+        return fallback_keys
 
 
 def task_runtime_lane(

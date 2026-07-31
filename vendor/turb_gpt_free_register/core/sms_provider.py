@@ -493,7 +493,10 @@ def complete(activation_id: str, http: CurlSession | None = None) -> None:
 def _do_cancel_sync(activation_id: str, http_factory) -> None:
     """实际的同步取消逻辑：等够 2 分钟限制 → 发请求 → 失败重试一次。"""
     acquired_at = _ACQUIRED_AT.get(activation_id)
-    if acquired_at is not None:
+    # The two-minute early-cancel restriction belongs to GrizzlySMS.
+    # SMSBower accepts immediate cancellation; delaying it in a daemon thread
+    # can leak the activation when the short-lived bridge worker exits.
+    if acquired_at is not None and _provider() != "smsbower":
         elapsed = time.time() - acquired_at
         if elapsed < _MIN_CANCEL_DELAY:
             wait = _MIN_CANCEL_DELAY - elapsed

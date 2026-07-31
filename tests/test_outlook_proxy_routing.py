@@ -94,6 +94,151 @@ print(json.dumps({"proxy": codex.SMS_PROXY}))
     }
 
 
+def test_bridge_applies_codex_sms_overrides(tmp_path):
+    result = _run_legacy(
+        """
+import json
+import bridge_runner
+from config import codex
+bridge_runner.configure_legacy_runtime({
+    "legacy_sms_provider": "smsbower",
+    "legacy_smsbower_api_base": "https://sms.example.test/handler",
+    "legacy_sms_api_key": "secret",
+    "legacy_sms_country": "48",
+    "legacy_sms_country_pool": ["48"],
+    "legacy_sms_service": "dr",
+    "legacy_sms_min_price": "0.03",
+    "legacy_sms_max_price": "0.12",
+    "legacy_sms_max_retries": 18,
+})
+print(json.dumps({
+    "provider": codex.SMS_PROVIDER,
+    "base": codex.SMSBOWER_API_BASE,
+    "key": codex.SMS_API_KEY,
+    "country": codex.SMS_COUNTRY,
+    "pool": codex.SMS_COUNTRY_POOL,
+    "service": codex.SMS_SERVICE,
+    "min_price": codex.SMS_MIN_PRICE,
+    "max_price": codex.SMS_MAX_PRICE,
+    "retries": codex.SMS_MAX_RETRIES,
+}))
+""",
+        APP_DATA_DIR=str(tmp_path),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "provider": "smsbower",
+        "base": "https://sms.example.test/handler",
+        "key": "secret",
+        "country": "48",
+        "pool": ["48"],
+        "service": "dr",
+        "min_price": "0.03",
+        "max_price": "0.12",
+        "retries": 18,
+    }
+
+
+def test_bridge_normalizes_legacy_smsbower_codex_defaults(tmp_path):
+    runtime = tmp_path / "legacy" / "turb-gpt-free-register"
+    runtime.mkdir(parents=True)
+    (runtime / ".env").write_text(
+        '\n'.join([
+            'SMS_PROVIDER="smsbower"',
+            'SMS_COUNTRY_POOL="48\\n95\\n143"',
+            'SMS_COUNTRY="48"',
+            'SMS_MAX_PRICE="0.06"',
+        ]) + '\n',
+        encoding="utf-8",
+    )
+    result = _run_legacy(
+        """
+import json
+import bridge_runner
+bridge_runner.configure_legacy_runtime({})
+bridge_runner._apply_codex_sms_safety_defaults({})
+from config import codex
+print(json.dumps({"country": codex.SMS_COUNTRY, "pool": codex.SMS_COUNTRY_POOL, "max_price": codex.SMS_MAX_PRICE}))
+""",
+        APP_DATA_DIR=str(tmp_path),
+        SMS_PROVIDER="",
+        SMS_COUNTRY_POOL="",
+        SMS_COUNTRY="",
+        SMS_MAX_PRICE="",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "country": "52",
+        "pool": ["52"],
+        "max_price": "0.25",
+    }
+
+
+def test_codex_bridge_syncs_mailbox_and_installs_icloud_adapter(tmp_path):
+    result = _run_legacy(
+        """
+import contextlib
+import json
+import sys
+import types
+import bridge_runner
+
+calls = []
+bridge_runner.configure_legacy_runtime = lambda _config: __import__("pathlib").Path(".")
+bridge_runner.legacy_email_pool_lock = lambda _runtime: contextlib.nullcontext()
+bridge_runner._upsert_email_pool_records = lambda _db, records, source: calls.append(
+    {"event": "upsert", "source": source, "email": records[0]["email"], "has_key": bool(records[0].get("access_key"))}
+) or (1, 0, 0)
+bridge_runner._install_icloud_mailbox_adapter = lambda: calls.append({"event": "adapter"})
+
+core = types.ModuleType("core")
+core.__path__ = []
+core.db = types.ModuleType("core.db")
+codex = types.ModuleType("core.codex_oauth")
+codex.run_codex_oauth = lambda email, force, cancel_event: {
+    "ok": False,
+    "status": "failed",
+    "email": email,
+    "message": "fixture",
+}
+sys.modules["core"] = core
+sys.modules["core.db"] = core.db
+sys.modules["core.codex_oauth"] = codex
+
+response = bridge_runner.run_codex_oauth({
+    "input": {
+        "email": "mail@icloud.com",
+        "mailbox": {
+            "source": "icloud",
+            "email": "mail@icloud.com",
+            "access_key": "secret",
+            "code_url": "https://icloud.example.test/code",
+        },
+    },
+    "config": {},
+})
+print(json.dumps({"calls": calls, "status": response["status"]}))
+""",
+        APP_DATA_DIR=str(tmp_path),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "calls": [
+            {
+                "event": "upsert",
+                "source": "icloud",
+                "email": "mail@icloud.com",
+                "has_key": True,
+            },
+            {"event": "adapter"},
+        ],
+        "status": "failed",
+    }
+
+
 def test_bridge_loads_local_codex_auth_source_before_importing_config(tmp_path):
     runtime = tmp_path / "legacy" / "turb-gpt-free-register"
     runtime.mkdir(parents=True)
@@ -136,6 +281,83 @@ finally:
     assert json.loads(result.stdout.strip()) == {
         "http": "http://127.0.0.1:7897",
         "https": "http://127.0.0.1:7897",
+    }
+
+
+def test_phone_region_code_uses_e164_number_metadata():
+    result = _run_legacy(
+        """
+import json
+from core.roxy_codex_oauth import _phone_region_code
+print(json.dumps({
+    "tajikistan": _phone_region_code("+992926109948"),
+    "thailand": _phone_region_code("+66812345678"),
+    "united_states": _phone_region_code("+14155552671"),
+}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "tajikistan": "TJ",
+        "thailand": "TH",
+        "united_states": "US",
+    }
+
+
+def test_smsbower_cancel_does_not_wait_for_grizzly_limit():
+    result = _run_legacy(
+        """
+import json
+import time
+from core import sms_provider
+
+calls = []
+sms_provider._cfg.SMS_PROVIDER = "smsbower"
+sms_provider._ACQUIRED_AT["activation-1"] = time.time()
+sms_provider.time.sleep = lambda seconds: calls.append(["sleep", seconds])
+sms_provider.set_status = lambda activation_id, status, http=None: calls.append(
+    ["set_status", activation_id, status]
+)
+
+class Http:
+    def close(self):
+        calls.append(["close"])
+
+sms_provider._do_cancel_sync("activation-1", Http)
+print(json.dumps(calls))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == [
+        ["set_status", "activation-1", 8],
+        ["close"],
+    ]
+
+
+def test_whatsapp_failure_requires_checked_channel_radio():
+    result = _run_legacy(
+        """
+import json
+from core import roxy_codex_oauth
+roxy_codex_oauth._is_phone_code_state = lambda _state: False
+body_only = roxy_codex_oauth._classify_phone_page_failure({
+    "bodyText": "SMS is the default. WhatsApp may also be available.",
+    "radios": [],
+})
+checked = roxy_codex_oauth._classify_phone_page_failure({
+    "bodyText": "Choose a channel",
+    "radios": [{"value": "whatsapp", "checked": True}],
+})
+print(json.dumps({"body_only": body_only, "checked": checked}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "body_only": "",
+        "checked": "whatsapp_channel",
     }
 
 

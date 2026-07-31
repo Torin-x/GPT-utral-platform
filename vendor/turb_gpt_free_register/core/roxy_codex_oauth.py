@@ -719,7 +719,28 @@ def _ensure_add_phone_input(driver, *, reason: str = ""):
             )
 
 
-def _set_phone_value(driver, phone: str, *, timeout: int = 10) -> dict:
+def _phone_region_code(phone: str) -> str:
+    """Resolve an E.164 number to the ISO region used by OpenAI's country select."""
+    try:
+        import phonenumbers
+
+        parsed = phonenumbers.parse(str(phone or "").strip(), None)
+        region = (
+            phonenumbers.region_code_for_number(parsed)
+            or phonenumbers.region_code_for_country_code(parsed.country_code)
+        )
+        return str(region or "").strip().upper()
+    except Exception:
+        return ""
+
+
+def _set_phone_value(
+    driver,
+    phone: str,
+    *,
+    timeout: int = 10,
+    _country_settled: bool = False,
+) -> dict:
     """按 FlowPilot 第 9 步逻辑填写 add-phone 表单。
 
     要点：
@@ -732,6 +753,7 @@ def _set_phone_value(driver, phone: str, *, timeout: int = 10) -> dict:
         raise RuntimeError(f"当前不是 add-phone 手机号输入页，不能填写手机号: state={_phone_page_state(driver)}")
     result = driver.execute_script(r"""
     const rawPhone = String(arguments[0] || '').trim();
+    const expectedRegion = String(arguments[1] || '').trim().toUpperCase();
     const e164 = rawPhone.startsWith('+') ? rawPhone : ('+' + rawPhone.replace(/\D+/g, ''));
     const digits = e164.replace(/\D+/g, '');
     const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
@@ -750,21 +772,43 @@ def _set_phone_value(driver, phone: str, *, timeout: int = 10) -> dict:
     const select = form.querySelector('select');
     let dialCode = '';
     let selectedText = '';
+    let selectedRegion = '';
     let selectedChanged = false;
     const optionDialCode = (opt) => {
       const text = String(opt?.textContent || opt?.label || opt?.value || '').replace(/\s+/g, ' ').trim();
       const m = text.match(/\+(\d{1,4})\b/);
       return m ? m[1] : '';
     };
+    const optionRegion = (opt) => {
+      const values = [
+        opt?.value,
+        opt?.getAttribute?.('data-country-code'),
+        opt?.getAttribute?.('data-country'),
+        opt?.getAttribute?.('data-region'),
+        opt?.getAttribute?.('data-value'),
+        opt?.id,
+      ];
+      for (const raw of values) {
+        const value = String(raw || '').trim().toUpperCase();
+        if (/^[A-Z]{2}$/.test(value)) return value;
+        const token = value.match(/(?:^|[^A-Z])([A-Z]{2})(?:$|[^A-Z])/);
+        if (token) return token[1];
+      }
+      return '';
+    };
     if (select) {
       // 参考 FlowPilot ensureCountrySelected：按号码前缀选择对应国家/区号，避免默认国家与号码不一致。
       const options = [...select.options];
-      const matched = options
+      const regionMatched = expectedRegion
+        ? options.find(opt => optionRegion(opt) === expectedRegion)
+        : null;
+      const dialMatched = options
         .map(opt => ({opt, code: optionDialCode(opt)}))
         .filter(x => x.code && digits.startsWith(x.code))
-        .sort((a, b) => b.code.length - a.code.length)[0];
-      if (matched && select.value !== matched.opt.value) {
-        select.value = matched.opt.value;
+        .sort((a, b) => b.code.length - a.code.length)[0]?.opt;
+      const matched = regionMatched || dialMatched;
+      if (matched && select.value !== matched.value) {
+        select.value = matched.value;
         select.dispatchEvent(new Event('input', {bubbles:true}));
         select.dispatchEvent(new Event('change', {bubbles:true}));
         selectedChanged = true;
@@ -772,6 +816,7 @@ def _set_phone_value(driver, phone: str, *, timeout: int = 10) -> dict:
       if (select.selectedIndex >= 0 && select.options[select.selectedIndex]) {
         const opt = select.options[select.selectedIndex];
         selectedText = String(opt.textContent || opt.label || opt.value || '').replace(/\s+/g, ' ').trim();
+        selectedRegion = optionRegion(opt);
         dialCode = optionDialCode(opt);
       }
     }
@@ -813,14 +858,36 @@ def _set_phone_value(driver, phone: str, *, timeout: int = 10) -> dict:
       hiddenValue: hiddenPhoneNumberInput ? (hiddenPhoneNumberInput.value || '') : '',
       dialCode,
       selectedText,
+      selectedRegion,
       selectedChanged,
+      expectedRegion,
+      selectedValue: select ? (select.value || '') : '',
       inputName: phoneInput.getAttribute('name') || '',
       inputId: phoneInput.id || '',
       url: location.href,
     };
-    """, phone)
+    """, phone, _phone_region_code(phone))
     if not result or not result.get("ok"):
         raise RuntimeError(f"手机号写入失败 result={result} state={_phone_page_state(driver)}")
+    if result.get("selectedChanged") and not _country_settled:
+        # React rebuilds the phone input after a country change. Fill once more
+        # after that render so the selected country and national number stay in sync.
+        time.sleep(0.6)
+        return _set_phone_value(
+            driver,
+            phone,
+            timeout=timeout,
+            _country_settled=True,
+        )
+    expected_region = str(result.get("expectedRegion") or "").strip().upper()
+    selected_region = str(result.get("selectedRegion") or "").strip().upper()
+    if expected_region and selected_region != expected_region:
+        raise RuntimeError(
+            "手机号国家选项匹配失败 "
+            f"expected_region={expected_region} selected_region={selected_region or '-'} "
+            f"selected_value={result.get('selectedValue') or '-'} "
+            f"selected_text={result.get('selectedText') or '-'}"
+        )
     actual = str(result.get("actualVisible") or "").strip()
     visible_value = str(result.get("visibleValue") or "").strip()
     hidden_value = str(result.get("hiddenValue") or "").strip()
@@ -1075,18 +1142,11 @@ def _classify_phone_page_failure(state: dict) -> str:
         return ''
     # WhatsApp 用 DOM radio value 判断；其它发送失败用服务端/页面错误文本兜底。
     radios = state.get('radios') or []
-    checked_sms = any(
-        str(r.get('value', '')).lower() in ('sms', 'text', 'text_message', 'text-message')
-        and r.get('checked')
-        for r in radios
-    )
     if any('whatsapp' in str(r.get('value','')).lower().replace(' ', '') and r.get('checked') for r in radios):
         return 'whatsapp_channel'
     text = str(state.get('bodyText') or '').lower()
     if 'invalid_auth_step' in text or 'invalid auth step' in text:
         return 'invalid_auth_step'
-    if not checked_sms and ('whatsapp' in text or 'whats app' in text):
-        return 'whatsapp_channel'
     if any(k in text for k in ('invalid phone', 'not a valid phone', 'phone number is not valid', '号码无效', '手机号无效')):
         return 'invalid_phone'
     if any(k in text for k in (
@@ -1133,6 +1193,7 @@ def _do_phone_verification_if_present(driver) -> None:
             )
 
         last_err = None
+        last_number_err = None
         for attempt in range(1, max_retries + 1):
             _raise_if_codex_cancelled()
             activation_id = None
@@ -1181,6 +1242,8 @@ def _do_phone_verification_if_present(driver) -> None:
                 return
             except Exception as exc:
                 last_err = exc
+                if activation_id:
+                    last_number_err = exc
                 logger.warning("[Codex][Browser] 手机验证尝试失败，换号：%s", str(exc)[:240])
                 if activation_id:
                     try:
@@ -1208,7 +1271,8 @@ def _do_phone_verification_if_present(driver) -> None:
                 if attempt < max_retries:
                     _refresh_add_phone_for_retry(driver, reason=str(exc)[:120])
                 _sleep_before_phone_retry(attempt, max_retries)
-        raise RuntimeError(f"Roxy 手机验证重试 {max_retries} 次仍失败，最后错误：{last_err}")
+        final_err = last_number_err or last_err
+        raise RuntimeError(f"Roxy 手机验证重试 {max_retries} 次仍失败，最后错误：{final_err}")
     finally:
         try:
             http.close()
