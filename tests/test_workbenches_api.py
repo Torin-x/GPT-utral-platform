@@ -115,23 +115,52 @@ def test_refresh_account_session_endpoint_uses_headless_refresh_service(client, 
 
     monkeypatch.setattr(
         workbenches_api.service,
-        "refresh_account_session",
+        "queue_account_session_refresh",
         lambda account_id: {
             "ok": True,
+            "accepted": True,
+            "status": "started",
+            "action_id": "refresh_session_test",
             "account_id": account_id,
             "email": "refresh@example.com",
-            "driver": "headless_low_traffic",
-            "refreshed_at": "2026-08-01T00:00:00Z",
-            "token_changed": True,
         },
     )
 
     response = client.post("/api/workbenches/accounts/42/session/refresh")
 
-    assert response.status_code == 200
+    assert response.status_code == 202
     assert response.json()["account_id"] == 42
-    assert response.json()["driver"] == "headless_low_traffic"
+    assert response.json()["action_id"] == "refresh_session_test"
     assert "access_token" not in response.json()
+
+
+def test_refresh_account_session_status_endpoint_returns_terminal_metadata(client, monkeypatch):
+    from api import workbenches as workbenches_api
+
+    monkeypatch.setattr(
+        workbenches_api.service,
+        "get_account_session_refresh_status",
+        lambda account_id, action_id: {
+            "ok": True,
+            "account_id": account_id,
+            "action_id": action_id,
+            "status": "succeeded",
+            "token_changed": True,
+        },
+    )
+
+    response = client.get(
+        "/api/workbenches/accounts/42/session/refresh/refresh_session_test"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": True,
+        "account_id": 42,
+        "action_id": "refresh_session_test",
+        "status": "succeeded",
+        "token_changed": True,
+    }
 
 
 def test_repository_creates_run_parent_before_items_with_foreign_keys(monkeypatch, tmp_path):

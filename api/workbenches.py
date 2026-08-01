@@ -194,10 +194,18 @@ def get_account_activity(
         _raise_validation(exc)
 
 
-@router.post("/accounts/{account_id}/session/refresh")
+@router.post("/accounts/{account_id}/session/refresh", status_code=status.HTTP_202_ACCEPTED)
 def refresh_account_session(account_id: int):
     try:
-        return service.refresh_account_session(account_id)
+        return service.queue_account_session_refresh(account_id)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.get("/accounts/{account_id}/session/refresh/{action_id}")
+def get_account_session_refresh_status(account_id: int, action_id: str):
+    try:
+        return service.get_account_session_refresh_status(account_id, action_id)
     except ValueError as exc:
         _raise_validation(exc)
 
