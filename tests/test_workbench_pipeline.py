@@ -75,6 +75,18 @@ def _seed_run(module_key: str, entry_mode: str, total: int):
     return repository, run, stored
 
 
+def test_registration_operation_selects_headless_or_roxy():
+    from application.workbench_pipeline import _registration_operation
+
+    assert _registration_operation({}) == "register.headless"
+    assert _registration_operation({"registration_driver": "headless"}) == "register.headless"
+    assert _registration_operation({"registration_driver": "headless_login"}) == "register.headless"
+    assert _registration_operation({"registration_driver": "roxy"}) == "register.roxy"
+    assert _registration_operation({"registration_driver": "fingerprint"}) == "register.roxy"
+    with pytest.raises(RuntimeError, match="不支持的注册方式"):
+        _registration_operation({"registration_driver": "unknown"})
+
+
 def test_concurrency_slot_covers_complete_account_flow(monkeypatch):
     from application.workbench_pipeline import execute_workbench_pipeline
     from services import workbench_backup

@@ -134,3 +134,57 @@ def test_runtime_env_is_applied_for_legacy_config_modules(monkeypatch):
 
     assert os.environ["CODEX_OAUTH_DRIVER"] == "cloak"
     assert os.environ["CODEX_AUTH_URL_SOURCE"] == "local"
+
+
+def test_roxy_registration_runtime_config_is_mapped_from_workbench_profile():
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+    finally:
+        sys.path[:] = original_path
+
+    roxy_config = SimpleNamespace(
+        ROXY_API_BASE="http://127.0.0.1:50000",
+        ROXY_API_TOKEN="legacy-token",
+        ROXY_PROFILE_ID="",
+        ROXY_WORKSPACE_ID="",
+        ROXY_PROJECT_ID="",
+        ROXY_DEFAULT_OS="macOS",
+        ROXY_DEFAULT_OS_VERSION="",
+        ROXY_PROXY_CHECK_CHANNEL="IPRust.io",
+        ROXY_ONE_PROFILE_PER_ACCOUNT=True,
+        ROXY_DELETE_PROFILE_AFTER_RUN=True,
+        ROXY_KEEP_BROWSER_OPEN=False,
+        ROXY_PROXY_CHAIN_ENABLED=False,
+        ROXY_SELENIUM_TIMEOUT=90,
+        ROXY_API_RETRIES=3,
+        ROXY_OPEN_HEADLESS=False,
+        ROXY_PROXY_CHAIN_CLASH_URL="http://127.0.0.1:7897",
+        ROXY_PROFILE_CREATE_PAYLOAD={"name": "legacy"},
+    )
+
+    bridge_runner._configure_roxy_registration(
+        {
+            "roxy_api_base": "http://127.0.0.1:50100",
+            "roxy_api_token": "profile-token",
+            "roxy_workspace_id": "workspace-1",
+            "roxy_project_id": "project-1",
+            "roxy_one_profile_per_account": True,
+            "roxy_delete_profile_after_run": False,
+            "roxy_selenium_timeout": 150,
+            "headless": True,
+            "local_proxy": "http://127.0.0.1:8899",
+        },
+        roxy_config,
+    )
+
+    assert roxy_config.ROXY_API_BASE == "http://127.0.0.1:50100"
+    assert roxy_config.ROXY_API_TOKEN == "profile-token"
+    assert roxy_config.ROXY_WORKSPACE_ID == "workspace-1"
+    assert roxy_config.ROXY_PROJECT_ID == "project-1"
+    assert roxy_config.ROXY_ONE_PROFILE_PER_ACCOUNT is True
+    assert roxy_config.ROXY_DELETE_PROFILE_AFTER_RUN is False
+    assert roxy_config.ROXY_SELENIUM_TIMEOUT == 150
+    assert roxy_config.ROXY_OPEN_HEADLESS is True
+    assert roxy_config.ROXY_PROXY_CHAIN_CLASH_URL == "http://127.0.0.1:8899"
+    assert bridge_runner.OPERATIONS["register.roxy"] is bridge_runner.run_register

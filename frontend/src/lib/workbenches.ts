@@ -33,7 +33,7 @@ export const FALLBACK_WORKBENCHES: WorkbenchManifest[] = [
     key: 'register',
     title: '注册工作台',
     route: '/workbench/register',
-    description: '省流无头注册、凭证导入与账号入库',
+    description: '省流无头或 Roxy 指纹注册、凭证导入与账号入库',
     order: 10,
     entry_modes: ['auto_register', 'existing_accounts', 'manual_token'],
   },
