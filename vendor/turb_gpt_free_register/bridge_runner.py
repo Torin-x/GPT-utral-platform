@@ -1809,6 +1809,19 @@ def _normalized_registration_driver(config: dict[str, Any]) -> str:
     raise ValueError(f"不支持的注册方式: {driver or '-'}")
 
 
+def _resolve_registration_identity(name: str, birthday: str) -> tuple[str, str]:
+    """Fill missing profile fields once so every registration uses an independent identity."""
+    from core.profile_utils import generate_random_birthday, generate_random_display_name
+
+    resolved_name = str(name or "").strip()
+    resolved_birthday = str(birthday or "").strip()
+    if not resolved_name:
+        resolved_name = generate_random_display_name()
+    if not resolved_birthday:
+        resolved_birthday = generate_random_birthday(min_age=21, max_age=55)
+    return resolved_name, resolved_birthday
+
+
 def _config_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -2039,8 +2052,8 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
                 legacy_db._save_generic_api_emails(generic_rows)
                 acquired_email, acquired_name, acquired_birthday = (
                     str(icloud_row.get("email") or ""),
-                    "User",
-                    "1995-05-15",
+                    "",
+                    "",
                 )
             else:
                 acquired_email, acquired_name, acquired_birthday = _prepare_registration_args()
@@ -2048,6 +2061,7 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         name = name or acquired_name
         birthday = birthday or acquired_birthday
         emit("progress", stage="registration_material_ready", message="注册邮箱材料已就绪")
+    name, birthday = _resolve_registration_identity(name, birthday)
     explicit_registration_proxy = str(data.get("proxy") or "").strip()
     from config.proxy import pick_proxy
 
@@ -2085,16 +2099,16 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
                 with _forward_legacy_logging("registering"):
                     result = roxy_registration.run_roxy_registration(
                         email=email,
-                        name=name or "User",
-                        birthday=birthday or "1995-05-15",
+                        name=name,
+                        birthday=birthday,
                         proxy=resolved_registration_proxy or None,
                     )
             else:
                 with _instrument_headless_registration(headless_registration, reporter):
                     result = headless_registration.run_headless_registration(
                         email=email,
-                        name=name or "User",
-                        birthday=birthday or "1995-05-15",
+                        name=name,
+                        birthday=birthday,
                         proxy=resolved_registration_proxy or None,
                     )
         except Exception as exc:
