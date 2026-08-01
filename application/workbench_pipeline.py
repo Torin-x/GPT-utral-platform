@@ -988,6 +988,7 @@ def _run_kakao_customer_api_flow(
         if _kakao_order_plus_confirmed(order):
             state["remote_plus_confirmed"] = True
             state["status"] = "refreshing_session"
+            final_result["last_stage"] = "plus_recheck"
             release()
             record(
                 "payment_confirmed",
@@ -1292,6 +1293,7 @@ def _run_kakao_payment_link_api_flow(
             raise RuntimeError("Kakao Payment Link API 支付链接已失效")
 
         if status == "completed":
+            final_result["last_stage"] = "plus_recheck"
             repository.update_item(run_item_id, result=final_result, stage="plus_recheck")
             logger.log(
                 "Payment Link API 已确认支付，先刷新登录态再执行 AT Plus 强复检",

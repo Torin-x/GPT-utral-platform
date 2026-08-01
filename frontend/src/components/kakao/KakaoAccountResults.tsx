@@ -436,11 +436,18 @@ function buildAccountMeta(
   const accountPool = item?.account_pool && typeof item.account_pool === 'object' ? item.account_pool : {}
 
   const paymentStatus = String(payment.status || '').trim().toLowerCase()
-  const paymentFailed = PAYMENT_ERROR_STATUSES.has(paymentStatus)
+  const paymentSucceeded = Boolean(
+    payment.plus_confirmed
+    || payment.remote_plus_confirmed
+    || payment.payment_callback_received
+    || ['completed', 'succeeded', 'success', 'paid'].includes(paymentStatus),
+  )
+  const paymentFailed = !paymentSucceeded && (
+    PAYMENT_ERROR_STATUSES.has(paymentStatus)
     || workflowStatus === 'payment_failed'
     || (failedStage === 'api_payment' && FAILURE_STATUSES.has(rawStatus))
     || (payment.remote_result && typeof payment.remote_result === 'object' && payment.remote_result.ok === false && paymentStatus === 'error')
-  const paymentSucceeded = !paymentFailed && Boolean(payment.plus_confirmed || ['completed', 'succeeded', 'success'].includes(paymentStatus))
+  )
   const paymentPresent = Object.keys(payment).length > 0
   const paymentActive = active && ['api_payment', 'plus_recheck'].includes(currentStage) && !paymentSucceeded && !paymentFailed
   const paymentState: PostState = paymentFailed
@@ -454,7 +461,9 @@ function buildAccountMeta(
           : { key: 'payment', zh: '支付 API', en: 'Payment API', valueZh: '未执行', valueEn: 'Not run', tone: 'neutral', pending: true }
 
   const plusConfirmed = ['plus', 'subscribed'].includes(rawPlan) || payment.plus_confirmed === true
-  const plusFailed = !plusConfirmed && failedStage === 'plus_recheck' && FAILURE_STATUSES.has(rawStatus)
+  const plusFailed = !plusConfirmed && FAILURE_STATUSES.has(rawStatus) && (
+    workflowStatus === 'plus_recheck_failed' || failedStage === 'plus_recheck'
+  )
   const plusActive = active && currentStage === 'plus_recheck'
   const plusReached = progressModel.plusRecheckReached || paymentSucceeded
   const plusState: PostState = plusConfirmed

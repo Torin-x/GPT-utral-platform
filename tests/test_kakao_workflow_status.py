@@ -120,6 +120,54 @@ def test_kakao_failed_api_attempt_is_not_reported_as_plus_pending() -> None:
     ) == "payment_failed"
 
 
+def test_completed_payment_with_legacy_api_stage_is_plus_recheck_failed() -> None:
+    assert classify_kakao_workflow_status(
+        item_status="failed",
+        item_stage="completed",
+        result={
+            "link": "https://pay.example/kakao-paid-plus-unconfirmed",
+            "last_stage": "api_payment",
+            "failed_stage": "api_payment",
+            "payment": {
+                "provider": "payment_link_api",
+                "mode": "PAYMENT_LINK",
+                "status": "completed",
+                "plus_confirmed": False,
+            },
+            "stage_timings": {
+                "api_payment": {
+                    "started_at": "2026-08-01T11:17:39Z",
+                    "finished_at": "2026-08-01T11:19:32Z",
+                },
+                "plus_recheck": {
+                    "started_at": "2026-08-01T11:19:32Z",
+                    "finished_at": "2026-08-01T11:20:35Z",
+                },
+            },
+        },
+        error_code="LegacyBridgeError",
+        error_message="Page.evaluate: TypeError: Failed to fetch",
+    ) == "plus_recheck_failed"
+
+
+def test_customer_payment_callback_failure_is_plus_recheck_failed() -> None:
+    assert classify_kakao_workflow_status(
+        item_status="failed",
+        item_stage="completed",
+        result={
+            "link": "https://pay.example/kakao-callback-complete",
+            "failed_stage": "api_payment",
+            "payment": {
+                "provider": "i7wap_customer_api",
+                "mode": "READY_LINK",
+                "status": "refreshing_session",
+                "remote_plus_confirmed": True,
+                "plus_confirmed": False,
+            },
+        },
+    ) == "plus_recheck_failed"
+
+
 def test_kakao_completed_requires_confirmed_post_processing() -> None:
     assert classify_kakao_workflow_status(
         item_status="succeeded",
