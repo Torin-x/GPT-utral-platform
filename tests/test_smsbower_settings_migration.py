@@ -9,6 +9,7 @@ from core.db import (
     _migrate_legacy_smsbower_settings,
     engine,
 )
+from application.provider_settings import ProviderSettingsService
 from infrastructure.provider_definitions_repository import ProviderDefinitionsRepository
 from infrastructure.provider_settings_repository import ProviderSettingsRepository
 
@@ -76,6 +77,11 @@ def test_migrates_legacy_codex_smsbower_env_into_provider_settings(tmp_path, mon
             "smsbower_request_timeout": "30",
         }
         assert session.get(ConfigItem, _LEGACY_SMSBOWER_MIGRATION_KEY).value == "done"
+
+    serialized = ProviderSettingsService().list_settings("sms")
+    assert serialized[0]["provider_key"] == "smsbower"
+    assert serialized[0]["config"]["smsbower_default_country"] == "4"
+    assert serialized[0]["auth"]["smsbower_api_key"] == "legacy-secret"
 
 
 def test_saving_smsbower_settings_syncs_legacy_codex_env(tmp_path, monkeypatch):

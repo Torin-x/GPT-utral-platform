@@ -69,6 +69,16 @@ function isOn(value: string | boolean | undefined) {
   return ['true', '1', 'yes', 'on'].includes(String(value || '').toLowerCase())
 }
 
+function sameSmsProvider(left: string | undefined, right: string | undefined) {
+  const aliases: Record<string, string> = {
+    herosms_api: 'herosms',
+    sms_activate_api: 'sms_activate',
+    smsbower_api: 'smsbower',
+  }
+  const normalize = (value: string | undefined) => aliases[String(value || '')] || String(value || '')
+  return normalize(left) === normalize(right)
+}
+
 function fieldValue(field: ProviderField, draft: Draft) {
   return field.category === 'auth' ? draft.auth[field.key] || '' : draft.config[field.key] || ''
 }
@@ -107,7 +117,8 @@ function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: (
 export default function SmsProviderSettings({ catalog, settings, onReload, onCreateCustom }: Props) {
   const { language } = useI18n()
   const defaultSetting = settings.find(item => item.is_default) || settings[0]
-  const [selectedKey, setSelectedKey] = useState(defaultSetting?.provider_key || catalog[0]?.value || '')
+  const defaultCatalogKey = catalog.find(item => sameSmsProvider(item.value, defaultSetting?.provider_key))?.value
+  const [selectedKey, setSelectedKey] = useState(defaultCatalogKey || catalog[0]?.value || '')
   const [draft, setDraft] = useState<Draft>({ enabled: true, isDefault: false, config: {}, auth: {} })
   const [showSecrets, setShowSecrets] = useState<Record<string, boolean>>({})
   const [saving, setSaving] = useState(false)
@@ -120,12 +131,15 @@ export default function SmsProviderSettings({ catalog, settings, onReload, onCre
   const [asyncLoading, setAsyncLoading] = useState<Record<string, boolean>>({})
 
   const selectedProvider = catalog.find(item => item.value === selectedKey) || catalog[0] || null
-  const selectedSetting = settings.find(item => item.provider_key === selectedProvider?.value) || null
+  const selectedSetting = settings.find(item => sameSmsProvider(item.provider_key, selectedProvider?.value)) || null
   const fields = useMemo(() => selectedProvider?.fields || [], [selectedProvider])
 
   useEffect(() => {
-    if (!selectedKey && catalog[0]?.value) setSelectedKey(catalog[0].value)
-  }, [catalog, selectedKey])
+    const preferredKey = catalog.find(item => sameSmsProvider(item.value, defaultSetting?.provider_key))?.value || catalog[0]?.value || ''
+    if ((!selectedKey || !catalog.some(item => item.value === selectedKey)) && preferredKey) {
+      setSelectedKey(preferredKey)
+    }
+  }, [catalog, defaultSetting?.provider_key, selectedKey])
 
   useEffect(() => {
     setDraft({
@@ -355,7 +369,7 @@ export default function SmsProviderSettings({ catalog, settings, onReload, onCre
           </div>
           <div className="space-y-1.5">
             {catalog.map(provider => {
-              const setting = settings.find(item => item.provider_key === provider.value)
+              const setting = settings.find(item => sameSmsProvider(item.provider_key, provider.value))
               const active = provider.value === selectedProvider.value
               return (
                 <button
