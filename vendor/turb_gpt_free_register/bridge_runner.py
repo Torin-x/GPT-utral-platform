@@ -969,6 +969,7 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
         "legacy_sms_max_retries": "SMS_MAX_RETRIES",
         "legacy_sms_code_wait": "SMS_CODE_WAIT",
         "legacy_sms_poll_interval": "SMS_POLL_INTERVAL",
+        "legacy_sms_request_timeout": "SMS_REQUEST_TIMEOUT",
     }
     for source_key, target_key in sms_keys.items():
         if source_key not in config or config.get(source_key) in (None, ""):

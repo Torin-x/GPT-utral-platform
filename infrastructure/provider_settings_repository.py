@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
+import re
 from datetime import datetime, timezone
+from pathlib import Path
 
 from sqlmodel import Session, select
 
@@ -15,8 +18,53 @@ _LEGACY_PROVIDER_DEFINITION_KEYS = {
 }
 
 
+def _canonical_provider_key(provider_type: str, provider_key: str) -> str:
+    normalized_type = str(provider_type or "").strip()
+    normalized_key = str(provider_key or "").strip()
+    return _LEGACY_PROVIDER_DEFINITION_KEYS.get(
+        (normalized_type, normalized_key),
+        normalized_key,
+    )
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _escape_env_value(value: str) -> str:
+    escaped = (
+        str(value or "")
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "")
+    )
+    return f'"{escaped}"'
+
+
+def _write_legacy_env_values(path: Path, updates: dict[str, str]) -> None:
+    if not path.exists() or not updates:
+        return
+    lines = path.read_text(encoding="utf-8").splitlines()
+    remaining = dict(updates)
+    output: list[str] = []
+    key_pattern = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+    for line in lines:
+        match = key_pattern.match(line)
+        if not match or match.group(1) not in remaining:
+            output.append(line)
+            continue
+        key = match.group(1)
+        output.append(f"{key}={_escape_env_value(remaining.pop(key))}")
+    if remaining:
+        if output and output[-1].strip():
+            output.append("")
+        output.append("# ---- synced from SMS provider settings ----")
+        for key, value in remaining.items():
+            output.append(f"{key}={_escape_env_value(value)}")
+    temp_path = path.with_name(f"{path.name}.provider-settings.tmp")
+    temp_path.write_text("\n".join(output).rstrip() + "\n", encoding="utf-8")
+    temp_path.replace(path)
 
 
 class ProviderSettingsRepository:
@@ -36,7 +84,15 @@ class ProviderSettingsRepository:
             return session.get(ProviderSettingModel, setting_id)
 
     def get_by_key(self, provider_type: str, provider_key: str) -> ProviderSettingModel | None:
+        canonical_key = _canonical_provider_key(provider_type, provider_key)
         with Session(engine) as session:
+            item = session.exec(
+                select(ProviderSettingModel)
+                .where(ProviderSettingModel.provider_type == provider_type)
+                .where(ProviderSettingModel.provider_key == canonical_key)
+            ).first()
+            if item or canonical_key == provider_key:
+                return item
             return session.exec(
                 select(ProviderSettingModel)
                 .where(ProviderSettingModel.provider_type == provider_type)
@@ -44,8 +100,9 @@ class ProviderSettingsRepository:
             ).first()
 
     def resolve_runtime_settings(self, provider_type: str, provider_key: str, overrides: dict | None = None) -> dict:
-        definition = self.definitions.get_by_key(provider_type, provider_key)
-        item = self.get_by_key(provider_type, provider_key)
+        canonical_key = _canonical_provider_key(provider_type, provider_key)
+        definition = self.definitions.get_by_key(provider_type, canonical_key)
+        item = self.get_by_key(provider_type, canonical_key)
         payload: dict = {}
         if definition:
             for field in definition.get_fields():
@@ -127,6 +184,8 @@ class ProviderSettingsRepository:
         auth: dict,
         metadata: dict,
     ) -> ProviderSettingModel:
+        provider_type = str(provider_type or "").strip()
+        provider_key = _canonical_provider_key(provider_type, provider_key)
         definition = self.definitions.get_by_key(provider_type, provider_key)
         if not definition:
             definition_key = _LEGACY_PROVIDER_DEFINITION_KEYS.get(
@@ -179,4 +238,36 @@ class ProviderSettingsRepository:
             session.commit()
             session.refresh(item)
 
+        self._sync_legacy_config(provider_type, item)
         return item
+
+    @staticmethod
+    def _sync_legacy_config(provider_type: str, item: ProviderSettingModel) -> None:
+        if str(provider_type or "").strip() != "sms":
+            return
+        if _canonical_provider_key(provider_type, item.provider_key) != "smsbower_api":
+            return
+        data_root = Path(
+            os.getenv("APP_DATA_DIR")
+            or (Path(__file__).resolve().parent.parent / "data")
+        ).expanduser().resolve()
+        env_path = data_root / "legacy" / "turb-gpt-free-register" / ".env"
+        config = dict(item.get_config() or {})
+        auth = dict(item.get_auth() or {})
+        _write_legacy_env_values(
+            env_path,
+            {
+                "SMS_PROVIDER": "smsbower",
+                "SMS_API_KEY": str(auth.get("smsbower_api_key") or ""),
+                "SMSBOWER_API_BASE": str(config.get("smsbower_api_base") or ""),
+                "SMS_COUNTRY": str(config.get("smsbower_default_country") or ""),
+                "SMS_COUNTRY_POOL": str(config.get("smsbower_country_pool") or ""),
+                "SMS_SERVICE": str(config.get("smsbower_default_service") or ""),
+                "SMS_MIN_PRICE": str(config.get("smsbower_min_price") or ""),
+                "SMS_MAX_PRICE": str(config.get("smsbower_max_price") or ""),
+                "SMS_MAX_RETRIES": str(config.get("smsbower_max_retries") or ""),
+                "SMS_CODE_WAIT": str(config.get("smsbower_code_wait") or ""),
+                "SMS_POLL_INTERVAL": str(config.get("smsbower_poll_interval") or ""),
+                "SMS_REQUEST_TIMEOUT": str(config.get("smsbower_request_timeout") or ""),
+            },
+        )

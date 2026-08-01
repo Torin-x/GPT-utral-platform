@@ -193,7 +193,7 @@ def test_legacy_codex_oauth_passes_sms_provider_overrides(monkeypatch):
 
     class SettingsRepository:
         def resolve_runtime_settings(self, provider_type, provider_key, overrides):
-            assert (provider_type, provider_key, overrides) == ("sms", "smsbower", {})
+            assert (provider_type, provider_key, overrides) == ("sms", "smsbower_api", {})
             return {
                 "smsbower_api_key": "sms-secret",
                 "smsbower_max_price": "0.12",
@@ -229,6 +229,77 @@ def test_legacy_codex_oauth_passes_sms_provider_overrides(monkeypatch):
         "legacy_sms_country": "48",
         "legacy_sms_country_pool": ["48"],
         "legacy_sms_max_price": "0.12",
+    }
+
+
+def test_legacy_codex_oauth_uses_default_smsbower_settings(monkeypatch):
+    account = AccountRecord(
+        id=19,
+        platform="chatgpt",
+        email="sms-default@example.com",
+        password="",
+    )
+
+    class Repository:
+        def get(self, account_id):
+            return account if int(account_id) == account.id else None
+
+        def update(self, *_args, **_kwargs):
+            return None
+
+    class SettingsRepository:
+        def get_default_provider_key(self, provider_type):
+            assert provider_type == "sms"
+            return "smsbower_api"
+
+        def resolve_runtime_settings(self, provider_type, provider_key, overrides):
+            assert (provider_type, provider_key, overrides) == ("sms", "smsbower_api", {})
+            return {
+                "smsbower_api_key": "sms-secret",
+                "smsbower_api_base": "https://sms.example.test/handler",
+                "smsbower_default_service": "dr",
+                "smsbower_default_country": "4",
+                "smsbower_country_pool": "4\n52\n22",
+                "smsbower_min_price": "0.02",
+                "smsbower_max_price": "0.07",
+                "smsbower_max_retries": "18",
+                "smsbower_code_wait": "60",
+                "smsbower_poll_interval": "5",
+                "smsbower_request_timeout": "30",
+            }
+
+    calls = []
+    monkeypatch.setattr(
+        "infrastructure.provider_settings_repository.ProviderSettingsRepository",
+        SettingsRepository,
+    )
+    monkeypatch.setattr(
+        "services.legacy_engine_bridge.legacy_engine_bridge.run",
+        lambda operation, **kwargs: calls.append((operation, kwargs)) or {
+            "ok": True,
+            "status": "succeeded",
+            "credentials": {"access_token": "codex-at"},
+        },
+    )
+
+    CtfPlusAccountsService(repository=Repository()).run_codex_oauth_browser(
+        account_id=account.id,
+        browser_mode="legacy_cloak",
+    )
+
+    assert calls[0][1]["config"] == {
+        "legacy_sms_provider": "smsbower",
+        "legacy_smsbower_api_base": "https://sms.example.test/handler",
+        "legacy_sms_api_key": "sms-secret",
+        "legacy_sms_service": "dr",
+        "legacy_sms_country": "4",
+        "legacy_sms_country_pool": ["4", "52", "22"],
+        "legacy_sms_min_price": "0.02",
+        "legacy_sms_max_price": "0.07",
+        "legacy_sms_max_retries": "18",
+        "legacy_sms_code_wait": "60",
+        "legacy_sms_poll_interval": "5",
+        "legacy_sms_request_timeout": "30",
     }
 
 

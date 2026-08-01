@@ -73,15 +73,26 @@ def _legacy_sms_bridge_config(
     sms_service: str,
     sms_country: str,
 ) -> dict[str, Any]:
+    from infrastructure.provider_settings_repository import ProviderSettingsRepository
+
+    settings_repository = ProviderSettingsRepository()
     provider_key = str(sms_provider or "").strip().lower()
+    if not provider_key:
+        provider_key = str(
+            settings_repository.get_default_provider_key("sms") or ""
+        ).strip().lower()
     if not provider_key:
         return {}
 
-    from infrastructure.provider_settings_repository import ProviderSettingsRepository
-
-    settings = ProviderSettingsRepository().resolve_runtime_settings(
+    canonical_keys = {
+        "smsbower": "smsbower_api",
+        "herosms": "herosms_api",
+        "sms_activate": "sms_activate_api",
+    }
+    settings_key = canonical_keys.get(provider_key, provider_key)
+    settings = settings_repository.resolve_runtime_settings(
         "sms",
-        provider_key,
+        settings_key,
         {},
     )
     aliases = {
@@ -145,18 +156,42 @@ def _legacy_sms_bridge_config(
     ).strip()
     if service:
         bridge["legacy_sms_service"] = service
+    country_pool_value = (
+        settings.get(f"{normalized}_country_pool")
+        or settings.get("sms_country_pool")
+        or []
+    )
+    if isinstance(country_pool_value, str):
+        country_pool = [
+            value.strip()
+            for value in country_pool_value.replace(",", "\n").splitlines()
+            if value.strip()
+        ]
+    else:
+        country_pool = [
+            str(value or "").strip()
+            for value in country_pool_value
+            if str(value or "").strip()
+        ]
     if country:
         bridge["legacy_sms_country"] = country
-        bridge["legacy_sms_country_pool"] = [country]
+        bridge["legacy_sms_country_pool"] = (
+            [country] if str(sms_country or "").strip() else country_pool or [country]
+        )
 
     for source_key, target_key in (
         (f"{normalized}_min_price", "legacy_sms_min_price"),
         (f"{normalized}_max_price", "legacy_sms_max_price"),
+        (f"{normalized}_max_retries", "legacy_sms_max_retries"),
+        (f"{normalized}_code_wait", "legacy_sms_code_wait"),
+        (f"{normalized}_poll_interval", "legacy_sms_poll_interval"),
+        (f"{normalized}_request_timeout", "legacy_sms_request_timeout"),
         ("sms_min_price", "legacy_sms_min_price"),
         ("sms_max_price", "legacy_sms_max_price"),
         ("sms_max_retries", "legacy_sms_max_retries"),
         ("sms_code_wait", "legacy_sms_code_wait"),
         ("sms_poll_interval", "legacy_sms_poll_interval"),
+        ("sms_request_timeout", "legacy_sms_request_timeout"),
     ):
         value = settings.get(source_key)
         if value not in (None, "") and target_key not in bridge:

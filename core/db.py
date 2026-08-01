@@ -647,6 +647,7 @@ def init_db():
     with Session(engine) as session:
         ProviderDefinitionsRepository().ensure_seeded()
         _migrate_legacy_provider_keys()
+        _migrate_legacy_smsbower_settings()
         _cleanup_non_real_providers()
         _cleanup_empty_provider_settings()
         sync_all_account_graphs(session)
@@ -713,6 +714,7 @@ _LEGACY_PROVIDER_KEY_MAP: dict[tuple[str, str], str] = {
     # sms
     ("sms", "sms_activate"): "sms_activate_api",
     ("sms", "herosms"): "herosms_api",
+    ("sms", "smsbower"): "smsbower_api",
     # captcha
     ("captcha", "yescaptcha"): "yescaptcha_api",
     ("captcha", "twocaptcha"): "twocaptcha_api",
@@ -727,6 +729,123 @@ _LEGACY_AUTH_MODE_MAP: dict[str, str] = {
     "admin_token": "token",
     "api_key": "apikey",
 }
+
+
+_LEGACY_SMSBOWER_MIGRATION_KEY = "migration.legacy_smsbower_settings.v1"
+
+
+def _read_legacy_env(path: Path) -> dict[str, str]:
+    if not path.exists():
+        return {}
+    values: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            continue
+        if (value.startswith('"') and value.endswith('"')) or (
+            value.startswith("'") and value.endswith("'")
+        ):
+            value = value[1:-1]
+            value = value.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+        values[key] = value
+    return values
+
+
+def _migrate_legacy_smsbower_settings() -> None:
+    """Import the active legacy Codex SMSBower runtime settings once."""
+    from core.config_store import ConfigItem
+
+    data_root = Path(
+        os.getenv("APP_DATA_DIR")
+        or (Path(__file__).resolve().parent.parent / "data")
+    ).expanduser().resolve()
+    legacy_env = data_root / "legacy" / "turb-gpt-free-register" / ".env"
+    values = _read_legacy_env(legacy_env)
+    provider = str(os.getenv("SMS_PROVIDER") or values.get("SMS_PROVIDER") or "").strip().lower()
+    if provider not in {"smsbower", "smsbower_api"}:
+        return
+
+    config_map = {
+        "SMSBOWER_API_BASE": "smsbower_api_base",
+        "SMS_COUNTRY": "smsbower_default_country",
+        "SMS_COUNTRY_POOL": "smsbower_country_pool",
+        "SMS_SERVICE": "smsbower_default_service",
+        "SMS_MIN_PRICE": "smsbower_min_price",
+        "SMS_MAX_PRICE": "smsbower_max_price",
+        "SMS_MAX_RETRIES": "smsbower_max_retries",
+        "SMS_CODE_WAIT": "smsbower_code_wait",
+        "SMS_POLL_INTERVAL": "smsbower_poll_interval",
+        "SMS_REQUEST_TIMEOUT": "smsbower_request_timeout",
+    }
+    migrated_config = {
+        target: str(os.getenv(source) or values.get(source) or "").strip()
+        for source, target in config_map.items()
+        if str(os.getenv(source) or values.get(source) or "").strip()
+    }
+    api_key = str(os.getenv("SMS_API_KEY") or values.get("SMS_API_KEY") or "").strip()
+    if not migrated_config and not api_key:
+        return
+
+    with Session(engine) as session:
+        marker = session.get(ConfigItem, _LEGACY_SMSBOWER_MIGRATION_KEY)
+        if marker and marker.value == "done":
+            return
+
+        item = session.exec(
+            select(ProviderSettingModel)
+            .where(ProviderSettingModel.provider_type == "sms")
+            .where(ProviderSettingModel.provider_key == "smsbower_api")
+        ).first()
+        if not item:
+            item = ProviderSettingModel(
+                provider_type="sms",
+                provider_key="smsbower_api",
+                display_name="SMSBower",
+                auth_mode="apikey",
+                enabled=True,
+                created_at=_utcnow(),
+            )
+
+        config = dict(item.get_config() or {})
+        for key, value in migrated_config.items():
+            if not str(config.get(key) or "").strip():
+                config[key] = value
+        auth = dict(item.get_auth() or {})
+        if api_key and not str(auth.get("smsbower_api_key") or "").strip():
+            auth["smsbower_api_key"] = api_key
+        metadata = dict(item.get_metadata() or {})
+        metadata["legacy_smsbower_env_migrated"] = True
+
+        item.display_name = item.display_name or "SMSBower"
+        item.auth_mode = item.auth_mode or "apikey"
+        item.enabled = True
+        has_default = session.exec(
+            select(ProviderSettingModel)
+            .where(ProviderSettingModel.provider_type == "sms")
+            .where(ProviderSettingModel.is_default == True)  # noqa: E712
+        ).first()
+        if not has_default or has_default.id == item.id:
+            item.is_default = True
+        item.set_config(config)
+        item.set_auth(auth)
+        item.set_metadata(metadata)
+        item.updated_at = _utcnow()
+        session.add(item)
+        if marker:
+            marker.value = "done"
+            session.add(marker)
+        else:
+            session.add(ConfigItem(key=_LEGACY_SMSBOWER_MIGRATION_KEY, value="done"))
+        session.commit()
 
 
 def _migrate_legacy_provider_keys():

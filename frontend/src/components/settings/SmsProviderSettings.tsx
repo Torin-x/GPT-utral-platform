@@ -286,7 +286,15 @@ export default function SmsProviderSettings({ catalog, settings, onReload, onCre
         </span>
         {field.hint && <span className="mb-1.5 block text-xs leading-5 text-[var(--text-muted)]">{field.hint}</span>}
         <div className="relative">
-          {field.type === 'async-select' && (options.length > 0 || asyncLoading[field.key]) ? (
+          {field.type === 'textarea' ? (
+            <textarea
+              value={value}
+              placeholder={field.placeholder || ''}
+              onChange={event => updateField(field, event.target.value)}
+              className="control-surface min-h-28 resize-y"
+              autoComplete="off"
+            />
+          ) : field.type === 'async-select' && (options.length > 0 || asyncLoading[field.key]) ? (
             <select
               className="control-surface appearance-none pr-9"
               value={value}

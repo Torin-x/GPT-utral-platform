@@ -159,10 +159,11 @@ def _smsbower_from_payload(payload: HeroSmsQueryRequest | None = None) -> SmsBow
     api_key = str(payload.api_key or saved.get("smsbower_api_key") or "").strip()
     return SmsBowerProvider(
         api_key=api_key,
-        default_service=str(payload.service or saved.get("sms_service") or saved.get("smsbower_service") or HERO_SMS_DEFAULT_SERVICE),
-        default_country=str(payload.country or saved.get("sms_country") or saved.get("smsbower_country") or HERO_SMS_DEFAULT_COUNTRY),
+        default_service=str(payload.service or saved.get("sms_service") or saved.get("smsbower_service") or saved.get("smsbower_default_service") or HERO_SMS_DEFAULT_SERVICE),
+        default_country=str(payload.country or saved.get("sms_country") or saved.get("smsbower_country") or saved.get("smsbower_default_country") or HERO_SMS_DEFAULT_COUNTRY),
         max_price=_safe_float(saved.get("smsbower_max_price"), -1),
         proxy=str(payload.proxy or saved.get("sms_proxy") or saved.get("proxy") or "") or None,
+        base_url=str(saved.get("smsbower_api_base") or ""),
     )
 
 

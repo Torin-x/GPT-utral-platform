@@ -341,6 +341,7 @@ class HeroSmsProvider(BaseSmsProvider):
         proxy: str | None = None,
         reuse_phone_to_max: bool = True,
         phone_success_max: int = 3,
+        base_url: str = "",
     ):
         self.api_key = str(api_key or "").strip()
         self.default_service = str(default_service or HERO_SMS_DEFAULT_SERVICE).strip()
@@ -350,6 +351,7 @@ class HeroSmsProvider(BaseSmsProvider):
         self.proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else None
         self.reuse_phone_to_max = bool(reuse_phone_to_max)
         self.phone_success_max = max(0, int(phone_success_max or 0))
+        self.base_url = str(base_url or self.BASE_URL).strip()
         self.openai_resend_callback: Callable[[], None] | None = None
         self.last_code_result: dict | None = None
         self.current_activation: SmsActivation | None = None
@@ -358,7 +360,7 @@ class HeroSmsProvider(BaseSmsProvider):
         payload = dict(params)
         if needs_key:
             payload["api_key"] = self.api_key
-        resp = requests.get(self.BASE_URL, params=payload, timeout=timeout, proxies=self.proxies)
+        resp = requests.get(self.base_url, params=payload, timeout=timeout, proxies=self.proxies)
         resp.raise_for_status()
         return resp
 
@@ -1000,7 +1002,7 @@ class SmsBowerProvider(HeroSmsProvider):
         payload = dict(params)
         if needs_key or self.api_key:
             payload["api_key"] = self.api_key
-        resp = requests.get(self.BASE_URL, params=payload, timeout=timeout, proxies=self.proxies)
+        resp = requests.get(self.base_url, params=payload, timeout=timeout, proxies=self.proxies)
         resp.raise_for_status()
         return resp
 
@@ -1061,6 +1063,7 @@ def create_sms_provider(provider_key: str, config: dict) -> BaseSmsProvider:
             proxy=str(config.get("sms_proxy") or config.get("proxy") or "") or None,
             reuse_phone_to_max=_safe_bool(config.get("register_reuse_phone_to_max"), True),
             phone_success_max=max(0, _safe_int(config.get("register_phone_extra_max") or config.get("register_phone_success_max"), 3)),
+            base_url=str(config.get("smsbower_api_base") or ""),
         )
     raise RuntimeError(f"未知的接码服务: {provider_key}")
 
