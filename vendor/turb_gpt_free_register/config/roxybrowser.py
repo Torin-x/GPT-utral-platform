@@ -62,6 +62,11 @@ ROXY_KEEP_BROWSER_OPEN: bool = False
 ROXY_API_RETRIES: int = 3
 ROXY_API_RETRY_DELAY: int = 2
 
+# 创建环境遇到“正在创建中 / 请求过频 / 窗口额度不足”时等待可用额度。
+# 这些是 Roxy 明确返回的业务拒绝，不存在请求超时后重复创建孤儿环境的歧义。
+ROXY_CREATE_WAIT_TIMEOUT: int = 900
+ROXY_CREATE_RETRY_DELAY: int = 5
+
 # 环境生命周期：
 #   True  = 一号一环境：每个账号强制创建新 Profile，用完关闭并删除，不允许复用 ROXY_PROFILE_ID
 #   False = 可复用 ROXY_PROFILE_ID 或只关闭不删除
@@ -102,4 +107,4 @@ ROXY_PROFILE_CREATE_PAYLOAD: dict = {
 ROXY_CODEX_CALLBACK_TIMEOUT: int = 180
 
 # ---- .env overrides for WebUI editable fields ----
-apply_env_overrides(globals(), {'REGISTRATION_DRIVER': 'str', 'ROXY_API_BASE': 'str', 'ROXY_API_TOKEN': 'str', 'ROXY_PROFILE_ID': 'str', 'ROXY_WORKSPACE_ID': 'str', 'ROXY_PROJECT_ID': 'str', 'ROXY_WORKSPACE_LIST_PATH': 'str', 'ROXY_OPEN_PATH': 'str', 'ROXY_OPEN_HEADLESS': 'bool', 'ROXY_CLOSE_PATH': 'str', 'ROXY_KEEP_BROWSER_OPEN': 'bool', 'ROXY_ONE_PROFILE_PER_ACCOUNT': 'bool', 'ROXY_DELETE_PROFILE_AFTER_RUN': 'bool', 'ROXY_CREATE_USE_PROXY_POOL': 'bool', 'ROXY_PROXY_CHECK_CHANNEL': 'str', 'ROXY_PROXY_CHAIN_ENABLED': 'bool', 'ROXY_PROXY_CHAIN_CLASH_URL': 'str', 'ROXY_DELETE_PATH': 'str', 'ROXY_CODEX_CALLBACK_TIMEOUT': 'int'})
+apply_env_overrides(globals(), {'REGISTRATION_DRIVER': 'str', 'ROXY_API_BASE': 'str', 'ROXY_API_TOKEN': 'str', 'ROXY_PROFILE_ID': 'str', 'ROXY_WORKSPACE_ID': 'str', 'ROXY_PROJECT_ID': 'str', 'ROXY_WORKSPACE_LIST_PATH': 'str', 'ROXY_OPEN_PATH': 'str', 'ROXY_OPEN_HEADLESS': 'bool', 'ROXY_CLOSE_PATH': 'str', 'ROXY_KEEP_BROWSER_OPEN': 'bool', 'ROXY_ONE_PROFILE_PER_ACCOUNT': 'bool', 'ROXY_DELETE_PROFILE_AFTER_RUN': 'bool', 'ROXY_CREATE_USE_PROXY_POOL': 'bool', 'ROXY_PROXY_CHECK_CHANNEL': 'str', 'ROXY_PROXY_CHAIN_ENABLED': 'bool', 'ROXY_PROXY_CHAIN_CLASH_URL': 'str', 'ROXY_DELETE_PATH': 'str', 'ROXY_CREATE_WAIT_TIMEOUT': 'int', 'ROXY_CREATE_RETRY_DELAY': 'int', 'ROXY_CODEX_CALLBACK_TIMEOUT': 'int'})

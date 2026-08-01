@@ -1845,6 +1845,8 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
     int_settings = {
         "roxy_selenium_timeout": "ROXY_SELENIUM_TIMEOUT",
         "roxy_api_retries": "ROXY_API_RETRIES",
+        "roxy_create_wait_timeout": "ROXY_CREATE_WAIT_TIMEOUT",
+        "roxy_create_retry_delay": "ROXY_CREATE_RETRY_DELAY",
     }
     for source_key, target_key in int_settings.items():
         if config.get(source_key) not in (None, ""):

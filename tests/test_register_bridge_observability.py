@@ -4,6 +4,8 @@ import os
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 
 def test_register_bridge_instrumentation_emits_core_phases_and_restores(monkeypatch):
     original_path = list(sys.path)
@@ -158,6 +160,8 @@ def test_roxy_registration_runtime_config_is_mapped_from_workbench_profile():
         ROXY_PROXY_CHAIN_ENABLED=False,
         ROXY_SELENIUM_TIMEOUT=90,
         ROXY_API_RETRIES=3,
+        ROXY_CREATE_WAIT_TIMEOUT=900,
+        ROXY_CREATE_RETRY_DELAY=5,
         ROXY_OPEN_HEADLESS=False,
         ROXY_PROXY_CHAIN_CLASH_URL="http://127.0.0.1:7897",
         ROXY_PROFILE_CREATE_PAYLOAD={"name": "legacy"},
@@ -172,6 +176,8 @@ def test_roxy_registration_runtime_config_is_mapped_from_workbench_profile():
             "roxy_one_profile_per_account": True,
             "roxy_delete_profile_after_run": False,
             "roxy_selenium_timeout": 150,
+            "roxy_create_wait_timeout": 1200,
+            "roxy_create_retry_delay": 7,
             "headless": True,
             "local_proxy": "http://127.0.0.1:8899",
         },
@@ -185,6 +191,72 @@ def test_roxy_registration_runtime_config_is_mapped_from_workbench_profile():
     assert roxy_config.ROXY_ONE_PROFILE_PER_ACCOUNT is True
     assert roxy_config.ROXY_DELETE_PROFILE_AFTER_RUN is False
     assert roxy_config.ROXY_SELENIUM_TIMEOUT == 150
+    assert roxy_config.ROXY_CREATE_WAIT_TIMEOUT == 1200
+    assert roxy_config.ROXY_CREATE_RETRY_DELAY == 7
     assert roxy_config.ROXY_OPEN_HEADLESS is True
     assert roxy_config.ROXY_PROXY_CHAIN_CLASH_URL == "http://127.0.0.1:8899"
     assert bridge_runner.OPERATIONS["register.roxy"] is bridge_runner.run_register
+
+
+def test_roxy_profile_create_waits_for_capacity_and_retries(monkeypatch):
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    monkeypatch.setattr(client_module._cfg, "ROXY_WORKSPACE_ID", "workspace-1")
+    monkeypatch.setattr(client_module._cfg, "ROXY_PROJECT_ID", "project-1")
+    monkeypatch.setattr(client_module._cfg, "ROXY_PROFILE_CREATE_PAYLOAD", {"name": "test"})
+    monkeypatch.setattr(client_module._cfg, "ROXY_CREATE_WAIT_TIMEOUT", 30)
+    monkeypatch.setattr(client_module._cfg, "ROXY_CREATE_RETRY_DELAY", 2)
+
+    responses = iter(
+        [
+            RuntimeError("Roxy API 返回失败 POST /browser/create: 正在创建中，请稍等！"),
+            RuntimeError("Roxy API 返回失败 POST /browser/create: 窗口额度不足"),
+            {"code": 0, "data": {"dirId": "profile-3"}},
+        ]
+    )
+    sleeps: list[float] = []
+    client = client_module.RoxyBrowserClient()
+
+    def fake_request(*_args, **_kwargs):
+        result = next(responses)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(client, "request", fake_request)
+    monkeypatch.setattr(client_module.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    assert client.create_profile() == "profile-3"
+    assert sleeps == [2.0, 2.0]
+
+
+def test_roxy_profile_create_does_not_retry_ambiguous_transport_timeout(monkeypatch):
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    monkeypatch.setattr(client_module._cfg, "ROXY_WORKSPACE_ID", "workspace-1")
+    monkeypatch.setattr(client_module._cfg, "ROXY_PROFILE_CREATE_PAYLOAD", {"name": "test"})
+    client = client_module.RoxyBrowserClient()
+    calls = 0
+
+    def fail_request(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("Roxy API request timed out")
+
+    monkeypatch.setattr(client, "request", fail_request)
+
+    with pytest.raises(RuntimeError, match="timed out"):
+        client.create_profile()
+    assert calls == 1

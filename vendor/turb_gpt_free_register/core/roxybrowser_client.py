@@ -433,7 +433,32 @@ class RoxyBrowserClient:
                 "或直接在 ROXY_PROFILE_CREATE_PAYLOAD 里加入 {'workspaceId': '你的工作区ID'}。"
             )
         logger.info("[Roxy] 创建环境参数：workspaceId=%s projectId=%s os=%s osVersion=%s", body.get("workspaceId"), body.get("projectId") or "-", body.get("os") or "-", body.get("osVersion") or "-")
-        result = self.request(_cfg.ROXY_CREATE_METHOD, _cfg.ROXY_CREATE_PATH, json_body=body)
+        wait_timeout = max(0.0, float(getattr(_cfg, "ROXY_CREATE_WAIT_TIMEOUT", 900) or 0))
+        retry_delay = max(0.5, float(getattr(_cfg, "ROXY_CREATE_RETRY_DELAY", 5) or 5))
+        deadline = time.monotonic() + wait_timeout
+        wait_attempt = 0
+        while True:
+            try:
+                result = self.request(_cfg.ROXY_CREATE_METHOD, _cfg.ROXY_CREATE_PATH, json_body=body)
+                break
+            except Exception as exc:
+                if not self._is_create_capacity_error(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        f"Roxy 创建环境等待可用额度超时（{int(wait_timeout)} 秒）: {exc}"
+                    ) from exc
+                wait_attempt += 1
+                delay = min(retry_delay, remaining)
+                logger.warning(
+                    "[Roxy] 创建环境暂无可用额度，%.1f 秒后重试：attempt=%s remaining=%.1fs error=%s",
+                    delay,
+                    wait_attempt,
+                    remaining,
+                    exc,
+                )
+                time.sleep(delay)
         profile_id = _first(result, [
             ("id",), ("dirId",), ("dir_id",), ("profile_id",), ("profileId",), ("browser_id",),
             ("data", "id"), ("data", "dirId"), ("data", "dir_id"),
@@ -442,6 +467,28 @@ class RoxyBrowserClient:
         if not profile_id:
             raise RuntimeError(f"Roxy 创建环境成功但未返回 dirId/profile_id: {result}")
         return profile_id
+
+    @staticmethod
+    def _is_create_capacity_error(exc: Exception) -> bool:
+        """Return whether Roxy explicitly rejected create because capacity is temporarily unavailable."""
+        text = str(exc or "").strip().lower()
+        return any(
+            marker in text
+            for marker in (
+                "窗口额度不足",
+                "正在创建中",
+                "请求过频",
+                "稍后再试",
+                "profile quota",
+                "window quota",
+                "capacity",
+                "rate limit",
+                "too many requests",
+                "already creating",
+                "creation in progress",
+                "try again later",
+            )
+        )
 
     @staticmethod
     def _normalize_profile_id(value: str | None) -> str:

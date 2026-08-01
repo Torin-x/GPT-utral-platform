@@ -193,6 +193,8 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     roxy_keep_browser_open: false,
     roxy_default_os: 'macOS',
     roxy_selenium_timeout: 90,
+    roxy_create_wait_timeout: 900,
+    roxy_create_retry_delay: 5,
     max_retries: 2,
   },
   pix: {
@@ -4069,6 +4071,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       <div><FieldLabel>{text(language, '项目 ID（可选）', 'Project ID (optional)')}</FieldLabel><input value={String(config.roxy_project_id || '')} disabled={runActive} onChange={(event) => updateConfig('roxy_project_id', event.target.value)} placeholder="projectId" className="control-surface" /></div>
                       {!(config.roxy_one_profile_per_account ?? true) ? <div><FieldLabel>{text(language, '固定环境 ID（可选）', 'Fixed profile ID (optional)')}</FieldLabel><input value={String(config.roxy_profile_id || '')} disabled={runActive} onChange={(event) => updateConfig('roxy_profile_id', event.target.value)} placeholder="dirId / profileId" className="control-surface" /></div> : null}
                       <div><FieldLabel>{text(language, 'Selenium 超时（秒）', 'Selenium timeout (seconds)')}</FieldLabel><input type="number" min="30" max="600" value={Number(config.roxy_selenium_timeout || 90)} disabled={runActive} onChange={(event) => updateConfig('roxy_selenium_timeout', Number(event.target.value))} className="control-surface" /></div>
+                      <div><FieldLabel>{text(language, '环境额度等待（秒）', 'Profile quota wait (seconds)')}</FieldLabel><input type="number" min="30" max="3600" value={Number(config.roxy_create_wait_timeout || 900)} disabled={runActive} onChange={(event) => updateConfig('roxy_create_wait_timeout', Number(event.target.value))} className="control-surface" /></div>
+                      <div><FieldLabel>{text(language, '创建重试间隔（秒）', 'Create retry interval (seconds)')}</FieldLabel><input type="number" min="1" max="60" value={Number(config.roxy_create_retry_delay || 5)} disabled={runActive} onChange={(event) => updateConfig('roxy_create_retry_delay', Number(event.target.value))} className="control-surface" /></div>
                     </div>
                     <div className="grid gap-2 sm:grid-cols-3">
                       <Checkbox checked={Boolean(config.roxy_one_profile_per_account ?? true)} disabled={runActive} onChange={(value) => updateConfig('roxy_one_profile_per_account', value)} label={text(language, '一号一环境', 'One profile per account')} description={text(language, '每个账号创建独立指纹环境。', 'Create an isolated fingerprint profile for every account.')} />
