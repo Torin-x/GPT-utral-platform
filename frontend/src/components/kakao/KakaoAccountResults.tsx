@@ -122,6 +122,7 @@ const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'interrup
 const PAYMENT_ERROR_STATUSES = new Set(['error', 'failed', 'cancelled', 'expired'])
 const CODEX_ACTIVE_STATUSES = new Set(['queued', 'running'])
 const CODEX_ERROR_STATUSES = new Set(['failed', 'interrupted', 'deactivated'])
+const CODEX_TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'interrupted', 'skipped', 'deactivated'])
 const EMPTY_SELECTED_ACCOUNT_IDS = new Set<string>()
 
 const KAKAO_STATUS_LABELS: Record<KakaoWorkflowStatus, [string, string]> = {
@@ -183,6 +184,13 @@ function runItemResult(item: any) {
   if (item?.result && typeof item.result === 'object') return item.result
   if (item?.result_summary_json && typeof item.result_summary_json === 'object') return item.result_summary_json
   return {}
+}
+
+function queuedCodexFollowup(item: any) {
+  const result = runItemResult(item)
+  const followup = result.codex_followup && typeof result.codex_followup === 'object' ? result.codex_followup : {}
+  const taskId = String(followup.task_id || '').trim()
+  return followup.queued && taskId ? { followup, taskId } : null
 }
 
 function parseDate(value: unknown) {
@@ -396,15 +404,34 @@ function buildAccountMeta(
   const followup = result.codex_followup && typeof result.codex_followup === 'object' ? result.codex_followup : {}
   const cachedCodex = codexByAccount[accountId] || {}
   const cachedCodexStatus = normalizeCodexStatus(cachedCodex.status)
-  const codex = followup.queued && followup.task_id && ['not_run', 'skipped'].includes(cachedCodexStatus)
-    ? { ...cachedCodex, status: 'queued', task_id: String(followup.task_id), message: t(language, 'Codex OAuth 补跑已进入队列', 'Codex OAuth follow-up is queued') }
+  const followupTaskId = String(followup.task_id || '').trim()
+  const cachedTaskId = String(cachedCodex.task_id || '').trim()
+  const followupRecordedAt = parseDate(followup.queued_at || item?.updated_at)?.getTime() || 0
+  const cachedUpdatedAt = parseDate(cachedCodex.updated_at || cachedCodex.finished_at || cachedCodex.started_at)?.getTime() || 0
+  const queuedFollowupIsNewer = Boolean(followup.queued && followupTaskId) && (
+    ['not_run', 'skipped'].includes(cachedCodexStatus)
+    || (
+      cachedTaskId !== followupTaskId
+      && (!cachedTaskId || !cachedUpdatedAt || followupRecordedAt >= cachedUpdatedAt)
+    )
+  )
+  const codex = queuedFollowupIsNewer
+    ? {
+        ...cachedCodex,
+        status: 'queued',
+        task_id: followupTaskId,
+        message: t(language, 'Codex OAuth 补跑已进入队列', 'Codex OAuth follow-up is queued'),
+        queued_at: followup.queued_at || item?.updated_at || cachedCodex.queued_at,
+        started_at: null,
+        finished_at: null,
+      }
     : cachedCodex
-  const codexStatus = normalizeCodexStatus(codex.status)
   const progressModel = buildKakaoProgress(item, {
     paymentEnabled,
     codexEnabled,
     codex,
   })
+  const codexStatus = progressModel.codexStatus
   const workflowStatus = progressModel.status
   const accountPool = item?.account_pool && typeof item.account_pool === 'object' ? item.account_pool : {}
 
@@ -485,24 +512,32 @@ function buildAccountMeta(
     { key: 'codex_followup', zh: 'Codex 补跑', en: 'Codex follow-up', valueZh: codexState.valueZh, valueEn: codexState.valueEn, tone: stageTone(progressModel.stageStates.kakao_codex_followup), elapsed: codexDuration !== '—' ? codexDuration : stageElapsed(result, ['codex_followup'], now, codexActive), timingKeys: ['codex_followup'], active: codexActive },
   ]
 
-  const workflowLabel = KAKAO_STATUS_LABELS[workflowStatus]
-  const mainLabel = {
-    zh: workflowLabel[0],
-    en: workflowLabel[1],
-    tone: workflowTone(workflowStatus),
-    progress: progressModel.progress,
-  }
-
   const post = [paymentState, plusState, codexState]
   const fullComplete = progressModel.stageStates.kakao_complete === 'success'
+  const primaryComplete = progressModel.linkOnlyComplete || workflowStatus === 'completed'
+  const workflowLabel = KAKAO_STATUS_LABELS[workflowStatus]
+  const mainLabel = primaryComplete
+    ? {
+        zh: fullComplete ? '全流程完成' : '主流程完成',
+        en: fullComplete ? 'Full workflow complete' : 'Main flow complete',
+        tone: 'success' as StateTone,
+        progress: 100,
+      }
+    : {
+        zh: workflowLabel[0],
+        en: workflowLabel[1],
+        tone: workflowTone(workflowStatus),
+        progress: progressModel.progress,
+      }
   const paymentIssue = paymentState.tone === 'error'
   const plusPending = plusState.pending
-  const codexPending = codexState.pending
+  const codexPending = codexActive
   const postPending = Boolean(url) && !fullComplete
   const needsAttention = mainFailed
     || paymentIssue
     || ['plus_recheck_failed', 'cancellation_failed', 'banned', 'uncertain'].includes(workflowStatus)
-    || (Boolean(url) && !fullComplete)
+    || codexFailed
+    || codexStatus === 'cancelled'
   const finishedAt = item?.finished_at || (TERMINAL_STATUSES.has(rawStatus) ? item?.updated_at : null)
 
   return {
@@ -729,11 +764,40 @@ export function KakaoAccountResults({
     }
   }, [accountIdsKey, onCodexStatusesChange])
 
+  const queuedFollowupKey = useMemo(
+    () => historySourceItems
+      .map((item) => {
+        const queued = queuedCodexFollowup(item)
+        if (!queued) return ''
+        const result = runItemResult(item)
+        const accountId = String(item?.account_id || result.account_id || '').trim()
+        return accountId ? `${accountId}:${queued.taskId}` : ''
+      })
+      .filter(Boolean)
+      .sort()
+      .join(','),
+    [historySourceItems],
+  )
+
   useEffect(() => {
     void loadCodexStatuses()
-  }, [loadCodexStatuses])
+  }, [loadCodexStatuses, queuedFollowupKey])
 
-  const hasActiveCodex = Object.values(codexByAccount).some((codex: any) => CODEX_ACTIVE_STATUSES.has(normalizeCodexStatus(codex?.status)))
+  const hasPendingPersistedFollowup = historySourceItems.some((item) => {
+    const queued = queuedCodexFollowup(item)
+    if (!queued) return false
+    const result = runItemResult(item)
+    const accountId = String(item?.account_id || result.account_id || '').trim()
+    const live = codexByAccount[accountId] || {}
+    const liveStatus = normalizeCodexStatus(live.status)
+    const liveTaskId = String(live.task_id || '').trim()
+    if (liveTaskId === queued.taskId) return !CODEX_TERMINAL_STATUSES.has(liveStatus)
+    const followupRecordedAt = parseDate(queued.followup.queued_at || item?.updated_at)?.getTime() || 0
+    const liveUpdatedAt = parseDate(live.updated_at || live.finished_at || live.started_at)?.getTime() || 0
+    return !liveTaskId || !liveUpdatedAt || followupRecordedAt >= liveUpdatedAt
+  })
+  const hasActiveCodex = hasPendingPersistedFollowup
+    || Object.values(codexByAccount).some((codex: any) => CODEX_ACTIVE_STATUSES.has(normalizeCodexStatus(codex?.status)))
   useEffect(() => {
     if (!hasActiveCodex) return undefined
     const timer = window.setInterval(() => { void loadCodexStatuses() }, 2500)
@@ -1121,7 +1185,17 @@ export function KakaoAccountResults({
                         <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-3">
                           <div className="flex flex-wrap items-start justify-between gap-3">
                             <div className="min-w-0"><div className="truncate text-sm font-semibold text-[var(--text-primary)]">{meta.email}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{t(language, '每个并发账号独立记录阶段；缺少历史计时的数据明确显示 —。', 'Each concurrent account has an independent timeline; unavailable legacy timings show —.')}</div></div>
-                            <Badge variant={meta.fullComplete ? 'success' : meta.needsAttention ? 'warning' : toneVariant(meta.mainTone)}>{meta.fullComplete ? t(language, '全流程完成', 'Full workflow complete') : meta.needsAttention ? t(language, '需要处理', 'Needs attention') : t(language, meta.mainLabelZh, meta.mainLabelEn)}</Badge>
+                            <Badge variant={meta.fullComplete ? 'success' : meta.needsAttention ? 'warning' : meta.postPending ? 'default' : toneVariant(meta.mainTone)}>
+                              {meta.fullComplete
+                                ? t(language, '全流程完成', 'Full workflow complete')
+                                : meta.needsAttention
+                                  ? t(language, '需要处理', 'Needs attention')
+                                  : meta.postPending
+                                    ? codexStatus === 'running'
+                                      ? t(language, 'Codex 补跑中', 'Codex follow-up running')
+                                      : t(language, '等待 Codex 补跑', 'Waiting for Codex follow-up')
+                                    : t(language, meta.mainLabelZh, meta.mainLabelEn)}
+                            </Badge>
                           </div>
                           <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-7" aria-label={t(language, '账号处理阶段', 'Account processing stages')}>
                             {meta.stages.map((stage) => (
