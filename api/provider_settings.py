@@ -76,7 +76,7 @@ def test_provider(body: ProviderTestRequest):
     elif body.provider_type == "captcha":
         return {"ok": True, "message": "验证码服务暂不支持在线测试，请在注册任务中验证"}
     elif body.provider_type == "sms":
-        return {"ok": True, "message": "接码服务暂不支持在线测试，请在注册任务中验证"}
+        return _test_sms(definition.driver_type or body.provider_key, extra)
     else:
         return {"ok": False, "error": f"不支持测试的 provider 类型: {body.provider_type}"}
 
@@ -117,3 +117,22 @@ def _test_mailbox(driver_type: str, extra: dict, definition) -> dict:
             "error": f"测试失败: {str(exc)}",
             "detail": traceback.format_exc()[-500:],
         }
+
+
+def _test_sms(provider_key: str, extra: dict) -> dict:
+    """Validate SMS credentials with a read-only balance request."""
+    from core.base_sms import create_sms_provider
+
+    try:
+        provider = create_sms_provider(provider_key, extra)
+        get_balance = getattr(provider, "get_balance", None)
+        if not callable(get_balance):
+            return {"ok": False, "error": "当前接码服务不支持余额查询"}
+        balance = float(get_balance())
+        return {
+            "ok": True,
+            "message": f"连接成功，当前余额 {balance:g}",
+            "balance": balance,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"连接失败: {str(exc)}"}

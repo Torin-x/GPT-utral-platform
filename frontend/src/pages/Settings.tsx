@@ -11,6 +11,7 @@ import { Card } from '@/components/ui/card'
 import { Save, Eye, EyeOff, Mail, Shield, Cpu, Sliders, Plus, X, Orbit, Package2, MessageSquare } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import ProviderCards from '@/components/settings/ProviderCards'
+import SmsProviderSettings from '@/components/settings/SmsProviderSettings'
 
 const PROVIDER_TYPES = ['mailbox', 'captcha', 'sms'] as const
 
@@ -1252,30 +1253,55 @@ export default function Settings({ embedded, defaultTab }: { embedded?: boolean;
             <div className="text-sm text-[var(--text-secondary)] mt-2">{getCaptchaStrategyLabel('headless', configOptions.captcha_policy, configOptions.captcha_providers, language)}</div>
           </div>
         )}
-        <ProviderCards
-          providerType={providerType}
-          catalog={catalog}
-          settings={settings}
-          onReload={loadConfigData}
-          onCreateCustom={() => {
-            // Reset form before opening
-            const drivers = providerDrivers[providerType] || []
-            const firstDriver = drivers[0]
-            setProviderDefinitionForm(current => ({
-              ...current,
-              [providerType]: {
-                provider_key: '',
-                label: '',
-                description: '',
-                driver_type: firstDriver?.driver_type || '',
-                auth_mode: firstDriver?.default_auth_mode || firstDriver?.auth_modes?.[0]?.value || '',
-                config: {},
-                auth: {},
-              },
-            }))
-            setProviderCreateDialog(providerType)
-          }}
-        />
+        {providerType === 'sms' ? (
+          <SmsProviderSettings
+            catalog={catalog}
+            settings={settings}
+            onReload={loadConfigData}
+            onCreateCustom={() => {
+              const drivers = providerDrivers[providerType] || []
+              const firstDriver = drivers[0]
+              setProviderDefinitionForm(current => ({
+                ...current,
+                [providerType]: {
+                  provider_key: '',
+                  label: '',
+                  description: '',
+                  driver_type: firstDriver?.driver_type || '',
+                  auth_mode: firstDriver?.default_auth_mode || firstDriver?.auth_modes?.[0]?.value || '',
+                  config: {},
+                  auth: {},
+                },
+              }))
+              setProviderCreateDialog(providerType)
+            }}
+          />
+        ) : (
+          <ProviderCards
+            providerType={providerType}
+            catalog={catalog}
+            settings={settings}
+            onReload={loadConfigData}
+            onCreateCustom={() => {
+              // Reset form before opening
+              const drivers = providerDrivers[providerType] || []
+              const firstDriver = drivers[0]
+              setProviderDefinitionForm(current => ({
+                ...current,
+                [providerType]: {
+                  provider_key: '',
+                  label: '',
+                  description: '',
+                  driver_type: firstDriver?.driver_type || '',
+                  auth_mode: firstDriver?.default_auth_mode || firstDriver?.auth_modes?.[0]?.value || '',
+                  config: {},
+                  auth: {},
+                },
+              }))
+              setProviderCreateDialog(providerType)
+            }}
+          />
+        )}
       </>
     )
   }
