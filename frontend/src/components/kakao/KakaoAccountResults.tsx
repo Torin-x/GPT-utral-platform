@@ -709,7 +709,7 @@ export function KakaoAccountResults({
   const [refreshing, setRefreshing] = useState(false)
   const [clearingFailed, setClearingFailed] = useState(false)
   const [cancellingAccountId, setCancellingAccountId] = useState('')
-  const [refreshingSessionAccountId, setRefreshingSessionAccountId] = useState('')
+  const [refreshingSessionAccountIds, setRefreshingSessionAccountIds] = useState<Set<string>>(new Set())
   const [verifyingAccountId, setVerifyingAccountId] = useState('')
   const [codexAccountId, setCodexAccountId] = useState('')
   const [retryingItemId, setRetryingItemId] = useState('')
@@ -923,10 +923,19 @@ export function KakaoAccountResults({
 
   const refreshAccountSession = async (meta: AccountMeta) => {
     if (!meta.accountId) return
-    setRefreshingSessionAccountId(meta.accountId)
+    setRefreshingSessionAccountIds((current) => new Set(current).add(meta.accountId))
     setMessage(t(language, `${meta.email} 正在省流无头重新登录…`, `${meta.email} is signing in through the low-traffic headless flow…`))
     try {
-      const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(meta.accountId)}/session/refresh`, { method: 'POST' })
+      let response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(meta.accountId)}/session/refresh`, { method: 'POST' })
+      const actionId = String(response?.action_id || '')
+      if (!actionId) throw new Error('Refresh request did not return an action ID')
+      while (!['succeeded', 'failed'].includes(String(response?.status || '').toLowerCase())) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1500))
+        response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(meta.accountId)}/session/refresh/${encodeURIComponent(actionId)}`)
+      }
+      if (String(response?.status || '').toLowerCase() === 'failed') {
+        throw new Error(String(response?.message || 'Refresh AT/Session failed'))
+      }
       setMessage(t(
         language,
         `${meta.email} 已重新获取 AT 和 Session${response?.token_changed ? '，AT 已更新' : ''}。`,
@@ -936,7 +945,11 @@ export function KakaoAccountResults({
     } catch (caught) {
       setMessage(caught instanceof Error ? caught.message : String(caught))
     } finally {
-      setRefreshingSessionAccountId('')
+      setRefreshingSessionAccountIds((current) => {
+        const next = new Set(current)
+        next.delete(meta.accountId)
+        return next
+      })
     }
   }
 
@@ -1130,7 +1143,7 @@ export function KakaoAccountResults({
               const rowSelected = selectedItemId === meta.id || expanded
               const canRetry = ['failed', 'interrupted', 'cancelled'].includes(meta.rawStatus)
               const accountActionBusy = Boolean(meta.accountId)
-                && [refreshingSessionAccountId, verifyingAccountId, codexAccountId, cancellingAccountId].includes(meta.accountId)
+                && (refreshingSessionAccountIds.has(meta.accountId) || [verifyingAccountId, codexAccountId, cancellingAccountId].includes(meta.accountId))
               const cancellationActive = Boolean(meta.accountId)
                 && cancellingAccountId === meta.accountId
               const busy = accountActionBusy || retryingItemId === meta.id
@@ -1173,7 +1186,7 @@ export function KakaoAccountResults({
                             <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
                               <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{t(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
                               {canRetry ? <ActionMenuItem icon={retryingItemId === meta.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />} title={t(language, '补跑该账号', 'Retry this account')} description={t(language, '仅在没有生成链接或支付副作用时允许补跑', 'Retry only when no link or payment side effect exists')} tone="amber" disabled={Boolean(retryingItemId)} onSelect={() => { void retryAccount(meta) }} /> : null}
-                              <ActionMenuItem icon={refreshingSessionAccountId === meta.accountId ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} title={t(language, '重新获取 AT', 'Refresh access token')} description={t(language, '省流无头登录并更新 AT、Session 与 Cookie', 'Low-traffic headless sign-in updates the token, session, and cookies')} tone="emerald" disabled={!meta.accountId || Boolean(refreshingSessionAccountId)} onSelect={() => { void refreshAccountSession(meta) }} />
+                              <ActionMenuItem icon={refreshingSessionAccountIds.has(meta.accountId) ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} title={t(language, '重新获取 AT', 'Refresh access token')} description={t(language, '省流无头登录并更新 AT、Session 与 Cookie', 'Low-traffic headless sign-in updates the token, session, and cookies')} tone="emerald" disabled={!meta.accountId || refreshingSessionAccountIds.has(meta.accountId)} onSelect={() => { void refreshAccountSession(meta) }} />
                               <ActionMenuItem icon={<ShieldCheck className="h-4 w-4" />} title={t(language, '验证订阅', 'Verify subscription')} description={t(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!meta.accountId || Boolean(verifyingAccountId)} onSelect={() => { void verifySubscription(meta) }} />
                               <ActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? t(language, 'Codex 补跑中', 'Codex follow-up running') : t(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? t(language, '状态会自动刷新', 'Status refreshes automatically') : t(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!meta.accountId || Boolean(codexAccountId) || codexActive} onSelect={() => { void rerunCodex(meta) }} />
                               <ActionMenuItem icon={cancellationActive ? <Loader2 className="h-4 w-4 animate-spin" /> : meta.subscriptionCancelled ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={meta.subscriptionCancelled ? t(language, '已取消续订', 'Renewal cancelled') : t(language, '取消订阅', 'Cancel subscription')} description={meta.subscriptionCancelled ? t(language, '取消结果已持久化', 'Cancellation is persisted') : t(language, '使用注册代理关闭自动续订', 'Disable auto-renewal through the registration proxy')} tone={meta.subscriptionCancelled ? 'emerald' : 'red'} disabled={!meta.accountId || Boolean(cancellingAccountId) || meta.subscriptionCancelled} onSelect={() => { void cancelSubscription(meta) }} />

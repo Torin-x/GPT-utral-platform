@@ -3,6 +3,8 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -1141,21 +1143,88 @@ def test_manual_session_refresh_returns_safe_metadata(monkeypatch):
         },
     )
 
-    response = WorkbenchesService().refresh_account_session(account_id)
+    service = WorkbenchesService()
+    response = service.queue_account_session_refresh(account_id)
 
-    assert response == {
+    assert response["ok"] is True
+    assert response["accepted"] is True
+    assert response["account_id"] == account_id
+    assert response["email"] == "manual-refresh@example.com"
+    assert response["status"] == "started"
+    status = service.get_account_session_refresh_status(account_id, response["action_id"])
+    for _ in range(100):
+        if status["status"] in {"succeeded", "failed"}:
+            break
+        time.sleep(0.01)
+        status = service.get_account_session_refresh_status(account_id, response["action_id"])
+    assert status == {
         "ok": True,
         "account_id": account_id,
         "email": "manual-refresh@example.com",
+        "action_id": response["action_id"],
+        "status": "succeeded",
+        "message": "Access token and session refreshed successfully",
+        "created_at": status["created_at"],
         "driver": "headless_low_traffic",
         "refreshed_at": "2026-08-01T00:00:00Z",
         "token_changed": True,
+        "error_type": "",
     }
     activity = WorkbenchesService().get_account_activity(account_id)
     session_actions = [
         item for item in activity["items"] if item["detail"].get("stage") == "session_refresh"
     ]
     assert [item["level"] for item in session_actions] == ["info", "success"]
+
+
+def test_manual_session_refresh_runs_multiple_accounts_concurrently(monkeypatch):
+    with Session(db_module.engine) as session:
+        accounts = [
+            AccountModel(platform="chatgpt", email=f"parallel-{index}@example.com", password="password")
+            for index in range(2)
+        ]
+        session.add_all(accounts)
+        session.commit()
+        account_ids = [int(account.id) for account in accounts]
+
+    barrier = threading.Barrier(2, timeout=3)
+    started: list[int] = []
+    started_lock = threading.Lock()
+
+    def fake_refresh(**kwargs):
+        with started_lock:
+            started.append(int(kwargs["account_id"]))
+        barrier.wait()
+        return {
+            "driver": "headless_low_traffic",
+            "refreshed_at": "2026-08-01T00:00:00Z",
+            "token_changed": True,
+        }
+
+    monkeypatch.setattr(
+        "application.workbench_pipeline._refresh_chatgpt_session_headless",
+        fake_refresh,
+    )
+
+    service = WorkbenchesService()
+    first = service.queue_account_session_refresh(account_ids[0])
+    duplicate = service.queue_account_session_refresh(account_ids[0])
+    second = service.queue_account_session_refresh(account_ids[1])
+
+    assert duplicate["already_running"] is True
+    assert duplicate["action_id"] == first["action_id"]
+    terminal = {}
+    for _ in range(200):
+        terminal = {
+            account_id: service.get_account_session_refresh_status(account_id, response["action_id"])
+            for account_id, response in zip(account_ids, (first, second))
+        }
+        if all(item["status"] in {"succeeded", "failed"} for item in terminal.values()):
+            break
+        time.sleep(0.01)
+
+    assert set(started) == set(account_ids)
+    assert all(item["status"] == "succeeded" for item in terminal.values())
 
 
 def test_export_line_backfills_mailbox_material_and_uses_five_field_order(monkeypatch):

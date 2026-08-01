@@ -387,7 +387,7 @@ def _failure_artifacts(page, email: str) -> dict[str, str]:
     return result
 
 
-def _submit_otp_in_browser(page, code: str) -> str:
+def _submit_otp_in_browser_once(page, code: str) -> str:
     _ui._clear_otp_inputs(page)
     _ui._type_otp(page, code)
     result = page.evaluate(
@@ -412,6 +412,95 @@ def _submit_otp_in_browser(page, code: str) -> str:
         raise RuntimeError(f"邮箱验证码提交失败: HTTP {result.get('status')} {str(result.get('text') or '')[:500]}")
     payload = result.get("data") or {}
     return str(payload.get("continue_url") or (payload.get("page") or {}).get("payload", {}).get("url") or "")
+
+
+def _submit_otp_in_browser_with_retry(page, code: str) -> str:
+    """Submit an email OTP with retries for transient proxy/browser failures."""
+    _ui._clear_otp_inputs(page)
+    _ui._type_otp(page, code)
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            result = page.evaluate(
+                """async ({code}) => {
+                  const response = await fetch('/api/accounts/email-otp/validate', {
+                    method: 'POST', credentials: 'include',
+                    headers: {
+                      'accept': 'application/json',
+                      'content-type': 'application/json',
+                      'origin': 'https://auth.openai.com',
+                      'referer': 'https://auth.openai.com/email-verification',
+                    },
+                    body: JSON.stringify({code}),
+                  });
+                  const text = await response.text();
+                  let data = null; try { data = JSON.parse(text); } catch (_) {}
+                  return {ok: response.ok, status: response.status, text, data};
+                }""",
+                {"code": str(code)},
+            ) or {}
+        except Exception as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise RuntimeError(f"Email OTP request failed after retries: {exc}") from exc
+        if result.get("ok"):
+            payload = result.get("data") or {}
+            return str(
+                payload.get("continue_url")
+                or (payload.get("page") or {}).get("payload", {}).get("url")
+                or ""
+            )
+        status = int(result.get("status") or 0)
+        if status in {408, 425, 429, 500, 502, 503, 504} and attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        raise RuntimeError(
+            f"Email OTP validation failed: HTTP {status} {str(result.get('text') or '')[:500]}"
+        )
+    raise RuntimeError(f"Email OTP request failed: {last_error}")
+
+
+_submit_otp_in_browser = _submit_otp_in_browser_with_retry
+
+
+def _navigate_auth_callback(page, continue_url: str) -> None:
+    """Retry callback navigation and tolerate a final transient connection close.
+
+    The callback can set the auth cookie before Chromium reports a proxy-level
+    connection close. The main loop probes /api/auth/session immediately after
+    this helper returns, so a transient navigation error must not discard a
+    session that was already established.
+    """
+    transient_markers = (
+        "ERR_CONNECTION_CLOSED",
+        "ERR_CONNECTION_RESET",
+        "ERR_HTTP2_PROTOCOL_ERROR",
+        "ERR_NETWORK_CHANGED",
+        "Failed to fetch",
+        "net::ERR_",
+    )
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            page.goto(continue_url, wait_until="domcontentloaded", timeout=90000)
+            return
+        except Exception as exc:
+            last_error = exc
+            if not any(marker.lower() in str(exc).lower() for marker in transient_markers):
+                raise
+            logger.warning(
+                "[Headless login] auth callback navigation attempt %s/3 failed transiently: %s",
+                attempt + 1,
+                str(exc)[:240],
+            )
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+    logger.warning(
+        "[Headless login] continuing with session probe after callback navigation errors: %s",
+        str(last_error)[:240],
+    )
 
 
 def _token_account_id(access_token: str) -> str:
@@ -757,7 +846,7 @@ def run_headless_registration(
                         otp_submitted = True
                         enable_session_only(low_traffic_stats)
                         if continue_url:
-                            page.goto(continue_url, wait_until="domcontentloaded", timeout=90000)
+                            _navigate_auth_callback(page, continue_url)
                     time.sleep(0.5)
                     continue
 

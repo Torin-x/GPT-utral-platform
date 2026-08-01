@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from queue import Queue
 from typing import Any, Callable, Iterator
@@ -85,6 +87,18 @@ CODEX_STATUS_ALIASES = {
     "canceled": "cancelled",
 }
 _WORKBENCH_INVENTORY_CREATE_LOCK = threading.Lock()
+_SESSION_REFRESH_LOCK = threading.RLock()
+_SESSION_REFRESH_FUTURES: dict[int, tuple[str, Future]] = {}
+try:
+    _SESSION_REFRESH_MAX_WORKERS = int(
+        os.getenv("ACCOUNT_SESSION_REFRESH_CONCURRENCY", "4") or 4
+    )
+except ValueError:
+    _SESSION_REFRESH_MAX_WORKERS = 4
+_SESSION_REFRESH_EXECUTOR = ThreadPoolExecutor(
+    max_workers=max(2, min(16, _SESSION_REFRESH_MAX_WORKERS)),
+    thread_name_prefix="account-session-refresh",
+)
 _ACTIVE_WORKBENCH_STATUSES = {"pending", "claimed", "running", "cancel_requested"}
 _TASK_TO_WORKBENCH_TERMINAL = {
     "succeeded": "succeeded",
@@ -899,7 +913,7 @@ class WorkbenchesService:
             "items": events[-normalized_limit:],
         }
 
-    def refresh_account_session(self, account_id: int) -> dict[str, Any]:
+    def _refresh_account_session_sync_legacy(self, account_id: int) -> dict[str, Any]:
         normalized_account_id = int(account_id or 0)
         if normalized_account_id <= 0:
             raise ValueError("账号 ID 无效")
@@ -970,6 +984,172 @@ class WorkbenchesService:
             "account_id": normalized_account_id,
             "email": email,
             **details,
+        }
+
+    def _run_account_session_refresh(
+        self,
+        *,
+        account_id: int,
+        email: str,
+        action_id: str,
+        config: dict[str, Any],
+    ) -> None:
+        class ActionLogger:
+            @staticmethod
+            def log(*_args, **_kwargs):
+                return None
+
+            @staticmethod
+            def is_cancel_requested() -> bool:
+                return False
+
+        try:
+            from application.workbench_pipeline import _refresh_chatgpt_session_headless
+
+            refreshed = _refresh_chatgpt_session_headless(
+                account_id=account_id,
+                email=email,
+                config=config,
+                run_item_id=0,
+                logger=ActionLogger(),
+            )
+        except Exception as exc:
+            self._record_account_action(
+                account_id,
+                action_id=action_id,
+                action="session_refresh",
+                status="failed",
+                message=f"Refresh AT/Session failed: {exc}",
+                details={"error_type": type(exc).__name__},
+            )
+            return
+
+        details = {
+            "driver": str(refreshed.get("driver") or "headless_low_traffic"),
+            "refreshed_at": str(refreshed.get("refreshed_at") or ""),
+            "token_changed": bool(refreshed.get("token_changed")),
+        }
+        self._record_account_action(
+            account_id,
+            action_id=action_id,
+            action="session_refresh",
+            status="succeeded",
+            message="Access token and session refreshed successfully",
+            details=details,
+        )
+
+    @staticmethod
+    def _clear_account_session_refresh(
+        account_id: int,
+        action_id: str,
+        future: Future,
+    ) -> None:
+        with _SESSION_REFRESH_LOCK:
+            current = _SESSION_REFRESH_FUTURES.get(account_id)
+            if current and current[0] == action_id and current[1] is future:
+                _SESSION_REFRESH_FUTURES.pop(account_id, None)
+
+    def queue_account_session_refresh(self, account_id: int) -> dict[str, Any]:
+        normalized_account_id = int(account_id or 0)
+        if normalized_account_id <= 0:
+            raise ValueError("Invalid account ID")
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if not model:
+                raise ValueError("Account does not exist")
+            if str(model.platform or "").strip().lower() != "chatgpt":
+                raise ValueError("Only ChatGPT accounts support session refresh")
+            email = str(model.email or "").strip()
+
+        profile = self.repository.get_profile("kakao")
+        config = canonical_kakao_config(dict((profile or {}).get("config") or {}))
+        with _SESSION_REFRESH_LOCK:
+            current = _SESSION_REFRESH_FUTURES.get(normalized_account_id)
+            if current and not current[1].done():
+                return {
+                    "ok": True,
+                    "accepted": True,
+                    "already_running": True,
+                    "status": "started",
+                    "account_id": normalized_account_id,
+                    "email": email,
+                    "action_id": current[0],
+                }
+            if current:
+                _SESSION_REFRESH_FUTURES.pop(normalized_account_id, None)
+
+            action_id = f"refresh_session_{uuid.uuid4().hex[:12]}"
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="session_refresh",
+                status="started",
+                message="Refresh AT/Session queued and running in background",
+            )
+            future = _SESSION_REFRESH_EXECUTOR.submit(
+                self._run_account_session_refresh,
+                account_id=normalized_account_id,
+                email=email,
+                action_id=action_id,
+                config=config,
+            )
+            _SESSION_REFRESH_FUTURES[normalized_account_id] = (action_id, future)
+            future.add_done_callback(
+                lambda done, queued_account_id=normalized_account_id, queued_action_id=action_id: self._clear_account_session_refresh(
+                    queued_account_id,
+                    queued_action_id,
+                    done,
+                )
+            )
+        return {
+            "ok": True,
+            "accepted": True,
+            "already_running": False,
+            "status": "started",
+            "account_id": normalized_account_id,
+            "email": email,
+            "action_id": action_id,
+        }
+
+    def get_account_session_refresh_status(
+        self,
+        account_id: int,
+        action_id: str,
+    ) -> dict[str, Any]:
+        normalized_account_id = int(account_id or 0)
+        normalized_action_id = str(action_id or "").strip()
+        if normalized_account_id <= 0 or not normalized_action_id:
+            raise ValueError("Invalid account refresh action")
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if not model:
+                raise ValueError("Account does not exist")
+            email = str(model.email or "")
+            overview = session.get(AccountOverviewModel, normalized_account_id)
+            summary = overview.get_summary() if overview else {}
+        matching = [
+            dict(item)
+            for item in summary.get("account_action_history") or []
+            if isinstance(item, dict)
+            and str(item.get("action") or "") == "session_refresh"
+            and str(item.get("action_id") or "") == normalized_action_id
+        ]
+        if not matching:
+            raise ValueError("Account refresh action does not exist")
+        latest = matching[-1]
+        details = dict(latest.get("details") or {})
+        return {
+            "ok": str(latest.get("status") or "") == "succeeded",
+            "account_id": normalized_account_id,
+            "email": email,
+            "action_id": normalized_action_id,
+            "status": str(latest.get("status") or "started"),
+            "message": str(latest.get("message") or ""),
+            "created_at": str(latest.get("created_at") or ""),
+            "driver": str(details.get("driver") or ""),
+            "refreshed_at": str(details.get("refreshed_at") or ""),
+            "token_changed": bool(details.get("token_changed")),
+            "error_type": str(details.get("error_type") or ""),
         }
 
     def verify_account_subscription(self, account_id: int) -> dict[str, Any]:
