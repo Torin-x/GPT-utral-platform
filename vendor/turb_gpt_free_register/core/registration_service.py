@@ -78,10 +78,10 @@ def _append_job_log(job_id: int, message: str) -> None:
 
 
 def _random_display_name(email: str = "") -> str:
-    """优先根据邮箱用户名生成自然姓名。"""
-    from core.profile_utils import display_name_from_email
+    """生成与邮箱用户名解耦的自然姓名。"""
+    from core.profile_utils import generate_random_display_name
 
-    return display_name_from_email(email)
+    return generate_random_display_name()
 
 
 def _prepare_registration_args() -> tuple[str, str, str]:

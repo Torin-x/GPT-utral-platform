@@ -133,10 +133,10 @@ def _finalize_registration_session(
 
 
 def generate_display_name(email: str = "") -> str:
-    """优先从邮箱用户名提取自然姓名，避免生成无意义随机字母组合。"""
-    from core.profile_utils import display_name_from_email
+    """生成与邮箱用户名解耦的自然姓名。"""
+    from core.profile_utils import generate_random_display_name
 
-    return display_name_from_email(email)
+    return generate_random_display_name()
 
 
 def prepare_registration_inputs() -> tuple[str, str, str]:
