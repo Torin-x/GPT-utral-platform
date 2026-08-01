@@ -298,6 +298,29 @@ def test_local_link_is_paid_and_cdk_is_released_after_plus(monkeypatch):
     monkeypatch.setattr(kakao_open_api, "get_order", lambda *_args, **_kwargs: next(statuses))
     monkeypatch.setattr(pipeline, "_mark_account_plus", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(pipeline.time, "sleep", lambda _seconds: None)
+    flow_order = []
+    monkeypatch.setattr(
+        pipeline,
+        "_refresh_chatgpt_session_headless",
+        lambda **_kwargs: flow_order.append("headless_refresh") or {
+            "access_token": "FRESH_AT",
+            "session": '{"accessToken":"FRESH_AT"}',
+            "session_token": "fresh-session",
+            "cookies": "cookie=fresh",
+            "proxy_used": "http://register.example:8080",
+            "refreshed_at": "2026-08-01T00:00:00Z",
+            "token_changed": True,
+            "driver": "headless_low_traffic",
+        },
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_verify_upi_subscription",
+        lambda **kwargs: flow_order.append(f"verify:{kwargs['token']}") or {
+            "plan": "plus",
+            "source": "access_token",
+        },
+    )
 
     released = []
     result = pipeline._run_kakao_customer_api_flow(
@@ -308,7 +331,10 @@ def test_local_link_is_paid_and_cdk_is_released_after_plus(monkeypatch):
         email="local-link@example.com",
         session_cookie='{"accessToken":"AT"}',
         link="https://pay.nicepay.co.kr/v1/checkout/pay/local-link",
-        config={"api_payment": {"cdk_pool": "AAAA-BBBB-CCCC-DDDD", "poll_interval": 1}},
+        config={
+            "registration_proxy_pool": "http://register.example:8080",
+            "api_payment": {"cdk_pool": "AAAA-BBBB-CCCC-DDDD", "poll_interval": 1},
+        },
         final_result={},
         repository=Repository(),
         logger=Logger(),
@@ -325,6 +351,9 @@ def test_local_link_is_paid_and_cdk_is_released_after_plus(monkeypatch):
     assert released == ["AAAA-BBBB-CCCC-DDDD"]
     assert result["mode"] == "READY_LINK"
     assert result["plus_confirmed"] is True
+    assert result["plus_sources"] == ["access_token"]
+    assert result["session_refresh"]["driver"] == "headless_low_traffic"
+    assert flow_order == ["headless_refresh", "verify:FRESH_AT"]
     assert all(update.get("stage") != "subscription_cancel" for update in updates)
 
 

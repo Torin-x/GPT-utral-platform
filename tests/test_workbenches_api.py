@@ -110,6 +110,30 @@ def _record_upi_attempt(account: dict, *, suffix: str) -> int:
     return _record_workbench_attempt(account, module_key="upi", suffix=suffix)
 
 
+def test_refresh_account_session_endpoint_uses_headless_refresh_service(client, monkeypatch):
+    from api import workbenches as workbenches_api
+
+    monkeypatch.setattr(
+        workbenches_api.service,
+        "refresh_account_session",
+        lambda account_id: {
+            "ok": True,
+            "account_id": account_id,
+            "email": "refresh@example.com",
+            "driver": "headless_low_traffic",
+            "refreshed_at": "2026-08-01T00:00:00Z",
+            "token_changed": True,
+        },
+    )
+
+    response = client.post("/api/workbenches/accounts/42/session/refresh")
+
+    assert response.status_code == 200
+    assert response.json()["account_id"] == 42
+    assert response.json()["driver"] == "headless_low_traffic"
+    assert "access_token" not in response.json()
+
+
 def test_repository_creates_run_parent_before_items_with_foreign_keys(monkeypatch, tmp_path):
     from infrastructure import workbenches_repository as repository_module
 

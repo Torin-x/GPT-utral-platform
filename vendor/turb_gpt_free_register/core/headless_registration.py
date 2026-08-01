@@ -168,7 +168,14 @@ def _csrf_and_device(context, page) -> tuple[str, str]:
     return csrf, device_id or str(uuid.uuid4())
 
 
-def _create_signin_url(context, page, email: str, locale: str) -> str:
+def _create_signin_url(
+    context,
+    page,
+    email: str,
+    locale: str,
+    *,
+    screen_hint: str = "signup",
+) -> str:
     csrf, device_id = _csrf_and_device(context, page)
     if not csrf:
         raise RuntimeError("未找到 ChatGPT CSRF，无法创建浏览器认证地址")
@@ -177,7 +184,7 @@ def _create_signin_url(context, page, email: str, locale: str) -> str:
         "ext-oai-did": device_id,
         "auth_session_logging_id": str(uuid.uuid4()),
         "ext-passkey-client-capabilities": "0111",
-        "screen_hint": "signup",
+        "screen_hint": str(screen_hint or "signup"),
         "login_hint": email,
         "locale": locale,
     })
@@ -286,7 +293,12 @@ def _click_email_continue(page, email_input) -> bool:
         return False
 
 
-def _fill_email_if_visible(page, email: str) -> bool:
+def _fill_email_if_visible(
+    page,
+    email: str,
+    *,
+    log_prefix: str = "[Headless注册]",
+) -> bool:
     inputs = []
     for selector in (
         'input[type="email"]',
@@ -309,11 +321,40 @@ def _fill_email_if_visible(page, email: str) -> bool:
     if not inputs:
         return False
     email_input = inputs[0]
-    logger.info("[Headless注册] 填写邮箱，url=%s", _ui._page_url(page))
+    logger.info("%s 填写邮箱，url=%s", log_prefix, _ui._page_url(page))
     email_input.fill(email)
     if not _click_email_continue(page, email_input):
         raise RuntimeError("邮箱已填写，但未找到邮箱表单对应的继续按钮")
     return True
+
+
+def _fill_existing_password(page, password: str) -> None:
+    value = str(password or "")
+    if not value:
+        raise RuntimeError("已有账号进入密码登录页，但账号未保存登录密码")
+    if not _ui._fill_first(
+        page,
+        [
+            "input[type='password']",
+            "input[name='password']",
+            "input[autocomplete='current-password']",
+        ],
+        value,
+        timeout_ms=8000,
+    ):
+        raise RuntimeError("已有账号密码页已打开，但无法填写密码")
+    if not _ui._click_first(
+        page,
+        [
+            "button[type='submit']",
+            "button:has-text('Continue')",
+            "button:has-text('Next')",
+            "button:has-text('继续')",
+            "form button",
+        ],
+        timeout_ms=8000,
+    ):
+        page.keyboard.press("Enter")
 
 
 def _failure_artifacts(page, email: str) -> dict[str, str]:
@@ -433,7 +474,13 @@ def _fetch_browser_session(context, preferred_page=None, timeout: int = 120) -> 
     return data, page
 
 
-def _verify_token_health(page, access_token: str, email: str) -> list[dict]:
+def _verify_token_health(
+    page,
+    access_token: str,
+    email: str,
+    *,
+    log_prefix: str = "[Headless注册]",
+) -> list[dict]:
     checks = max(1, min(5, int(getattr(_register_cfg, "REGISTRATION_TOKEN_HEALTH_CHECKS", 1) or 1)))
     delay = max(0.0, min(120.0, float(getattr(_register_cfg, "REGISTRATION_TOKEN_HEALTH_DELAY", 0) or 0)))
     account_id = _token_account_id(access_token)
@@ -478,14 +525,14 @@ def _verify_token_health(page, access_token: str, email: str) -> list[dict]:
         results.append(result)
         if result["status"] == 401:
             raise RuntimeError(
-                "注册后 Token 健康检查失败: "
+                f"{log_prefix} Token 健康检查失败: "
                 f"HTTP 401 code={result['code'] or 'unauthorized'} email={email}"
             )
-        logger.info("[Headless注册][健康检查] 第 %s/%s 次 HTTP %s", index, checks, result["status"])
+        logger.info("%s[健康检查] 第 %s/%s 次 HTTP %s", log_prefix, index, checks, result["status"])
     if not any(200 <= int(item.get("status") or 0) < 300 for item in results):
         last = results[-1] if results else {}
         raise RuntimeError(
-            "注册后 Token 健康检查未得到有效响应: "
+            f"{log_prefix} Token 健康检查未得到有效响应: "
             f"HTTP {int(last.get('status') or 0) or '-'} "
             f"code={str(last.get('code') or '-')[:80]} email={email}"
         )
@@ -521,8 +568,11 @@ def run_headless_registration(
     proxy: str | None = None,
     otp_code: str | None = None,
     batch_dir: Path | None = None,
+    *,
+    existing_account: bool = False,
+    password: str = "",
 ) -> dict:
-    """Run the reference browser-only flow in a local headless Chromium."""
+    """Run the low-traffic browser auth flow for registration or login."""
     from playwright.sync_api import sync_playwright
 
     browser = None
@@ -532,8 +582,9 @@ def run_headless_registration(
     captured_artifacts: dict[str, str] = {}
     proxy_chain = None
     low_traffic_stats = {"blocked": 0}
-    openai_password = None
+    openai_password = str(password or "") if existing_account else None
     otp_submitted = False
+    log_prefix = "[Headless登录]" if existing_account else "[Headless注册]"
     started = time.time()
     try:
         browser_proxy = ""
@@ -625,17 +676,24 @@ def run_headless_registration(
             page.set_default_navigation_timeout(timeout_ms)
 
             logger.info(
-                "[Headless注册] 开始：%s headless=%s chrome=%s proxy=%s",
+                "%s 开始：%s headless=%s chrome=%s proxy=%s",
+                log_prefix,
                 email,
                 bool(getattr(_cfg, "HEADLESS_BROWSER_HEADLESS", True)),
                 major,
                 browser_proxy or "直连",
             )
             page.goto(f"{CHATGPT_BASE_URL}/api/auth/csrf", wait_until="domcontentloaded", timeout=60000)
-            signin_url = _create_signin_url(context, page, email, locale)
+            signin_url = _create_signin_url(
+                context,
+                page,
+                email,
+                locale,
+                screen_hint="login" if existing_account else "signup",
+            )
             otp_after_ts = time.time() - 10
             page.goto(signin_url, wait_until="domcontentloaded", timeout=90000)
-            logger.info("[Headless注册] 已打开认证页：%s", _ui._page_url(page))
+            logger.info("%s 已打开认证页：%s", log_prefix, _ui._page_url(page))
 
             deadline = time.time() + max(120, int(getattr(_cfg, "HEADLESS_BROWSER_AUTH_TIMEOUT", 600) or 600))
             password_submitted = False
@@ -655,7 +713,8 @@ def run_headless_registration(
 
                 if time.time() - last_state_log >= 3:
                     logger.info(
-                        "[Headless注册] 页面状态：url=%s password=%s otp=%s email=%s",
+                        "%s 页面状态：url=%s password=%s otp=%s email=%s",
+                        log_prefix,
                         _ui._page_url(page),
                         _ui._is_password_page(page),
                         _ui._is_email_verification_page(page),
@@ -665,13 +724,18 @@ def run_headless_registration(
 
                 if _ui._is_password_page(page):
                     if not password_submitted:
-                        openai_password = _ui._fill_password_if_present(page, email, timeout=4)
+                        if existing_account:
+                            _fill_existing_password(page, password)
+                        else:
+                            openai_password = _ui._fill_password_if_present(page, email, timeout=4)
                         password_submitted = True
                         otp_submitted = False
                     time.sleep(0.5)
                     continue
 
                 if _looks_like_profile_page(page):
+                    if existing_account:
+                        raise RuntimeError("已有账号登录意外进入资料创建页，已停止以避免重复注册")
                     if not profile_submitted:
                         logger.info("[Headless注册] 已进入资料页，开始填写昵称和生日")
                         _ui._complete_profile_page(
@@ -688,7 +752,7 @@ def run_headless_registration(
                 if _ui._is_email_verification_page(page):
                     if not otp_submitted:
                         code = otp_code or wait_for_otp(email, after_ts=otp_after_ts)
-                        logger.info("[Headless注册][OTP] 已获取验证码")
+                        logger.info("%s[OTP] 已获取验证码", log_prefix)
                         continue_url = _submit_otp_in_browser(page, code)
                         otp_submitted = True
                         enable_session_only(low_traffic_stats)
@@ -697,7 +761,7 @@ def run_headless_registration(
                     time.sleep(0.5)
                     continue
 
-                if _fill_email_if_visible(page, email):
+                if _fill_email_if_visible(page, email, log_prefix=log_prefix):
                     otp_after_ts = time.time()
                     otp_submitted = False
                     password_submitted = False
@@ -711,40 +775,74 @@ def run_headless_registration(
                 session_info, session_page = _fetch_browser_session(context, page, timeout=30)
             access_token = str(session_info.get("accessToken") or "")
             if not access_token:
-                raise RuntimeError("浏览器注册结束但未拿到 accessToken")
-            health_checks = _verify_token_health(session_page, access_token, email)
+                raise RuntimeError(f"{log_prefix}结束但未拿到 accessToken")
+            health_checks = _verify_token_health(
+                session_page,
+                access_token,
+                email,
+                log_prefix=log_prefix,
+            )
             storage_state = context.storage_state()
             device_id = _cookie_value(context, "oai-did")
 
             if _twofa_cfg.ENABLE_2FA:
-                logger.warning("[Headless注册] 当前迁移路径先跳过自动 2FA")
+                logger.warning("%s 当前迁移路径先跳过自动 2FA", log_prefix)
             totp_secret = None
-            codex_result = _codex_after_registration(email, proxy)
-            account_id = save_account_data(
-                email=email,
-                access_token=access_token,
-                totp_secret=totp_secret,
-                email_source=resolve_email_source(email),
-                proxy_used=proxy,
-                batch_dir=batch_dir,
-                extra={
-                    "user": session_info.get("user"),
-                    "account": session_info.get("account"),
-                    "expires": session_info.get("expires"),
-                    "device_id": device_id,
-                    "registration_password": openai_password,
-                    "registration_driver": "headless",
-                    "registration_health_checks": health_checks,
-                    "storage_state": storage_state,
-                    "fingerprint": fingerprint,
-                    "codex": codex_result,
-                },
+            codex_result = (
+                {"status": "skipped", "ok": True, "message": "已有账号登录不触发 Codex"}
+                if existing_account
+                else _codex_after_registration(email, proxy)
+            )
+            extra = {
+                "user": session_info.get("user"),
+                "account": session_info.get("account"),
+                "expires": session_info.get("expires"),
+                "device_id": device_id,
+                "registration_password": openai_password,
+                "registration_driver": "headless_login" if existing_account else "headless",
+                "registration_health_checks": health_checks,
+                "storage_state": storage_state,
+                "fingerprint": fingerprint,
+            }
+            if existing_account:
+                account_id = _token_account_id(access_token)
+            else:
+                extra["codex"] = codex_result
+                account_id = save_account_data(
+                    email=email,
+                    access_token=access_token,
+                    totp_secret=totp_secret,
+                    email_source=resolve_email_source(email),
+                    proxy_used=proxy,
+                    batch_dir=batch_dir,
+                    extra=extra,
+                )
+            cookies = [
+                dict(item)
+                for item in storage_state.get("cookies") or []
+                if isinstance(item, dict)
+            ]
+            session_token = next(
+                (
+                    str(item.get("value") or "")
+                    for item in cookies
+                    if str(item.get("name") or "") == "__Secure-next-auth.session-token"
+                ),
+                "",
             )
             return {
                 "success": True,
                 "email": email,
                 "account_id": account_id,
                 "access_token": access_token,
+                "session": session_info,
+                "session_token": session_token,
+                "cookies": "; ".join(
+                    f"{str(item.get('name') or '')}={str(item.get('value') or '')}"
+                    for item in cookies
+                    if str(item.get("name") or "") and str(item.get("value") or "")
+                ),
+                "extra": extra,
                 "totp_secret": totp_secret,
                 "codex": codex_result,
                 "error": None,
@@ -755,18 +853,19 @@ def run_headless_registration(
     except Exception as exc:
         artifacts = captured_artifacts or _failure_artifacts(page, email)
         if artifacts:
-            logger.error("[Headless注册] 失败现场：%s", artifacts)
+            logger.error("%s 失败现场：%s", log_prefix, artifacts)
         error_text = f"{type(exc).__name__}: {str(exc)[:300]}"
         if otp_submitted:
             error_text = f"OTP 已提交；{error_text}"
-        logger.error("[Headless注册] 失败：%s", error_text)
-        logger.debug("[Headless注册] 失败详情", exc_info=True)
+        logger.error("%s 失败：%s", log_prefix, error_text)
+        logger.debug("%s 失败详情", log_prefix, exc_info=True)
         return {"success": False, "email": email, "error": error_text}
     finally:
         if proxy_chain is not None:
             totals = proxy_chain.traffic_totals()
             logger.info(
-                "[Headless注册][流量] 上传=%s 下载=%s 总计=%s 拦截=%s 缓存=%s/%s 节省=%s 耗时=%.1fs",
+                "%s[流量] 上传=%s 下载=%s 总计=%s 拦截=%s 缓存=%s/%s 节省=%s 耗时=%.1fs",
+                log_prefix,
                 _format_bytes(totals["uploaded"]),
                 _format_bytes(totals["downloaded"]),
                 _format_bytes(totals["total"]),
@@ -779,14 +878,16 @@ def run_headless_registration(
             blocked_by_reason = low_traffic_stats.get("blocked_by_reason") or {}
             if isinstance(blocked_by_reason, dict) and blocked_by_reason:
                 logger.info(
-                    "[Headless注册][省流拦截] %s",
+                    "%s[省流拦截] %s",
+                    log_prefix,
                     "；".join(f"{reason}={count}" for reason, count in sorted(blocked_by_reason.items())),
                 )
             by_host = totals.get("by_host") or {}
             if isinstance(by_host, dict) and by_host:
                 top_hosts = sorted(by_host.items(), key=lambda item: int(item[1].get("total") or 0), reverse=True)[:8]
                 logger.info(
-                    "[Headless注册][流量域名] %s",
+                    "%s[流量域名] %s",
+                    log_prefix,
                     "；".join(f"{host}={_format_bytes(values['total'])}" for host, values in top_hosts),
                 )
         if not bool(getattr(_cfg, "HEADLESS_BROWSER_KEEP_OPEN", False)):

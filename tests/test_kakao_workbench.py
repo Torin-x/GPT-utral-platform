@@ -11,7 +11,7 @@ from sqlmodel import Session
 
 from application.workbenches import WorkbenchesService
 from core import db as db_module
-from core.account_graph import load_account_graphs
+from core.account_graph import load_account_graphs, patch_account_graph
 from core.db import AccountCredentialModel, AccountModel, AccountOverviewModel
 from infrastructure.workbench_proxy_cursors import ProxyPoolReservation
 from infrastructure.workbenches_repository import WorkbenchesRepository
@@ -81,6 +81,20 @@ def test_kakao_config_and_allocator_preserve_http_proxy_scheme():
     assert "api_key" not in config["api_payment"]
     assert config["api_payment"]["base_url"] == "https://customer.i7wap.xyz"
     assert config["api_payment"]["poll_interval"] == 15
+
+
+def test_registration_proxy_pool_wraps_to_first_after_one_thousand_accounts():
+    from application.workbench_pipeline import _kakao_at_verification_config
+
+    proxies = [f"http://register-{index}.example:8080" for index in range(1000)]
+    config, selected = _kakao_at_verification_config(
+        {"registration_proxy_pool": "\n".join(proxies)},
+        item_index=1000,
+    )
+
+    assert selected == proxies[0]
+    assert config["registration_proxy_pool"].splitlines()[0] == proxies[0]
+    assert config["registration_proxy_pool"].splitlines()[-1] == proxies[-1]
 
 
 def test_kakao_cdk_claims_reuse_first_live_code_across_concurrent_callers():
@@ -1003,6 +1017,145 @@ def test_manual_subscription_verification_persists_plan(monkeypatch):
         assert [item["status"] for item in action_history] == ["started", "succeeded"]
     activity = WorkbenchesService().get_account_activity(account_id)
     assert any(item["message"] == "订阅验证完成：Plus" for item in activity["items"])
+
+
+def test_headless_session_refresh_persists_new_at_session_and_cookies(monkeypatch):
+    from application.workbench_pipeline import _refresh_chatgpt_session_headless
+
+    old_token = _access_token("old-account")
+    new_token = _access_token("new-account")
+    with Session(db_module.engine) as session:
+        account = AccountModel(
+            platform="chatgpt",
+            email="refresh-session@example.com",
+            password="",
+        )
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        account_id = int(account.id)
+        patch_account_graph(
+            session,
+            account,
+            primary_token=old_token,
+            summary_updates={
+                "legacy_extra": {"registration_password": "saved-password"}
+            },
+            provider_accounts=[
+                {
+                    "provider_type": "mailbox",
+                    "provider_name": "generic_api",
+                    "login_identifier": account.email,
+                    "credentials": {"code_url": "https://mail.example/code"},
+                }
+            ],
+        )
+        session.commit()
+
+    bridge_calls = []
+
+    def fake_bridge_run(operation, **kwargs):
+        bridge_calls.append((operation, kwargs))
+        return {
+            "ok": True,
+            "session_refresh": {
+                "access_token": new_token,
+                "session": '{"accessToken":"new"}',
+                "session_token": "new-session-token",
+                "cookies": "cookie=new",
+                "extra": {
+                    "registration_driver": "headless_login",
+                    "storage_state": {"cookies": [{"name": "cookie", "value": "new"}]},
+                },
+            },
+        }
+
+    monkeypatch.setattr(
+        "application.workbench_pipeline.legacy_engine_bridge.run",
+        fake_bridge_run,
+    )
+
+    class Logger:
+        @staticmethod
+        def log(*_args, **_kwargs):
+            return None
+
+    refreshed = _refresh_chatgpt_session_headless(
+        account_id=account_id,
+        email="refresh-session@example.com",
+        config={"registration_proxy_pool": "http://register.example:8080"},
+        run_item_id=0,
+        logger=Logger(),
+    )
+
+    assert refreshed["access_token"] == new_token
+    assert refreshed["token_changed"] is True
+    operation, call = bridge_calls[0]
+    assert operation == "chatgpt.session.refresh_headless"
+    assert call["input_data"]["password"] == "saved-password"
+    assert call["input_data"]["proxy"] == "http://register.example:8080"
+    assert call["config"]["headless"] is True
+    assert call["config"]["low_traffic"] is True
+    with Session(db_module.engine) as session:
+        graph = load_account_graphs(session, [account_id])[account_id]
+        credentials = {
+            item["key"]: item["value"]
+            for item in graph["credentials"]
+            if item["scope"] == "platform"
+        }
+        assert credentials["access_token"] == new_token
+        assert credentials["session"] == '{"accessToken":"new"}'
+        assert credentials["session_token"] == "new-session-token"
+        assert credentials["cookies"] == "cookie=new"
+        assert graph["overview"]["legacy_extra"]["session_refresh_driver"] == (
+            "headless_low_traffic"
+        )
+
+
+def test_manual_session_refresh_returns_safe_metadata(monkeypatch):
+    WorkbenchesRepository().save_profile(
+        "kakao",
+        {"registration_proxy_pool": "http://register.example:8080"},
+    )
+    with Session(db_module.engine) as session:
+        account = AccountModel(
+            platform="chatgpt",
+            email="manual-refresh@example.com",
+            password="password",
+        )
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        account_id = int(account.id)
+
+    monkeypatch.setattr(
+        "application.workbench_pipeline._refresh_chatgpt_session_headless",
+        lambda **_kwargs: {
+            "access_token": "secret-at",
+            "session": "secret-session",
+            "session_token": "secret-session-token",
+            "cookies": "secret-cookie",
+            "driver": "headless_low_traffic",
+            "refreshed_at": "2026-08-01T00:00:00Z",
+            "token_changed": True,
+        },
+    )
+
+    response = WorkbenchesService().refresh_account_session(account_id)
+
+    assert response == {
+        "ok": True,
+        "account_id": account_id,
+        "email": "manual-refresh@example.com",
+        "driver": "headless_low_traffic",
+        "refreshed_at": "2026-08-01T00:00:00Z",
+        "token_changed": True,
+    }
+    activity = WorkbenchesService().get_account_activity(account_id)
+    session_actions = [
+        item for item in activity["items"] if item["detail"].get("stage") == "session_refresh"
+    ]
+    assert [item["level"] for item in session_actions] == ["info", "success"]
 
 
 def test_export_line_backfills_mailbox_material_and_uses_five_field_order(monkeypatch):

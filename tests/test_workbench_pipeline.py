@@ -586,6 +586,23 @@ def test_kakao_concurrency_runs_customer_api_and_queues_codex(monkeypatch):
         },
     )
     monkeypatch.setattr(
+        "application.workbench_pipeline._refresh_chatgpt_session_headless",
+        lambda **kwargs: {
+            "access_token": f"FRESH_{kwargs['account_id']}",
+            "session": "fresh-session",
+            "session_token": "fresh-session-token",
+            "cookies": "cookie=fresh",
+            "proxy_used": "http://register0.example:8080",
+            "refreshed_at": "2026-08-01T00:00:00Z",
+            "token_changed": True,
+            "driver": "headless_low_traffic",
+        },
+    )
+    monkeypatch.setattr(
+        "application.workbench_pipeline._verify_upi_subscription",
+        lambda **_kwargs: {"plan": "plus", "source": "access_token"},
+    )
+    monkeypatch.setattr(
         "application.workbench_pipeline._schedule_codex_oauth_followup",
         lambda _config, account_id, _logger, **_kwargs: codex_accounts.append(account_id)
         or {"queued": True, "task_id": f"codex-{account_id}"},

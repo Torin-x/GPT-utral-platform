@@ -2039,6 +2039,117 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "registration": registration}
 
 
+def run_headless_session_refresh(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    email = str(data.get("email") or "").strip()
+    if not email:
+        raise ValueError("重新登录缺少账号邮箱")
+
+    emit("progress", stage="session_refresh_preparing", message="正在准备省流无头登录环境")
+    runtime = configure_legacy_runtime(config)
+    from config import email as email_config
+    from core import headless_registration
+
+    _install_icloud_mailbox_adapter()
+    headless_registration._cfg.HEADLESS_BROWSER_HEADLESS = True
+    headless_registration._cfg.HEADLESS_BROWSER_LOW_TRAFFIC = bool(
+        config.get("low_traffic", True)
+    )
+    headless_registration._cfg.HEADLESS_BROWSER_STATIC_CACHE = bool(
+        config.get("static_cache", True)
+    )
+    headless_registration._cfg.HEADLESS_BROWSER_PROXY_CHAIN_CLASH_URL = str(
+        config.get("local_proxy") or ""
+    )
+    page_timeout = max(
+        30,
+        min(600, int(config.get("registration_page_timeout") or 120)),
+    )
+    auth_timeout = max(
+        120,
+        min(1800, int(config.get("registration_auth_timeout") or 600)),
+    )
+    otp_timeout = max(
+        30,
+        min(600, int(config.get("registration_otp_timeout") or 90)),
+    )
+    headless_registration._cfg.HEADLESS_BROWSER_TIMEOUT = page_timeout
+    headless_registration._cfg.HEADLESS_BROWSER_AUTH_TIMEOUT = auth_timeout
+    email_config.OTP_MAX_WAIT = otp_timeout
+
+    proxy = str(data.get("proxy") or "").strip()
+    if not proxy:
+        raise ValueError("省流无头登录需要注册代理，禁止使用本地 IP 直连")
+
+    mailbox = dict(data.get("mailbox") or {})
+    original_wait_for_otp = headless_registration.wait_for_otp
+    if str(mailbox.get("source") or "").strip().lower() == "icloud":
+        access_key = str(mailbox.get("access_key") or "").strip()
+        if not access_key:
+            raise ValueError("iCloud 账号缺少取件密钥，无法完成重新登录")
+        from workbenches.icloud_mailbox import wait_for_verification_code
+
+        def wait_for_icloud_otp(requested_email: str, after_ts: float | None = None) -> str:
+            return wait_for_verification_code(
+                access_key,
+                base_url=str(mailbox.get("base_url") or "").strip() or None,
+                code_url=str(mailbox.get("code_url") or "").strip() or None,
+                max_wait=float(otp_timeout),
+                after_ts=after_ts,
+                log=lambda message: log(message, stage="session_refresh_otp"),
+            )
+
+        headless_registration.wait_for_otp = wait_for_icloud_otp
+
+    reporter = _RegistrationProgress(
+        attempt=1,
+        attempts=1,
+        heartbeat_seconds=float(config.get("registration_heartbeat_seconds") or 15),
+    )
+    reporter.start(
+        auth_timeout=auth_timeout,
+        page_timeout=page_timeout,
+        otp_timeout=otp_timeout,
+    )
+    reporter.transition(
+        "session_refresh_login",
+        "正在通过省流无头浏览器重新登录已有账号",
+        proxy_configured=True,
+    )
+    try:
+        with _instrument_headless_registration(headless_registration, reporter):
+            result = headless_registration.run_headless_registration(
+                email=email,
+                name="",
+                birthday="",
+                proxy=proxy,
+                existing_account=True,
+                password=str(data.get("password") or ""),
+            )
+        if result.get("success"):
+            reporter.transition("session_refresh_ready", "重新登录完成，已获取新的 AT 和 Session")
+    finally:
+        reporter.close()
+        headless_registration.wait_for_otp = original_wait_for_otp
+
+    if not result.get("success"):
+        raise RuntimeError(str(result.get("error") or "省流无头登录失败"))
+    session_payload = (
+        dict(result.get("session") or {})
+        if isinstance(result.get("session"), dict)
+        else {}
+    )
+    session_material = _registration_session_material(session_payload, result)
+    refreshed = {
+        **result,
+        **{key: value for key, value in session_material.items() if value},
+        "proxy_used": proxy,
+        "runtime": str(runtime),
+    }
+    return {"ok": True, "session_refresh": refreshed}
+
+
 def run_bridge_ping(_request: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "protocol_version": PROTOCOL_VERSION}
 
@@ -2724,6 +2835,7 @@ OPERATIONS = {
     "kakao.extract": run_kakao,
     "kakao.subscription_cancel": run_kakao_subscription_cancel,
     "register.headless": run_register,
+    "chatgpt.session.refresh_headless": run_headless_session_refresh,
 }
 
 

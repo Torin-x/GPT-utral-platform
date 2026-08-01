@@ -194,6 +194,14 @@ def get_account_activity(
         _raise_validation(exc)
 
 
+@router.post("/accounts/{account_id}/session/refresh")
+def refresh_account_session(account_id: int):
+    try:
+        return service.refresh_account_session(account_id)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
 @router.post("/accounts/{account_id}/subscription/verify")
 def verify_account_subscription(account_id: int):
     try:

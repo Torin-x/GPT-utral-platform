@@ -895,6 +895,79 @@ class WorkbenchesService:
             "items": events[-normalized_limit:],
         }
 
+    def refresh_account_session(self, account_id: int) -> dict[str, Any]:
+        normalized_account_id = int(account_id or 0)
+        if normalized_account_id <= 0:
+            raise ValueError("账号 ID 无效")
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if not model:
+                raise ValueError("账号不存在")
+            if str(model.platform or "").strip().lower() != "chatgpt":
+                raise ValueError("仅支持重新登录 ChatGPT 账号")
+            email = str(model.email or "").strip()
+
+        action_id = f"refresh_session_{uuid.uuid4().hex[:12]}"
+        self._record_account_action(
+            normalized_account_id,
+            action_id=action_id,
+            action="session_refresh",
+            status="started",
+            message="已提交省流无头重新登录，正在获取新的 AT 和 Session",
+        )
+        profile = self.repository.get_profile("kakao")
+        config = canonical_kakao_config(dict((profile or {}).get("config") or {}))
+
+        class ActionLogger:
+            @staticmethod
+            def log(*_args, **_kwargs):
+                return None
+
+            @staticmethod
+            def is_cancel_requested() -> bool:
+                return False
+
+        try:
+            from application.workbench_pipeline import _refresh_chatgpt_session_headless
+
+            refreshed = _refresh_chatgpt_session_headless(
+                account_id=normalized_account_id,
+                email=email,
+                config=config,
+                run_item_id=0,
+                logger=ActionLogger(),
+            )
+        except Exception as exc:
+            self._record_account_action(
+                normalized_account_id,
+                action_id=action_id,
+                action="session_refresh",
+                status="failed",
+                message=f"重新获取 AT/Session 失败：{exc}",
+                details={"error_type": type(exc).__name__},
+            )
+            raise ValueError(f"重新获取 AT/Session 失败：{exc}") from exc
+
+        details = {
+            "driver": str(refreshed.get("driver") or "headless_low_traffic"),
+            "refreshed_at": str(refreshed.get("refreshed_at") or ""),
+            "token_changed": bool(refreshed.get("token_changed")),
+        }
+        self._record_account_action(
+            normalized_account_id,
+            action_id=action_id,
+            action="session_refresh",
+            status="succeeded",
+            message="省流无头重新登录完成，新的 AT 和 Session 已入库",
+            details=details,
+        )
+        return {
+            "ok": True,
+            "account_id": normalized_account_id,
+            "email": email,
+            **details,
+        }
+
     def verify_account_subscription(self, account_id: int) -> dict[str, Any]:
         normalized_account_id = int(account_id or 0)
         if normalized_account_id <= 0:

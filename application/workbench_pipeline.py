@@ -377,6 +377,206 @@ def _persist_chatgpt_credential(
     return account_id
 
 
+def _refresh_chatgpt_session_headless(
+    *,
+    account_id: int | None,
+    email: str,
+    config: dict[str, Any],
+    run_item_id: int,
+    logger,
+    registration: dict[str, Any] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    normalized_account_id = int(account_id or 0)
+    registration = dict(registration or {})
+    password = str(
+        registration.get("password")
+        or dict(registration.get("extra") or {}).get("registration_password")
+        or ""
+    )
+    account_proxy = str(
+        registration.get("proxy_used")
+        or dict(registration.get("extra") or {}).get("proxy_used")
+        or ""
+    ).strip()
+    previous_token = ""
+    overview_summary: dict[str, Any] = {}
+
+    if normalized_account_id > 0:
+        from core.account_graph import load_account_graphs
+
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if not model or str(model.platform or "").strip().lower() != "chatgpt":
+                raise RuntimeError("重新获取 AT 的 ChatGPT 账号不存在")
+            email = str(model.email or email or "").strip()
+            password = str(model.password or password or "")
+            graph = load_account_graphs(session, [normalized_account_id]).get(
+                normalized_account_id,
+                {},
+            )
+            overview_summary = dict(graph.get("overview") or {})
+            credentials = {
+                str(item.get("key") or ""): str(item.get("value") or "")
+                for item in graph.get("credentials") or []
+                if str(item.get("scope") or "") == "platform"
+            }
+            previous_token = str(
+                credentials.get("access_token")
+                or credentials.get("legacy_token")
+                or ""
+            )
+            legacy_extra = dict(overview_summary.get("legacy_extra") or {})
+            password = str(
+                password
+                or legacy_extra.get("registration_password")
+                or ""
+            )
+            account_proxy = str(
+                account_proxy
+                or legacy_extra.get("proxy_used")
+                or overview_summary.get("proxy_used")
+                or ""
+            ).strip()
+
+    if not email:
+        raise RuntimeError("重新获取 AT 缺少账号邮箱")
+    mailbox = (
+        _ensure_account_mailbox_material(normalized_account_id, email)
+        if normalized_account_id > 0
+        else {}
+    )
+    proxy_candidates = normalize_proxy_lines(account_proxy)
+    for candidate in normalize_proxy_lines(str(config.get("registration_proxy_pool") or "")):
+        if candidate not in proxy_candidates:
+            proxy_candidates.append(candidate)
+    if not proxy_candidates:
+        raise RuntimeError("省流无头重新登录需要注册代理池，禁止使用本地 IP 直连")
+    selected_proxy = proxy_candidates[0]
+    refresh_config = dict(config)
+    refresh_config["headless"] = True
+    refresh_config["low_traffic"] = True
+    refresh_config["static_cache"] = _bool_from_payload(
+        config.get("static_cache"),
+        default=True,
+    )
+    refresh_config["registration_proxy_pool"] = "\n".join(proxy_candidates)
+    refresh_config["local_proxy"] = _resolve_local_proxy(refresh_config)
+
+    logger.log(
+        "正在通过省流无头浏览器重新登录并获取新的 AT/Session",
+        event_type="state",
+        detail={
+            "stage": "session_refresh",
+            "run_item_id": run_item_id,
+            "account_id": normalized_account_id,
+            "proxy": _masked_proxy(selected_proxy),
+        },
+    )
+    result = legacy_engine_bridge.run(
+        "chatgpt.session.refresh_headless",
+        run_item_id=run_item_id,
+        input_data={
+            "account_id": normalized_account_id,
+            "email": email,
+            "password": password,
+            "proxy": selected_proxy,
+            "mailbox": mailbox,
+        },
+        config=refresh_config,
+        on_event=lambda event: _handle_bridge_event(
+            WorkbenchesRepository(),
+            run_item_id,
+            logger,
+            event,
+        ) if run_item_id > 0 else None,
+        should_cancel=should_cancel,
+        timeout=_bridge_timeout(refresh_config),
+    )
+    refreshed = (
+        dict(result.get("session_refresh") or {})
+        if isinstance(result.get("session_refresh"), dict)
+        else {}
+    )
+    token = str(refreshed.get("access_token") or "").strip()
+    if not token:
+        raise RuntimeError("省流无头重新登录完成，但没有取得新的 Access Token")
+    session_json = str(refreshed.get("session") or "").strip()
+    session_token = str(refreshed.get("session_token") or "").strip()
+    cookies = str(refreshed.get("cookies") or "").strip()
+    refreshed_at = _utcnow().isoformat().replace("+00:00", "Z")
+
+    if normalized_account_id > 0:
+        from core.account_graph import patch_account_graph
+
+        extra = dict(refreshed.get("extra") or {})
+        legacy_extra = dict(overview_summary.get("legacy_extra") or {})
+        for key in (
+            "user",
+            "account",
+            "expires",
+            "device_id",
+            "registration_driver",
+            "registration_health_checks",
+            "storage_state",
+            "fingerprint",
+        ):
+            if extra.get(key) not in (None, "", {}, []):
+                legacy_extra[key] = extra[key]
+        legacy_extra.update(
+            {
+                "proxy_used": selected_proxy,
+                "session_refreshed_at": refreshed_at,
+                "session_refresh_driver": "headless_low_traffic",
+            }
+        )
+        parsed = parse_credentials(token)
+        claims = parsed[0] if parsed else None
+        with Session(engine) as session:
+            model = session.get(AccountModel, normalized_account_id)
+            if not model:
+                raise RuntimeError("重新登录完成后账号记录已不存在")
+            if claims:
+                model.user_id = claims.account_id or claims.subject or model.user_id
+            model.updated_at = _utcnow()
+            patch_account_graph(
+                session,
+                model,
+                primary_token=token,
+                summary_updates={"legacy_extra": legacy_extra},
+                credential_updates={
+                    "access_token": token,
+                    "session": session_json,
+                    "session_token": session_token,
+                    "cookies": cookies,
+                },
+            )
+            session.add(model)
+            session.commit()
+
+    logger.log(
+        "省流无头重新登录完成，新的 AT/Session 已入库",
+        event_type="state",
+        detail={
+            "stage": "session_refresh_ready",
+            "run_item_id": run_item_id,
+            "account_id": normalized_account_id,
+            "token_changed": bool(previous_token and previous_token != token),
+        },
+    )
+    return {
+        "access_token": token,
+        "session": session_json,
+        "session_token": session_token,
+        "cookies": cookies,
+        "email": email,
+        "proxy_used": selected_proxy,
+        "refreshed_at": refreshed_at,
+        "token_changed": bool(previous_token and previous_token != token),
+        "driver": "headless_low_traffic",
+    }
+
+
 def _bridge_timeout(config: dict[str, Any]) -> float:
     base = float(config.get("worker_timeout") or 3600)
     payment = config.get("api_payment") if isinstance(config.get("api_payment"), dict) else {}
@@ -584,6 +784,8 @@ def _run_kakao_customer_api_flow(
     logger,
     run_id: str = "",
     email: str = "",
+    item_index: int = 0,
+    registration: dict[str, Any] | None = None,
     claim_cdk: Callable[[], str | None] | None = None,
     release_cdk: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -761,7 +963,99 @@ def _run_kakao_customer_api_flow(
             )
 
         if _kakao_order_plus_confirmed(order):
+            state["remote_plus_confirmed"] = True
+            state["status"] = "refreshing_session"
+            release()
+            record(
+                "payment_confirmed",
+                message="Customer API payment callback completed",
+                order_id=order_id,
+            )
+            final_result["payment"] = state
+            repository.update_item(
+                run_item_id,
+                result=final_result,
+                stage="plus_recheck",
+            )
+            logger.log(
+                "支付回调已完成，正在重新登录获取新 AT/Session 后复检 Plus",
+                event_type="state",
+                detail={"stage": "session_refresh", "run_item_id": run_item_id},
+            )
+            verification_config, verification_proxy = _kakao_at_verification_config(
+                config,
+                item_index=item_index,
+                registration=registration,
+            )
+            refreshed = _refresh_chatgpt_session_headless(
+                account_id=account_id,
+                email=email,
+                config=verification_config,
+                run_item_id=run_item_id,
+                logger=logger,
+                registration=registration,
+                should_cancel=logger.is_cancel_requested,
+            )
+            state["session_refresh"] = {
+                "ok": True,
+                "driver": str(refreshed.get("driver") or "headless_low_traffic"),
+                "refreshed_at": str(refreshed.get("refreshed_at") or ""),
+                "token_changed": bool(refreshed.get("token_changed")),
+                "proxy": _masked_proxy(
+                    str(refreshed.get("proxy_used") or verification_proxy)
+                ),
+            }
+            state["status"] = "verifying_plus"
+            final_result["payment"] = state
+            repository.update_item(
+                run_item_id,
+                result=final_result,
+                stage="plus_recheck",
+            )
+            postcheck = poll_plus_subscription(
+                lambda: _verify_upi_subscription(
+                    run_item_id=run_item_id,
+                    token=str(refreshed.get("access_token") or ""),
+                    config=verification_config,
+                    on_event=lambda event: _handle_bridge_event(
+                        repository,
+                        run_item_id,
+                        logger,
+                        event,
+                        final_result=final_result,
+                    ),
+                    should_cancel=logger.is_cancel_requested,
+                ),
+                timeout_seconds=min(
+                    300.0,
+                    max(0.0, float(payment.get("plus_verify_timeout") or 90.0)),
+                ),
+                interval_seconds=max(
+                    0.0,
+                    float(payment.get("plus_verify_interval") or 5.0),
+                ),
+                should_cancel=logger.is_cancel_requested,
+            )
+            state["postcheck"] = postcheck
+            if not postcheck.get("verified") or str(postcheck.get("plan") or "").lower() != "plus":
+                state["status"] = "plus_not_confirmed"
+                final_result["payment"] = state
+                repository.update_item(
+                    run_item_id,
+                    result=final_result,
+                    stage="plus_recheck",
+                )
+                record(
+                    "plus_recheck_failed",
+                    message=f"AT postcheck returned {postcheck.get('plan') or 'unknown'}",
+                    order_id=order_id,
+                )
+                raise RuntimeError(
+                    "支付回调已完成且重新登录成功，但新 AT 复检仍未确认 Plus"
+                )
+
             state["plus_confirmed"] = True
+            state["plus_sources"] = ["access_token"]
             state["status"] = status or "COMPLETED"
             checked_at = _utcnow().isoformat().replace("+00:00", "Z")
             state["confirmed_at"] = checked_at
@@ -769,14 +1063,13 @@ def _run_kakao_customer_api_flow(
                 account_id,
                 {
                     "plan": "plus",
-                    "source": "i7wap_customer_api",
+                    "source": str(postcheck.get("source") or "access_token"),
                     "checked_at": checked_at,
                 },
             )
-            release()
             record(
                 "plus_confirmed",
-                message="Customer API confirmed Plus",
+                message="Fresh access token confirmed Plus after payment callback",
                 order_id=order_id,
             )
             final_result["payment"] = state
@@ -786,7 +1079,7 @@ def _run_kakao_customer_api_flow(
                 stage="plus_confirmed",
             )
             logger.log(
-                "Customer API 已确认 Plus，韩国支付流程完成",
+                "新 AT 已确认 Plus，韩国支付流程完成",
                 event_type="state",
                 detail={"stage": "plus_confirmed", "run_item_id": run_item_id},
             )
@@ -2107,6 +2400,12 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                 final_result=final_result,
                                 repository=repository,
                                 logger=logger,
+                                item_index=index,
+                                registration=(
+                                    final_result.get("registration")
+                                    if isinstance(final_result.get("registration"), dict)
+                                    else None
+                                ),
                                 claim_cdk=claim_kakao_cdk,
                                 release_cdk=release_kakao_cdk,
                             )
