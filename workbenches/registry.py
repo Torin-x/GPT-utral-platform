@@ -27,7 +27,7 @@ _MANIFESTS = (
         key="register",
         title="注册",
         route="/workbench/register",
-        description="省流无头注册与 AT/Session 导入",
+        description="省流无头或 Roxy 指纹注册与 AT/Session 导入",
         order=10,
         entry_modes=("auto_register", "manual_token"),
     ),

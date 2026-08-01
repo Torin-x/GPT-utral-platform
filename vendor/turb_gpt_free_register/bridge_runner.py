@@ -1799,13 +1799,103 @@ def run_pix(request: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "link": _extract_link(result), "extraction": result}
 
 
+def _normalized_registration_driver(config: dict[str, Any]) -> str:
+    driver = str(config.get("registration_driver") or "headless").strip().lower()
+    if driver in {"headless", "headless_login", "low_traffic", "low-traffic", "camoufox"}:
+        return "headless"
+    if driver in {"roxy", "roxybrowser", "fingerprint", "browser"}:
+        return "roxy"
+    raise ValueError(f"不支持的注册方式: {driver or '-'}")
+
+
+def _config_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on", "enabled"}
+
+
+def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> None:
+    string_settings = {
+        "roxy_api_base": "ROXY_API_BASE",
+        "roxy_api_token": "ROXY_API_TOKEN",
+        "roxy_profile_id": "ROXY_PROFILE_ID",
+        "roxy_workspace_id": "ROXY_WORKSPACE_ID",
+        "roxy_project_id": "ROXY_PROJECT_ID",
+        "roxy_default_os": "ROXY_DEFAULT_OS",
+        "roxy_default_os_version": "ROXY_DEFAULT_OS_VERSION",
+        "roxy_proxy_check_channel": "ROXY_PROXY_CHECK_CHANNEL",
+    }
+    for source_key, target_key in string_settings.items():
+        value = str(config.get(source_key) or "").strip()
+        if value:
+            setattr(roxy_config, target_key, value)
+
+    bool_settings = {
+        "roxy_one_profile_per_account": "ROXY_ONE_PROFILE_PER_ACCOUNT",
+        "roxy_delete_profile_after_run": "ROXY_DELETE_PROFILE_AFTER_RUN",
+        "roxy_keep_browser_open": "ROXY_KEEP_BROWSER_OPEN",
+        "roxy_proxy_chain_enabled": "ROXY_PROXY_CHAIN_ENABLED",
+    }
+    for source_key, target_key in bool_settings.items():
+        if source_key in config:
+            setattr(roxy_config, target_key, _config_bool(config.get(source_key)))
+
+    int_settings = {
+        "roxy_selenium_timeout": "ROXY_SELENIUM_TIMEOUT",
+        "roxy_api_retries": "ROXY_API_RETRIES",
+    }
+    for source_key, target_key in int_settings.items():
+        if config.get(source_key) not in (None, ""):
+            setattr(roxy_config, target_key, max(1, int(config[source_key])))
+
+    create_payload = config.get("roxy_profile_create_payload")
+    if isinstance(create_payload, dict):
+        roxy_config.ROXY_PROFILE_CREATE_PAYLOAD = dict(create_payload)
+    roxy_config.ROXY_OPEN_HEADLESS = _config_bool(config.get("headless", False))
+    local_proxy = str(config.get("local_proxy") or "").strip()
+    if local_proxy:
+        roxy_config.ROXY_PROXY_CHAIN_CLASH_URL = local_proxy
+
+
+@contextmanager
+def _forward_legacy_logging(stage: str):
+    handler = _BridgeLoggingHandler(stage=stage)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    root_logger = logging.getLogger()
+    previous_level = root_logger.level
+    root_logger.addHandler(handler)
+    if previous_level > logging.INFO:
+        root_logger.setLevel(logging.INFO)
+    try:
+        yield
+    finally:
+        root_logger.removeHandler(handler)
+        root_logger.setLevel(previous_level)
+
+
 def run_register(request: dict[str, Any]) -> dict[str, Any]:
     data = dict(request.get("input") or {})
     config = dict(request.get("config") or {})
-    emit("progress", stage="registration_preparing", message="正在准备注册运行环境")
+    registration_driver = _normalized_registration_driver(config)
+    emit(
+        "progress",
+        stage="registration_preparing",
+        message="正在准备 Roxy 指纹注册环境" if registration_driver == "roxy" else "正在准备省流无头注册环境",
+        data={"registration_driver": registration_driver},
+    )
     runtime = configure_legacy_runtime(config)
     from core import headless_registration
     from config import email as email_config
+
+    roxy_registration = None
+    if registration_driver == "roxy":
+        from config import roxybrowser as roxy_config
+        from core import roxy_registration as source_roxy_registration
+
+        _configure_roxy_registration(config, roxy_config)
+        roxy_registration = source_roxy_registration
 
     _install_icloud_mailbox_adapter()
 
@@ -1831,6 +1921,8 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         return int(data.get("sequence") or 1)
 
     headless_registration.save_account_data = capture_account
+    if roxy_registration is not None:
+        roxy_registration.save_account_data = capture_account
     headless_registration._cfg.HEADLESS_BROWSER_HEADLESS = bool(config.get("headless", True))
     headless_registration._cfg.HEADLESS_BROWSER_LOW_TRAFFIC = bool(config.get("low_traffic", True))
     headless_registration._cfg.HEADLESS_BROWSER_STATIC_CACHE = bool(config.get("static_cache", True))
@@ -1985,13 +2077,23 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
             proxy_configured=bool(resolved_registration_proxy),
         )
         try:
-            with _instrument_headless_registration(headless_registration, reporter):
-                result = headless_registration.run_headless_registration(
-                    email=email,
-                    name=name or "User",
-                    birthday=birthday or "1995-05-15",
-                    proxy=resolved_registration_proxy or None,
-                )
+            if roxy_registration is not None:
+                reporter.transition("roxy_profile_starting", "正在创建并打开 Roxy 指纹环境")
+                with _forward_legacy_logging("registering"):
+                    result = roxy_registration.run_roxy_registration(
+                        email=email,
+                        name=name or "User",
+                        birthday=birthday or "1995-05-15",
+                        proxy=resolved_registration_proxy or None,
+                    )
+            else:
+                with _instrument_headless_registration(headless_registration, reporter):
+                    result = headless_registration.run_headless_registration(
+                        email=email,
+                        name=name or "User",
+                        birthday=birthday or "1995-05-15",
+                        proxy=resolved_registration_proxy or None,
+                    )
         except Exception as exc:
             from core import db as legacy_db
 
@@ -2727,12 +2829,16 @@ def run_email_pool_delete(request: dict[str, Any]) -> dict[str, Any]:
 
 
 class _BridgeLoggingHandler(logging.Handler):
+    def __init__(self, *, stage: str = "codex_oauth") -> None:
+        super().__init__()
+        self.stage = str(stage or "engine")
+
     def emit(self, record: logging.LogRecord) -> None:
         try:
             level = "warning" if record.levelno >= logging.WARNING else "info"
             if record.levelno >= logging.ERROR:
                 level = "error"
-            log(self.format(record), stage="codex_oauth", level=level)
+            log(self.format(record), stage=self.stage, level=level)
         except Exception:
             pass
 
@@ -2764,14 +2870,7 @@ def run_codex_oauth(request: dict[str, Any]) -> dict[str, Any]:
 
     from core.codex_oauth import run_codex_oauth as source_run_codex_oauth
 
-    handler = _BridgeLoggingHandler()
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    root_logger = logging.getLogger()
-    previous_level = root_logger.level
-    root_logger.addHandler(handler)
-    if previous_level > logging.INFO:
-        root_logger.setLevel(logging.INFO)
-    try:
+    with _forward_legacy_logging("codex_oauth"):
         oauth_kwargs = {
             "force": True,
             "cancel_event": _CANCEL_REQUESTED,
@@ -2779,9 +2878,6 @@ def run_codex_oauth(request: dict[str, Any]) -> dict[str, Any]:
         if explicit_otp_provider is not None:
             oauth_kwargs["otp_provider"] = explicit_otp_provider
         result = source_run_codex_oauth(email, **oauth_kwargs)
-    finally:
-        root_logger.removeHandler(handler)
-        root_logger.setLevel(previous_level)
 
     if not isinstance(result, dict):
         raise ValueError("Codex OAuth returned an invalid result")
@@ -2835,6 +2931,7 @@ OPERATIONS = {
     "kakao.extract": run_kakao,
     "kakao.subscription_cancel": run_kakao_subscription_cancel,
     "register.headless": run_register,
+    "register.roxy": run_register,
     "chatgpt.session.refresh_headless": run_headless_session_refresh,
 }
 

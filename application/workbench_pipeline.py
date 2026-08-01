@@ -98,6 +98,15 @@ def _resolve_local_proxy(config: dict[str, Any]) -> str:
     return urlunsplit((parsed.scheme or "http", f"{auth}{host}:{raw_port}", parsed.path, parsed.query, parsed.fragment))
 
 
+def _registration_operation(config: dict[str, Any]) -> str:
+    driver = str(config.get("registration_driver") or "headless").strip().lower()
+    if driver in {"headless", "headless_login", "low_traffic", "low-traffic", "camoufox"}:
+        return "register.headless"
+    if driver in {"roxy", "roxybrowser", "fingerprint", "browser"}:
+        return "register.roxy"
+    raise RuntimeError(f"不支持的注册方式: {driver or '-'}")
+
+
 def _masked_proxy(value: str) -> str:
     raw = str(value or "").strip()
     if not raw:
@@ -2308,10 +2317,16 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         item_id = int(item.get("run_item_id") or item.get("id") or 0)
         sequence = int(item.get("sequence") or index + 1)
         email = str(item.get("email") or "").strip()
+        registration_operation = _registration_operation(config)
+        registration_driver = "roxy" if registration_operation == "register.roxy" else "headless"
         repository.update_item(item_id, stage="registering")
         logger.log(
-            "开始省流无头注册",
-            detail={"stage": "registering", "run_item_id": item_id},
+            "开始 Roxy 指纹注册" if registration_driver == "roxy" else "开始省流无头注册",
+            detail={
+                "stage": "registering",
+                "run_item_id": item_id,
+                "registration_driver": registration_driver,
+            },
         )
         registration_proxies = normalize_proxy_lines(
             str(config.get("registration_proxy_pool") or "")
@@ -2320,9 +2335,9 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         if not registration_proxy and registration_proxies:
             registration_proxy = registration_proxies[index % len(registration_proxies)]
         if module_key in {"upi", "kakao"} and not registration_proxy:
-            raise RuntimeError("省流无头注册需要注册代理池，禁止使用本地 IP 直连")
+            raise RuntimeError("自动注册需要注册代理池，禁止使用本地 IP 直连")
         registration_result = legacy_engine_bridge.run(
-            "register.headless",
+            registration_operation,
             run_item_id=item_id,
             input_data={
                 "sequence": sequence,

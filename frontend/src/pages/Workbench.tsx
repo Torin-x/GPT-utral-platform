@@ -19,6 +19,7 @@ import {
   ExternalLink,
   FileKey2,
   Filter,
+  Fingerprint,
   Loader2,
   Mail,
   Minus,
@@ -146,8 +147,8 @@ const MODULE_META: Record<WorkbenchKey, {
   register: {
     titleZh: '注册工作台',
     titleEn: 'Registration workbench',
-    descriptionZh: '复用旧项目省流无头流程，按邮箱池顺序领取并注册',
-    descriptionEn: 'Reuse the source low-traffic headless flow and claim mailboxes in order',
+    descriptionZh: '可选择省流无头或 Roxy 指纹流程，按邮箱池顺序领取并注册',
+    descriptionEn: 'Choose the low-traffic headless or Roxy fingerprint flow and claim mailboxes in order',
     actionZh: '开始注册',
     actionEn: 'Start registration',
   },
@@ -181,10 +182,17 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
   register: {
     count: 1,
     concurrency: 1,
+    registration_driver: 'headless',
     low_traffic: true,
     static_cache: true,
     headless: true,
     registration_proxy_pool: '',
+    roxy_api_base: 'http://127.0.0.1:50000',
+    roxy_one_profile_per_account: true,
+    roxy_delete_profile_after_run: true,
+    roxy_keep_browser_open: false,
+    roxy_default_os: 'macOS',
+    roxy_selenium_timeout: 90,
     max_retries: 2,
   },
   pix: {
@@ -3628,6 +3636,20 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       return
     }
     const requestedRegistrationCount = selectedMailboxes.size || Number(config.count || 1)
+    const registrationDriver = String(config.registration_driver || 'headless').trim().toLowerCase()
+    if (moduleKey === 'register' && mode === 'auto_register' && registrationDriver === 'roxy') {
+      if (!String(config.roxy_api_base || '').trim()) {
+        setPageError(text(language, 'Roxy API 地址不能为空。', 'Roxy API address is required.'))
+        return
+      }
+      const oneProfilePerAccount = Boolean(config.roxy_one_profile_per_account ?? true)
+      const hasWorkspace = Boolean(String(config.roxy_workspace_id || '').trim())
+      const hasFixedProfile = Boolean(String(config.roxy_profile_id || '').trim())
+      if ((oneProfilePerAccount && !hasWorkspace) || (!oneProfilePerAccount && !hasWorkspace && !hasFixedProfile)) {
+        setPageError(text(language, 'Roxy 注册需要填写工作区 ID；仅在关闭“一号一环境”并填写固定环境 ID 时可省略。', 'Roxy registration needs a workspace ID unless one-profile-per-account is disabled and a fixed profile ID is configured.'))
+        return
+      }
+    }
     if (moduleKey === 'register' && mode === 'auto_register' && requestedRegistrationCount > Number(emailInventory.available || 0)) {
       setPageError(text(language, `未使用邮箱只剩 ${Number(emailInventory.available || 0)} 个，少于本次注册数量。`, `Only ${Number(emailInventory.available || 0)} unused mailboxes remain, fewer than this run requires.`))
       return
@@ -4022,14 +4044,47 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               <div className="space-y-4">
                 {moduleKey === 'register' || moduleKey === 'kakao' ? <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5"><div><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, '邮箱库存', 'Mailbox inventory')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '注册成功后自动标记已使用；失败按旧项目规则回收或停用。', 'Successful registrations are marked used; failures follow the source recycle/disable rules.')}</div></div><Badge variant={Number(emailInventory.available || 0) >= Number(config.count || 1) ? 'success' : 'warning'}>{text(language, `剩余 ${Number(emailInventory.available || 0)}`, `${Number(emailInventory.available || 0)} remaining`)}</Badge></div> : null}
                 {moduleKey === 'register' ? <MailboxSelector selected={selectedMailboxes} onSelectedChange={setSelectedMailboxes} disabled={runActive} language={language} /> : null}
+                {moduleKey === 'register' ? (
+                  <div>
+                    <FieldLabel>{text(language, '注册方式', 'Registration method')}</FieldLabel>
+                    <div className="grid gap-2 sm:grid-cols-2">
+                      {[
+                        { key: 'headless', icon: Cpu, titleZh: '省流无头注册', titleEn: 'Low-traffic headless', descriptionZh: '使用当前 Camoufox/Playwright 省流流程，支持静态缓存和请求拦截。', descriptionEn: 'Use the current Camoufox/Playwright flow with request blocking and shared static cache.' },
+                        { key: 'roxy', icon: Fingerprint, titleZh: 'Roxy 指纹注册', titleEn: 'Roxy fingerprint', descriptionZh: '调用本机 RoxyBrowser API，一号一独立指纹环境，通过 Selenium 完成注册。', descriptionEn: 'Use the local RoxyBrowser API and an isolated fingerprint profile per account through Selenium.' },
+                      ].map((item) => {
+                        const Icon = item.icon
+                        const selected = String(config.registration_driver || 'headless') === item.key
+                        return <button key={item.key} type="button" disabled={runActive} onClick={() => updateConfig('registration_driver', item.key)} className={cn('rounded-lg border p-3 text-left transition-colors disabled:opacity-60', selected ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)] hover:bg-[var(--bg-hover)]')}><div className="flex items-center gap-2"><span className={cn('flex h-8 w-8 items-center justify-center rounded-lg', selected ? 'bg-[var(--accent)] text-white' : 'bg-[var(--chip-bg)] text-[var(--text-muted)]')}><Icon className="h-4 w-4" /></span><span className="text-sm font-semibold text-[var(--text-primary)]">{text(language, item.titleZh, item.titleEn)}</span>{selected ? <Badge variant="default" className="ml-auto">{text(language, '当前', 'Selected')}</Badge> : null}</div><p className="mt-2 text-[11px] leading-5 text-[var(--text-muted)]">{text(language, item.descriptionZh, item.descriptionEn)}</p></button>
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+                {moduleKey === 'register' && String(config.registration_driver || 'headless') === 'roxy' ? (
+                  <div className="space-y-3 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 p-3">
+                    <div className="flex items-start gap-2"><Fingerprint className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" /><div><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, 'RoxyBrowser 连接配置', 'RoxyBrowser connection')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, 'Token 留空时沿用旧项目运行目录中的 .env；建议保持“一号一环境”和完成后删除。', 'Leave the token empty to reuse the legacy runtime .env; keeping one profile per account and deleting it afterwards is recommended.')}</div></div></div>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div><FieldLabel>{text(language, 'Roxy API 地址', 'Roxy API address')}</FieldLabel><input value={String(config.roxy_api_base || '')} disabled={runActive} onChange={(event) => updateConfig('roxy_api_base', event.target.value)} placeholder="http://127.0.0.1:50000" className="control-surface" /></div>
+                      <div><FieldLabel>{text(language, 'API Token（可留空）', 'API token (optional)')}</FieldLabel><input type="password" value={String(config.roxy_api_token || '')} disabled={runActive} onChange={(event) => updateConfig('roxy_api_token', event.target.value)} placeholder={text(language, '留空则读取旧项目 .env', 'Use legacy .env when empty')} className="control-surface" /></div>
+                      <div><FieldLabel>{text(language, '工作区 ID', 'Workspace ID')}</FieldLabel><input value={String(config.roxy_workspace_id || '')} disabled={runActive} onChange={(event) => updateConfig('roxy_workspace_id', event.target.value)} placeholder="workspaceId" className="control-surface" /></div>
+                      <div><FieldLabel>{text(language, '项目 ID（可选）', 'Project ID (optional)')}</FieldLabel><input value={String(config.roxy_project_id || '')} disabled={runActive} onChange={(event) => updateConfig('roxy_project_id', event.target.value)} placeholder="projectId" className="control-surface" /></div>
+                      {!(config.roxy_one_profile_per_account ?? true) ? <div><FieldLabel>{text(language, '固定环境 ID（可选）', 'Fixed profile ID (optional)')}</FieldLabel><input value={String(config.roxy_profile_id || '')} disabled={runActive} onChange={(event) => updateConfig('roxy_profile_id', event.target.value)} placeholder="dirId / profileId" className="control-surface" /></div> : null}
+                      <div><FieldLabel>{text(language, 'Selenium 超时（秒）', 'Selenium timeout (seconds)')}</FieldLabel><input type="number" min="30" max="600" value={Number(config.roxy_selenium_timeout || 90)} disabled={runActive} onChange={(event) => updateConfig('roxy_selenium_timeout', Number(event.target.value))} className="control-surface" /></div>
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-3">
+                      <Checkbox checked={Boolean(config.roxy_one_profile_per_account ?? true)} disabled={runActive} onChange={(value) => updateConfig('roxy_one_profile_per_account', value)} label={text(language, '一号一环境', 'One profile per account')} description={text(language, '每个账号创建独立指纹环境。', 'Create an isolated fingerprint profile for every account.')} />
+                      <Checkbox checked={Boolean(config.roxy_delete_profile_after_run ?? true)} disabled={runActive || !(config.roxy_one_profile_per_account ?? true)} onChange={(value) => updateConfig('roxy_delete_profile_after_run', value)} label={text(language, '完成后删除环境', 'Delete profile afterwards')} description={text(language, '注册结束后清理临时环境。', 'Clean up the temporary profile after registration.')} />
+                      <Checkbox checked={Boolean(config.roxy_keep_browser_open)} disabled={runActive} onChange={(value) => updateConfig('roxy_keep_browser_open', value)} label={text(language, '保留浏览器窗口', 'Keep browser open')} description={text(language, '仅用于人工调试，批量注册建议关闭。', 'For manual debugging only; disable for batch registration.')} />
+                    </div>
+                  </div>
+                ) : null}
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div><FieldLabel>{selectedMailboxes.size ? text(language, '已选注册数量', 'Selected registration count') : text(language, '注册数量', 'Registration count')}</FieldLabel><input type="number" min="1" max="1000" value={selectedMailboxes.size || config.count || 1} disabled={runActive || selectedMailboxes.size > 0} onChange={(event) => updateConfig('count', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={config.concurrency || 1} disabled={runActive} onChange={(event) => updateConfig('concurrency', Number(event.target.value))} className="control-surface" /></div>
                 </div>
                 <div className="grid gap-2 sm:grid-cols-3">
-                  <Checkbox checked={Boolean(config.low_traffic)} disabled={runActive} onChange={(value) => updateConfig('low_traffic', value)} label={text(language, '省流模式', 'Low traffic')} description={text(language, '拦截非必要图片、字体和遥测。', 'Block nonessential images, fonts, and telemetry.')} />
-                  <Checkbox checked={Boolean(config.static_cache)} disabled={runActive} onChange={(value) => updateConfig('static_cache', value)} label={text(language, '共享 JS/CSS 缓存', 'Shared JS/CSS cache')} description={text(language, '跨任务复用公开 JS/CSS；不共享 Cookie、登录态或指纹上下文。', 'Reuse public JS/CSS across tasks; never share cookies, sessions, or fingerprint context.')} />
-                  <Checkbox checked={Boolean(config.headless)} disabled={runActive} onChange={(value) => updateConfig('headless', value)} label={text(language, '无头浏览器', 'Headless')} description={text(language, '后台运行；每个账号独立启动浏览器和上下文。', 'Run in background with a fresh browser and context per account.')} />
+                  <Checkbox checked={Boolean(config.low_traffic)} disabled={runActive || String(config.registration_driver || 'headless') === 'roxy'} onChange={(value) => updateConfig('low_traffic', value)} label={text(language, '省流模式', 'Low traffic')} description={String(config.registration_driver || 'headless') === 'roxy' ? text(language, '仅适用于省流无头注册。', 'Available only for low-traffic headless registration.') : text(language, '拦截非必要图片、字体和遥测。', 'Block nonessential images, fonts, and telemetry.')} />
+                  <Checkbox checked={Boolean(config.static_cache)} disabled={runActive || String(config.registration_driver || 'headless') === 'roxy'} onChange={(value) => updateConfig('static_cache', value)} label={text(language, '共享 JS/CSS 缓存', 'Shared JS/CSS cache')} description={String(config.registration_driver || 'headless') === 'roxy' ? text(language, 'Roxy 环境不使用工作台静态缓存。', 'Roxy profiles do not use the workbench static cache.') : text(language, '跨任务复用公开 JS/CSS；不共享 Cookie、登录态或指纹上下文。', 'Reuse public JS/CSS across tasks; never share cookies, sessions, or fingerprint context.')} />
+                  <Checkbox checked={Boolean(config.headless)} disabled={runActive} onChange={(value) => updateConfig('headless', value)} label={String(config.registration_driver || 'headless') === 'roxy' ? text(language, 'Roxy 无头启动', 'Open Roxy headless') : text(language, '无头浏览器', 'Headless')} description={String(config.registration_driver || 'headless') === 'roxy' ? text(language, '由 Roxy /browser/open 的 headless 参数控制。', 'Controls the headless flag sent to Roxy /browser/open.') : text(language, '后台运行；每个账号独立启动浏览器和上下文。', 'Run in background with a fresh browser and context per account.')} />
                 </div>
                 <div className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-input)]">
                   <CompactProxyPoolRow
