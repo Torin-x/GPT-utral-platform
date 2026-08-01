@@ -24,7 +24,12 @@ from infrastructure.workbenches_repository import (
 )
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 from workbenches.credential_parser import parse_credentials
-from workbenches.kakao_config import canonical_kakao_config
+from workbenches.kakao_config import (
+    KAKAO_CUSTOMER_API,
+    KAKAO_PAYMENT_LINK_API,
+    canonical_kakao_config,
+    kakao_payment_provider,
+)
 from workbenches.kakao_workflow_status import (
     is_kakao_blocked_failure,
     is_kakao_trial_unavailable_failure,
@@ -740,11 +745,19 @@ def _mark_account_subscription_cancelled(
         session.commit()
 
 
-def _kakao_cdk_codes(config: dict[str, Any]) -> list[str]:
+def _kakao_cdk_codes(
+    config: dict[str, Any],
+    provider: str = KAKAO_CUSTOMER_API,
+) -> list[str]:
     payment = config.get("api_payment") if isinstance(config.get("api_payment"), dict) else {}
+    pool_key = (
+        "payment_link_cdk_pool"
+        if kakao_payment_provider(provider) == KAKAO_PAYMENT_LINK_API
+        else "cdk_pool"
+    )
     return [
         line.strip()
-        for line in str(payment.get("cdk_pool") or "").splitlines()
+        for line in str(payment.get(pool_key) or "").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
 
@@ -820,6 +833,7 @@ def _run_kakao_customer_api_flow(
                 account_id=account_id,
                 email=email,
                 provider_job_id=order_id,
+                provider=KAKAO_CUSTOMER_API,
                 message=message,
             )
         except Exception as exc:
@@ -1091,6 +1105,284 @@ def _run_kakao_customer_api_flow(
             record("failed", message=message, order_id=order_id)
             raise RuntimeError(message)
         time.sleep(max(0.1, float(payment.get("poll_interval") or 15.0)))
+
+
+def _run_kakao_payment_link_api_flow(
+    *,
+    profile_id: int,
+    run_item_id: int,
+    account_id: int | None,
+    token: str,
+    link: str,
+    config: dict[str, Any],
+    final_result: dict[str, Any],
+    repository: WorkbenchesRepository,
+    logger,
+    run_id: str = "",
+    email: str = "",
+    item_index: int = 0,
+    registration: dict[str, Any] | None = None,
+    claim_cdk: Callable[[], str | None] | None = None,
+    release_cdk: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    from workbenches.kakao_payment_link_api import (
+        KakaoPaymentLinkApiError,
+        get_submission_status,
+        submit_payment_link,
+    )
+
+    payment = dict(config.get("api_payment") or {})
+    cdk = (
+        claim_cdk()
+        if claim_cdk is not None
+        else next(iter(_kakao_cdk_codes(config, KAKAO_PAYMENT_LINK_API)), None)
+    )
+    if not cdk:
+        raise RuntimeError("Kakao Payment Link API CDK 池中没有可用 CDK")
+
+    def release() -> None:
+        if release_cdk is not None:
+            release_cdk(cdk)
+
+    def record(outcome: str, *, message: str = "", submission_id: str = "") -> None:
+        recorder = getattr(repository, "record_kakao_cdk_usage", None)
+        if not callable(recorder):
+            return
+        try:
+            recorder(
+                profile_id,
+                cdk,
+                outcome=outcome,
+                run_id=run_id,
+                run_item_id=run_item_id,
+                account_id=account_id,
+                email=email,
+                provider_job_id=submission_id,
+                provider=KAKAO_PAYMENT_LINK_API,
+                message=message,
+            )
+        except Exception as exc:
+            logger.log(
+                f"Payment Link CDK 使用记录保存失败：{type(exc).__name__}",
+                level="warning",
+                event_type="state",
+                detail={"stage": "api_payment", "run_item_id": run_item_id},
+            )
+
+    repository.update_item(run_item_id, stage="api_payment")
+    logger.log(
+        "正在把本地 NicePay 长链提交到 Kakao Payment Link API",
+        event_type="state",
+        detail={
+            "stage": "api_payment",
+            "run_item_id": run_item_id,
+            "provider": KAKAO_PAYMENT_LINK_API,
+        },
+    )
+    try:
+        submitted = submit_payment_link(
+            link,
+            submit_cdk=cdk,
+            api_base=str(payment.get("payment_link_base_url") or ""),
+            timeout=float(payment.get("payment_link_submit_timeout") or 30.0),
+        )
+    except KakaoPaymentLinkApiError as exc:
+        if not exc.uncertain:
+            release()
+        record(
+            "submit_uncertain" if exc.uncertain else "submit_failed",
+            message=str(exc),
+        )
+        raise
+
+    submission_id = str(submitted.get("submission_id") or "")
+    state: dict[str, Any] = {
+        "provider": KAKAO_PAYMENT_LINK_API,
+        "mode": "PAYMENT_LINK",
+        "submission_id": submission_id,
+        "status": str(submitted.get("state") or "pending").strip().lower(),
+        "workstation_id": str(submitted.get("workstation_id") or ""),
+        "queue_position": submitted.get("queue_position"),
+        "submitted_at": submitted.get("submitted_at"),
+        "plus_confirmed": False,
+        "link": link,
+    }
+    final_result["payment"] = state
+    repository.update_item(run_item_id, result=final_result, stage="api_payment")
+    record("accepted", message="Payment Link API submission created", submission_id=submission_id)
+
+    last_status = ""
+    while True:
+        if logger.is_cancel_requested():
+            state["cancel_requested"] = True
+            final_result["payment"] = state
+            repository.update_item(run_item_id, result=final_result, stage="api_payment")
+            record(
+                "status_uncertain",
+                message="Local task cancelled after payment submission",
+                submission_id=submission_id,
+            )
+            raise LegacyBridgeError("任务已取消；远端支付任务已保留，请按 submission ID 核对")
+        try:
+            remote = get_submission_status(
+                submission_id,
+                api_base=str(payment.get("payment_link_base_url") or ""),
+                timeout=float(payment.get("payment_link_status_timeout") or 30.0),
+            )
+        except KakaoPaymentLinkApiError as exc:
+            if not exc.uncertain:
+                release()
+                record("status_failed", message=str(exc), submission_id=submission_id)
+                raise
+            logger.log(
+                f"Payment Link API 状态暂时不可用：{exc}",
+                level="warning",
+                event_type="state",
+                detail={"stage": "api_payment", "run_item_id": run_item_id},
+            )
+            time.sleep(
+                max(0.1, float(payment.get("payment_link_poll_interval") or 5.0))
+            )
+            continue
+
+        status = str(remote.get("state") or "pending").strip().lower()
+        state.update(
+            {
+                "status": status,
+                "workstation_id": str(remote.get("workstation_id") or ""),
+                "queue_position": remote.get("queue_position"),
+                "submitted_at": remote.get("submitted_at") or state.get("submitted_at"),
+                "completed_at": remote.get("completed_at"),
+                "expired_at": remote.get("expired_at"),
+                "status_source": remote.get("status_source"),
+                "link": link,
+            }
+        )
+        final_result["payment"] = state
+        repository.update_item(run_item_id, result=final_result, stage="api_payment")
+        if status != last_status:
+            last_status = status
+            logger.log(
+                f"Kakao Payment Link API 状态：{status}",
+                event_type="state",
+                detail={
+                    "stage": "api_payment",
+                    "run_item_id": run_item_id,
+                    "status": status,
+                    "submission_id": submission_id,
+                },
+            )
+
+        if status == "expired":
+            release()
+            record(
+                "expired",
+                message="Payment link expired",
+                submission_id=submission_id,
+            )
+            raise RuntimeError("Kakao Payment Link API 支付链接已失效")
+
+        if status == "completed":
+            repository.update_item(run_item_id, result=final_result, stage="plus_recheck")
+            logger.log(
+                "Payment Link API 已确认支付，先刷新登录态再执行 AT Plus 强复检",
+                event_type="state",
+                detail={"stage": "plus_recheck", "run_item_id": run_item_id},
+            )
+            verification_token = token
+            verification_config = config
+            if account_id:
+                verification_config, verification_proxy = _kakao_at_verification_config(
+                    config,
+                    item_index=item_index,
+                    registration=registration,
+                )
+                refreshed = _refresh_chatgpt_session_headless(
+                    account_id=account_id,
+                    email=email,
+                    config=verification_config,
+                    run_item_id=run_item_id,
+                    logger=logger,
+                    registration=registration,
+                    should_cancel=logger.is_cancel_requested,
+                )
+                verification_token = str(refreshed.get("access_token") or "").strip()
+                if not verification_token:
+                    raise RuntimeError(
+                        "Payment Link API 支付完成，但重新登录没有取得新的 Access Token"
+                    )
+                state["session_refresh"] = {
+                    "ok": True,
+                    "driver": str(refreshed.get("driver") or "headless_low_traffic"),
+                    "refreshed_at": str(refreshed.get("refreshed_at") or ""),
+                    "token_changed": bool(refreshed.get("token_changed")),
+                    "proxy": _masked_proxy(
+                        str(refreshed.get("proxy_used") or verification_proxy)
+                    ),
+                }
+                final_result["payment"] = state
+                repository.update_item(
+                    run_item_id,
+                    result=final_result,
+                    stage="plus_recheck",
+                )
+            postcheck = poll_plus_subscription(
+                lambda: _verify_upi_subscription(
+                    run_item_id=run_item_id,
+                    token=verification_token,
+                    config=verification_config,
+                    on_event=lambda event: _handle_bridge_event(
+                        repository,
+                        run_item_id,
+                        logger,
+                        event,
+                        final_result=final_result,
+                    ),
+                    should_cancel=logger.is_cancel_requested,
+                ),
+                timeout_seconds=float(payment.get("plus_verify_timeout") or 90.0),
+                interval_seconds=float(payment.get("plus_verify_interval") or 5.0),
+                should_cancel=logger.is_cancel_requested,
+            )
+            state["postcheck"] = postcheck
+            if not postcheck.get("verified") or postcheck.get("plan") != "plus":
+                release()
+                final_result["payment"] = state
+                repository.update_item(run_item_id, result=final_result, stage="plus_recheck")
+                record(
+                    "plus_unconfirmed",
+                    message=f"AT postcheck plan={postcheck.get('plan') or 'unknown'}",
+                    submission_id=submission_id,
+                )
+                raise RuntimeError("支付端已确认成功，但 AT Plus 强复检未通过")
+
+            checked_at = str(
+                postcheck.get("checked_at")
+                or _utcnow().isoformat().replace("+00:00", "Z")
+            )
+            state["plus_confirmed"] = True
+            state["confirmed_at"] = checked_at
+            _mark_account_plus(account_id, postcheck)
+            release()
+            record(
+                "plus_confirmed",
+                message="Payment completed and AT Plus confirmed",
+                submission_id=submission_id,
+            )
+            final_result["payment"] = state
+            repository.update_item(
+                run_item_id,
+                result=final_result,
+                stage="plus_confirmed",
+            )
+            logger.log(
+                "Kakao Payment Link API 支付与 Plus 复检均已完成",
+                event_type="state",
+                detail={"stage": "plus_confirmed", "run_item_id": run_item_id},
+            )
+            return state
+
+        time.sleep(max(0.1, float(payment.get("payment_link_poll_interval") or 5.0)))
 
 
 def _kakao_at_verification_config(
@@ -1993,8 +2285,11 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             detail={"run_id": run_id, "proxy_usage": proxy_usage},
         )
 
-    def claim_kakao_cdk() -> str | None:
-        return repository.claim_kakao_cdk(int(payload.get("profile_id") or 0))
+    def claim_kakao_cdk(provider: str = KAKAO_CUSTOMER_API) -> str | None:
+        return repository.claim_kakao_cdk(
+            int(payload.get("profile_id") or 0),
+            provider=kakao_payment_provider(provider),
+        )
 
     def release_kakao_cdk(code: str) -> None:
         repository.release_kakao_cdk(int(payload.get("profile_id") or 0), code)
@@ -2382,33 +2677,45 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     if module_key == "kakao":
                         payment_config = dict(item_config.get("api_payment") or {})
                         if payment_config.get("enabled"):
+                            payment_provider = kakao_payment_provider(
+                                payment_config.get("provider")
+                            )
                             final_result["last_stage"] = "api_payment"
                             repository.update_item(
                                 item_id,
                                 result=final_result,
                                 stage="api_payment",
                             )
-                            _run_kakao_customer_api_flow(
-                                profile_id=int(payload.get("profile_id") or 0),
-                                run_id=run_id,
-                                run_item_id=item_id,
-                                account_id=account_id,
-                                email=email,
-                                session_cookie=session_credential,
-                                link=link,
-                                config=item_config,
-                                final_result=final_result,
-                                repository=repository,
-                                logger=logger,
-                                item_index=index,
-                                registration=(
+                            common_payment_args = {
+                                "profile_id": int(payload.get("profile_id") or 0),
+                                "run_id": run_id,
+                                "run_item_id": item_id,
+                                "account_id": account_id,
+                                "email": email,
+                                "link": link,
+                                "config": item_config,
+                                "final_result": final_result,
+                                "repository": repository,
+                                "logger": logger,
+                                "item_index": index,
+                                "registration": (
                                     final_result.get("registration")
                                     if isinstance(final_result.get("registration"), dict)
                                     else None
                                 ),
-                                claim_cdk=claim_kakao_cdk,
-                                release_cdk=release_kakao_cdk,
-                            )
+                                "claim_cdk": lambda: claim_kakao_cdk(payment_provider),
+                                "release_cdk": release_kakao_cdk,
+                            }
+                            if payment_provider == KAKAO_PAYMENT_LINK_API:
+                                _run_kakao_payment_link_api_flow(
+                                    token=token,
+                                    **common_payment_args,
+                                )
+                            else:
+                                _run_kakao_customer_api_flow(
+                                    session_cookie=session_credential,
+                                    **common_payment_args,
+                                )
                             repository.update_item(
                                 item_id,
                                 result=final_result,

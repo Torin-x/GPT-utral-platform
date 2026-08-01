@@ -354,6 +354,33 @@ def test_kakao_customer_api_rejects_manual_token_without_session_before_creation
         )
 
 
+def test_kakao_payment_link_api_accepts_manual_token_without_session():
+    token = _token("manual-kakao-payment-link@example.com")
+    service = WorkbenchesService()
+
+    created = service.create_run(
+        "kakao",
+        {
+            "entry_mode": "manual_token",
+            "credential_text": token,
+            "options": {
+                "api_payment": {
+                    "enabled": True,
+                    "provider": "payment_link_api",
+                    "payment_link_cdk_pool": "PAYMENT-CDK-1234",
+                }
+            },
+        },
+    )
+
+    assert created["ok"] is True
+    stored = service.repository.get_run(created["run"]["id"], include_secret=True)
+    assert stored is not None
+    payment = stored["config_snapshot"]["api_payment"]
+    assert payment["provider"] == "payment_link_api"
+    assert payment["payment_link_cdk_pool"] == "PAYMENT-CDK-1234"
+
+
 def test_upi_account_queued_under_cancelled_run_returns_to_inventory():
     account = _save_chatgpt_account("cancelled-queue@example.com")
     with Session(engine) as session:

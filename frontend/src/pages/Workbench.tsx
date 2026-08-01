@@ -170,8 +170,8 @@ const MODULE_META: Record<WorkbenchKey, {
   kakao: {
     titleZh: '韩国提链工作台',
     titleEn: 'Kakao/Nicepay link workbench',
-    descriptionZh: 'KR/VN 本地提链后通过 Customer API 支付，确认 Plus 并补跑 Codex',
-    descriptionEn: 'Extract locally through KR/VN, pay through Customer API, confirm Plus, and follow up with Codex',
+    descriptionZh: 'KR/VN 本地提链后通过可切换的支付 API 完成付款，确认 Plus 并补跑 Codex',
+    descriptionEn: 'Extract through KR/VN, pay with the selected API, confirm Plus, and follow up with Codex',
     actionZh: '开始韩国支付流程',
     actionEn: 'Start Kakao payment flow',
   },
@@ -251,12 +251,20 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     account_dispatch_order: ['newest_within_limit', 'dynamic_register'],
     api_payment: {
       enabled: false,
+      provider: 'customer_api',
       cdk_pool: '',
       used_cdk_pool: '',
+      payment_link_cdk_pool: '',
       base_url: 'https://customer.i7wap.xyz',
+      payment_link_base_url: 'https://kakao.546789.shop',
       submit_timeout: 75,
       status_timeout: 30,
       poll_interval: 15,
+      payment_link_submit_timeout: 30,
+      payment_link_status_timeout: 30,
+      payment_link_poll_interval: 5,
+      plus_verify_timeout: 90,
+      plus_verify_interval: 5,
     },
     codex_followup: {
       enabled: false,
@@ -1341,15 +1349,19 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
   const isFoarge = kind === 'foarge'
   const isKakao = kind === 'kakao'
   const isPaymentApi = isFoarge || isKakao
+  const kakaoProvider = String(draft.provider || 'customer_api') === 'payment_link_api' ? 'payment_link_api' : 'customer_api'
+  const isKakaoPaymentLink = isKakao && kakaoProvider === 'payment_link_api'
   const title = isFoarge
     ? 'Foarge API'
     : isKakao
-      ? text(language, '韩国 Kakao Customer API（新版）', 'Korea Kakao Customer API (new)')
+      ? text(language, '韩国 Kakao 支付 API', 'Korea Kakao payment API')
       : text(language, 'Plus 后补跑 Codex', 'Post-Plus Codex follow-up')
   const description = isFoarge
     ? text(language, '提链后等待远端支付与回调终态', 'Wait for remote payment and callback state')
     : isKakao
-      ? text(language, '提交本地 NicePay 长链，通过新版 Customer API 完成 Kakao Pay 并确认 Plus', 'Submit a local NicePay link through the new Customer API, complete Kakao Pay, and confirm Plus')
+      ? isKakaoPaymentLink
+        ? text(language, '提交 NicePay 长链到 Payment Link 工作台，支付完成后强复检 Plus', 'Submit the NicePay link to the Payment Link workstation, then verify Plus')
+        : text(language, '提交本地 NicePay 长链，通过 Customer API 完成 Kakao Pay 并确认 Plus', 'Submit a local NicePay link through the Customer API, complete Kakao Pay, and confirm Plus')
     : text(language, 'Plus 确认后进入独立 Codex OAuth 队列', 'Queue Codex OAuth independently after Plus is confirmed')
   const Icon = isPaymentApi ? CreditCard : FileKey2
   const recordedCdkUsage = Array.isArray(draft.cdk_usage_records) ? draft.cdk_usage_records.filter((item: any) => item && typeof item === 'object') : []
@@ -1357,7 +1369,7 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
   const legacyCdkUsage = String(draft.used_cdk_pool || '').split(/\r?\n/).map((code) => code.trim().toUpperCase()).filter((code) => code && !recordedCdkCodes.has(code)).map((code) => ({ code, outcome: 'legacy_unmapped', email: '', account_id: 0, updated_at: '' }))
   const cdkUsageRecords = [...recordedCdkUsage, ...legacyCdkUsage].sort((left: any, right: any) => String(right?.updated_at || '').localeCompare(String(left?.updated_at || '')))
   const normalizedCdkSearch = cdkSearch.trim().toLowerCase()
-  const filteredCdkUsage = cdkUsageRecords.filter((item: any) => !normalizedCdkSearch || [item?.code, item?.email, item?.account_id, item?.run_id].some((value) => String(value || '').toLowerCase().includes(normalizedCdkSearch)))
+  const filteredCdkUsage = cdkUsageRecords.filter((item: any) => !normalizedCdkSearch || [item?.code, item?.email, item?.account_id, item?.run_id, item?.provider].some((value) => String(value || '').toLowerCase().includes(normalizedCdkSearch)))
   const cdkOutcome = (value: unknown) => {
     const outcome = String(value || '').toLowerCase()
     if (outcome === 'plus_confirmed') return { label: text(language, '已确认 Plus', 'Plus confirmed'), variant: 'success' as const }
@@ -1365,6 +1377,8 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
     if (outcome === 'cdk_rejected') return { label: text(language, 'CDK 已被拒绝', 'CDK rejected'), variant: 'danger' as const }
     if (outcome === 'submit_uncertain') return { label: text(language, '提交结果待确认', 'Submit uncertain'), variant: 'warning' as const }
     if (['submit_failed', 'status_failed', 'failed'].includes(outcome)) return { label: text(language, '订单失败', 'Order failed'), variant: 'danger' as const }
+    if (outcome === 'expired') return { label: text(language, '链接已失效', 'Link expired'), variant: 'danger' as const }
+    if (outcome === 'plus_unconfirmed') return { label: text(language, '支付成功，Plus 待确认', 'Paid, Plus unconfirmed'), variant: 'warning' as const }
     return { label: text(language, '历史记录', 'History'), variant: 'secondary' as const }
   }
 
@@ -1447,7 +1461,7 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
         <button type="button" disabled={disabled} className={cn('group flex w-full items-center gap-3 px-3 py-3 text-left hover:bg-[var(--bg-hover)] disabled:opacity-60', compact && 'rounded-lg border border-[var(--border)] bg-[var(--bg-input)]')}>
           <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--bg-input)] text-[var(--accent)]"><Icon className="h-4 w-4" /></span>
           <span className="min-w-0 flex-1"><span className="flex items-center gap-2"><span className="truncate text-sm font-semibold text-[var(--text-primary)]">{title}</span>{!compact ? <Badge variant={value.enabled ? 'success' : 'secondary'}>{value.enabled ? text(language, '已启用', 'Enabled') : text(language, '未启用', 'Disabled')}</Badge> : null}</span><span className="mt-0.5 block truncate text-[11px] text-[var(--text-muted)]">{compact ? value.enabled ? text(language, '已启用', 'Enabled') : text(language, '未启用', 'Disabled') : description}</span></span>
-          <span className={cn('text-right', compact ? 'hidden' : 'hidden sm:block')}><span className="block text-[11px] text-[var(--text-secondary)]">{isPaymentApi ? String(value.base_url || '默认 API') : String(value.browser_mode || 'legacy_cloak')}</span><span className="mt-0.5 block text-[10px] text-[var(--text-muted)]">{savedAt ? formatTime(savedAt) : text(language, '尚未保存', 'Not saved')}</span></span>
+          <span className={cn('text-right', compact ? 'hidden' : 'hidden sm:block')}><span className="block text-[11px] text-[var(--text-secondary)]">{isKakao ? (String(value.provider || 'customer_api') === 'payment_link_api' ? 'Payment Link API' : 'Customer API') : isPaymentApi ? String(value.base_url || '默认 API') : String(value.browser_mode || 'legacy_cloak')}</span><span className="mt-0.5 block text-[10px] text-[var(--text-muted)]">{savedAt ? formatTime(savedAt) : text(language, '尚未保存', 'Not saved')}</span></span>
           {!compact ? <Settings2 className="h-4 w-4 text-[var(--text-muted)] group-hover:text-[var(--accent)]" /> : null}
         </button>
       </Dialog.Trigger>
@@ -1456,7 +1470,7 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
         <Dialog.Content className="fixed left-1/2 top-1/2 z-50 flex max-h-[calc(100dvh-32px)] w-[min(680px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--bg-card)] shadow-2xl outline-none max-sm:bottom-0 max-sm:left-0 max-sm:top-auto max-sm:max-h-[88dvh] max-sm:w-full max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:rounded-t-xl">
           <div className="flex items-start gap-3 border-b border-[var(--border)] px-4 py-3.5"><span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]"><Icon className="h-4 w-4" /></span><span className="min-w-0 flex-1"><Dialog.Title className="text-sm font-semibold text-[var(--text-primary)]">{title}</Dialog.Title><Dialog.Description className="mt-0.5 text-[11px] text-[var(--text-muted)]">{description}</Dialog.Description></span><Dialog.Close asChild><button type="button" className="rounded-md p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"><X className="h-4 w-4" /></button></Dialog.Close></div>
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
-            <Checkbox checked={Boolean(draft.enabled)} onChange={(checked) => update('enabled', checked)} label={isFoarge ? text(language, '启用 Foarge API 支付和回调等待', 'Enable Foarge payment and callback wait') : isKakao ? text(language, '启用新版 Kakao Customer API 支付与 Plus 确认', 'Enable new Kakao Customer API payment and Plus confirmation') : text(language, '启用 Plus 后自动补跑 Codex OAuth', 'Enable automatic post-Plus Codex OAuth')} />
+            <Checkbox checked={Boolean(draft.enabled)} onChange={(checked) => update('enabled', checked)} label={isFoarge ? text(language, '启用 Foarge API 支付和回调等待', 'Enable Foarge payment and callback wait') : isKakao ? text(language, '启用 Kakao API 支付与 Plus 确认', 'Enable Kakao API payment and Plus confirmation') : text(language, '启用 Plus 后自动补跑 Codex OAuth', 'Enable automatic post-Plus Codex OAuth')} />
             {isFoarge ? (
               <div className="space-y-3">
                 <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-3">
@@ -1489,35 +1503,53 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
               </div>
             ) : isKakao ? (
               <div className="space-y-3">
+                <div>
+                  <FieldLabel>{text(language, '支付服务', 'Payment service')}</FieldLabel>
+                  <div className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-1">
+                    {[
+                      { value: 'customer_api', label: 'Customer API' },
+                      { value: 'payment_link_api', label: 'Payment Link API' },
+                    ].map((option) => {
+                      const selected = kakaoProvider === option.value
+                      return <button key={option.value} type="button" aria-pressed={selected} onClick={() => update('provider', option.value)} className={cn('h-9 rounded-md px-3 text-xs font-semibold transition-colors', selected ? 'bg-[var(--accent)] text-white shadow-sm' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{option.label}</button>
+                    })}
+                  </div>
+                </div>
                 <div className="grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--border)] sm:grid-cols-4">
-                  {[
+                  {(isKakaoPaymentLink ? [
+                    [text(language, '接口版本', 'API version'), 'Payment Link API 1.0'],
+                    [text(language, '提交接口', 'Submit API'), '/payment-links/submit'],
+                    [text(language, '任务模型', 'Task model'), 'WORKSTATION'],
+                    [text(language, '成功终态', 'Success terminal'), 'completed'],
+                  ] : [
                     [text(language, '接口版本', 'API version'), 'Customer API v1.3'],
                     [text(language, '渠道', 'Channel'), 'KAKAO_KK'],
                     [text(language, '模式', 'Mode'), 'READY_LINK'],
                     [text(language, '支付方式', 'Payment method'), 'kakao_pay'],
-                  ].map(([label, protocolValue]) => (
+                  ]).map(([label, protocolValue]) => (
                     <div key={protocolValue} className="min-w-0 bg-[var(--bg-input)] px-3 py-2.5">
                       <div className="text-[10px] text-[var(--text-muted)]">{label}</div>
                       <div className="mt-1 truncate font-mono text-xs font-semibold text-[var(--text-primary)]" title={protocolValue}>{protocolValue}</div>
                     </div>
                   ))}
                 </div>
-                <div><FieldLabel>{text(language, '可用 CDK 池（每行一个，按账号顺序使用）', 'Available CDK pool (one per line, assigned in account order)')}</FieldLabel><textarea rows={5} value={draft.cdk_pool || ''} onChange={(event) => update('cdk_pool', event.target.value)} className="control-surface min-h-28 font-mono" placeholder="XXXX-XXXX-XXXX-XXXX" /></div>
-                <div><FieldLabel>{text(language, '不可再用 CDK 池（仅 Customer API 明确拒绝后移入）', 'Unavailable CDK pool (only Customer API rejection retires a CDK)')}</FieldLabel><textarea rows={4} value={draft.used_cdk_pool || ''} readOnly className="control-surface min-h-24 font-mono opacity-75" placeholder={text(language, '暂无不可再用 CDK', 'No unavailable CDKs yet')} /></div>
+                <div><FieldLabel>{isKakaoPaymentLink ? text(language, 'Payment Link CDK 池（与 Customer API 独立）', 'Payment Link CDK pool (separate from Customer API)') : text(language, 'Customer API CDK 池（与 Payment Link 独立）', 'Customer API CDK pool (separate from Payment Link)')}</FieldLabel><textarea rows={5} value={isKakaoPaymentLink ? draft.payment_link_cdk_pool || '' : draft.cdk_pool || ''} onChange={(event) => update(isKakaoPaymentLink ? 'payment_link_cdk_pool' : 'cdk_pool', event.target.value)} className="control-surface min-h-28 font-mono" placeholder={isKakaoPaymentLink ? 'PAYMENT-CDK-...' : 'XXXX-XXXX-XXXX-XXXX'} /></div>
+                {!isKakaoPaymentLink ? <div><FieldLabel>{text(language, '不可再用 CDK 池（仅 Customer API 明确拒绝后移入）', 'Unavailable CDK pool (only Customer API rejection retires a CDK)')}</FieldLabel><textarea rows={4} value={draft.used_cdk_pool || ''} readOnly className="control-surface min-h-24 font-mono opacity-75" placeholder={text(language, '暂无不可再用 CDK', 'No unavailable CDKs yet')} /></div> : null}
                 <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-3">
                   <div className="flex flex-wrap items-center gap-2"><div className="min-w-0 flex-1"><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, 'CDK 使用记录查询', 'CDK usage lookup')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '按完整/部分 CDK、账号邮箱或账号 ID 查找。', 'Search by full/partial CDK, account email, or account ID.')}</div></div><Badge variant="secondary">{filteredCdkUsage.length}/{cdkUsageRecords.length}</Badge></div>
                   <label className="relative mt-2 block"><Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" /><input value={cdkSearch} onChange={(event) => setCdkSearch(event.target.value)} className="control-surface h-9 pl-8 font-mono text-xs" placeholder={text(language, '输入 CDK 或账号…', 'Enter a CDK or account…')} /></label>
                   <div className="mt-2 max-h-52 overflow-auto rounded-md border border-[var(--border)] bg-[var(--bg-base)]/50">
-                    {filteredCdkUsage.length === 0 ? <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)]">{text(language, '没有匹配的 CDK 记录', 'No matching CDK records')}</div> : filteredCdkUsage.map((item: any, index: number) => { const meta = cdkOutcome(item?.outcome); return <div key={`${String(item?.code)}:${String(item?.run_item_id || '')}:${String(item?.updated_at || index)}`} className="grid gap-1 border-b border-[var(--border)]/60 px-3 py-2.5 last:border-0 sm:grid-cols-[190px_minmax(0,1fr)_auto]"><div className="font-mono text-xs font-semibold text-[var(--text-primary)]">{item?.code}</div><div className="min-w-0"><div className="truncate text-xs text-[var(--text-secondary)]" title={String(item?.email || '')}>{item?.email || text(language, '历史记录没有账号映射', 'No account mapping in legacy record')}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{item?.account_id ? `ID ${item.account_id}` : item?.run_item_id ? `Item ${item.run_item_id}` : '-'}</div></div><div className="flex items-start justify-end"><Badge variant={meta.variant}>{meta.label}</Badge></div></div> })}
+                    {filteredCdkUsage.length === 0 ? <div className="px-3 py-8 text-center text-xs text-[var(--text-muted)]">{text(language, '没有匹配的 CDK 记录', 'No matching CDK records')}</div> : filteredCdkUsage.map((item: any, index: number) => { const meta = cdkOutcome(item?.outcome); const providerLabel = String(item?.provider || 'customer_api') === 'payment_link_api' ? 'Payment Link' : 'Customer'; return <div key={`${String(item?.code)}:${String(item?.run_item_id || '')}:${String(item?.updated_at || index)}`} className="grid gap-1 border-b border-[var(--border)]/60 px-3 py-2.5 last:border-0 sm:grid-cols-[190px_minmax(0,1fr)_auto]"><div className="font-mono text-xs font-semibold text-[var(--text-primary)]">{item?.code}</div><div className="min-w-0"><div className="truncate text-xs text-[var(--text-secondary)]" title={String(item?.email || '')}>{item?.email || text(language, '历史记录没有账号映射', 'No account mapping in legacy record')}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{item?.account_id ? `ID ${item.account_id}` : item?.run_item_id ? `Item ${item.run_item_id}` : '-'} · {providerLabel}</div></div><div className="flex items-start justify-end"><Badge variant={meta.variant}>{meta.label}</Badge></div></div> })}
                   </div>
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <div><FieldLabel>{text(language, 'API 地址', 'API base URL')}</FieldLabel><input value="https://customer.i7wap.xyz" readOnly className="control-surface opacity-75" /></div>
-                  <div><FieldLabel>{text(language, '提交超时（秒）', 'Submit timeout (s)')}</FieldLabel><input type="number" min="5" max="300" value={draft.submit_timeout || 75} onChange={(event) => update('submit_timeout', Number(event.target.value))} className="control-surface" /></div>
-                  <div><FieldLabel>{text(language, '状态轮询间隔（秒）', 'Status poll interval (s)')}</FieldLabel><input type="number" min="1" max="60" value={draft.poll_interval || 15} onChange={(event) => update('poll_interval', Number(event.target.value))} className="control-surface" /></div>
-                  <div><FieldLabel>{text(language, '单次状态请求超时（秒）', 'Status request timeout (s)')}</FieldLabel><input type="number" min="5" max="120" value={draft.status_timeout || 30} onChange={(event) => update('status_timeout', Number(event.target.value))} className="control-surface" /></div>
+                  <div><FieldLabel>{text(language, 'API 地址', 'API base URL')}</FieldLabel><input value={isKakaoPaymentLink ? 'https://kakao.546789.shop' : 'https://customer.i7wap.xyz'} readOnly className="control-surface opacity-75" /></div>
+                  <div><FieldLabel>{text(language, '提交超时（秒）', 'Submit timeout (s)')}</FieldLabel><input type="number" min="5" max={isKakaoPaymentLink ? 120 : 300} value={isKakaoPaymentLink ? draft.payment_link_submit_timeout || 30 : draft.submit_timeout || 75} onChange={(event) => update(isKakaoPaymentLink ? 'payment_link_submit_timeout' : 'submit_timeout', Number(event.target.value))} className="control-surface" /></div>
+                  <div><FieldLabel>{text(language, '状态轮询间隔（秒）', 'Status poll interval (s)')}</FieldLabel><input type="number" min="1" max="60" value={isKakaoPaymentLink ? draft.payment_link_poll_interval || 5 : draft.poll_interval || 15} onChange={(event) => update(isKakaoPaymentLink ? 'payment_link_poll_interval' : 'poll_interval', Number(event.target.value))} className="control-surface" /></div>
+                  <div><FieldLabel>{text(language, '单次状态请求超时（秒）', 'Status request timeout (s)')}</FieldLabel><input type="number" min="5" max="120" value={isKakaoPaymentLink ? draft.payment_link_status_timeout || 30 : draft.status_timeout || 30} onChange={(event) => update(isKakaoPaymentLink ? 'payment_link_status_timeout' : 'status_timeout', Number(event.target.value))} className="control-surface" /></div>
+                  {isKakaoPaymentLink ? <><div><FieldLabel>{text(language, 'Plus 复检超时（秒）', 'Plus verify timeout (s)')}</FieldLabel><input type="number" min="5" max="300" value={draft.plus_verify_timeout || 90} onChange={(event) => update('plus_verify_timeout', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Plus 复检间隔（秒）', 'Plus verify interval (s)')}</FieldLabel><input type="number" min="1" max="60" value={draft.plus_verify_interval || 5} onChange={(event) => update('plus_verify_interval', Number(event.target.value))} className="control-surface" /></div></> : null}
                 </div>
-                <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, '本地 NicePay 长链 → KAKAO_KK / READY_LINK → Kakao Pay → Plus 确认。成功后释放本地 CDK 占用供后续订单复用；只有 Customer API 明确拒绝 CDK 时才移入不可用池。新版 API 不提供客户取消。', 'Local NicePay link → KAKAO_KK / READY_LINK → Kakao Pay → Plus confirmation. The local CDK reservation is released after success for reuse; only Customer API rejection retires the CDK. Customer cancellation is unavailable in the new API.')}</div>
+                <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{isKakaoPaymentLink ? text(language, '本地 NicePay 长链 → Payment Link 工作台 → completed 支付终态 → AT Plus 强复检。切换支付服务不会读取或修改 Customer API 的 CDK 池。', 'Local NicePay link → Payment Link workstation → completed payment terminal → AT Plus verification. Switching services does not read or modify the Customer API CDK pool.') : text(language, '本地 NicePay 长链 → KAKAO_KK / READY_LINK → Kakao Pay → Plus 确认。只有 Customer API 明确拒绝 CDK 时才移入不可用池；切换支付服务不会读取或修改 Payment Link CDK 池。', 'Local NicePay link → KAKAO_KK / READY_LINK → Kakao Pay → Plus confirmation. Only explicit Customer API rejection retires a CDK; switching services does not read or modify the Payment Link CDK pool.')}</div>
               </div>
             ) : <><div className="grid gap-3 sm:grid-cols-2"><div><FieldLabel>{text(language, '执行流程', 'Execution flow')}</FieldLabel><select value={draft.browser_mode || 'legacy_cloak'} onChange={(event) => update('browser_mode', event.target.value)} className="control-surface"><option value="legacy_cloak">{text(language, '旧项目原流程（Cloak）', 'Legacy source flow (Cloak)')}</option><option value="camoufox_headed">Camoufox 前台</option><option value="camoufox_headless">Camoufox 后台</option><option value="bitbrowser_headed">BitBrowser 前台</option><option value="bitbrowser_hidden">BitBrowser 隐藏</option><option value="bitbrowser_headless">BitBrowser 后台</option></select></div><div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min={1} max={MAX_CODEX_OAUTH_CONCURRENCY} value={Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(draft.concurrency || 1)))} onChange={(event) => update('concurrency', Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(event.target.value || 1))))} className="control-surface" /></div></div><div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, '默认直接复用旧项目 .env 中的 Cloak、邮箱 OTP、接码平台和国家配置。', 'By default this reuses the source project .env for Cloak, email OTP, SMS provider, and country settings.')}</div></>}
             {testMessage ? <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">{testMessage}</div> : null}
@@ -3944,7 +3976,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5">
                 <div className="min-w-0 flex-1">
                   <div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, '订阅管理', 'Subscription management')}</div>
-                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '新版 Customer API 不执行自动取消；这里保留手动验证和取消入口用于需要时处理。', 'The new Customer API does not cancel automatically; manual verification and cancellation remain available when needed.')}</div>
+                  <div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '支付 API 不执行自动取消；这里保留手动验证和取消入口用于需要时处理。', 'Payment APIs do not cancel automatically; manual verification and cancellation remain available when needed.')}</div>
                 </div>
                 <SubscriptionCancelDialog disabled={runActive} language={language} />
               </div>
