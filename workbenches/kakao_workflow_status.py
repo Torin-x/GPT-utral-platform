@@ -194,6 +194,11 @@ def classify_kakao_workflow_status(
         value in {"plus", "team", "subscribed"}
         for value in (remote_plan, at_plan, plan)
     )
+    payment_succeeded = bool(
+        payment.get("remote_plus_confirmed")
+        or payment.get("payment_callback_received")
+        or payment_status in {"completed", "succeeded", "success", "paid"}
+    )
     cancellation_confirmed = bool(payment.get("cancellation_confirmed")) or (
         _normalized(cancellation.get("status")) == "cancelled"
         or cancellation.get("will_renew") is False
@@ -261,7 +266,7 @@ def classify_kakao_workflow_status(
     if status in {"failed", "interrupted"}:
         if plus_confirmed and payment_present:
             return "cancellation_failed"
-        if failed_stage == "plus_recheck":
+        if failed_stage == "plus_recheck" or payment_succeeded:
             return "plus_recheck_failed"
         if api_payment_attempted:
             return "payment_failed"
