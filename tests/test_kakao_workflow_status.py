@@ -46,6 +46,21 @@ def test_ready_link_plus_confirmation_does_not_wait_for_cancellation():
     ) == "completed"
 
 
+def test_payment_link_plus_confirmation_does_not_wait_for_cancellation():
+    assert classify_kakao_workflow_status(
+        item_status="running",
+        item_stage="codex_followup",
+        result={
+            "payment": {
+                "provider": "payment_link_api",
+                "mode": "PAYMENT_LINK",
+                "status": "completed",
+                "plus_confirmed": True,
+            }
+        },
+    ) == "completed"
+
+
 def test_running_kakao_stages_have_canonical_statuses() -> None:
     assert classify_kakao_workflow_status(
         item_status="running",

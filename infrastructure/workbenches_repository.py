@@ -1032,7 +1032,12 @@ class WorkbenchesRepository:
                     "revision": int(item.revision or 0),
                 }
 
-    def claim_kakao_cdk(self, profile_id: int) -> str | None:
+    def claim_kakao_cdk(
+        self,
+        profile_id: int,
+        *,
+        provider: str = "customer_api",
+    ) -> str | None:
         """Return a live Kakao CDK; each key may back multiple concurrent orders."""
 
         normalized_profile_id = int(profile_id or 0)
@@ -1047,9 +1052,14 @@ class WorkbenchesRepository:
                     if isinstance(config.get("api_payment"), dict)
                     else {}
                 )
+                pool_key = (
+                    "payment_link_cdk_pool"
+                    if str(provider or "").strip().lower() == "payment_link_api"
+                    else "cdk_pool"
+                )
                 current = [
                     line.strip()
-                    for line in str(payment.get("cdk_pool") or "").splitlines()
+                    for line in str(payment.get(pool_key) or "").splitlines()
                     if line.strip() and not line.lstrip().startswith("#")
                 ]
             return current[0] if current else None
@@ -1068,6 +1078,7 @@ class WorkbenchesRepository:
         account_id: int | None = None,
         email: str = "",
         provider_job_id: str = "",
+        provider: str = "customer_api",
         message: str = "",
         source: str = "runtime",
     ) -> dict:
@@ -1116,6 +1127,9 @@ class WorkbenchesRepository:
                         "email": str(email or existing.get("email") or ""),
                         "provider_job_id": str(
                             provider_job_id or existing.get("provider_job_id") or ""
+                        ),
+                        "provider": str(
+                            provider or existing.get("provider") or "customer_api"
                         ),
                         "message": str(message or existing.get("message") or "")[:1000],
                         "source": str(source or existing.get("source") or "runtime"),

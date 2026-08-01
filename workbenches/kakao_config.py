@@ -5,6 +5,22 @@ from typing import Any
 from workbenches.proxy_config import normalized_proxy_pool
 
 
+KAKAO_CUSTOMER_API = "customer_api"
+KAKAO_PAYMENT_LINK_API = "payment_link_api"
+
+
+def kakao_payment_provider(value: Any) -> str:
+    normalized = str(value or KAKAO_CUSTOMER_API).strip().lower()
+    if normalized in {
+        KAKAO_PAYMENT_LINK_API,
+        "payment_link",
+        "workstation",
+        "546789",
+    }:
+        return KAKAO_PAYMENT_LINK_API
+    return KAKAO_CUSTOMER_API
+
+
 def _bounded_int(value: Any, default: int, minimum: int, maximum: int) -> int:
     try:
         parsed = int(value)
@@ -79,6 +95,7 @@ def canonical_kakao_config(config: dict[str, Any]) -> dict[str, Any]:
         else {}
     )
     api_payment["enabled"] = _normalized_bool(api_payment.get("enabled"), False)
+    api_payment["provider"] = kakao_payment_provider(api_payment.get("provider"))
     api_payment["cdk_pool"] = _normalized_code_pool(
         api_payment.get("cdk_pool")
         or api_payment.get("codes")
@@ -88,10 +105,16 @@ def canonical_kakao_config(config: dict[str, Any]) -> dict[str, Any]:
     api_payment["used_cdk_pool"] = _normalized_code_pool(
         api_payment.get("used_cdk_pool") or ""
     )
+    api_payment["payment_link_cdk_pool"] = _normalized_code_pool(
+        api_payment.get("payment_link_cdk_pool")
+        or api_payment.get("submit_cdk_pool")
+        or ""
+    )
     api_payment["cdk_usage_records"] = _normalized_cdk_usage_records(
         api_payment.get("cdk_usage_records")
     )
     api_payment["base_url"] = "https://customer.i7wap.xyz"
+    api_payment["payment_link_base_url"] = "https://kakao.546789.shop"
     api_payment.pop("payment_method", None)
     api_payment["submit_timeout"] = _bounded_int(
         api_payment.get("submit_timeout"), 75, 5, 300
@@ -102,11 +125,27 @@ def canonical_kakao_config(config: dict[str, Any]) -> dict[str, Any]:
     api_payment["poll_interval"] = _bounded_int(
         api_payment.get("poll_interval"), 15, 1, 60
     )
+    api_payment["payment_link_submit_timeout"] = _bounded_int(
+        api_payment.get("payment_link_submit_timeout"), 30, 5, 120
+    )
+    api_payment["payment_link_status_timeout"] = _bounded_int(
+        api_payment.get("payment_link_status_timeout"), 30, 5, 120
+    )
+    api_payment["payment_link_poll_interval"] = _bounded_int(
+        api_payment.get("payment_link_poll_interval"), 5, 1, 60
+    )
+    api_payment["plus_verify_timeout"] = _bounded_int(
+        api_payment.get("plus_verify_timeout"), 90, 5, 300
+    )
+    api_payment["plus_verify_interval"] = _bounded_int(
+        api_payment.get("plus_verify_interval"), 5, 1, 60
+    )
     api_payment.pop("api_key", None)
     api_payment.pop("at_verify_interval", None)
     api_payment.pop("codes", None)
     api_payment.pop("code", None)
     api_payment.pop("cancel_timeout", None)
+    api_payment.pop("submit_cdk_pool", None)
     data["api_payment"] = api_payment
     data["smart_account_refill"] = _normalized_bool(
         data.get("smart_account_refill"), True

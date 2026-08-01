@@ -185,9 +185,10 @@ def classify_kakao_workflow_status(
     api_payment_attempted = failed_stage == "api_payment" or bool(
         _dict(stage_timings.get("api_payment"))
     )
-    customer_ready_link = (
-        _normalized(payment.get("provider")) == "i7wap_customer_api"
-        or _normalized(payment.get("mode")) == "ready_link"
+    api_payment_without_auto_cancel = (
+        _normalized(payment.get("provider"))
+        in {"i7wap_customer_api", "payment_link_api"}
+        or _normalized(payment.get("mode")) in {"ready_link", "payment_link"}
     )
     plus_confirmed = bool(payment.get("plus_confirmed")) or any(
         value in {"plus", "team", "subscribed"}
@@ -220,7 +221,7 @@ def classify_kakao_workflow_status(
         return "not_eligible"
     if status == "cancelled":
         return "cancelled"
-    if plus_confirmed and customer_ready_link:
+    if plus_confirmed and api_payment_without_auto_cancel:
         return "completed"
 
     active = status in {"pending", "queued", "claimed", "running", "cancel_requested"}

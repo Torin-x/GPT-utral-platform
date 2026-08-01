@@ -24,7 +24,11 @@ from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridg
 from workbenches.credential_parser import ParsedCredential, parse_credentials
 from workbenches.icloud_mailbox import build_icloud_pickup_url
 from workbenches.kakao_account_pool import classify_kakao_account_pool_state
-from workbenches.kakao_config import canonical_kakao_config
+from workbenches.kakao_config import (
+    KAKAO_PAYMENT_LINK_API,
+    canonical_kakao_config,
+    kakao_payment_provider,
+)
 from workbenches.kakao_workflow_status import classify_kakao_workflow_status
 from workbenches.proxy_config import canonical_upi_config, normalize_proxy_lines
 from workbenches.registry import get_workbench, list_workbenches
@@ -2232,10 +2236,22 @@ class WorkbenchesService:
             if key == "kakao" and dict(config_snapshot.get("api_payment") or {}).get(
                 "enabled"
             ):
+                payment = dict(config_snapshot.get("api_payment") or {})
+                provider = kakao_payment_provider(payment.get("provider"))
+                pool_key = (
+                    "payment_link_cdk_pool"
+                    if provider == KAKAO_PAYMENT_LINK_API
+                    else "cdk_pool"
+                )
+                if not str(payment.get(pool_key) or "").strip():
+                    raise ValueError(
+                        "韩国支付已启用，但当前支付方式的 CDK 池为空"
+                    )
                 missing_session = [
                     item
                     for item in prepared
-                    if not bool(
+                    if provider != KAKAO_PAYMENT_LINK_API
+                    and not bool(
                         dict(item.get("credential") or {}).get("needs_registration")
                     )
                     and not _chatgpt_session_credential(
