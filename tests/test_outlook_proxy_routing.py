@@ -290,6 +290,66 @@ print(json.dumps({
     }
 
 
+def test_roxy_registration_wait_for_otp_uses_existing_icloud_code_url(tmp_path):
+    result = _run_legacy(
+        """
+import json
+import bridge_runner
+
+email = "existing-roxy@icloud.com"
+base_url = "https://icloud.example.test/mail"
+code_url = "https://icloud.example.test/mail/custom-verification-code"
+bridge_runner.run_email_import({
+    "input": {
+        "source": "icloud",
+        "records": [{
+            "email": email,
+            "base_url": base_url,
+            "code_url": code_url,
+            "access_key": "existing-icloud-key",
+            "provider_type": "icloud",
+            "original_line": email + "-existing-icloud-key",
+        }],
+    },
+    "config": {},
+})
+bridge_runner.configure_legacy_runtime({})
+
+from config import email as email_config
+from workbenches import icloud_mailbox
+
+email_config.USE_EMAIL_SERVICE = True
+calls = []
+icloud_mailbox.wait_for_verification_code = lambda key, **kwargs: calls.append({
+    "key": key,
+    "base_url": kwargs.get("base_url"),
+    "code_url": kwargs.get("code_url"),
+    "after_ts": kwargs.get("after_ts"),
+}) or "654321"
+bridge_runner._install_icloud_mailbox_adapter()
+
+from core import roxy_registration
+
+code = roxy_registration.wait_for_otp(email, after_ts=123.0)
+print(json.dumps({"code": code, "calls": calls}, sort_keys=True))
+""",
+        APP_DATA_DIR=str(tmp_path),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "calls": [
+            {
+                "after_ts": 123.0,
+                "base_url": "https://icloud.example.test/mail",
+                "code_url": "https://icloud.example.test/mail/custom-verification-code",
+                "key": "existing-icloud-key",
+            }
+        ],
+        "code": "654321",
+    }
+
+
 def test_bridge_loads_local_codex_auth_source_before_importing_config(tmp_path):
     runtime = tmp_path / "legacy" / "turb-gpt-free-register"
     runtime.mkdir(parents=True)
@@ -465,3 +525,34 @@ print(proxy.pick_proxy())
     state = json.loads(state_path.read_text(encoding="utf-8"))
     assert state["cursor"] == len(processes)
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_roxy_proxy_selection_skips_excluded_and_cooled_nodes(tmp_path):
+    result = _run_legacy(
+        """
+import json
+import os
+from pathlib import Path
+from config import proxy
+
+proxy._PROXY_STATE_FILE = Path(os.environ["PROXY_STATE_PATH"])
+proxy.PROXY_POOL = [
+    "http://proxy-one.example:8080",
+    "http://proxy-two.example:8080",
+    "http://proxy-three.example:8080",
+]
+proxy.cooldown_proxy(proxy.PROXY_POOL[0], seconds=900)
+selected = proxy.pick_proxy(exclude={proxy.PROXY_POOL[1]})
+print(json.dumps({
+    "selected": selected,
+    "state": json.loads(proxy._PROXY_STATE_FILE.read_text(encoding="utf-8")),
+}))
+""",
+        PROXY_STATE_PATH=str(tmp_path / "proxy-state.json"),
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip())
+    assert payload["selected"] == "http://proxy-three.example:8080"
+    assert len(payload["state"]["cooldowns"]) == 1
+    assert "proxy-one" not in json.dumps(payload["state"])

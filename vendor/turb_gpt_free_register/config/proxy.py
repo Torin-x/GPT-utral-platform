@@ -134,15 +134,34 @@ def _pool_fingerprint(pool: list[str]) -> str:
     return hashlib.sha256("\n".join(pool).encode("utf-8")).hexdigest()
 
 
+def _proxy_key(value: str | None) -> str:
+    normalized = normalize_proxy_url(value)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest() if normalized else ""
+
+
+def _active_cooldowns(value) -> dict[str, float]:
+    now = time.time()
+    raw = value if isinstance(value, dict) else {}
+    active: dict[str, float] = {}
+    for key, expires_at in raw.items():
+        try:
+            expiry = float(expires_at)
+        except (TypeError, ValueError):
+            continue
+        if str(key or "").strip() and expiry > now:
+            active[str(key)] = expiry
+    return active
+
+
 def _load_proxy_state() -> dict:
     if not _PROXY_STATE_FILE.is_file():
-        return {"cursor": 0, "pool_fingerprint": ""}
+        return {"cursor": 0, "pool_fingerprint": "", "cooldowns": {}}
     try:
         data = json.loads(_PROXY_STATE_FILE.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("invalid proxy state")
     except (OSError, ValueError):
-        return {"cursor": 0, "pool_fingerprint": ""}
+        return {"cursor": 0, "pool_fingerprint": "", "cooldowns": {}}
     try:
         cursor = max(0, int(data.get("cursor") or 0))
     except (TypeError, ValueError):
@@ -150,6 +169,7 @@ def _load_proxy_state() -> dict:
     return {
         "cursor": cursor,
         "pool_fingerprint": str(data.get("pool_fingerprint") or ""),
+        "cooldowns": _active_cooldowns(data.get("cooldowns")),
     }
 
 
@@ -204,6 +224,7 @@ def _save_proxy_state(state: dict) -> None:
     payload = {
         "cursor": max(0, int(state.get("cursor") or 0)),
         "pool_fingerprint": str(state.get("pool_fingerprint") or ""),
+        "cooldowns": _active_cooldowns(state.get("cooldowns")),
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     _PROXY_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -220,20 +241,51 @@ def _save_proxy_state(state: dict) -> None:
             pass
 
 
-def pick_proxy() -> str:
-    """Atomically claim the next proxy and persist progress across restarts."""
+def pick_proxy(exclude: set[str] | None = None) -> str:
+    """Atomically claim the next available proxy across restarts.
+
+    ``exclude`` is request-local, while ``cooldown_proxy`` persists temporary
+    challenge failures without storing proxy credentials in the state file.
+    """
     pool = _normalized_pool()
     if not pool:
         return ""
+    excluded = {
+        normalize_proxy_url(value)
+        for value in (exclude or set())
+        if str(value or "").strip()
+    }
     fingerprint = _pool_fingerprint(pool)
     with _PROXY_LOCK:
         with _proxy_state_process_lock():
             state = _load_proxy_state()
             if state["pool_fingerprint"] != fingerprint:
-                state = {"cursor": 0, "pool_fingerprint": fingerprint}
-            index = state["cursor"] % len(pool)
-            state["cursor"] += 1
+                state = {
+                    "cursor": 0,
+                    "pool_fingerprint": fingerprint,
+                    "cooldowns": {},
+                }
+            cooldowns = _active_cooldowns(state.get("cooldowns"))
+            start = state["cursor"] % len(pool)
+            index = None
+            for offset in range(len(pool)):
+                candidate_index = (start + offset) % len(pool)
+                candidate = pool[candidate_index]
+                if candidate in excluded or _proxy_key(candidate) in cooldowns:
+                    continue
+                index = candidate_index
+                state["cursor"] += offset + 1
+                break
+            state["cooldowns"] = cooldowns
             _save_proxy_state(state)
+    if index is None:
+        logger.warning(
+            "[代理池] 当前没有未排除且未冷却的注册代理：pool=%s exclude=%s cooldown=%s",
+            len(pool),
+            len(excluded),
+            len(cooldowns),
+        )
+        return ""
     proxy = pool[index]
     logger.info(
         "[代理池] 注册代理分配：第 %s/%s 条，累计领取 %s 条，proxy=%s",
@@ -243,6 +295,37 @@ def pick_proxy() -> str:
         mask_proxy_url(proxy),
     )
     return proxy
+
+
+def cooldown_proxy(proxy: str, seconds: int = 900) -> None:
+    """Temporarily quarantine a proxy after a browser challenge failure."""
+    normalized = normalize_proxy_url(proxy)
+    if not normalized:
+        return
+    duration = max(0, int(seconds or 0))
+    fingerprint = _pool_fingerprint(_normalized_pool())
+    key = _proxy_key(normalized)
+    with _PROXY_LOCK:
+        with _proxy_state_process_lock():
+            state = _load_proxy_state()
+            if state["pool_fingerprint"] != fingerprint:
+                state = {
+                    "cursor": 0,
+                    "pool_fingerprint": fingerprint,
+                    "cooldowns": {},
+                }
+            cooldowns = _active_cooldowns(state.get("cooldowns"))
+            if duration:
+                cooldowns[key] = time.time() + duration
+            else:
+                cooldowns.pop(key, None)
+            state["cooldowns"] = cooldowns
+            _save_proxy_state(state)
+    logger.info(
+        "[代理池] 注册代理冷却：proxy=%s seconds=%s",
+        mask_proxy_url(normalized),
+        duration,
+    )
 
 
 def proxy_cursor_status() -> dict:

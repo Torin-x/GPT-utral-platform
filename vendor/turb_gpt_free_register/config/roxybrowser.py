@@ -20,6 +20,8 @@ REGISTRATION_DRIVER: str = "browser_use"
 # RoxyBrowser 本地 API
 ROXY_API_BASE: str = "http://127.0.0.1:50000"
 ROXY_API_TOKEN: str = env_str("ROXY_API_TOKEN", "")
+# 留空时由目标项目或 Selenium 环境解析 ChromeDriver。
+ROXY_CHROMEDRIVER_PATH: str = ""
 
 # Roxy 环境/Profile ID；留空时使用 ROXY_PROFILE_CREATE_* 先创建临时环境（如果接口支持）
 ROXY_PROFILE_ID: str = ""
@@ -51,6 +53,9 @@ ROXY_CREATE_METHOD: str = "POST"
 #   True  = 无头启动，不显示窗口（如果当前 Roxy 版本支持 headless）
 ROXY_OPEN_HEADLESS: bool = False
 
+# 仅自动刷新 Access Token 时使用；注册流程仍遵循 ROXY_OPEN_HEADLESS。
+ROXY_TOKEN_REFRESH_HEADLESS: bool = True
+
 # 打开浏览器时附加参数；会合并到 /browser/open 请求体，优先级高于默认值。
 ROXY_OPEN_EXTRA_PARAMS: dict = {}
 
@@ -80,9 +85,22 @@ ROXY_DELETE_PATH: str = "/browser/delete"
 ROXY_DELETE_METHOD: str = "POST"
 
 # 创建 Roxy 环境时默认系统指纹。Roxy 官方 os 枚举：Windows / macOS / Linux / IOS / Android。
-ROXY_DEFAULT_OS: str = "macOS"
+ROXY_DEFAULT_OS: str = "random"
 # 留空则使用 Roxy 对应系统的默认/最大版本；如需固定可填 15.3.2、14.7 等。
 ROXY_DEFAULT_OS_VERSION: str = ""
+
+# 可选 K12 Sentinel/OTP 前置流程。当前宿主未内置 K12 驱动，默认关闭，
+# 保持 Roxy 自身邮箱注册流程，并复用宿主现有邮箱/验证码适配层。
+ROXY_USE_K12_OTP_PRELUDE: bool = False
+
+# 注册环境不要复用同一套粗粒度设备模板。Roxy 会成套生成 UA、WebGL、
+# Canvas、设备名等字段；浏览器启动后不要再由 Selenium 单独篡改 navigator。
+ROXY_RANDOM_FINGERPRINT: bool = True
+ROXY_RANDOM_DEVICE: bool = True
+
+# 随机设备使用的桌面系统池。当前 Roxy 内核在 macOS 指纹下可能暴露宿主机
+# 的触控能力，因此默认只使用 Windows；确认当前版本一致性后可显式加入 macOS。
+ROXY_DEVICE_OS_POOL: str = "Windows"
 
 # 创建 Roxy 环境时是否使用 config/proxy.py 的 PROXY_POOL：
 #   False = 不主动给 Roxy 环境设置代理
@@ -92,6 +110,13 @@ ROXY_CREATE_USE_PROXY_POOL: bool = False
 # Roxy 代理检测通道；留空则不传 checkChannel。
 ROXY_PROXY_CHECK_CHANNEL: str = "IPRust.io"
 
+# Cloudflare 挑战恢复：当前窗口等待失败后，由注册驱动销毁 Profile，
+# 冷却代理并使用新的独立环境重试。
+ROXY_CHALLENGE_WAIT_SECONDS: int = 180
+ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS: int = 5
+ROXY_PROXY_COOLDOWN_SECONDS: int = 900
+ROXY_REFRESH_SYSTEM_FALLBACK: bool = True
+
 # Optional per-task chain: Roxy -> local Mihomo/Clash -> provider gateway.
 ROXY_PROXY_CHAIN_ENABLED: bool = False
 ROXY_PROXY_CHAIN_CLASH_URL: str = "http://127.0.0.1:7897"
@@ -99,7 +124,6 @@ ROXY_PROXY_CHAIN_CLASH_URL: str = "http://127.0.0.1:7897"
 # 没有 ROXY_PROFILE_ID 时创建环境的最小 payload；按你的 Roxy 版本字段调整。
 ROXY_PROFILE_CREATE_PAYLOAD: dict = {
     "name": "gpt-free-register",
-    "os": "macOS",
 }
 
 
@@ -107,4 +131,4 @@ ROXY_PROFILE_CREATE_PAYLOAD: dict = {
 ROXY_CODEX_CALLBACK_TIMEOUT: int = 180
 
 # ---- .env overrides for WebUI editable fields ----
-apply_env_overrides(globals(), {'REGISTRATION_DRIVER': 'str', 'ROXY_API_BASE': 'str', 'ROXY_API_TOKEN': 'str', 'ROXY_PROFILE_ID': 'str', 'ROXY_WORKSPACE_ID': 'str', 'ROXY_PROJECT_ID': 'str', 'ROXY_WORKSPACE_LIST_PATH': 'str', 'ROXY_OPEN_PATH': 'str', 'ROXY_OPEN_HEADLESS': 'bool', 'ROXY_CLOSE_PATH': 'str', 'ROXY_KEEP_BROWSER_OPEN': 'bool', 'ROXY_ONE_PROFILE_PER_ACCOUNT': 'bool', 'ROXY_DELETE_PROFILE_AFTER_RUN': 'bool', 'ROXY_CREATE_USE_PROXY_POOL': 'bool', 'ROXY_PROXY_CHECK_CHANNEL': 'str', 'ROXY_PROXY_CHAIN_ENABLED': 'bool', 'ROXY_PROXY_CHAIN_CLASH_URL': 'str', 'ROXY_DELETE_PATH': 'str', 'ROXY_CREATE_WAIT_TIMEOUT': 'int', 'ROXY_CREATE_RETRY_DELAY': 'int', 'ROXY_CODEX_CALLBACK_TIMEOUT': 'int'})
+apply_env_overrides(globals(), {'REGISTRATION_DRIVER': 'str', 'ROXY_API_BASE': 'str', 'ROXY_API_TOKEN': 'str', 'ROXY_CHROMEDRIVER_PATH': 'str', 'ROXY_PROFILE_ID': 'str', 'ROXY_WORKSPACE_ID': 'str', 'ROXY_PROJECT_ID': 'str', 'ROXY_WORKSPACE_LIST_PATH': 'str', 'ROXY_OPEN_PATH': 'str', 'ROXY_OPEN_HEADLESS': 'bool', 'ROXY_TOKEN_REFRESH_HEADLESS': 'bool', 'ROXY_CLOSE_PATH': 'str', 'ROXY_KEEP_BROWSER_OPEN': 'bool', 'ROXY_ONE_PROFILE_PER_ACCOUNT': 'bool', 'ROXY_DELETE_PROFILE_AFTER_RUN': 'bool', 'ROXY_RANDOM_FINGERPRINT': 'bool', 'ROXY_RANDOM_DEVICE': 'bool', 'ROXY_DEVICE_OS_POOL': 'str', 'ROXY_DEFAULT_OS': 'str', 'ROXY_DEFAULT_OS_VERSION': 'str', 'ROXY_USE_K12_OTP_PRELUDE': 'bool', 'ROXY_CREATE_USE_PROXY_POOL': 'bool', 'ROXY_PROXY_CHECK_CHANNEL': 'str', 'ROXY_PROXY_CHAIN_ENABLED': 'bool', 'ROXY_PROXY_CHAIN_CLASH_URL': 'str', 'ROXY_CHALLENGE_WAIT_SECONDS': 'int', 'ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS': 'int', 'ROXY_PROXY_COOLDOWN_SECONDS': 'int', 'ROXY_REFRESH_SYSTEM_FALLBACK': 'bool', 'ROXY_DELETE_PATH': 'str', 'ROXY_CREATE_WAIT_TIMEOUT': 'int', 'ROXY_CREATE_RETRY_DELAY': 'int', 'ROXY_CODEX_CALLBACK_TIMEOUT': 'int'})

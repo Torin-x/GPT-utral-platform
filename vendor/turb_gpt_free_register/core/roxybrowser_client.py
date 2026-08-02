@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import secrets
 import socket
 import time
 from dataclasses import dataclass
@@ -12,8 +13,19 @@ from urllib.parse import unquote, urljoin, urlparse
 import requests
 
 from config import roxybrowser as _cfg
+from config.proxy import normalize_proxy_url
 
 logger = logging.getLogger(__name__)
+
+_RANDOM_DESKTOP_OS = ("Windows", "macOS", "Linux")
+_RANDOM_OS_VALUES = {"random", "random-desktop", "auto-random"}
+
+
+def _resolve_profile_os(value: str | None) -> tuple[str, bool]:
+    configured = str(value or "Windows").strip()
+    if configured.lower() in _RANDOM_OS_VALUES:
+        return secrets.choice(_RANDOM_DESKTOP_OS), True
+    return configured or "Windows", False
 
 
 @dataclass
@@ -24,6 +36,7 @@ class RoxyOpenResult:
     webdriver_url: str | None = None
     ws_endpoint: str | None = None
     created_by_run: bool = False
+    proxy_url: str | None = None
 
 
 def _strip_slashes(value: str) -> str:
@@ -34,10 +47,48 @@ def _join_url(base: str, path: str) -> str:
     return urljoin(base.rstrip("/") + "/", path.lstrip("/"))
 
 
-def _mask_proxy(proxy_url: str) -> str:
-    from config.proxy import mask_proxy_url
+def _is_loopback_host(host: str | None) -> bool:
+    value = str(host or "").strip().lower().strip("[]")
+    return value == "localhost" or value == "::1" or value.startswith("127.")
 
-    return mask_proxy_url(proxy_url)
+
+def _api_reachable_host(api_base: str) -> str:
+    """Return a numeric host that Docker can use for Roxy's debug port."""
+    api_host = urlparse(str(api_base or "")).hostname or ""
+    if not api_host or _is_loopback_host(api_host):
+        return ""
+    try:
+        return socket.gethostbyname(api_host)
+    except OSError:
+        return api_host
+
+
+def _rewrite_loopback_endpoint(value: str | None, replacement_host: str) -> str | None:
+    """Rewrite loopback endpoints returned by host-side Roxy for Docker clients."""
+    text = str(value or "").strip()
+    if not text or not replacement_host:
+        return value
+
+    parsed = urlparse(text)
+    if parsed.scheme and parsed.hostname:
+        if not _is_loopback_host(parsed.hostname):
+            return text
+        port = f":{parsed.port}" if parsed.port else ""
+        return parsed._replace(netloc=f"{replacement_host}{port}").geturl()
+
+    host, separator, port = text.rpartition(":")
+    if separator and port.isdigit() and _is_loopback_host(host):
+        return f"{replacement_host}:{port}"
+    return text
+
+
+def _mask_proxy(proxy_url: str) -> str:
+    parsed = urlparse(str(proxy_url or "").strip())
+    if parsed.username or parsed.password:
+        host = parsed.hostname or ""
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme}://***:***@{host}{port}"
+    return str(proxy_url or "").strip()
 
 
 def _proxy_url_to_roxy_info(proxy_url: str) -> dict:
@@ -50,8 +101,6 @@ def _proxy_url_to_roxy_info(proxy_url: str) -> dict:
       socks5://user:pass@host:port
       socks5h://user:pass@host:port  -> Roxy 侧按 SOCKS5 处理
     """
-    from config.proxy import normalize_proxy_url
-
     text = normalize_proxy_url(proxy_url)
     if not text:
         raise ValueError("代理为空")
@@ -74,7 +123,9 @@ def _proxy_url_to_roxy_info(proxy_url: str) -> dict:
     info = {
         "moduleId": 0,
         "proxyMethod": "custom",
-        "proxyCategory": protocol,
+        # Roxy's /browser/create contract uses noproxy for custom endpoints;
+        # the actual transport belongs exclusively in the protocol field.
+        "proxyCategory": "noproxy",
         "ipType": "IPV4",
         "protocol": protocol,
         "host": parsed.hostname,
@@ -126,6 +177,7 @@ class RoxyBrowserClient:
         self.api_base = (api_base or _cfg.ROXY_API_BASE).strip()
         self.token = (token if token is not None else _cfg.ROXY_API_TOKEN).strip()
         self.http = requests.Session()
+        self.last_created_proxy = ""
         if self.token:
             # 官方文档要求所有接口请求头必须加 token。这里同时兼容 token / Authorization。
             self.http.headers.update({
@@ -352,44 +404,26 @@ class RoxyBrowserClient:
 
         return {"ok": False, "items": [], "errors": errors}
 
-    def preflight(self, proxy_url: str | None = None) -> dict:
-        """Fail fast before creating a profile and validate the exact proxy payload."""
-        parsed = urlparse(self.api_base)
-        host = parsed.hostname or ""
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        if not host:
-            raise RuntimeError(f"Roxy API 地址无效: {self.api_base!r}")
-        try:
-            with socket.create_connection((host, port), timeout=3):
-                pass
-        except OSError as exc:
-            raise RuntimeError(
-                f"Roxy API 未启动或不可达: {self.api_base} ({type(exc).__name__}: {exc})"
-            ) from exc
-
-        if bool(getattr(_cfg, "ROXY_ONE_PROFILE_PER_ACCOUNT", True)):
-            if not _workspace_id_value():
-                raise RuntimeError("Roxy 一号一环境模式缺少 ROXY_WORKSPACE_ID")
-
-        proxy_info = _proxy_url_to_roxy_info(proxy_url) if str(proxy_url or "").strip() else None
-        logger.info(
-            "[Roxy] 运行前预检通过：api=%s workspace=%s project=%s proxy=%s",
-            self.api_base,
-            _workspace_id_value() or "-",
-            _project_id_value() or "-",
-            _mask_proxy(proxy_url) if proxy_url else "未指定",
-        )
-        return {"ok": True, "api_base": self.api_base, "proxy_info": proxy_info}
-
-    def create_profile(self, payload: dict | None = None, *, proxy_url: str | None = None) -> str:
+    def create_profile(
+        self,
+        payload: dict | None = None,
+        proxy_url: str | None = None,
+        *,
+        use_configured_proxy_pool: bool = True,
+    ) -> str:
         body = dict(getattr(_cfg, "ROXY_PROFILE_CREATE_PAYLOAD", {}) or {})
-        default_os = str(getattr(_cfg, "ROXY_DEFAULT_OS", "macOS") or "macOS").strip()
+        default_os, random_os = _resolve_profile_os(
+            getattr(_cfg, "ROXY_DEFAULT_OS", "Windows")
+        )
         if default_os:
-            # Roxy 官方枚举为 macOS（大小写敏感），默认创建 macOS 指纹环境。
-            body.setdefault("os", default_os)
+            # 运行时配置优先于旧版静态 payload；调用方的显式 payload 仍可最终覆盖。
+            body["os"] = default_os
         default_os_version = str(getattr(_cfg, "ROXY_DEFAULT_OS_VERSION", "") or "").strip()
-        if default_os_version:
-            body.setdefault("osVersion", default_os_version)
+        if default_os_version and not random_os:
+            body["osVersion"] = default_os_version
+        elif random_os:
+            # A fixed version can be invalid for the randomly selected OS.
+            body.pop("osVersion", None)
         workspace_id = _workspace_id_value()
         if workspace_id:
             # Roxy 官方 /browser/create 要求 workspaceId。
@@ -397,36 +431,41 @@ class RoxyBrowserClient:
         project_id = _project_id_value()
         if project_id:
             body.setdefault("projectId", project_id)
-        # The registration service already allocates one proxy per account.  Always
-        # prefer that exact proxy so the browser route, logs and stored proxy agree.
-        if str(proxy_url or "").strip():
-            proxy_info = _proxy_url_to_roxy_info(str(proxy_url))
-            body["proxyInfo"] = proxy_info
-            logger.info(
-                "[Roxy] 创建环境使用任务代理：proxy=%s type=%s host=%s port=%s",
-                _mask_proxy(str(proxy_url)),
-                proxy_info.get("protocol") or proxy_info.get("proxyCategory"),
-                proxy_info.get("host"),
-                proxy_info.get("port"),
-            )
-        elif bool(getattr(_cfg, "ROXY_CREATE_USE_PROXY_POOL", False)) and not body.get("proxyInfo"):
+        if payload:
+            body.update(payload)
+
+        selected_proxy = str(proxy_url or "").strip()
+        if selected_proxy:
+            body["proxyInfo"] = _proxy_url_to_roxy_info(selected_proxy)
+        elif (
+            use_configured_proxy_pool
+            and bool(getattr(_cfg, "ROXY_CREATE_USE_PROXY_POOL", False))
+            and not body.get("proxyInfo")
+        ):
             from config import proxy as _proxy_cfg
 
-            proxy_url = _proxy_cfg.pick_proxy()
-            if proxy_url:
-                proxy_info = _proxy_url_to_roxy_info(proxy_url)
+            selected_proxy = _proxy_cfg.pick_proxy()
+            if selected_proxy:
+                proxy_info = _proxy_url_to_roxy_info(selected_proxy)
                 body["proxyInfo"] = proxy_info
                 logger.info(
                     "[Roxy] 创建环境启用代理池：proxy=%s type=%s host=%s port=%s",
-                    _mask_proxy(proxy_url),
+                    _mask_proxy(selected_proxy),
                     proxy_info.get("protocol") or proxy_info.get("proxyCategory"),
                     proxy_info.get("host"),
                     proxy_info.get("port"),
                 )
             else:
                 logger.warning("[Roxy] 已启用 ROXY_CREATE_USE_PROXY_POOL，但 PROXY_POOL 为空，本次创建环境不设置代理")
-        if payload:
-            body.update(payload)
+        if selected_proxy and body.get("proxyInfo"):
+            proxy_info = body["proxyInfo"]
+            logger.info(
+                "[Roxy] 本次环境固定代理：proxy=%s type=%s host=%s port=%s",
+                _mask_proxy(selected_proxy),
+                proxy_info.get("protocol") or proxy_info.get("proxyCategory"),
+                proxy_info.get("host"),
+                proxy_info.get("port"),
+            )
         if not body.get("workspaceId"):
             raise RuntimeError(
                 "Roxy 创建环境需要 workspaceId。请在 config/roxybrowser.py 或 WebUI 的 RoxyBrowser 配置中填写 ROXY_WORKSPACE_ID，"
@@ -439,7 +478,11 @@ class RoxyBrowserClient:
         wait_attempt = 0
         while True:
             try:
-                result = self.request(_cfg.ROXY_CREATE_METHOD, _cfg.ROXY_CREATE_PATH, json_body=body)
+                result = self.request(
+                    _cfg.ROXY_CREATE_METHOD,
+                    _cfg.ROXY_CREATE_PATH,
+                    json_body=body,
+                )
                 break
             except Exception as exc:
                 if not self._is_create_capacity_error(exc):
@@ -466,11 +509,12 @@ class RoxyBrowserClient:
         ])
         if not profile_id:
             raise RuntimeError(f"Roxy 创建环境成功但未返回 dirId/profile_id: {result}")
+        self.last_created_proxy = selected_proxy
         return profile_id
 
     @staticmethod
     def _is_create_capacity_error(exc: Exception) -> bool:
-        """Return whether Roxy explicitly rejected create because capacity is temporarily unavailable."""
+        """Whether Roxy explicitly rejected create due to temporary capacity."""
         text = str(exc or "").strip().lower()
         return any(
             marker in text
@@ -498,7 +542,15 @@ class RoxyBrowserClient:
             return ""
         return text
 
-    def open_profile(self, profile_id: str | None = None, *, proxy_url: str | None = None) -> RoxyOpenResult:
+    def open_profile(
+        self,
+        profile_id: str | None = None,
+        proxy_url: str | None = None,
+        *,
+        use_configured_proxy_pool: bool = True,
+        headless: bool | None = None,
+        profile_payload: dict | None = None,
+    ) -> RoxyOpenResult:
         one_profile = bool(getattr(_cfg, "ROXY_ONE_PROFILE_PER_ACCOUNT", True))
         configured_pid = self._normalize_profile_id(profile_id if profile_id is not None else getattr(_cfg, "ROXY_PROFILE_ID", ""))
         if one_profile and configured_pid:
@@ -510,7 +562,11 @@ class RoxyBrowserClient:
         pid = configured_pid
         created_by_run = False
         if not pid:
-            pid = self.create_profile(proxy_url=proxy_url)
+            pid = self.create_profile(
+                payload=profile_payload,
+                proxy_url=proxy_url,
+                use_configured_proxy_pool=use_configured_proxy_pool,
+            )
             created_by_run = True
             logger.info("[Roxy] 已创建临时环境：%s", pid)
 
@@ -523,36 +579,53 @@ class RoxyBrowserClient:
         params.setdefault("forceOpen", True)
         # ROXY_OPEN_HEADLESS 是显式开关，优先级应高于 ROXY_OPEN_EXTRA_PARAMS，
         # 否则 extra 里残留 headless=False 会导致 WebUI 保存无头后仍弹窗口。
-        params["headless"] = bool(getattr(_cfg, "ROXY_OPEN_HEADLESS", False))
+        params["headless"] = (
+            bool(getattr(_cfg, "ROXY_OPEN_HEADLESS", False))
+            if headless is None
+            else bool(headless)
+        )
         logger.info("[Roxy] open 参数：profile=%s headless=%s keep_open=%s", pid, params.get("headless"), getattr(_cfg, "ROXY_KEEP_BROWSER_OPEN", False))
-        result = self.request(
-            _cfg.ROXY_OPEN_METHOD,
-            path,
-            params=params if _cfg.ROXY_OPEN_METHOD.upper() == "GET" else None,
-            json_body=params if _cfg.ROXY_OPEN_METHOD.upper() != "GET" else None,
-        )
-        debugger_address = self._extract_debugger_address(result)
-        logger.info("[Roxy] open 返回摘要: debugger=%s raw=%s", debugger_address, json.dumps(result, ensure_ascii=False)[:800])
-        webdriver_url = _first(result, [
-            ("webdriver",), ("webDriver",), ("webdriver_url",), ("webdriverUrl",),
-            ("selenium",), ("selenium_url",), ("seleniumUrl",),
-            ("data", "webdriver"), ("data", "webDriver"), ("data", "webdriver_url"), ("data", "webdriverUrl"),
-            ("data", "selenium"), ("data", "selenium_url"), ("data", "seleniumUrl"),
-        ]) or None
-        ws_endpoint = _first(result, [
-            ("ws",), ("wsEndpoint",), ("ws_endpoint",), ("debuggerWsUrl",),
-            ("data", "ws"), ("data", "wsEndpoint"), ("data", "ws_endpoint"), ("data", "debuggerWsUrl"),
-        ]) or None
-        if not debugger_address and not webdriver_url:
-            raise RuntimeError(f"Roxy 已打开环境但未返回 Selenium/调试地址，请检查 ROXY_OPEN_PATH 或接口响应: {result}")
-        return RoxyOpenResult(
-            pid,
-            result,
-            debugger_address=debugger_address,
-            webdriver_url=webdriver_url,
-            ws_endpoint=ws_endpoint,
-            created_by_run=created_by_run,
-        )
+        try:
+            result = self.request(
+                _cfg.ROXY_OPEN_METHOD,
+                path,
+                params=params if _cfg.ROXY_OPEN_METHOD.upper() == "GET" else None,
+                json_body=params if _cfg.ROXY_OPEN_METHOD.upper() != "GET" else None,
+            )
+            debugger_address = self._extract_debugger_address(result)
+            logger.info("[Roxy] open 返回摘要: debugger=%s raw=%s", debugger_address, json.dumps(result, ensure_ascii=False)[:800])
+            webdriver_url = _first(result, [
+                ("webdriver",), ("webDriver",), ("webdriver_url",), ("webdriverUrl",),
+                ("selenium",), ("selenium_url",), ("seleniumUrl",),
+                ("data", "webdriver"), ("data", "webDriver"), ("data", "webdriver_url"), ("data", "webdriverUrl"),
+                ("data", "selenium"), ("data", "selenium_url"), ("data", "seleniumUrl"),
+            ]) or None
+            ws_endpoint = _first(result, [
+                ("ws",), ("wsEndpoint",), ("ws_endpoint",), ("debuggerWsUrl",),
+                ("data", "ws"), ("data", "wsEndpoint"), ("data", "ws_endpoint"), ("data", "debuggerWsUrl"),
+            ]) or None
+            reachable_host = _api_reachable_host(self.api_base)
+            if reachable_host:
+                debugger_address = _rewrite_loopback_endpoint(debugger_address, reachable_host)
+                webdriver_url = _rewrite_loopback_endpoint(webdriver_url, reachable_host)
+                ws_endpoint = _rewrite_loopback_endpoint(ws_endpoint, reachable_host)
+            if not debugger_address and not webdriver_url:
+                raise RuntimeError(f"Roxy 已打开环境但未返回 Selenium/调试地址，请检查 ROXY_OPEN_PATH 或接口响应: {result}")
+            return RoxyOpenResult(
+                pid,
+                result,
+                debugger_address=debugger_address,
+                webdriver_url=webdriver_url,
+                ws_endpoint=ws_endpoint,
+                created_by_run=created_by_run,
+                proxy_url=self.last_created_proxy or None,
+            )
+        except Exception:
+            if created_by_run:
+                logger.warning("[Roxy] 打开临时环境失败，执行回滚清理：%s", pid)
+                self.close_profile(pid)
+                self.delete_profile(pid)
+            raise
 
     def close_profile(self, profile_id: str) -> None:
         if not profile_id:

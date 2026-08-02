@@ -191,7 +191,7 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     roxy_one_profile_per_account: true,
     roxy_delete_profile_after_run: true,
     roxy_keep_browser_open: false,
-    roxy_default_os: 'macOS',
+    roxy_default_os: 'random',
     roxy_selenium_timeout: 90,
     roxy_create_wait_timeout: 900,
     roxy_create_retry_delay: 5,

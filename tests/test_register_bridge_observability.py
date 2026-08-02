@@ -236,6 +236,28 @@ def test_roxy_profile_create_waits_for_capacity_and_retries(monkeypatch):
     assert sleeps == [2.0, 2.0]
 
 
+def test_roxy_proxy_parser_accepts_scheme_less_authenticated_http_proxy():
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    info = client_module._proxy_url_to_roxy_info(
+        "USER000000-zone-custom-region-JP-session-76877611-sessTime-180-sessAuto-1:secret@proxy.example:10000"
+    )
+
+    assert info["protocol"] == "HTTP"
+    assert info["host"] == "proxy.example"
+    assert info["port"] == "10000"
+    assert info["proxyUserName"] == (
+        "USER000000-zone-custom-region-JP-session-76877611-sessTime-180-sessAuto-1"
+    )
+    assert info["proxyPassword"] == "secret"
+
+
 def test_roxy_profile_create_does_not_retry_ambiguous_transport_timeout(monkeypatch):
     original_path = list(sys.path)
     try:

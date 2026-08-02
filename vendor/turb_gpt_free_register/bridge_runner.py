@@ -1834,6 +1834,7 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
     string_settings = {
         "roxy_api_base": "ROXY_API_BASE",
         "roxy_api_token": "ROXY_API_TOKEN",
+        "roxy_chromedriver_path": "ROXY_CHROMEDRIVER_PATH",
         "roxy_profile_id": "ROXY_PROFILE_ID",
         "roxy_workspace_id": "ROXY_WORKSPACE_ID",
         "roxy_project_id": "ROXY_PROJECT_ID",
@@ -1850,21 +1851,34 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
         "roxy_one_profile_per_account": "ROXY_ONE_PROFILE_PER_ACCOUNT",
         "roxy_delete_profile_after_run": "ROXY_DELETE_PROFILE_AFTER_RUN",
         "roxy_keep_browser_open": "ROXY_KEEP_BROWSER_OPEN",
+        "roxy_use_k12_otp_prelude": "ROXY_USE_K12_OTP_PRELUDE",
+        "roxy_create_use_proxy_pool": "ROXY_CREATE_USE_PROXY_POOL",
+        "roxy_refresh_system_fallback": "ROXY_REFRESH_SYSTEM_FALLBACK",
         "roxy_proxy_chain_enabled": "ROXY_PROXY_CHAIN_ENABLED",
     }
     for source_key, target_key in bool_settings.items():
         if source_key in config:
             setattr(roxy_config, target_key, _config_bool(config.get(source_key)))
+    if not (ROOT / "core" / "k12_auto_registration.py").is_file():
+        if bool(getattr(roxy_config, "ROXY_USE_K12_OTP_PRELUDE", False)):
+            logging.getLogger(__name__).warning(
+                "Roxy K12 OTP 前置依赖未安装，已回退为纯 Roxy 邮箱注册流程"
+            )
+        roxy_config.ROXY_USE_K12_OTP_PRELUDE = False
 
     int_settings = {
         "roxy_selenium_timeout": "ROXY_SELENIUM_TIMEOUT",
         "roxy_api_retries": "ROXY_API_RETRIES",
         "roxy_create_wait_timeout": "ROXY_CREATE_WAIT_TIMEOUT",
         "roxy_create_retry_delay": "ROXY_CREATE_RETRY_DELAY",
+        "roxy_challenge_wait_seconds": "ROXY_CHALLENGE_WAIT_SECONDS",
+        "roxy_challenge_max_profile_attempts": "ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS",
+        "roxy_proxy_cooldown_seconds": "ROXY_PROXY_COOLDOWN_SECONDS",
     }
     for source_key, target_key in int_settings.items():
         if config.get(source_key) not in (None, ""):
-            setattr(roxy_config, target_key, max(1, int(config[source_key])))
+            minimum = 0 if target_key == "ROXY_PROXY_COOLDOWN_SECONDS" else 1
+            setattr(roxy_config, target_key, max(minimum, int(config[source_key])))
 
     create_payload = config.get("roxy_profile_create_payload")
     if isinstance(create_payload, dict):
