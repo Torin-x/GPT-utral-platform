@@ -4,7 +4,7 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 
-from sqlalchemy import case, or_
+from sqlalchemy import case, or_, update
 from sqlmodel import Session, func, select
 
 from core.db import (
@@ -1324,6 +1324,40 @@ class WorkbenchesRepository:
             session.commit()
             session.refresh(item)
             return _run_dict(item)
+
+    def mark_run_started(
+        self,
+        run_id: str,
+        *,
+        preserve_cancel_requested: bool = False,
+    ) -> dict | None:
+        """Mark a run started without racing over an already persisted drain request."""
+        now = _utcnow()
+        status_value = (
+            case(
+                (
+                    WorkbenchRunModel.status == "cancel_requested",
+                    "cancel_requested",
+                ),
+                else_="running",
+            )
+            if preserve_cancel_requested
+            else "running"
+        )
+        with Session(engine) as session:
+            session.exec(
+                update(WorkbenchRunModel)
+                .where(WorkbenchRunModel.id == str(run_id or ""))
+                .values(
+                    status=status_value,
+                    stage="running",
+                    started_at=now,
+                    updated_at=now,
+                )
+            )
+            session.commit()
+            item = session.get(WorkbenchRunModel, str(run_id or ""))
+            return _run_dict(item) if item else None
 
     def update_item(
         self,

@@ -7,6 +7,8 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   CircleStop,
   Clipboard,
   Copy,
@@ -119,6 +121,7 @@ type AccountMeta = {
 const ACTIVE_STATUSES = new Set(['pending', 'claimed', 'queued', 'running', 'registering', 'extracting', 'cancel_requested'])
 const FAILURE_STATUSES = new Set(['failed', 'cancelled', 'interrupted', 'banned'])
 const TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'interrupted', 'banned'])
+const HISTORY_PAGE_SIZE_OPTIONS = [10, 20, 50]
 const PAYMENT_ERROR_STATUSES = new Set(['error', 'failed', 'cancelled', 'expired'])
 const CODEX_ACTIVE_STATUSES = new Set(['queued', 'running'])
 const CODEX_ERROR_STATUSES = new Set(['failed', 'interrupted', 'deactivated'])
@@ -701,6 +704,8 @@ export function KakaoAccountResults({
   const [view, setView] = useState<ViewMode>('current')
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<FilterValue>('all')
+  const [historyPage, setHistoryPage] = useState(1)
+  const [historyPageSize, setHistoryPageSize] = useState(20)
   const [expandedId, setExpandedId] = useState('')
   const [historyItems, setHistoryItems] = useState<any[]>([])
   const [historyLoading, setHistoryLoading] = useState(true)
@@ -826,8 +831,14 @@ export function KakaoAccountResults({
     const searchMatches = !normalizedSearch || meta.email.toLowerCase().includes(normalizedSearch) || meta.accountId.includes(normalizedSearch) || meta.id.includes(normalizedSearch)
     return searchMatches && matchesFilter(meta, filter)
   })
+  const historyPageCount = Math.max(1, Math.ceil(visibleMetas.length / historyPageSize))
+  const effectiveHistoryPage = Math.min(historyPage, historyPageCount)
+  const historyPageStart = (effectiveHistoryPage - 1) * historyPageSize
+  const displayedMetas = view === 'history'
+    ? visibleMetas.slice(historyPageStart, historyPageStart + historyPageSize)
+    : visibleMetas
   const effectiveSelectedAccountIds = selectedAccountIds || EMPTY_SELECTED_ACCOUNT_IDS
-  const selectableVisibleMetas = view === 'history' ? visibleMetas.filter((meta) => meta.selectable) : []
+  const selectableVisibleMetas = view === 'history' ? displayedMetas.filter((meta) => meta.selectable) : []
   const allVisibleSelected = selectableVisibleMetas.length > 0
     && selectableVisibleMetas.every((meta) => effectiveSelectedAccountIds.has(meta.accountId))
   const runningCount = viewMetas.filter((meta) => meta.active).length
@@ -837,15 +848,20 @@ export function KakaoAccountResults({
   const loadingForView = view === 'current' ? loading : historyLoading
 
   useEffect(() => {
-    if (expandedId && !visibleMetas.some((meta) => meta.id === expandedId)) {
+    if (historyPage !== effectiveHistoryPage) setHistoryPage(effectiveHistoryPage)
+  }, [effectiveHistoryPage, historyPage])
+
+  useEffect(() => {
+    if (expandedId && !displayedMetas.some((meta) => meta.id === expandedId)) {
       setExpandedId('')
     }
-  }, [expandedId, visibleMetas])
+  }, [displayedMetas, expandedId])
 
   const switchView = (nextView: ViewMode) => {
     setView(nextView)
     setFilter('all')
     setSearch('')
+    setHistoryPage(1)
     setExpandedId('')
   }
 
@@ -1099,12 +1115,12 @@ export function KakaoAccountResults({
           {t(language, '搜索账号', 'Search account')}
           <span className="relative mt-1 block">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-            <input value={search} onChange={(event) => setSearch(event.target.value)} type="search" placeholder={t(language, '邮箱或账号 ID', 'Email or account ID')} className="control-surface control-surface-compact w-full !pl-9" />
+            <input value={search} onChange={(event) => { setSearch(event.target.value); setHistoryPage(1) }} type="search" placeholder={t(language, '邮箱或账号 ID', 'Email or account ID')} className="control-surface control-surface-compact w-full !pl-9" />
           </span>
         </label>
         <label className="min-w-56 text-[11px] font-medium text-[var(--text-secondary)]">
           {t(language, '状态筛选', 'Status filter')}
-          <select value={filter} onChange={(event) => setFilter(event.target.value as FilterValue)} className="control-surface control-surface-compact mt-1 w-full" aria-label={t(language, '状态筛选', 'Status filter')}>
+          <select value={filter} onChange={(event) => { setFilter(event.target.value as FilterValue); setHistoryPage(1) }} className="control-surface control-surface-compact mt-1 w-full" aria-label={t(language, '状态筛选', 'Status filter')}>
             <option value="all">{t(language, '全部状态', 'All statuses')}</option>
             {FILTER_GROUPS.map((group) => (
               <optgroup key={group.labelEn} label={t(language, group.labelZh, group.labelEn)}>
@@ -1113,7 +1129,9 @@ export function KakaoAccountResults({
             ))}
           </select>
         </label>
-        <div className="whitespace-nowrap text-[11px] text-[var(--text-muted)]">{t(language, `显示 ${visibleMetas.length} / ${viewMetas.length}`, `${visibleMetas.length} / ${viewMetas.length} visible`)}</div>
+        <div className="whitespace-nowrap text-[11px] text-[var(--text-muted)]">{view === 'history' && visibleMetas.length > 0
+          ? t(language, `显示 ${historyPageStart + 1}-${historyPageStart + displayedMetas.length} / ${visibleMetas.length}`, `${historyPageStart + 1}-${historyPageStart + displayedMetas.length} / ${visibleMetas.length} visible`)
+          : t(language, `显示 ${visibleMetas.length} / ${viewMetas.length}`, `${visibleMetas.length} / ${viewMetas.length} visible`)}</div>
       </div>
 
       {message ? <div className="border-b border-[var(--border)] px-4 py-2 text-xs text-[var(--text-secondary)]">{message}</div> : null}
@@ -1122,7 +1140,7 @@ export function KakaoAccountResults({
         <table className="w-full min-w-[1120px] text-xs">
           <thead>
             <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]">
-              {view === 'history' ? <th className="w-12 px-4 py-2.5 text-left font-medium text-[var(--text-muted)]"><input type="checkbox" checked={allVisibleSelected} disabled={selectionDisabled || selectableVisibleMetas.length === 0} onChange={toggleVisibleHistoryAccounts} className="checkbox-accent" aria-label={allVisibleSelected ? t(language, '取消选择当前筛选账号', 'Clear visible accounts') : t(language, '选择当前筛选账号', 'Select visible accounts')} /></th> : null}
+              {view === 'history' ? <th className="w-12 px-4 py-2.5 text-left font-medium text-[var(--text-muted)]"><input type="checkbox" checked={allVisibleSelected} disabled={selectionDisabled || selectableVisibleMetas.length === 0} onChange={toggleVisibleHistoryAccounts} className="checkbox-accent" aria-label={allVisibleSelected ? t(language, '取消选择当前页账号', 'Clear current page accounts') : t(language, '选择当前页账号', 'Select current page accounts')} /></th> : null}
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '账号', 'Account')}</th>
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '套餐', 'Plan')}</th>
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '主流程', 'Main flow')}</th>
@@ -1138,7 +1156,7 @@ export function KakaoAccountResults({
                 : view === 'history' && historyError
                   ? t(language, `账号历史加载失败：${historyError}`, `Failed to load account history: ${historyError}`)
                   : t(language, '没有符合条件的账号', 'No matching accounts')}</td></tr>
-            ) : visibleMetas.map((meta) => {
+            ) : displayedMetas.map((meta) => {
               const expanded = expandedId === meta.id
               const rowSelected = selectedItemId === meta.id || expanded
               const canRetry = ['failed', 'interrupted', 'cancelled'].includes(meta.rawStatus)
@@ -1237,6 +1255,32 @@ export function KakaoAccountResults({
           </tbody>
         </table>
       </div>
+      {view === 'history' && visibleMetas.length > 0 ? (
+        <div className="flex flex-col gap-2 border-t border-[var(--border)] bg-[var(--bg-pane)]/35 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="text-[11px] text-[var(--text-muted)]">{t(
+            language,
+            `第 ${effectiveHistoryPage} / ${historyPageCount} 页 · 本页 ${displayedMetas.length} 个账号`,
+            `Page ${effectiveHistoryPage} / ${historyPageCount} · ${displayedMetas.length} accounts on this page`,
+          )}</div>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+              {t(language, '每页', 'Per page')}
+              <select
+                value={historyPageSize}
+                onChange={(event) => { setHistoryPageSize(Number(event.target.value)); setHistoryPage(1) }}
+                className="control-surface control-surface-compact !h-8 !w-20"
+                aria-label={t(language, '账号历史每页数量', 'Account history page size')}
+              >
+                {HISTORY_PAGE_SIZE_OPTIONS.map((size) => <option key={size} value={size}>{size}</option>)}
+              </select>
+            </label>
+            <Button type="button" variant="outline" size="sm" onClick={() => setHistoryPage(1)} disabled={effectiveHistoryPage <= 1} className="h-8 px-2">{t(language, '首页', 'First')}</Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => setHistoryPage((page) => Math.max(1, page - 1))} disabled={effectiveHistoryPage <= 1} className="h-8 px-2"><ChevronLeft className="mr-1 h-3.5 w-3.5" />{t(language, '上一页', 'Previous')}</Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => setHistoryPage((page) => Math.min(historyPageCount, page + 1))} disabled={effectiveHistoryPage >= historyPageCount} className="h-8 px-2">{t(language, '下一页', 'Next')}<ChevronRight className="ml-1 h-3.5 w-3.5" /></Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => setHistoryPage(historyPageCount)} disabled={effectiveHistoryPage >= historyPageCount} className="h-8 px-2">{t(language, '末页', 'Last')}</Button>
+          </div>
+        </div>
+      ) : null}
     </Card>
   )
 }

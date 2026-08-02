@@ -2229,7 +2229,42 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         logger.finish("failed", error="没有可运行的账号或凭证")
         return
 
-    repository.update_run(run_id, status="running", stage="running", started_at=_utcnow())
+    initial_run = repository.mark_run_started(
+        run_id,
+        preserve_cancel_requested=module_key == "kakao",
+    ) or {}
+    graceful_stop_requested = bool(
+        module_key == "kakao"
+        and str(initial_run.get("status") or "").strip().lower() == "cancel_requested"
+    )
+    graceful_stop_logged = graceful_stop_requested
+
+    def stop_scheduling_requested() -> bool:
+        nonlocal graceful_stop_requested, graceful_stop_logged
+        if logger.is_cancel_requested():
+            return True
+        if module_key != "kakao":
+            return False
+        if not graceful_stop_requested:
+            current_run = repository.get_run(run_id) or {}
+            graceful_stop_requested = (
+                str(current_run.get("status") or "").strip().lower()
+                == "cancel_requested"
+            )
+        if graceful_stop_requested and not graceful_stop_logged:
+            graceful_stop_logged = True
+            logger.log(
+                "已停止投放未开始的韩国提链账号；正在提链或支付的账号继续运行",
+                level="warning",
+                event_type="state",
+                detail={
+                    "run_id": run_id,
+                    "stage": "draining_running_items",
+                    "stop_mode": "drain_running_items",
+                },
+            )
+        return graceful_stop_requested
+
     logger.log(
         f"工作台开始：{module_key} / {entry_mode}，并发 {concurrency}",
         event_type="state",
@@ -3119,6 +3154,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
     main_futures: dict[Future, tuple[int, dict[str, Any]]] = {}
     registration_futures: dict[Future, tuple[int, dict[str, Any]]] = {}
     completed = 0
+    stopped_unstarted = 0
     logger.log(
         "账号库存调度已启动",
         event_type="state",
@@ -3144,7 +3180,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         ) as registration_pool,
     ):
         while main_futures or registration_futures or ready_items or registration_pending:
-            if not logger.is_cancel_requested():
+            if not stop_scheduling_requested():
                 while ready_items and len(main_futures) < concurrency:
                     index, item = ready_items.popleft()
                     main_futures[main_pool.submit(run_one, index, item)] = (index, item)
@@ -3183,7 +3219,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     completed += 1
                     logger.set_progress(completed, len(raw_items))
 
-        if logger.is_cancel_requested():
+        if stop_scheduling_requested():
             unstarted = [*ready_items, *registration_pending]
             for _index, item in unstarted:
                 item_id = int(item.get("run_item_id") or item.get("id") or 0)
@@ -3193,9 +3229,14 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         status="cancelled",
                         stage="completed",
                         finished_at=_utcnow(),
-                        error_message="任务在排队期间被取消",
+                        error_message=(
+                            "停止请求仅取消了尚未运行的账号"
+                            if graceful_stop_requested and not logger.is_cancel_requested()
+                            else "任务在排队期间被取消"
+                        ),
                     )
                     completed += 1
+                    stopped_unstarted += 1
             logger.set_progress(completed, len(raw_items))
 
     run = repository.summarize_run(run_id) or {}
@@ -3204,6 +3245,12 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
     if logger.is_cancel_requested():
         repository.update_run(run_id, status="cancelled", stage="completed", finished_at=_utcnow())
         logger.finish("cancelled", error="工作台任务已取消")
+    elif graceful_stop_requested and stopped_unstarted > 0:
+        repository.update_run(run_id, status="cancelled", stage="completed", finished_at=_utcnow())
+        logger.finish(
+            "cancelled",
+            error=f"已停止 {stopped_unstarted} 个未开始账号；运行中账号已自然结束",
+        )
     elif int(run.get("success_count") or 0) > 0:
         logger.finish("succeeded")
     else:

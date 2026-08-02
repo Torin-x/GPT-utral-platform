@@ -1587,6 +1587,57 @@ def test_cancel_run_reconciles_an_already_failed_task():
     assert detail["items"][0]["error_code"] == "task_failed"
 
 
+def test_cancel_running_kakao_run_only_stops_future_items():
+    service = WorkbenchesService()
+    created = service.create_run(
+        "kakao",
+        {
+            "entry_mode": "manual_token",
+            "credential_text": "\n".join(
+                [
+                    _token("kakao-running@example.com"),
+                    _token("kakao-pending@example.com"),
+                ]
+            ),
+            "concurrency": 1,
+        },
+    )
+    run_id = created["run"]["id"]
+    task_id = created["task"]["id"]
+    items = service.repository.list_items(run_id, include_secret=True)
+    service.repository.update_run(run_id, status="running", stage="running")
+    service.repository.update_item(
+        int(items[0]["id"]),
+        status="running",
+        stage="extracting",
+    )
+    with Session(engine) as session:
+        task = session.get(TaskModel, task_id)
+        assert task is not None
+        task.status = "running"
+        session.add(task)
+        session.commit()
+
+    stopped = service.cancel_run(run_id)
+
+    assert stopped is not None
+    assert stopped["ok"] is True
+    assert stopped["stop_mode"] == "drain_running_items"
+    assert stopped["task"]["status"] == "running"
+    assert stopped["run"]["status"] == "cancel_requested"
+    persisted = service.repository.list_items(run_id, include_secret=True)
+    assert persisted[0]["status"] == "running"
+    assert persisted[1]["status"] == "queued"
+    with Session(engine) as session:
+        events = session.exec(
+            select(TaskEventModel).where(TaskEventModel.task_id == task_id)
+        ).all()
+    assert any(
+        event.get_detail().get("stop_mode") == "drain_running_items"
+        for event in events
+    )
+
+
 def test_retry_failed_creates_a_new_run():
     service = WorkbenchesService()
     created = service.create_run(

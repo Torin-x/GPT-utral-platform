@@ -2966,7 +2966,7 @@ class WorkbenchesService:
                 "run": run,
                 "task": self._get_task(run["task_id"]),
             }
-        from application.tasks import request_cancel
+        from application.tasks import append_task_event, request_cancel
         from services.task_runtime import task_runtime
 
         current_task = self._get_task(run["task_id"])
@@ -2976,6 +2976,36 @@ class WorkbenchesService:
                 "ok": True,
                 "run": self.repository.get_run(run["id"]),
                 "task": current_task,
+            }
+
+        task_status = str((current_task or {}).get("status") or "").strip().lower()
+        if str(run.get("module_key") or "").strip().lower() == "kakao" and task_status in {
+            "claimed",
+            "running",
+            "cancel_requested",
+        }:
+            already_requested = str(run.get("status") or "").strip().lower() == "cancel_requested"
+            if not already_requested:
+                self.repository.update_run(
+                    run["id"],
+                    status="cancel_requested",
+                    stage=run.get("stage", ""),
+                )
+                append_task_event(
+                    run["task_id"],
+                    "已停止投放未开始的韩国提链账号；正在提链或支付的账号会继续运行至结束",
+                    event_type="state",
+                    level="warning",
+                    detail={
+                        "run_id": run["id"],
+                        "stop_mode": "drain_running_items",
+                    },
+                )
+            return {
+                "ok": True,
+                "run": self.repository.get_run(run["id"]),
+                "task": current_task,
+                "stop_mode": "drain_running_items",
             }
 
         task = request_cancel(run["task_id"])

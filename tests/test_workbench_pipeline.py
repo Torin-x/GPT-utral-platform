@@ -145,6 +145,129 @@ def test_concurrency_slot_covers_complete_account_flow(monkeypatch):
     assert repository.get_run(run.id)["success_count"] == 5
 
 
+def test_kakao_stop_request_drains_running_item_and_cancels_unstarted(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from services import workbench_backup
+    from workbenches import kakao_proxy_allocator
+
+    repository, run, stored = _seed_run("kakao", "manual_token", 2)
+    bridge_calls: list[int] = []
+
+    def fake_bridge(operation, *, run_item_id, should_cancel, **_kwargs):
+        assert operation == "kakao.extract"
+        assert should_cancel() is False
+        bridge_calls.append(int(run_item_id))
+        repository.update_run(run.id, status="cancel_requested")
+        assert should_cancel() is False
+        return {
+            "ok": True,
+            "link": f"https://pay.nicepay.co.kr/{run_item_id}",
+        }
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(
+        kakao_proxy_allocator,
+        "reserve_kakao_proxy_assignments",
+        lambda _profile_id, config, count: (
+            [dict(config) for _ in range(count)],
+            {
+                "channel": {"start": 0, "nodes_per_account": 1},
+                "promotion": {"start": 0, "nodes_per_account": 1},
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        workbench_backup.workbench_backup,
+        "request_snapshot",
+        lambda *_args, **_kwargs: None,
+    )
+    logger = FakeLogger()
+
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "kakao",
+            "entry_mode": "manual_token",
+            "concurrency": 1,
+            "items": [
+                {
+                    "run_item_id": item["id"],
+                    "sequence": item["sequence"],
+                    "email": item["email"],
+                    "access_token": item["credential"]["access_token"],
+                }
+                for item in stored
+            ],
+        },
+        logger,
+    )
+
+    persisted = repository.list_items(run.id, include_secret=True)
+    assert bridge_calls == [int(stored[0]["id"])]
+    assert [item["status"] for item in persisted] == ["succeeded", "cancelled"]
+    assert persisted[1]["error_message"] == "停止请求仅取消了尚未运行的账号"
+    assert repository.get_run(run.id)["status"] == "cancelled"
+    assert logger.finished == "cancelled"
+
+
+def test_kakao_stop_requested_before_pipeline_start_is_preserved(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from services import workbench_backup
+    from workbenches import kakao_proxy_allocator
+
+    repository, run, stored = _seed_run("kakao", "manual_token", 2)
+    repository.update_run(run.id, status="cancel_requested")
+
+    monkeypatch.setattr(
+        bridge_module.legacy_engine_bridge,
+        "run",
+        lambda *_args, **_kwargs: pytest.fail("stopped Kakao items must not start"),
+    )
+    monkeypatch.setattr(
+        kakao_proxy_allocator,
+        "reserve_kakao_proxy_assignments",
+        lambda _profile_id, config, count: (
+            [dict(config) for _ in range(count)],
+            {
+                "channel": {"start": 0, "nodes_per_account": 1},
+                "promotion": {"start": 0, "nodes_per_account": 1},
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        workbench_backup.workbench_backup,
+        "request_snapshot",
+        lambda *_args, **_kwargs: None,
+    )
+    logger = FakeLogger()
+
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "kakao",
+            "entry_mode": "manual_token",
+            "concurrency": 1,
+            "items": [
+                {
+                    "run_item_id": item["id"],
+                    "sequence": item["sequence"],
+                    "email": item["email"],
+                    "access_token": item["credential"]["access_token"],
+                }
+                for item in stored
+            ],
+        },
+        logger,
+    )
+
+    persisted = repository.list_items(run.id, include_secret=True)
+    assert [item["status"] for item in persisted] == ["cancelled", "cancelled"]
+    assert repository.get_run(run.id)["status"] == "cancelled"
+    assert logger.finished == "cancelled"
+
+
 def test_failed_item_persists_the_stage_that_failed(monkeypatch):
     from application.workbench_pipeline import execute_workbench_pipeline
     from services import legacy_engine_bridge as bridge_module
