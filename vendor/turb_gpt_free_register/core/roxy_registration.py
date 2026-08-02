@@ -796,7 +796,9 @@ def _submit_nearest_form_for_active_input(driver) -> bool:
     if _is_oauth_consent_like(driver):
         logger.info("%s 当前疑似 OAuth 授权页，禁止执行邮箱提交", _log_prefix(driver))
         return False
+    submit_token = f"roxy-email-submit-{int(time.time() * 1000)}-{random.randint(1000, 9999)}"
     result = driver.execute_script(r"""
+    const submitToken = String(arguments[0] || '');
     const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
       && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none'
       && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
@@ -856,17 +858,25 @@ def _submit_nearest_form_for_active_input(driver) -> bool:
       return {ok:false, reason:'ambiguous_submit', buttons: safe.slice(0,3).map(x => ({idx:x.idx, distance:x.distance, score:x.score, primary:x.isPrimarySubmit, attrs:x.attrs.slice(0,160), type:x.type}))};
     }
     const target = safe[0].el;
+    target.setAttribute('data-roxy-email-submit-token', submitToken);
     window.__roxy_email_submit_debug = {at: Date.now(), targetAttrs: safe[0].attrs.slice(0,240), buttonCount: rawButtons.length, primary:safe[0].isPrimarySubmit};
-    return {ok:true, target, reason:safe[0].isPrimarySubmit ? 'native_primary_submit' : 'native_safe_submit', targetAttrs:safe[0].attrs.slice(0,160), primary:safe[0].isPrimarySubmit};
-    """) or {}
+    return {ok:true, reason:safe[0].isPrimarySubmit ? 'native_primary_submit' : 'native_safe_submit', targetAttrs:safe[0].attrs.slice(0,160), primary:safe[0].isPrimarySubmit};
+    """, submit_token) or {}
     if result.get("ok"):
-        target = result.pop("target", None)
-        if target is None:
-            logger.warning("%s 邮箱提交目标丢失：%s", _log_prefix(driver), result)
-            return False
-        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", target)
         time.sleep(random.uniform(0.25, 0.65))
-        target.click()
+        clicked = bool(driver.execute_script(r"""
+        const submitToken = String(arguments[0] || '');
+        const target = [...document.querySelectorAll('[data-roxy-email-submit-token]')]
+          .find(el => el.getAttribute('data-roxy-email-submit-token') === submitToken);
+        if (!target) return false;
+        target.scrollIntoView({block:'center'});
+        target.removeAttribute('data-roxy-email-submit-token');
+        target.click();
+        return true;
+        """, submit_token))
+        if not clicked:
+            logger.warning("%s 邮箱提交目标在点击前丢失：%s", _log_prefix(driver), result)
+            return False
         logger.info("%s 邮箱表单原生提交：%s", _log_prefix(driver), result)
         time.sleep(0.8)
         _assert_not_external_idp(driver, "提交邮箱后")
@@ -993,36 +1003,107 @@ def _submit_email_and_wait_next(
     raise RuntimeError(f"邮箱提交后未进入密码页/验证码页，最后状态={last_state}")
 
 
+def _otp_input_value_state(driver) -> dict:
+    """Read OTP inputs without returning DOM element handles to Python."""
+    try:
+        return driver.execute_script(r"""
+        const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length))
+          && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none'
+          && !el.disabled && !el.readOnly;
+        const inputs = [...document.querySelectorAll('input')].filter(visible).filter(el => {
+          const attrs = [el.type, el.name, el.id, el.autocomplete, el.inputMode,
+            el.getAttribute('aria-label'), el.getAttribute('placeholder')].join(' ').toLowerCase();
+          const maxLength = Number(el.maxLength || 0);
+          return /one-time|otp|verification|code|numeric|tel/.test(attrs)
+            || (maxLength > 0 && maxLength <= 8 && /text|tel|number/.test(String(el.type || 'text')));
+        });
+        const values = inputs.map(el => String(el.value || ''));
+        const single = inputs.length === 1 || inputs.some(el => Number(el.maxLength || 0) > 1);
+        const aggregate = single ? (values.find(Boolean) || values[0] || '') : values.join('');
+        return {url: location.href, count: inputs.length, mode: single ? 'single' : 'split', values, aggregate};
+        """) or {}
+    except Exception as exc:
+        return {"url": getattr(driver, "current_url", ""), "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _set_otp_value_with_native_events(driver, code: str) -> dict:
+    """Set the whole OTP in one page script so React cannot replace earlier digits."""
+    return driver.execute_script(r"""
+    const expectedCode = String(arguments[0] || '');
+    const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length))
+      && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none'
+      && !el.disabled && !el.readOnly;
+    const collect = () => [...document.querySelectorAll('input')].filter(visible).filter(el => {
+      const attrs = [el.type, el.name, el.id, el.autocomplete, el.inputMode,
+        el.getAttribute('aria-label'), el.getAttribute('placeholder')].join(' ').toLowerCase();
+      const maxLength = Number(el.maxLength || 0);
+      return /one-time|otp|verification|code|numeric|tel/.test(attrs)
+        || (maxLength > 0 && maxLength <= 8 && /text|tel|number/.test(String(el.type || 'text')));
+    });
+    const setValue = (el, value, data) => {
+      el.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      if (setter) setter.call(el, value); else el.value = value;
+      let inputEvent;
+      try {
+        inputEvent = new InputEvent('input', {bubbles:true, inputType:'insertText', data});
+      } catch (_) {
+        inputEvent = new Event('input', {bubbles:true});
+      }
+      el.dispatchEvent(inputEvent);
+      el.dispatchEvent(new Event('change', {bubbles:true}));
+    };
+
+    let inputs = collect();
+    if (!inputs.length) return {ok:false, reason:'missing_otp_input', count:0, values:[]};
+    const single = inputs.length === 1 || inputs.some(el => Number(el.maxLength || 0) > 1);
+    if (single) {
+      const target = inputs.find(el => Number(el.maxLength || 0) > 1) || inputs[0];
+      target.scrollIntoView({block:'center'});
+      setValue(target, expectedCode, expectedCode);
+    } else {
+      // Re-query before every digit because controlled split inputs can replace their DOM nodes.
+      for (let index = 0; index < expectedCode.length; index += 1) {
+        inputs = collect();
+        const target = inputs[index];
+        if (!target) return {ok:false, reason:'split_otp_rerendered', count:inputs.length, index};
+        if (index === 0) target.scrollIntoView({block:'center'});
+        setValue(target, expectedCode[index], expectedCode[index]);
+      }
+    }
+    inputs = collect();
+    const values = inputs.map(el => String(el.value || ''));
+    const aggregate = single ? (values.find(Boolean) || values[0] || '') : values.join('');
+    return {ok:aggregate === expectedCode, reason:aggregate === expectedCode ? 'value_set' : 'value_mismatch',
+      mode:single ? 'single' : 'split', count:inputs.length, values, aggregate};
+    """, str(code)) or {}
+
+
 def _type_otp(driver, code: str) -> None:
-    from selenium.webdriver.common.by import By
+    expected = str(code or "").strip()
+    if not expected:
+        raise RuntimeError("OTP 验证码为空")
 
-    # 单输入框
-    for selector in [
-        "input[autocomplete='one-time-code']",
-        "input[name='code']",
-        "input[inputmode='numeric']",
-        "input[type='tel']",
-    ]:
-        els = [e for e in driver.find_elements(By.CSS_SELECTOR, selector) if _visible(e)]
-        if len(els) == 1:
-            els[0].clear()
-            _send_keys_humanly(els[0], code, min_delay=0.08, max_delay=0.18)
-            return
+    last = None
+    for attempt in range(1, 4):
+        try:
+            write_state = _set_otp_value_with_native_events(driver, expected)
+            time.sleep(0.25)
+            state = _otp_input_value_state(driver)
+            last = {"write": write_state, "read": state}
+            if str(state.get("aggregate") or "") == expected:
+                logger.info("%s[OTP] 验证码已原子写入并校验：mode=%s length=%s", _log_prefix(driver), state.get("mode"), len(expected))
+                return
+            # Some variants submit automatically after the final digit.
+            if not state.get("count") and "email-verification" not in str(state.get("url") or "").lower():
+                logger.info("%s[OTP] 验证码写入后页面已离开验证页", _log_prefix(driver))
+                return
+        except Exception as exc:
+            last = f"{type(exc).__name__}: {exc}"
+        logger.warning("%s[OTP] 验证码完整值校验失败，准备重新定位输入框：attempt=%s/3 state=%s", _log_prefix(driver), attempt, last)
+        time.sleep(0.4)
 
-    # 6 个分格输入框
-    boxes = [e for e in driver.find_elements(By.CSS_SELECTOR, "input") if _visible(e)]
-    numeric_boxes = []
-    for e in boxes:
-        attrs = " ".join(str(e.get_attribute(k) or "") for k in ("inputmode", "autocomplete", "aria-label", "name", "id", "type"))
-        if any(x in attrs.lower() for x in ("numeric", "one-time", "code", "otp", "tel")):
-            numeric_boxes.append(e)
-    if len(numeric_boxes) >= len(code):
-        for e, ch in zip(numeric_boxes, code):
-            e.send_keys(ch)
-            time.sleep(random.uniform(0.08, 0.18))
-        return
-
-    raise RuntimeError("找不到 OTP 输入框")
+    raise RuntimeError(f"OTP 验证码未完整写入，expected_length={len(expected)}, state={last}")
 
 
 def _email_otp_page_state(driver) -> dict:
@@ -1104,7 +1185,7 @@ def _click_resend_email_otp(driver, timeout: int = 20) -> dict:
     last = None
     while time.time() < end:
         try:
-            btn = driver.execute_script(r"""
+            result = driver.execute_script(r"""
             const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
             const enabled = el => !el.disabled && String(el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true';
             const candidates = [...document.querySelectorAll('button,a,[role=button],[role=link],input[type=button],input[type=submit]')].filter(visible);
@@ -1117,22 +1198,75 @@ def _click_resend_email_otp(driver, timeout: int = 20) -> dict:
               if (name === 'intent' && value === 'resend') return true;
               return /resend|send.*new|new.*code|again/.test(attrs);
             });
-            if (attrHit) return attrHit;
+            let target = attrHit;
             // 兜底：多语言文本，避免因页面没有稳定属性时卡死。
-            return candidates.find(el => enabled(el) && /resend|send\s+(?:a\s+)?new\s+code|send\s+again|重新发送|重新发送电子邮件|重发|再次发送|再送信|新しい|届かない/.test((el.innerText || el.textContent || '').toLowerCase())) || null;
-            """)
-            if btn:
-                driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
-                time.sleep(0.4)
-                text = str(btn.text or btn.get_attribute('value') or btn.get_attribute('data-dd-action-name') or '').strip()
-                btn.click()
-                logger.info("%s[OTP] 已点击重新发送验证码按钮：%s", _log_prefix(driver), text or '-')
-                time.sleep(1.5)
-                return {"ok": True, "text": text}
+            if (!target) target = candidates.find(el => enabled(el) && /resend|send\s+(?:a\s+)?new\s+code|send\s+again|重新发送|重新发送电子邮件|重发|再次发送|再送信|新しい|届かない/.test((el.innerText || el.textContent || '').toLowerCase())) || null;
+            if (!target) return {ok:false, reason:'missing_resend'};
+
+            const text = (target.innerText || target.textContent || target.value || target.getAttribute('data-dd-action-name') || '')
+              .replace(/\s+/g, ' ').trim().slice(0, 120);
+            const before = {
+              url: location.href,
+              timeOrigin: Number(performance.timeOrigin || 0),
+              resourceCount: performance.getEntriesByType('resource').length,
+              text,
+              bodyText: (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 2000)
+            };
+            let clickFired = false;
+            let submitFired = false;
+            target.addEventListener('click', () => { clickFired = true; }, {capture:true, once:true});
+            const associatedForm = target.form || target.closest('form');
+            if (associatedForm) {
+              associatedForm.addEventListener('submit', event => {
+                if (!event.submitter || event.submitter === target) submitFired = true;
+              }, {capture:true, once:true});
+            }
+            target.scrollIntoView({block:'center'});
+            target.click();
+            window.__roxy_resend_email_otp = {at:Date.now(), clickFired, submitFired, before};
+            return {ok:clickFired, reason:submitFired ? 'submit_event' : 'click_event', clickFired, submitFired, before, text};
+            """) or {}
+            if result.get("ok"):
+                confirmation = None
+                confirm_end = min(end, time.time() + 8.0)
+                while time.time() < confirm_end:
+                    time.sleep(0.4)
+                    confirmation = driver.execute_script(r"""
+                    const baseline = arguments[0] || {};
+                    const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+                    const enabled = el => !el.disabled && String(el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true';
+                    const candidates = [...document.querySelectorAll('button,a,[role=button],[role=link],input[type=button],input[type=submit]')].filter(visible);
+                    const target = candidates.find(el => {
+                      const name = String(el.getAttribute('name') || '').toLowerCase();
+                      const value = String(el.getAttribute('value') || '').toLowerCase();
+                      const attrs = [el.id, name, value, el.getAttribute('data-dd-action-name'), el.getAttribute('aria-label'), el.getAttribute('title'), el.getAttribute('data-testid')]
+                        .join(' ').toLowerCase();
+                      return (name === 'intent' && value === 'resend') || /resend|send.*new|new.*code|again/.test(attrs);
+                    });
+                    const currentText = target ? (target.innerText || target.textContent || target.value || '').replace(/\s+/g, ' ').trim().slice(0,120) : '';
+                    const bodyText = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 2000);
+                    const body = bodyText.toLowerCase();
+                    const resources = performance.getEntriesByType('resource').slice(Number(baseline.resourceCount || 0)).map(x => String(x.name || '').toLowerCase());
+                    const navigation = Number(performance.timeOrigin || 0) !== Number(baseline.timeOrigin || 0) || location.href !== String(baseline.url || '');
+                    const stateChanged = !target || !enabled(target) || currentText !== String(baseline.text || '');
+                    const message = bodyText !== String(baseline.bodyText || '')
+                      && /email (?:was )?(?:re)?sent|code (?:was )?(?:re)?sent|邮件已发送|验证码已发送|已重新发送|メール.*(?:再送信|送信しました)|再送信しました/.test(body);
+                    const network = resources.some(name => /email-verification|resend/.test(name));
+                    const debug = window.__roxy_resend_email_otp || {};
+                    return {ok:navigation || stateChanged || message || network || !!debug.submitFired,
+                      reason:navigation ? 'navigation' : stateChanged ? 'button_state_changed' : message ? 'confirmation_message' : network ? 'network_request' : debug.submitFired ? 'submit_event' : 'unconfirmed',
+                      navigation, stateChanged, message, network, submitFired:!!debug.submitFired, currentText};
+                    """, result.get("before") or {}) or {}
+                    if confirmation.get("ok"):
+                        logger.info("%s[OTP] 已触发重新发送验证码：text=%s confirmation=%s", _log_prefix(driver), result.get("text") or "-", confirmation.get("reason"))
+                        return {"ok": True, "text": result.get("text") or "", "confirmation": confirmation.get("reason")}
+                last = f"resend_click_not_confirmed: click={result}, confirmation={confirmation}"
+                break
+            last = result
         except Exception as exc:
             last = exc
         time.sleep(0.5)
-    raise RuntimeError(f"找不到可点击的重新发送验证码按钮: last={last}, state={_email_otp_page_state(driver)}")
+    raise RuntimeError(f"重新发送验证码未成功触发或未得到页面确认: last={last}, state={_email_otp_page_state(driver)}")
 
 
 def _wait_after_email_otp_submit(driver, timeout: int = 10) -> str:
@@ -1794,17 +1928,26 @@ def _click_passwordless_signup_if_present(driver) -> dict:
             attrs.includes('passwordless_signup_send_otp') ||
             attrs.includes('passwordless_login_send_otp') ||
             /passwordless.*otp|otp.*passwordless|email[-_/]?otp|send[-_\s]?otp|otp[-_\s]?send|login[-_\s]?code|email.*login.*code|login.*code.*email|one[-_\s]?time.*code|code.*one[-_\s]?time/.test(attrs) ||
+            /email.*code|code.*email|verification.*code|code.*verification|send.*code|code.*send/.test(attrs) ||
             text.includes('使用一次性验证码注册') ||
             text.includes('使用一次性验证码登录') ||
             text.includes('使用一次性验证码') ||
+            text.includes('使用验证码登录') ||
+            text.includes('验证码登录') ||
             text.includes('使用一次性驗證碼註冊') ||
             text.includes('使用一次性驗證碼登入') ||
+            text.includes('使用驗證碼登入') ||
+            text.includes('驗證碼登入') ||
             text.includes('一次性验证码') ||
             text.includes('一次性驗證碼') ||
             text.includes('メールでコード') ||
             /メール.*コード/.test(text) ||
+            text.includes('コードでログイン') ||
+            text.includes('認証コードでログイン') ||
             text.includes('ワンタイムコード') ||
             text.includes('認証コード') ||
+            text.includes('인증코드로로그인') ||
+            text.includes('이메일코드로로그인') ||
             text.includes('useonetimeregistrationcode') ||
             text.includes('useaone-timecodetosignup') ||
             text.includes('useaone-timecodetoregister') ||

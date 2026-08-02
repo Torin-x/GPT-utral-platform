@@ -882,9 +882,14 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
     _apply_runtime_env(runtime_env)
 
     import config as legacy_config
+    from config import cloakbrowser as cloak_config
     from config import codex as codex_config
     from config import email as email_config
     from config import proxy as proxy_config
+
+    if "cloak_headless" in config:
+        cloak_config.CLOAK_HEADLESS = _config_bool(config.get("cloak_headless"))
+        legacy_config.CLOAK_HEADLESS = cloak_config.CLOAK_HEADLESS
 
     email_config.OUTLOOK_ACCOUNTS_FILE = str(path_bindings["_OUTLOOK_TXT"])
     legacy_config.OUTLOOK_ACCOUNTS_FILE = email_config.OUTLOOK_ACCOUNTS_FILE

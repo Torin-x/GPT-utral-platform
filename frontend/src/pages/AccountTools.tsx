@@ -298,6 +298,20 @@ function CodexSettingsDialog({
               <option value="bitbrowser">BitBrowser</option>
             </select>
           </label>
+          {String(draft.browser_mode || 'legacy_cloak') === 'legacy_cloak' && (
+            <label className="flex cursor-pointer items-center justify-between gap-4 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-4 py-3">
+              <span>
+                <span className="block text-sm font-medium text-[var(--text-secondary)]">{text(language, '开启有头模式', 'Enable headed mode')}</span>
+                <span className="mt-1 block text-xs leading-5 text-[var(--text-muted)]">{text(language, '显示 Cloak 浏览器窗口，便于观察补跑停留的页面。', 'Show the Cloak browser window so the follow-up flow can be observed.')}</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={Boolean(draft.cloak_headed)}
+                onChange={(event) => setDraft((current) => ({ ...current, cloak_headed: event.target.checked }))}
+                className="checkbox-accent h-4 w-4 shrink-0"
+              />
+            </label>
+          )}
           <label className="block">
             <span className="mb-1.5 block text-sm font-medium text-[var(--text-secondary)]">BitBrowser Profile ID</span>
             <input value={String(draft.bit_profile_id || '')} onChange={(event) => setDraft((current) => ({ ...current, bit_profile_id: event.target.value }))} className="control-surface" placeholder={text(language, '可选，使用 BitBrowser 时填写', 'Optional; used with BitBrowser')} />
@@ -362,7 +376,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     try {
       return JSON.parse(localStorage.getItem('account-tools-codex-settings') || '')
     } catch {
-      return { browser_mode: 'legacy_cloak', bit_profile_id: '', concurrency: 1 }
+      return { browser_mode: 'legacy_cloak', cloak_headed: false, bit_profile_id: '', concurrency: 1 }
     }
   })
 
@@ -767,6 +781,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           platform: 'chatgpt',
           ids: normalizedIds,
           browser_mode: String(codexSettings.browser_mode || 'legacy_cloak'),
+          cloak_headed: Boolean(codexSettings.cloak_headed),
           bit_profile_id: String(codexSettings.bit_profile_id || ''),
           concurrency: Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(codexSettings.concurrency || 1))),
           sms_provider: String(codexSettings.sms_provider || ''),
@@ -1079,6 +1094,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const saveCodexSettings = async (value: Record<string, any>) => {
     const normalized = {
       browser_mode: String(value.browser_mode || 'legacy_cloak'),
+      cloak_headed: Boolean(value.cloak_headed),
       bit_profile_id: String(value.bit_profile_id || ''),
       concurrency: Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(value.concurrency || 1))),
       sms_provider: String(value.sms_provider || ''),

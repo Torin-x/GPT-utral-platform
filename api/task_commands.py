@@ -42,6 +42,7 @@ class CodexOAuthTaskRequest(BaseModel):
     account_id: int = 0
     ids: list[int] = Field(default_factory=list)
     browser_mode: str = "legacy_cloak"
+    cloak_headed: bool = False
     bit_profile_id: str = ""
     concurrency: int = Field(
         default=1,

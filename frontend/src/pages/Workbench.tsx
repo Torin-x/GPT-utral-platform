@@ -236,6 +236,7 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     codex_followup: {
       enabled: false,
       browser_mode: 'legacy_cloak',
+      cloak_headed: false,
       bit_profile_id: '',
       concurrency: 1,
     },
@@ -279,6 +280,7 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     codex_followup: {
       enabled: false,
       browser_mode: 'legacy_cloak',
+      cloak_headed: false,
       bit_profile_id: '',
       concurrency: 1,
     },
@@ -1561,7 +1563,14 @@ function UpiServiceDialogRow({ kind, value, savedAt, disabled, language, onSave,
                 </div>
                 <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{isKakaoPaymentLink ? text(language, '本地 NicePay 长链 → Payment Link 工作台 → completed 支付终态 → AT Plus 强复检。切换支付服务不会读取或修改 Customer API 的 CDK 池。', 'Local NicePay link → Payment Link workstation → completed payment terminal → AT Plus verification. Switching services does not read or modify the Customer API CDK pool.') : text(language, '本地 NicePay 长链 → KAKAO_KK / READY_LINK → Kakao Pay → Plus 确认。只有 Customer API 明确拒绝 CDK 时才移入不可用池；切换支付服务不会读取或修改 Payment Link CDK 池。', 'Local NicePay link → KAKAO_KK / READY_LINK → Kakao Pay → Plus confirmation. Only explicit Customer API rejection retires a CDK; switching services does not read or modify the Payment Link CDK pool.')}</div>
               </div>
-            ) : <><div className="grid gap-3 sm:grid-cols-2"><div><FieldLabel>{text(language, '执行流程', 'Execution flow')}</FieldLabel><select value={draft.browser_mode || 'legacy_cloak'} onChange={(event) => update('browser_mode', event.target.value)} className="control-surface"><option value="legacy_cloak">{text(language, '旧项目原流程（Cloak）', 'Legacy source flow (Cloak)')}</option><option value="camoufox_headed">Camoufox 前台</option><option value="camoufox_headless">Camoufox 后台</option><option value="bitbrowser_headed">BitBrowser 前台</option><option value="bitbrowser_hidden">BitBrowser 隐藏</option><option value="bitbrowser_headless">BitBrowser 后台</option></select></div><div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min={1} max={MAX_CODEX_OAUTH_CONCURRENCY} value={Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(draft.concurrency || 1)))} onChange={(event) => update('concurrency', Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(event.target.value || 1))))} className="control-surface" /></div></div><div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, '默认直接复用旧项目 .env 中的 Cloak、邮箱 OTP、接码平台和国家配置。', 'By default this reuses the source project .env for Cloak, email OTP, SMS provider, and country settings.')}</div></>}
+            ) : <>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div><FieldLabel>{text(language, '执行流程', 'Execution flow')}</FieldLabel><select value={draft.browser_mode || 'legacy_cloak'} onChange={(event) => update('browser_mode', event.target.value)} className="control-surface"><option value="legacy_cloak">{text(language, '旧项目原流程（Cloak）', 'Legacy source flow (Cloak)')}</option><option value="camoufox_headed">Camoufox 前台</option><option value="camoufox_headless">Camoufox 后台</option><option value="bitbrowser_headed">BitBrowser 前台</option><option value="bitbrowser_hidden">BitBrowser 隐藏</option><option value="bitbrowser_headless">BitBrowser 后台</option></select></div>
+                <div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min={1} max={MAX_CODEX_OAUTH_CONCURRENCY} value={Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(draft.concurrency || 1)))} onChange={(event) => update('concurrency', Math.max(1, Math.min(MAX_CODEX_OAUTH_CONCURRENCY, Number(event.target.value || 1))))} className="control-surface" /></div>
+              </div>
+              {String(draft.browser_mode || 'legacy_cloak') === 'legacy_cloak' ? <Checkbox checked={Boolean(draft.cloak_headed)} onChange={(checked) => update('cloak_headed', checked)} label={text(language, '开启 Cloak 有头模式（显示浏览器窗口）', 'Enable Cloak headed mode (show browser window)')} /> : null}
+              <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5 text-xs leading-5 text-[var(--text-muted)]">{text(language, '默认直接复用旧项目 .env 中的 Cloak、邮箱 OTP、接码平台和国家配置。开启有头后，仅对应的 Codex 补跑任务显示 Cloak 窗口。', 'By default this reuses the source project .env for Cloak, email OTP, SMS provider, and country settings. Headed mode only shows Cloak for the corresponding Codex follow-up task.')}</div>
+            </>}
             {testMessage ? <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-xs text-[var(--text-secondary)]">{testMessage}</div> : null}
           </div>
           <div className="flex items-center justify-end gap-2 border-t border-[var(--border)] bg-[var(--bg-pane)]/55 px-4 py-3">{isFoarge ? <Button type="button" variant="outline" size="sm" onClick={testFoarge} disabled={testing || (!newFoargeCredentials.trim() && !String(draft.credential || '').trim())}>{testing ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Activity className="mr-1.5 h-3.5 w-3.5" />}{text(language, '测试新增 CDK', 'Test new CDK')}</Button> : null}<Dialog.Close asChild><Button type="button" variant="outline" size="sm">{text(language, '取消', 'Cancel')}</Button></Dialog.Close><Button type="button" size="sm" onClick={save} disabled={saving}>{saving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1.5 h-3.5 w-3.5" />}{text(language, '保存设置', 'Save settings')}</Button></div>
@@ -1924,6 +1933,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
           platform: 'chatgpt',
           ids,
           browser_mode: String(codexFollowup.browser_mode || 'legacy_cloak'),
+          cloak_headed: Boolean(codexFollowup.cloak_headed),
           bit_profile_id: String(codexFollowup.bit_profile_id || ''),
           concurrency: Math.max(1, Number(codexFollowup.concurrency || 1)),
         }),

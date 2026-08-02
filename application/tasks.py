@@ -1912,6 +1912,7 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
         total,
     )
     browser_mode = str(payload.get("browser_mode") or "legacy_cloak")
+    cloak_headed = _bool_config(payload.get("cloak_headed"), False)
     bit_profile_id = str(payload.get("bit_profile_id") or "")
     sms_provider = str(payload.get("sms_provider") or "").strip()
     sms_service = str(payload.get("sms_service") or "").strip()
@@ -1958,6 +1959,7 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
             result = CtfPlusAccountsService().run_codex_oauth_browser(
                 account_id=account_id,
                 browser_mode=browser_mode,
+                cloak_headed=cloak_headed,
                 bit_profile_id=bit_profile_id,
                 local_proxy=local_proxy,
                 sms_provider=sms_provider,

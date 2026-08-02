@@ -149,6 +149,7 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
     result = CtfPlusAccountsService(repository=repository).run_codex_oauth_browser(
         account_id=account.id,
         browser_mode="legacy_cloak",
+        cloak_headed=True,
         local_proxy="socks5h://127.0.0.1:7898",
     )
 
@@ -172,6 +173,7 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
         "local_proxy": "socks5h://127.0.0.1:7898",
         "outlook_proxy": "socks5h://127.0.0.1:7898",
         "sms_proxy": "socks5h://127.0.0.1:7898",
+        "cloak_headless": False,
     }
     assert repository.updates
 
@@ -439,6 +441,7 @@ def test_codex_task_deduplicates_ids_updates_graph_and_redacts_result(monkeypatc
             "sms_service": "dr",
             "sms_country": "187",
             "local_proxy": "http://127.0.0.1:7890",
+            "cloak_headed": True,
             "concurrency": 5,
         },
         logger,
@@ -449,6 +452,7 @@ def test_codex_task_deduplicates_ids_updates_graph_and_redacts_result(monkeypatc
     assert calls[0]["sms_service"] == "dr"
     assert calls[0]["sms_country"] == "187"
     assert calls[0]["local_proxy"] == "http://127.0.0.1:7890"
+    assert calls[0]["cloak_headed"] is True
     assert logger.result_data["total"] == 1
     public = logger.result_data["results"][0]
     assert public == {
@@ -527,11 +531,13 @@ def test_codex_task_request_accepts_sms_overrides():
         sms_provider="herosms",
         sms_service="dr",
         sms_country="187",
+        cloak_headed=True,
     )
     payload = body.model_dump()
     assert payload["sms_provider"] == "herosms"
     assert payload["sms_service"] == "dr"
     assert payload["sms_country"] == "187"
+    assert payload["cloak_headed"] is True
 
 
 def test_codex_task_request_accepts_twenty_and_rejects_twenty_one():

@@ -319,6 +319,7 @@ class CtfPlusAccountsService:
         *,
         account_id: int,
         browser_mode: str = "legacy_cloak",
+        cloak_headed: bool = False,
         bit_profile_id: str = "",
         local_proxy: str = "",
         sms_provider: str = "",
@@ -350,6 +351,8 @@ class CtfPlusAccountsService:
                     sms_country=sms_country,
                 )
             )
+            if cloak_headed:
+                bridge_config["cloak_headless"] = False
             input_data: dict[str, Any] = {"email": account.email}
             mailbox = _codex_mailbox_material(account)
             if mailbox:

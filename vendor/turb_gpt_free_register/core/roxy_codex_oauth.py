@@ -27,7 +27,10 @@ from core.roxy_registration import (
     _type_otp,
     _clear_otp_inputs,
     _click_resend_email_otp,
+    _email_input_value_state,
     _email_otp_page_state,
+    _is_cloudflare_challenge_state,
+    _click_passwordless_signup_if_present,
 )
 
 _base_logger = logging.getLogger(__name__)
@@ -120,15 +123,15 @@ def _classify_oauth_page_state(state: dict) -> str:
         return "callback"
 
     challenge_text = " ".join((title, body, action_text))
-    if (
-        "just a moment" in title
-        or "/cdn-cgi/" in lower_url
-        or "cf-chl-" in lower_url
-        or any(marker in challenge_text for marker in (
-            "checking your browser", "verify you are human", "security verification",
-            "performing security verification", "cloudflare ray id",
-        ))
-    ):
+    if _is_cloudflare_challenge_state({
+        "url": url,
+        "title": title,
+        "text": challenge_text,
+        "links": state.get("links") or [],
+    }) or any(marker in challenge_text for marker in (
+        "verify you are human",
+        "cloudflare ray id",
+    )):
         return "cloudflare_challenge"
 
     error_text = " ".join((lower_url, title, body))
@@ -142,6 +145,9 @@ def _classify_oauth_page_state(state: dict) -> str:
         return "auth_error"
 
     normalized_inputs = [item for item in inputs if isinstance(item, dict)]
+
+    if "/log-in/password" in lower_url or "/login/password" in lower_url:
+        return "login_password"
 
     def input_haystack(item: dict) -> str:
         return " ".join(str(item.get(key) or "").lower() for key in (
@@ -158,6 +164,15 @@ def _classify_oauth_page_state(state: dict) -> str:
     )
     if has_email_input:
         return "email_login"
+
+    has_password_input = any(
+        str(item.get("type") or "").lower() == "password"
+        or "password" in input_haystack(item)
+        or str(item.get("autocomplete") or "").lower() in ("current-password", "new-password")
+        for item in normalized_inputs
+    )
+    if has_password_input:
+        return "login_password"
 
     has_otp_input = any(
         str(item.get("autocomplete") or "").lower() == "one-time-code"
@@ -236,39 +251,77 @@ def _oauth_state_for_log(state: dict, classification: str | None = None) -> str:
     })
 
 
-def _wait_for_oauth_page_state(driver, timeout: int = 15, *, reload_challenge: bool = True) -> tuple[str, dict]:
-    """Wait for a decisive OAuth page state and reload one persistent challenge."""
-    end = time.time() + max(1, timeout)
-    challenge_since = None
-    challenge_reloaded = False
+def _wait_for_oauth_page_state(driver, timeout: int = 15, *, reload_challenge: bool = False) -> tuple[str, dict]:
+    """Wait for a decisive OAuth state, allowing persistent Cloudflare checks to clear.
+
+    Ordinary unknown pages keep the caller's short timeout. Once a Cloudflare
+    page is positively identified, use the registration flow's configured
+    challenge window and wait passively. Refreshing a managed challenge can
+    reset its progress, so ``reload_challenge`` is retained only for backwards
+    compatibility and is intentionally ignored.
+    """
+    normal_end = time.time() + max(1, timeout)
+    challenge_end = None
+    challenge_cleared_at = None
+    last_challenge_notice = 0.0
     last_state: dict = {}
     last_classification = "unknown"
-    while time.time() < end:
+    while True:
         _raise_if_codex_cancelled()
         callback = _extract_callback_url_from_any_window(driver)
         if callback:
             return "callback", {"url": callback, "title": "", "inputs": [], "actions": [], "bodyText": ""}
         last_state = _phone_page_state(driver)
         last_classification = _classify_oauth_page_state(last_state)
-        if last_classification not in ("unknown", "cloudflare_challenge"):
-            return last_classification, last_state
+        now = time.time()
         if last_classification == "cloudflare_challenge":
-            challenge_since = challenge_since or time.time()
-            if reload_challenge and not challenge_reloaded and time.time() - challenge_since >= 5:
+            challenge_cleared_at = None
+            if challenge_end is None:
+                challenge_wait = max(
+                    max(1, int(timeout)),
+                    max(1, int(getattr(_roxy_cfg, "ROXY_CHALLENGE_WAIT_SECONDS", 180) or 180)),
+                )
+                challenge_end = now + challenge_wait
                 logger.warning(
-                    "[Codex][Browser] 授权页安全检查持续未结束，刷新一次后继续等待：%s",
+                    "[Codex][Browser] 检测到 Cloudflare 安全检查，被动等待最多 %ss：%s",
+                    challenge_wait,
                     _oauth_state_for_log(last_state, last_classification),
                 )
-                try:
-                    driver.refresh()
-                except Exception as exc:
-                    logger.warning("[Codex][Browser] 刷新授权页失败：%s", str(exc)[:160])
-                challenge_reloaded = True
-                challenge_since = time.time()
-        else:
-            challenge_since = None
+            if now >= challenge_end:
+                return last_classification, last_state
+            if now - last_challenge_notice >= 10:
+                logger.info(
+                    "[Codex][Browser] Cloudflare 安全检查仍在进行，剩余约 %ss",
+                    max(0, int(challenge_end - now)),
+                )
+                last_challenge_notice = now
+            time.sleep(1.0)
+            continue
+
+        if challenge_end is not None:
+            if challenge_cleared_at is None:
+                challenge_cleared_at = now
+                logger.info("[Codex][Browser] Cloudflare 页面已消失，等待授权页稳定")
+            stable_for = now - challenge_cleared_at
+            if stable_for < 1.5:
+                time.sleep(0.3)
+                continue
+            if last_classification != "unknown":
+                logger.info(
+                    "[Codex][Browser] Cloudflare 放行后页面已稳定：%s",
+                    _oauth_state_for_log(last_state, last_classification),
+                )
+                return last_classification, last_state
+            if stable_for < 10 and now < challenge_end:
+                time.sleep(0.5)
+                continue
+            return last_classification, last_state
+
+        if last_classification != "unknown":
+            return last_classification, last_state
+        if now >= normal_end:
+            return last_classification, last_state
         time.sleep(0.5)
-    return last_classification, last_state
 
 
 def _extract_callback_url_from_page(driver) -> str:
@@ -349,6 +402,297 @@ def _click_if_present(driver, selectors: list[str], timeout: int = 3) -> bool:
         return False
 
 
+def _email_value_matches(state: dict, email: str) -> bool:
+    expected = str(email or "").strip().casefold()
+    return any(
+        str(item.get("value") or "").strip().casefold() == expected
+        for item in (state.get("inputs") or [])
+        if isinstance(item, dict)
+    )
+
+
+def _wait_for_expected_email_value(driver, email: str, timeout: float = 1.5) -> tuple[bool, dict]:
+    end = time.time() + max(0.1, float(timeout))
+    last_state: dict = {}
+    while time.time() < end:
+        _raise_if_codex_cancelled()
+        last_state = _email_input_value_state(driver)
+        if _email_value_matches(last_state, email):
+            return True, last_state
+        time.sleep(0.2)
+    return False, last_state
+
+
+def _set_email_value_with_native_events(driver, email: str) -> dict:
+    """Set the current email input atomically after a React/CF page rerender."""
+    try:
+        return driver.execute_script(r"""
+        const expected = String(arguments[0] || '');
+        const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+          && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none'
+          && !el.disabled && !el.readOnly;
+        const input = [...document.querySelectorAll('input[type="email"],input[name="email"],input[name="username"],input[autocomplete*="email"]')]
+          .find(visible);
+        if (!input) return {ok:false, reason:'missing_email_input'};
+        input.scrollIntoView({block:'center'});
+        input.focus();
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        if (setter) setter.call(input, expected); else input.value = expected;
+        input.dispatchEvent(new Event('input', {bubbles:true}));
+        input.dispatchEvent(new Event('change', {bubbles:true}));
+        return {ok:String(input.value || '').trim().toLowerCase() === expected.trim().toLowerCase(), value:String(input.value || '')};
+        """, email) or {}
+    except Exception as exc:
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def _fill_email_address_verified(driver, email: str, attempts: int = 3) -> None:
+    """Fill the complete email and verify the controlled input retained it."""
+    last_state: dict = {}
+    last_direct: dict = {}
+    for attempt in range(1, max(1, attempts) + 1):
+        _raise_if_codex_cancelled()
+        _type_email_address(driver, email, timeout=10 if attempt == 1 else 6)
+        matched, last_state = _wait_for_expected_email_value(driver, email)
+        if matched:
+            return
+        logger.warning(
+            "[Codex][Browser] 邮箱逐字填写后值不完整，重新定位输入框并原子回填（%s/%s）：%s",
+            attempt,
+            attempts,
+            last_state,
+        )
+        last_direct = _set_email_value_with_native_events(driver, email)
+        matched, last_state = _wait_for_expected_email_value(driver, email, timeout=2.0)
+        if matched:
+            logger.info("[Codex][Browser] 邮箱原子回填并校验通过")
+            return
+        if attempt < attempts:
+            time.sleep(0.8)
+    raise RuntimeError(
+        "Codex 邮箱写入不完整，已重新定位和回填仍未通过校验："
+        f"state={last_state}, direct={last_direct}"
+    )
+
+
+def _wait_after_oauth_email_submit(driver, timeout: int = 20) -> tuple[str, dict]:
+    """Wait for the email page to leave instead of treating the click as success."""
+    end = time.time() + max(1, int(timeout))
+    last_classification = "unknown"
+    last_state: dict = {}
+    while time.time() < end:
+        _raise_if_codex_cancelled()
+        callback = _extract_callback_url_from_any_window(driver)
+        if callback:
+            return "callback", {"url": callback, "title": "", "inputs": [], "actions": [], "bodyText": ""}
+        last_state = _phone_page_state(driver)
+        last_classification = _classify_oauth_page_state(last_state)
+        if last_classification == "cloudflare_challenge":
+            return _wait_for_oauth_page_state(driver, timeout=15)
+        if last_classification in (
+            "email_otp", "login_password", "callback", "phone_input", "phone_otp", "consent_workspace", "auth_error",
+        ):
+            return last_classification, last_state
+        # email_login/unknown are common SPA intermediate states immediately
+        # after clicking Continue. Keep observing before deciding to refill.
+        time.sleep(0.5)
+    return last_classification, last_state
+
+
+def _email_otp_controls_ready(state: dict) -> bool:
+    """Require an actual usable OTP control, not merely an early URL change."""
+    for item in (state.get("inputs") or []):
+        if not isinstance(item, dict):
+            continue
+        attrs = " ".join(str(item.get(key) or "").lower() for key in (
+            "type", "name", "id", "autocomplete", "inputmode", "placeholder", "ariaLabel",
+        ))
+        if (
+            str(item.get("autocomplete") or "").lower() == "one-time-code"
+            or str(item.get("inputmode") or "").lower() in ("numeric", "decimal")
+            or any(marker in attrs for marker in ("otp", "verification_code", "verification-code", "one-time", "code"))
+        ):
+            return True
+    return False
+
+
+def _wait_after_passwordless_login_click(driver, timeout: int = 25) -> tuple[str, dict]:
+    """Wait through the stale password DOM and loading states after code-login click."""
+    end = time.time() + max(5, int(timeout))
+    last_classification = "login_password"
+    last_state: dict = {}
+    last_notice = 0.0
+    while time.time() < end:
+        _raise_if_codex_cancelled()
+        callback = _extract_callback_url_from_any_window(driver)
+        if callback:
+            return "callback", {"url": callback, "title": "", "inputs": [], "actions": [], "bodyText": ""}
+        last_state = _phone_page_state(driver)
+        last_classification = _classify_oauth_page_state(last_state)
+        if last_classification == "cloudflare_challenge":
+            last_classification, last_state = _wait_for_oauth_page_state(driver, timeout=timeout)
+        if last_classification == "email_otp" and _email_otp_controls_ready(last_state):
+            return last_classification, last_state
+        if last_classification in ("callback", "phone_input", "phone_otp", "consent_workspace", "auth_error"):
+            return last_classification, last_state
+
+        # The old password controls commonly remain visible while React Router
+        # is submitting/loading.  A URL-only email_otp state can also appear
+        # before the OTP input renders.  These are all transitional here.
+        now = time.time()
+        if now - last_notice >= 5:
+            logger.info(
+                "[Codex][Browser] 验证码登录已点击，页面仍在跳转加载，继续等待：%s",
+                _oauth_state_for_log(last_state, last_classification),
+            )
+            last_notice = now
+        time.sleep(0.5)
+    return last_classification, last_state
+
+
+def _switch_login_password_to_email_otp(driver, timeout: int = 25) -> tuple[str, dict]:
+    """On a password page, choose email-code login and confirm the next state."""
+    last_click: dict = {}
+    last_state: dict = _phone_page_state(driver)
+    for attempt in range(1, 3):
+        _raise_if_codex_cancelled()
+        last_click = _click_passwordless_signup_if_present(driver)
+        if not last_click.get("ok"):
+            raise RuntimeError(
+                "Codex 登录密码页未找到“使用验证码登录”入口："
+                + _oauth_state_for_log(last_state, "login_password")
+                + f" click={last_click}"
+            )
+        logger.info(
+            "[Codex][Browser] 检测到登录密码页，已点击使用邮箱验证码登录：attempt=%s/2 detail=%s",
+            attempt,
+            last_click,
+        )
+        classification, last_state = _wait_after_passwordless_login_click(driver, timeout=timeout)
+        if classification == "email_otp":
+            logger.info("[Codex][Browser] 验证码登录入口已进入邮箱 OTP 页面")
+            return classification, last_state
+        if classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+            logger.info(
+                "[Codex][Browser] 验证码登录入口已进入后续授权步骤：%s",
+                _oauth_state_for_log(last_state, classification),
+            )
+            return classification, last_state
+        if classification in ("auth_error", "cloudflare_challenge"):
+            return classification, last_state
+        if classification == "login_password" and attempt < 2:
+            logger.warning(
+                "[Codex][Browser] 点击验证码登录后仍停留密码页，重新定位入口：%s",
+                _oauth_state_for_log(last_state, classification),
+            )
+            time.sleep(0.8)
+            continue
+        break
+    raise RuntimeError(
+        "Codex 已点击“使用验证码登录”，但页面未进入邮箱验证码步骤："
+        + _oauth_state_for_log(last_state, _classify_oauth_page_state(last_state))
+        + f" click={last_click}"
+    )
+
+
+def _prepare_oauth_email_login(driver, email: str, max_attempts: int = 4) -> str:
+    """Prepare the OAuth email step and return submitted/email_otp/downstream."""
+    last_error: Exception | None = None
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            _fill_email_address_verified(driver, email)
+            logger.info("[Codex][Browser] 已填写完整邮箱并校验通过：%s", email)
+            human_delay("form")
+            _submit_email_step(driver)
+            logger.info("[Codex][Browser] 已提交邮箱，确认页面进入邮箱 OTP 或后续步骤")
+            classification, page_state = _wait_after_oauth_email_submit(driver, timeout=20)
+            if classification == "login_password":
+                classification, page_state = _switch_login_password_to_email_otp(driver, timeout=25)
+            if classification == "email_otp":
+                logger.info("[Codex][Browser] 邮箱提交后已进入验证码页")
+                return "email_otp"
+            if classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+                logger.info(
+                    "[Codex][Browser] 邮箱提交后已进入后续授权步骤：%s",
+                    _oauth_state_for_log(page_state, classification),
+                )
+                return "downstream"
+            if classification == "auth_error":
+                raise RuntimeError(
+                    "Codex 邮箱提交后返回认证错误：" + _oauth_state_for_log(page_state, classification)
+                )
+            if classification == "cloudflare_challenge":
+                raise RuntimeError(
+                    "Codex 邮箱提交后 Cloudflare 安全检查超时："
+                    + _oauth_state_for_log(page_state, classification)
+                )
+            raise RuntimeError(
+                "Codex 邮箱提交后仍未离开邮箱登录页："
+                + _oauth_state_for_log(page_state, classification)
+            )
+        except Exception as exc:
+            last_error = exc
+            classification, page_state = _wait_for_oauth_page_state(driver, timeout=15)
+            if classification == "login_password":
+                try:
+                    classification, page_state = _switch_login_password_to_email_otp(driver, timeout=25)
+                except Exception as password_exc:
+                    raise RuntimeError(
+                        "Codex 已进入登录密码页，但切换邮箱验证码登录失败："
+                        + _oauth_state_for_log(page_state, "login_password")
+                    ) from password_exc
+            if classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+                logger.info(
+                    "[Codex][Browser] 未检测到邮箱输入框，但已确认进入后续授权步骤：%s",
+                    _oauth_state_for_log(page_state, classification),
+                )
+                return "downstream"
+            if classification == "email_otp":
+                logger.info(
+                    "[Codex][Browser] 当前已在邮箱验证码页，继续取码：%s",
+                    _oauth_state_for_log(page_state, classification),
+                )
+                return "email_otp"
+            if classification == "email_login" and attempt < max_attempts:
+                logger.warning(
+                    "[Codex][Browser] 邮箱填写或提交未完成，页面仍在邮箱登录页，重新填写（%s/%s）：error=%s state=%s",
+                    attempt,
+                    max_attempts,
+                    str(exc)[:180],
+                    _email_input_value_state(driver),
+                )
+                time.sleep(1.0)
+                continue
+            if classification == "unknown" and attempt < max_attempts:
+                logger.warning(
+                    "[Codex][Browser] 邮箱步骤后页面暂时不明确，稳定后重试（%s/%s）：%s",
+                    attempt,
+                    max_attempts,
+                    _oauth_state_for_log(page_state, classification),
+                )
+                time.sleep(1.0)
+                continue
+            if classification == "auth_error":
+                raise RuntimeError(
+                    "Codex 授权页返回认证错误：" + _oauth_state_for_log(page_state, classification)
+                ) from exc
+            if classification == "cloudflare_challenge":
+                raise RuntimeError(
+                    "Codex 授权页 Cloudflare 安全检查超时："
+                    + _oauth_state_for_log(page_state, classification)
+                ) from exc
+            if classification == "email_login":
+                raise RuntimeError(
+                    f"Codex 邮箱填写/提交连续重试 {max_attempts} 次仍未完成："
+                    + _oauth_state_for_log(page_state, classification)
+                ) from exc
+            raise RuntimeError(
+                "Codex 授权页未出现邮箱输入框，且未进入可确认的后续步骤："
+                + _oauth_state_for_log(page_state, classification)
+            ) from exc
+    raise RuntimeError(f"Codex 邮箱登录步骤未就绪：{str(last_error)[:180]}")
+
+
 def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None:
     _raise_if_codex_cancelled()
     otp_after_ts = time.time()
@@ -357,55 +701,42 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
     driver.get(auth_url)
     human_delay("navigate")
     logger.info("[Codex][Browser] 授权页加载完成，检查是否需要邮箱登录")
+    landing_classification, landing_state = _wait_for_oauth_page_state(driver, timeout=15)
+    if landing_classification == "auth_error":
+        raise RuntimeError(
+            "Codex 授权页返回认证错误：" + _oauth_state_for_log(landing_state, landing_classification)
+        )
+    if landing_classification == "cloudflare_challenge":
+        raise RuntimeError(
+            "Codex 授权页 Cloudflare 安全检查超时："
+            + _oauth_state_for_log(landing_state, landing_classification)
+        )
+    if landing_classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+        logger.info(
+            "[Codex][Browser] 授权页已进入后续步骤，无需邮箱登录：%s",
+            _oauth_state_for_log(landing_state, landing_classification),
+        )
+        return
     _maybe_accept(driver)
 
     # 可能已经处于账号选择/授权页；如果有邮箱输入框则完整登录。
     # 非日本出口时按钮文案/顺序会变，不能按可见文字点“继续”，否则可能误点 Google。
-    email_ready = False
-    first_error = None
-    for attempt in range(2):
-        try:
-            _type_email_address(driver, email, timeout=12 if attempt == 0 else 6)
-            logger.info("[Codex][Browser] 已填写邮箱：%s", email)
-            human_delay("form")
-            _submit_email_step(driver)
-            logger.info("[Codex][Browser] 已提交邮箱，等待邮箱 OTP 页面")
-            email_ready = True
-            break
-        except Exception as exc:
-            first_error = first_error or exc
-            classification, page_state = _wait_for_oauth_page_state(driver, timeout=15)
-            if classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
-                logger.info(
-                    "[Codex][Browser] 未检测到邮箱输入框，但已确认进入后续授权步骤：%s",
-                    _oauth_state_for_log(page_state, classification),
-                )
-                return
-            if classification == "email_otp":
-                logger.info(
-                    "[Codex][Browser] 当前已在邮箱验证码页，继续取码：%s",
-                    _oauth_state_for_log(page_state, classification),
-                )
-                email_ready = True
-                break
-            if classification == "email_login" and attempt == 0:
-                logger.info("[Codex][Browser] 授权页已恢复为邮箱登录页，重新填写一次邮箱")
-                continue
-            if classification == "auth_error":
-                raise RuntimeError(
-                    "Codex 授权页返回认证错误：" + _oauth_state_for_log(page_state, classification)
-                ) from exc
-            if classification == "cloudflare_challenge":
-                raise RuntimeError(
-                    "Codex 授权页安全检查超时：" + _oauth_state_for_log(page_state, classification)
-                ) from exc
+    if landing_classification == "login_password":
+        landing_classification, landing_state = _switch_login_password_to_email_otp(driver, timeout=25)
+        if landing_classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+            return
+        if landing_classification != "email_otp":
             raise RuntimeError(
-                "Codex 授权页未出现邮箱输入框，且未进入可确认的后续步骤："
-                + _oauth_state_for_log(page_state, classification)
-            ) from exc
-
-    if not email_ready:
-        raise RuntimeError(f"Codex 邮箱登录步骤未就绪：{str(first_error)[:160]}")
+                "Codex 登录密码页切换验证码登录后状态异常："
+                + _oauth_state_for_log(landing_state, landing_classification)
+            )
+        email_state = "email_otp"
+    elif landing_classification == "email_otp":
+        email_state = "email_otp"
+    else:
+        email_state = _prepare_oauth_email_login(driver, email)
+    if email_state == "downstream":
+        return
 
     # 提交邮箱后不再执行任何全局“继续/授权/分支”兜底点击；后续只等待验证码页。
     # 避免页面已进入 OAuth consent 时误点授权按钮。

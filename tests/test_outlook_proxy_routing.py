@@ -94,6 +94,352 @@ print(json.dumps({"proxy": codex.SMS_PROXY}))
     }
 
 
+def test_bridge_can_enable_cloak_headed_mode_per_run(tmp_path):
+    result = _run_legacy(
+        """
+import json
+import bridge_runner
+from config import cloakbrowser
+bridge_runner.configure_legacy_runtime({"cloak_headless": False})
+print(json.dumps({"headless": cloakbrowser.CLOAK_HEADLESS}))
+""",
+        APP_DATA_DIR=str(tmp_path),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {"headless": False}
+
+
+def test_codex_oauth_recognizes_multilingual_cloudflare_pages():
+    result = _run_legacy(
+        """
+import json
+from core.roxy_codex_oauth import _classify_oauth_page_state
+print(json.dumps({
+    "english": _classify_oauth_page_state({"url": "https://auth.openai.com/oauth/authorize", "title": "Just a moment...", "bodyText": "Checking your browser"}),
+    "japanese": _classify_oauth_page_state({"url": "https://auth.openai.com/oauth/authorize", "title": "しばらくお待ちください", "bodyText": "セキュリティ検証の実行"}),
+    "chinese": _classify_oauth_page_state({"url": "https://auth.openai.com/oauth/authorize", "title": "请稍候", "bodyText": "正在验证"}),
+}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "english": "cloudflare_challenge",
+        "japanese": "cloudflare_challenge",
+        "chinese": "cloudflare_challenge",
+    }
+
+
+def test_codex_oauth_recognizes_login_password_page():
+    result = _run_legacy(
+        """
+import json
+from core.roxy_codex_oauth import _classify_oauth_page_state
+
+print(json.dumps({
+    "url": _classify_oauth_page_state({
+        "url": "https://auth.openai.com/log-in/password",
+        "title": "Enter your password",
+        "bodyText": "Log in or use a one-time code",
+        "inputs": [{"type": "password", "name": "password", "autocomplete": "current-password"}],
+        "actions": ["Continue", "Use a one-time code"],
+    }),
+    "input": _classify_oauth_page_state({
+        "url": "https://auth.openai.com/auth/continue",
+        "title": "Password",
+        "bodyText": "使用验证码登录",
+        "inputs": [{"type": "password", "name": "password"}],
+        "actions": ["使用验证码登录"],
+    }),
+}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "url": "login_password",
+        "input": "login_password",
+    }
+
+
+def test_codex_oauth_password_page_switches_to_email_code_login():
+    result = _run_legacy(
+        """
+import json
+from core import roxy_codex_oauth as oauth
+
+calls = {"fill": 0, "submit": 0, "switch": 0}
+oauth._fill_email_address_verified = lambda _driver, _email: calls.__setitem__("fill", calls["fill"] + 1)
+oauth._submit_email_step = lambda _driver: calls.__setitem__("submit", calls["submit"] + 1)
+oauth._wait_after_oauth_email_submit = lambda _driver, timeout=20: (
+    "login_password",
+    {"url": "https://auth.openai.com/log-in/password", "inputs": [{"type": "password"}], "actions": ["Use a one-time code"]},
+)
+def switch(_driver, timeout=25):
+    calls["switch"] += 1
+    return "email_otp", {"url": "https://auth.openai.com/email-verification"}
+oauth._switch_login_password_to_email_otp = switch
+oauth.human_delay = lambda _kind: None
+
+state = oauth._prepare_oauth_email_login(object(), "member@example.com", max_attempts=2)
+print(json.dumps({"state": state, "calls": calls}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "state": "email_otp",
+        "calls": {"fill": 1, "submit": 1, "switch": 1},
+    }
+
+
+def test_codex_oauth_clicks_passwordless_login_and_confirms_otp_page():
+    result = _run_legacy(
+        """
+import json
+from core import roxy_codex_oauth as oauth
+
+calls = {"click": 0, "state": 0}
+clock = [0.0]
+states = [
+    {"url": "https://auth.openai.com/log-in/password", "inputs": [{"type": "password"}], "actions": ["Use a one-time code"]},
+    {"url": "https://auth.openai.com/log-in/password", "inputs": [{"type": "password"}], "actions": ["Use a one-time code"]},
+    {"url": "https://auth.openai.com/log-in/password", "inputs": [], "actions": [], "bodyText": "Loading..."},
+    {"url": "https://auth.openai.com/email-verification", "inputs": [], "actions": [], "bodyText": "Loading..."},
+    {"url": "https://auth.openai.com/email-verification", "inputs": [{"name": "code", "autocomplete": "one-time-code"}], "actions": ["Continue"]},
+]
+def page_state(_driver):
+    calls["state"] += 1
+    return states.pop(0) if states else {"url": "https://auth.openai.com/email-verification", "inputs": [{"name": "code", "autocomplete": "one-time-code"}]}
+oauth._phone_page_state = page_state
+def click(_driver):
+    calls["click"] += 1
+    return {"ok": True, "reason": "clicked_passwordless_send_otp", "text": "Use a one-time code"}
+oauth._click_passwordless_signup_if_present = click
+oauth._raise_if_codex_cancelled = lambda: None
+oauth._extract_callback_url_from_any_window = lambda _driver: ""
+oauth.time.time = lambda: clock[0]
+oauth.time.sleep = lambda seconds: clock.__setitem__(0, clock[0] + float(seconds))
+
+classification, state = oauth._switch_login_password_to_email_otp(object(), timeout=25)
+print(json.dumps({"classification": classification, "url": state["url"], "calls": calls}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "classification": "email_otp",
+        "url": "https://auth.openai.com/email-verification",
+        "calls": {"click": 1, "state": 5},
+    }
+
+
+def test_codex_oauth_cloudflare_wait_extends_short_page_timeout():
+    result = _run_legacy(
+        """
+import json
+from core import roxy_codex_oauth as oauth
+
+clock = [0.0]
+states = [
+    {"url": "https://auth.openai.com/oauth/authorize", "title": "Just a moment...", "bodyText": "Checking your browser", "inputs": [], "actions": []},
+    {"url": "https://auth.openai.com/oauth/authorize", "title": "Just a moment...", "bodyText": "Checking your browser", "inputs": [], "actions": []},
+]
+email_state = {"url": "https://auth.openai.com/log-in", "title": "Welcome back - OpenAI", "bodyText": "", "inputs": [{"type": "email", "name": "email"}], "actions": ["Continue"]}
+
+oauth._roxy_cfg.ROXY_CHALLENGE_WAIT_SECONDS = 8
+oauth._raise_if_codex_cancelled = lambda: None
+oauth._extract_callback_url_from_any_window = lambda _driver: ""
+oauth._phone_page_state = lambda _driver: states.pop(0) if states else email_state
+oauth.time.time = lambda: clock[0]
+oauth.time.sleep = lambda seconds: clock.__setitem__(0, clock[0] + float(seconds))
+
+classification, state = oauth._wait_for_oauth_page_state(object(), timeout=1)
+print(json.dumps({"classification": classification, "elapsed": clock[0], "url": state.get("url")}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip())
+    assert payload["classification"] == "email_login"
+    assert payload["elapsed"] >= 3.5
+    assert payload["url"] == "https://auth.openai.com/log-in"
+
+
+def test_codex_oauth_retries_incomplete_email_on_same_login_page():
+    result = _run_legacy(
+        """
+import json
+from core import roxy_codex_oauth as oauth
+
+calls = {"fill": 0, "submit": 0}
+def fill(_driver, _email):
+    calls["fill"] += 1
+    if calls["fill"] == 1:
+        raise RuntimeError("email_value_not_ready: value=m")
+def submit(_driver):
+    calls["submit"] += 1
+
+oauth._fill_email_address_verified = fill
+oauth._submit_email_step = submit
+oauth._wait_for_oauth_page_state = lambda _driver, timeout=15: ("email_login", {"url": "https://auth.openai.com/log-in", "inputs": [{"type": "email", "value": "m"}], "actions": ["Continue"]})
+oauth._wait_after_oauth_email_submit = lambda _driver, timeout=20: ("email_otp", {"url": "https://auth.openai.com/email-verification"})
+oauth._email_input_value_state = lambda _driver: {"url": "https://auth.openai.com/log-in", "inputs": [{"value": "m"}]}
+oauth.human_delay = lambda _kind: None
+oauth.time.sleep = lambda _seconds: None
+
+state = oauth._prepare_oauth_email_login(object(), "member@example.com", max_attempts=3)
+print(json.dumps({"state": state, "calls": calls}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "state": "email_otp",
+        "calls": {"fill": 2, "submit": 1},
+    }
+
+
+def test_codex_oauth_atomically_refills_truncated_email_value():
+    result = _run_legacy(
+        """
+import json
+from core import roxy_codex_oauth as oauth
+
+calls = {"type": 0, "verify": 0, "direct": 0}
+def type_email(_driver, _email, timeout=None):
+    calls["type"] += 1
+def verify(_driver, email, timeout=1.5):
+    calls["verify"] += 1
+    if calls["verify"] == 1:
+        return False, {"inputs": [{"value": "m"}]}
+    return True, {"inputs": [{"value": email}]}
+def direct(_driver, email):
+    calls["direct"] += 1
+    return {"ok": True, "value": email}
+
+oauth._type_email_address = type_email
+oauth._wait_for_expected_email_value = verify
+oauth._set_email_value_with_native_events = direct
+oauth._raise_if_codex_cancelled = lambda: None
+
+oauth._fill_email_address_verified(object(), "member@example.com", attempts=3)
+print(json.dumps(calls))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "type": 1,
+        "verify": 2,
+        "direct": 1,
+    }
+
+
+def test_email_submit_does_not_pass_element_handle_between_driver_calls():
+    result = _run_legacy(
+        """
+import json
+from core import roxy_registration as registration
+
+class Driver:
+    def __init__(self):
+        self.calls = []
+    def execute_script(self, script, *args):
+        self.calls.append({"has_raw_buttons": "rawButtons" in script, "arg_types": [type(arg).__name__ for arg in args]})
+        if "rawButtons" in script:
+            return {"ok": True, "reason": "native_primary_submit", "targetAttrs": "type=submit", "primary": True}
+        return True
+
+driver = Driver()
+registration._is_oauth_consent_like = lambda _driver: False
+registration._assert_not_external_idp = lambda _driver, _stage: None
+registration.time.sleep = lambda _seconds: None
+ok = registration._submit_nearest_form_for_active_input(driver)
+print(json.dumps({"ok": ok, "calls": driver.calls}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip())
+    assert payload["ok"] is True
+    assert len(payload["calls"]) == 2
+    assert payload["calls"][0]["arg_types"] == ["str"]
+    assert payload["calls"][1]["arg_types"] == ["str"]
+
+
+def test_email_otp_is_written_atomically_and_verified_as_complete_value():
+    result = _run_legacy(
+        """
+import json
+from core import roxy_registration as registration
+
+class Driver:
+    current_url = "https://auth.openai.com/email-verification"
+    def __init__(self):
+        self.calls = []
+        self.value = ""
+    def execute_script(self, script, *args):
+        self.calls.append({"atomic": "const expectedCode" in script, "arg_types": [type(arg).__name__ for arg in args]})
+        if "const expectedCode" in script:
+            self.value = str(args[0])
+            return {"ok": True, "mode": "single", "count": 1, "values": [self.value], "aggregate": self.value}
+        return {"url": self.current_url, "count": 1, "mode": "single", "values": [self.value], "aggregate": self.value}
+
+driver = Driver()
+registration.time.sleep = lambda _seconds: None
+registration._type_otp(driver, "154645")
+print(json.dumps({"value": driver.value, "calls": driver.calls}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip())
+    assert payload["value"] == "154645"
+    assert payload["calls"] == [
+        {"atomic": True, "arg_types": ["str"]},
+        {"atomic": False, "arg_types": []},
+    ]
+
+
+def test_resend_email_otp_clicks_inside_page_and_confirms_submit_event():
+    result = _run_legacy(
+        """
+import json
+from core import roxy_registration as registration
+
+class Driver:
+    current_url = "https://auth.openai.com/email-verification"
+    def __init__(self):
+        self.calls = []
+    def execute_script(self, script, *args):
+        self.calls.append({"click_script": "target.click()" in script, "arg_types": [type(arg).__name__ for arg in args]})
+        if "target.click()" in script:
+            return {"ok": True, "reason": "submit_event", "clickFired": True, "submitFired": True,
+                    "text": "Resend email", "before": {"url": self.current_url, "timeOrigin": 1, "resourceCount": 0, "text": "Resend email"}}
+        return {"ok": True, "reason": "submit_event", "submitFired": True}
+
+driver = Driver()
+registration.time.sleep = lambda _seconds: None
+clicked = registration._click_resend_email_otp(driver, timeout=2)
+print(json.dumps({"clicked": clicked, "calls": driver.calls}))
+"""
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip())
+    assert payload["clicked"] == {
+        "ok": True,
+        "text": "Resend email",
+        "confirmation": "submit_event",
+    }
+    assert payload["calls"] == [
+        {"click_script": True, "arg_types": []},
+        {"click_script": False, "arg_types": ["dict"]},
+    ]
+
+
 def test_bridge_applies_codex_sms_overrides(tmp_path):
     result = _run_legacy(
         """
