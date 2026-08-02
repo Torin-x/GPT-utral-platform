@@ -59,6 +59,24 @@ type FilterValue =
   | 'codex_pending'
   | 'complete'
   | 'attention'
+  | 'terminal_all'
+  | 'terminal_link_ready'
+  | 'terminal_payment_failed'
+  | 'terminal_plus_recheck_failed'
+  | 'terminal_cancellation_failed'
+  | 'terminal_banned'
+  | 'terminal_not_eligible'
+  | 'terminal_uncertain'
+  | 'terminal_completed'
+  | 'terminal_cancelled'
+  | 'terminal_link_failed'
+  | 'codex_succeeded'
+  | 'codex_failed'
+  | 'codex_cancelled'
+  | 'codex_interrupted'
+  | 'codex_skipped'
+
+type BatchAction = '' | 'refresh_session' | 'verify_subscription' | 'run_codex' | 'cancel_subscription' | 'copy_emails' | 'copy_links' | 'copy_lines' | 'queue_for_run'
 
 type StateTone = 'success' | 'active' | 'error' | 'warning' | 'neutral'
 
@@ -123,6 +141,18 @@ const PAYMENT_ERROR_STATUSES = new Set(['error', 'failed', 'cancelled', 'expired
 const CODEX_ACTIVE_STATUSES = new Set(['queued', 'running'])
 const CODEX_ERROR_STATUSES = new Set(['failed', 'interrupted', 'deactivated'])
 const CODEX_TERMINAL_STATUSES = new Set(['succeeded', 'failed', 'cancelled', 'interrupted', 'skipped', 'deactivated'])
+const KAKAO_TERMINAL_WORKFLOW_STATUSES = new Set<KakaoWorkflowStatus>([
+  'link_ready',
+  'payment_failed',
+  'plus_recheck_failed',
+  'cancellation_failed',
+  'banned',
+  'not_eligible',
+  'uncertain',
+  'completed',
+  'cancelled',
+  'link_failed',
+])
 const EMPTY_SELECTED_ACCOUNT_IDS = new Set<string>()
 
 const KAKAO_STATUS_LABELS: Record<KakaoWorkflowStatus, [string, string]> = {
@@ -172,6 +202,34 @@ const FILTER_GROUPS: Array<{ labelZh: string; labelEn: string; options: Array<{ 
     options: [
       { value: 'complete', zh: '全流程完成', en: 'Full workflow complete' },
       { value: 'attention', zh: '需要处理', en: 'Needs attention' },
+    ],
+  },
+  {
+    labelZh: '业务终态',
+    labelEn: 'Workflow terminal states',
+    options: [
+      { value: 'terminal_all', zh: '全部终态', en: 'All terminal states' },
+      { value: 'terminal_completed', zh: '全流程完成', en: 'Workflow completed' },
+      { value: 'terminal_link_ready', zh: '链接已就绪', en: 'Link ready' },
+      { value: 'terminal_payment_failed', zh: '支付失败', en: 'Payment failed' },
+      { value: 'terminal_plus_recheck_failed', zh: 'Plus 复检失败', en: 'Plus verification failed' },
+      { value: 'terminal_cancellation_failed', zh: '取消续订失败', en: 'Renewal cancellation failed' },
+      { value: 'terminal_banned', zh: '账号已封禁', en: 'Account banned' },
+      { value: 'terminal_not_eligible', zh: '账号不符合条件', en: 'Account not eligible' },
+      { value: 'terminal_uncertain', zh: '终态待确认', en: 'Terminal state uncertain' },
+      { value: 'terminal_cancelled', zh: '任务已取消', en: 'Cancelled' },
+      { value: 'terminal_link_failed', zh: '提链失败', en: 'Link failed' },
+    ],
+  },
+  {
+    labelZh: 'Codex 终态',
+    labelEn: 'Codex terminal states',
+    options: [
+      { value: 'codex_succeeded', zh: 'Codex 成功', en: 'Codex succeeded' },
+      { value: 'codex_failed', zh: 'Codex 失败', en: 'Codex failed' },
+      { value: 'codex_cancelled', zh: 'Codex 已取消', en: 'Codex cancelled' },
+      { value: 'codex_interrupted', zh: 'Codex 已中断', en: 'Codex interrupted' },
+      { value: 'codex_skipped', zh: 'Codex 已跳过', en: 'Codex skipped' },
     ],
   },
 ]
@@ -593,6 +651,9 @@ function matchesFilter(meta: AccountMeta, filter: FilterValue) {
   if (filter === 'codex_pending') return meta.codexPending
   if (filter === 'complete') return meta.fullComplete
   if (filter === 'attention') return meta.needsAttention
+  if (filter === 'terminal_all') return KAKAO_TERMINAL_WORKFLOW_STATUSES.has(meta.workflowStatus)
+  if (filter.startsWith('terminal_')) return meta.workflowStatus === filter.slice('terminal_'.length)
+  if (filter.startsWith('codex_')) return meta.progressModel.codexStatus === filter.slice('codex_'.length)
   return true
 }
 
@@ -643,6 +704,42 @@ async function writeClipboard(value: string) {
   element.select()
   document.execCommand('copy')
   document.body.removeChild(element)
+}
+
+async function runWithConcurrency<T>(
+  values: T[],
+  concurrency: number,
+  worker: (value: T) => Promise<void>,
+  onProgress?: (done: number) => void,
+) {
+  let cursor = 0
+  let done = 0
+  const failures: Array<{ value: T; error: unknown }> = []
+  const workerCount = Math.max(1, Math.min(concurrency, values.length))
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (cursor < values.length) {
+      const index = cursor
+      cursor += 1
+      const value = values[index]
+      try {
+        await worker(value)
+      } catch (error) {
+        failures.push({ value, error })
+      } finally {
+        done += 1
+        onProgress?.(done)
+      }
+    }
+  }))
+  return failures
+}
+
+function uniqueAccounts(metas: AccountMeta[]) {
+  const unique = new Map<string, AccountMeta>()
+  metas.forEach((meta) => {
+    if (meta.accountId && !unique.has(meta.accountId)) unique.set(meta.accountId, meta)
+  })
+  return Array.from(unique.values())
 }
 
 function getPrimaryToken(account: any) {
@@ -713,6 +810,10 @@ export function KakaoAccountResults({
   const [verifyingAccountId, setVerifyingAccountId] = useState('')
   const [codexAccountId, setCodexAccountId] = useState('')
   const [retryingItemId, setRetryingItemId] = useState('')
+  const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(new Set())
+  const [batchAction, setBatchAction] = useState<BatchAction>('')
+  const [batchProgress, setBatchProgress] = useState({ done: 0, total: 0 })
+  const [batchAccountIds, setBatchAccountIds] = useState<Set<string>>(new Set())
   const [cancelledAccounts, setCancelledAccounts] = useState<Set<string>>(new Set())
   const [verifiedPlans, setVerifiedPlans] = useState<Record<string, string>>({})
   const [codexByAccount, setCodexByAccount] = useState<Record<string, any>>({})
@@ -827,9 +928,12 @@ export function KakaoAccountResults({
     return searchMatches && matchesFilter(meta, filter)
   })
   const effectiveSelectedAccountIds = selectedAccountIds || EMPTY_SELECTED_ACCOUNT_IDS
-  const selectableVisibleMetas = view === 'history' ? visibleMetas.filter((meta) => meta.selectable) : []
-  const allVisibleSelected = selectableVisibleMetas.length > 0
-    && selectableVisibleMetas.every((meta) => effectiveSelectedAccountIds.has(meta.accountId))
+  const selectedMetas = viewMetas.filter((meta) => selectedRowIds.has(meta.id))
+  const selectedAccountsForBatch = uniqueAccounts(selectedMetas)
+  const selectedRunEligibleMetas = selectedAccountsForBatch.filter((meta) => meta.selectable)
+  const selectedLinkedMetas = selectedMetas.filter((meta) => Boolean(meta.url))
+  const allVisibleSelected = visibleMetas.length > 0 && visibleMetas.every((meta) => selectedRowIds.has(meta.id))
+  const hiddenSelectedCount = Math.max(0, selectedMetas.length - visibleMetas.filter((meta) => selectedRowIds.has(meta.id)).length)
   const runningCount = viewMetas.filter((meta) => meta.active).length
   const linkedCount = viewMetas.filter((meta) => Boolean(meta.url)).length
   const attentionCount = viewMetas.filter((meta) => meta.needsAttention).length
@@ -842,27 +946,40 @@ export function KakaoAccountResults({
     }
   }, [expandedId, visibleMetas])
 
+  useEffect(() => {
+    const availableIds = new Set(viewMetas.map((meta) => meta.id))
+    setSelectedRowIds((current) => {
+      const next = new Set(Array.from(current).filter((id) => availableIds.has(id)))
+      return next.size === current.size ? current : next
+    })
+  }, [viewMetas])
+
   const switchView = (nextView: ViewMode) => {
     setView(nextView)
     setFilter('all')
     setSearch('')
     setExpandedId('')
+    setSelectedRowIds(new Set())
   }
 
-  const toggleHistoryAccount = (meta: AccountMeta) => {
-    if (!meta.selectable || selectionDisabled || !onSelectedAccountIdsChange) return
-    const next = new Set(effectiveSelectedAccountIds)
-    if (next.has(meta.accountId)) next.delete(meta.accountId)
-    else next.add(meta.accountId)
-    onSelectedAccountIdsChange(next)
+  const toggleBatchRow = (meta: AccountMeta) => {
+    if (batchAction) return
+    setSelectedRowIds((current) => {
+      const next = new Set(current)
+      if (next.has(meta.id)) next.delete(meta.id)
+      else next.add(meta.id)
+      return next
+    })
   }
 
-  const toggleVisibleHistoryAccounts = () => {
-    if (selectionDisabled || !onSelectedAccountIdsChange || selectableVisibleMetas.length === 0) return
-    const next = new Set(effectiveSelectedAccountIds)
-    if (allVisibleSelected) selectableVisibleMetas.forEach((meta) => next.delete(meta.accountId))
-    else selectableVisibleMetas.forEach((meta) => next.add(meta.accountId))
-    onSelectedAccountIdsChange(next)
+  const toggleVisibleBatchRows = () => {
+    if (batchAction || visibleMetas.length === 0) return
+    setSelectedRowIds((current) => {
+      const next = new Set(current)
+      if (allVisibleSelected) visibleMetas.forEach((meta) => next.delete(meta.id))
+      else visibleMetas.forEach((meta) => next.add(meta.id))
+      return next
+    })
   }
 
   const refresh = async () => {
@@ -1036,6 +1153,139 @@ export function KakaoAccountResults({
     }
   }
 
+  const runBatchAction = async (action: Exclude<BatchAction, ''>) => {
+    if (batchAction || selectedMetas.length === 0) return
+
+    if (action === 'copy_emails') {
+      const emails = Array.from(new Set(selectedMetas.map((meta) => meta.email).filter(Boolean)))
+      await copyValue(emails.join('\n'), 'batch-emails', t(language, `已复制 ${emails.length} 个账号邮箱。`, `${emails.length} account emails copied.`))
+      return
+    }
+    if (action === 'copy_links') {
+      const links = Array.from(new Set(selectedLinkedMetas.map((meta) => meta.url).filter(Boolean)))
+      await copyValue(links.join('\n'), 'batch-links', t(language, `已复制 ${links.length} 条提链链接。`, `${links.length} links copied.`))
+      return
+    }
+    if (action === 'queue_for_run') {
+      if (!onSelectedAccountIdsChange || selectionDisabled || selectedRunEligibleMetas.length === 0) return
+      const next = new Set(effectiveSelectedAccountIds)
+      selectedRunEligibleMetas.forEach((meta) => next.add(meta.accountId))
+      onSelectedAccountIdsChange(next)
+      setMessage(t(language, `已将 ${selectedRunEligibleMetas.length} 个可用账号加入下次韩国提链优先队列。`, `${selectedRunEligibleMetas.length} eligible accounts added to the next Kakao run priority queue.`))
+      return
+    }
+
+    let targets = selectedAccountsForBatch.filter((meta) => !meta.active)
+    if (action === 'cancel_subscription') targets = targets.filter((meta) => !meta.subscriptionCancelled)
+    if (action === 'run_codex') targets = targets.filter((meta) => !CODEX_ACTIVE_STATUSES.has(meta.progressModel.codexStatus))
+    if (targets.length === 0) {
+      setMessage(t(language, '当前选择中没有可执行该操作的终态账号。', 'No selected terminal account can run this action.'))
+      return
+    }
+    if (action === 'cancel_subscription' && !window.confirm(t(language, `确认批量取消 ${targets.length} 个账号的自动续订？`, `Cancel auto-renewal for ${targets.length} accounts?`))) return
+
+    setBatchAction(action)
+    setBatchProgress({ done: 0, total: targets.length })
+    setBatchAccountIds(new Set(targets.map((meta) => meta.accountId)))
+    setMessage('')
+    try {
+      if (action === 'run_codex') {
+        const ids = targets.map((meta) => Number(meta.accountId)).filter((id) => Number.isFinite(id) && id > 0)
+        const queuedAt = new Date().toISOString()
+        const previousCodex = new Map(targets.map((meta) => [meta.accountId, codexByAccount[meta.accountId]]))
+        setCodexByAccount((current) => {
+          const next = { ...current }
+          targets.forEach((meta) => {
+            next[meta.accountId] = { ...(next[meta.accountId] || {}), status: 'queued', queued_at: queuedAt, message: t(language, '正在提交批量补跑任务…', 'Submitting batch follow-up task…'), optimistic: true }
+          })
+          return next
+        })
+        let response: any
+        try {
+          response = await apiFetch('/tasks/codex-oauth', {
+            method: 'POST',
+            body: JSON.stringify({ platform: 'chatgpt', ids, browser_mode: 'legacy_cloak', concurrency: Math.min(3, ids.length) }),
+          })
+        } catch (caught) {
+          setCodexByAccount((current) => {
+            const next = { ...current }
+            previousCodex.forEach((previous, accountId) => {
+              if (previous) next[accountId] = previous
+              else delete next[accountId]
+            })
+            return next
+          })
+          throw caught
+        }
+        const taskId = String(response?.task_id || response?.id || '')
+        setCodexByAccount((current) => {
+          const next = { ...current }
+          targets.forEach((meta) => {
+            next[meta.accountId] = { ...(next[meta.accountId] || {}), status: 'queued', task_id: taskId, queued_at: queuedAt, message: t(language, '等待任务运行槽', 'Waiting for a task slot'), optimistic: false }
+          })
+          return next
+        })
+        setBatchProgress({ done: targets.length, total: targets.length })
+        setMessage(t(language, `已将 ${targets.length} 个账号加入 Codex 补跑队列。`, `${targets.length} accounts queued for Codex follow-up.`))
+        void loadCodexStatuses()
+        return
+      }
+
+      if (action === 'copy_lines') {
+        const lines: string[] = []
+        const failures = await runWithConcurrency(targets, 5, async (meta) => {
+          const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(meta.accountId)}/export-line`)
+          const line = String(response?.line || '').trim()
+          if (!line) throw new Error('Empty export line')
+          lines.push(line)
+        }, (done) => setBatchProgress({ done, total: targets.length }))
+        if (lines.length > 0) await writeClipboard(lines.join('\n'))
+        setMessage(t(language, `已复制 ${lines.length} 条账号整行${failures.length ? `，${failures.length} 条失败` : ''}。`, `${lines.length} account rows copied${failures.length ? `; ${failures.length} failed` : ''}.`))
+        return
+      }
+
+      const failures = await runWithConcurrency(targets, action === 'refresh_session' || action === 'cancel_subscription' ? 2 : 5, async (meta) => {
+        if (action === 'verify_subscription') {
+          const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(meta.accountId)}/subscription/verify`, { method: 'POST' })
+          const plan = String(response?.plan || 'unknown').toLowerCase()
+          setVerifiedPlans((current) => ({ ...current, [meta.accountId]: plan }))
+          return
+        }
+        if (action === 'cancel_subscription') {
+          await apiFetch(`/workbenches/accounts/${encodeURIComponent(meta.accountId)}/subscription/cancel`, { method: 'POST' })
+          setCancelledAccounts((current) => new Set(current).add(meta.accountId))
+          return
+        }
+        let response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(meta.accountId)}/session/refresh`, { method: 'POST' })
+        const actionId = String(response?.action_id || '')
+        if (!actionId) throw new Error('Refresh request did not return an action ID')
+        for (let attempt = 0; attempt < 120 && !['succeeded', 'failed'].includes(String(response?.status || '').toLowerCase()); attempt += 1) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1500))
+          response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(meta.accountId)}/session/refresh/${encodeURIComponent(actionId)}`)
+        }
+        if (String(response?.status || '').toLowerCase() !== 'succeeded') throw new Error(String(response?.message || 'Refresh AT/Session failed'))
+      }, (done) => setBatchProgress({ done, total: targets.length }))
+
+      const actionLabel = action === 'verify_subscription'
+        ? t(language, '订阅验证', 'subscription verification')
+        : action === 'cancel_subscription'
+          ? t(language, '取消续订', 'renewal cancellation')
+          : t(language, 'AT/Session 刷新', 'AT/session refresh')
+      setMessage(t(
+        language,
+        `批量${actionLabel}完成：成功 ${targets.length - failures.length}，失败 ${failures.length}。`,
+        `Batch ${actionLabel} finished: ${targets.length - failures.length} succeeded, ${failures.length} failed.`,
+      ))
+      await Promise.all([loadHistory(), onHistoryChanged?.()])
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setBatchAction('')
+      setBatchProgress({ done: 0, total: 0 })
+      setBatchAccountIds(new Set())
+    }
+  }
+
   const toggleDetails = (meta: AccountMeta) => {
     const nextExpanded = expandedId !== meta.id
     setExpandedId(nextExpanded ? meta.id : '')
@@ -1064,10 +1314,38 @@ export function KakaoAccountResults({
           ))}
         </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          {view === 'history' && onSelectedAccountIdsChange ? (
+          <Badge variant={selectedMetas.length > 0 ? 'default' : 'secondary'}>{t(language, `批量已选 ${selectedMetas.length}`, `${selectedMetas.length} selected for batch`)}</Badge>
+          {selectedMetas.length > 0 ? <Button type="button" variant="outline" size="sm" onClick={() => setSelectedRowIds(new Set())} disabled={Boolean(batchAction)}>{t(language, '清空批量选择', 'Clear batch selection')}</Button> : null}
+          {selectedMetas.length > 0 ? (
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <Button type="button" size="sm" disabled={Boolean(batchAction)}>
+                  {batchAction ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Ellipsis className="mr-1.5 h-3.5 w-3.5" />}
+                  {batchAction
+                    ? t(language, `处理中 ${batchProgress.done}/${batchProgress.total}`, `Processing ${batchProgress.done}/${batchProgress.total}`)
+                    : t(language, '批量操作', 'Batch actions')}
+                </Button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-80 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
+                  <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{t(language, `对 ${selectedMetas.length} 个账号执行`, `Run on ${selectedMetas.length} accounts`)}</DropdownMenu.Label>
+                  <ActionMenuItem icon={<RefreshCw className="h-4 w-4" />} title={t(language, '批量重新获取 AT', 'Refresh access tokens')} description={t(language, '终态账号并发执行省流无头登录', 'Run low-traffic headless sign-in for terminal accounts')} tone="emerald" disabled={selectedAccountsForBatch.every((meta) => meta.active)} onSelect={() => { void runBatchAction('refresh_session') }} />
+                  <ActionMenuItem icon={<ShieldCheck className="h-4 w-4" />} title={t(language, '批量验证订阅', 'Verify subscriptions')} description={t(language, '重新确认 Free / Plus 套餐终态', 'Recheck the Free / Plus terminal plan state')} tone="sky" disabled={selectedAccountsForBatch.every((meta) => meta.active)} onSelect={() => { void runBatchAction('verify_subscription') }} />
+                  <ActionMenuItem icon={<FileKey2 className="h-4 w-4" />} title={t(language, '批量补跑 Codex', 'Run Codex follow-up')} description={t(language, '将可用终态账号一次加入 OAuth 补跑队列', 'Queue eligible terminal accounts for OAuth follow-up')} tone="violet" disabled={selectedAccountsForBatch.every((meta) => meta.active || CODEX_ACTIVE_STATUSES.has(meta.progressModel.codexStatus))} onSelect={() => { void runBatchAction('run_codex') }} />
+                  <ActionMenuItem icon={<CircleStop className="h-4 w-4" />} title={t(language, '批量取消续订', 'Cancel renewals')} description={t(language, '使用注册代理关闭所选账号自动续订', 'Disable auto-renewal through registration proxies')} tone="red" disabled={selectedAccountsForBatch.every((meta) => meta.active || meta.subscriptionCancelled)} onSelect={() => { void runBatchAction('cancel_subscription') }} />
+                  {onSelectedAccountIdsChange ? <ActionMenuItem icon={<CheckCircle2 className="h-4 w-4" />} title={t(language, '加入下次提链优先队列', 'Prioritize for next run')} description={t(language, `${selectedRunEligibleMetas.length} 个可用 Free 账号可加入`, `${selectedRunEligibleMetas.length} eligible Free accounts can be added`)} tone="amber" disabled={selectionDisabled || selectedRunEligibleMetas.length === 0} onSelect={() => { void runBatchAction('queue_for_run') }} /> : null}
+                  <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
+                  <ActionMenuItem icon={<Mail className="h-4 w-4" />} title={t(language, '批量复制邮箱', 'Copy emails')} description={t(language, '每行一个邮箱地址', 'One email address per line')} tone="neutral" onSelect={() => { void runBatchAction('copy_emails') }} />
+                  <ActionMenuItem icon={<ExternalLink className="h-4 w-4" />} title={t(language, '批量复制提链链接', 'Copy links')} description={t(language, `${selectedLinkedMetas.length} 条已生成链接`, `${selectedLinkedMetas.length} generated links`)} tone="sky" disabled={selectedLinkedMetas.length === 0} onSelect={() => { void runBatchAction('copy_links') }} />
+                  <ActionMenuItem icon={<Clipboard className="h-4 w-4" />} title={t(language, '批量复制账号整行', 'Copy account rows')} description={t(language, '导出邮箱管理器五段格式', 'Export mailbox-manager five-field rows')} tone="emerald" disabled={selectedAccountsForBatch.length === 0} onSelect={() => { void runBatchAction('copy_lines') }} />
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
+          ) : null}
+          {view === 'history' && onSelectedAccountIdsChange && effectiveSelectedAccountIds.size > 0 ? (
             <>
-              <Badge variant={effectiveSelectedAccountIds.size > 0 ? 'default' : 'secondary'}>{t(language, `已选 ${effectiveSelectedAccountIds.size}`, `${effectiveSelectedAccountIds.size} selected`)}</Badge>
-              {effectiveSelectedAccountIds.size > 0 ? <Button type="button" variant="outline" size="sm" onClick={() => onSelectedAccountIdsChange(new Set())} disabled={selectionDisabled}>{t(language, '清空选择', 'Clear selection')}</Button> : null}
+              <Badge variant="warning">{t(language, `下次提链优先 ${effectiveSelectedAccountIds.size}`, `${effectiveSelectedAccountIds.size} prioritized for next run`)}</Badge>
+              <Button type="button" variant="outline" size="sm" onClick={() => onSelectedAccountIdsChange(new Set())} disabled={selectionDisabled}>{t(language, '清空优先队列', 'Clear priority queue')}</Button>
             </>
           ) : null}
           <Button type="button" variant="outline" size="sm" onClick={clearFailedHistory} disabled={clearingFailed || failedOrCancelledCount === 0} className="border-red-500/25 text-red-500 hover:bg-red-500/10">
@@ -1116,13 +1394,15 @@ export function KakaoAccountResults({
         <div className="whitespace-nowrap text-[11px] text-[var(--text-muted)]">{t(language, `显示 ${visibleMetas.length} / ${viewMetas.length}`, `${visibleMetas.length} / ${viewMetas.length} visible`)}</div>
       </div>
 
+      {hiddenSelectedCount > 0 ? <div className="border-b border-amber-500/20 bg-amber-500/10 px-4 py-2 text-[11px] text-amber-500">{t(language, `当前筛选隐藏了 ${hiddenSelectedCount} 个批量已选账号，执行操作时仍会包含它们。`, `${hiddenSelectedCount} selected accounts are hidden by the current filter and remain included in batch actions.`)}</div> : null}
+
       {message ? <div className="border-b border-[var(--border)] px-4 py-2 text-xs text-[var(--text-secondary)]">{message}</div> : null}
 
       <div className="overflow-x-auto">
         <table className="w-full min-w-[1120px] text-xs">
           <thead>
             <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]">
-              {view === 'history' ? <th className="w-12 px-4 py-2.5 text-left font-medium text-[var(--text-muted)]"><input type="checkbox" checked={allVisibleSelected} disabled={selectionDisabled || selectableVisibleMetas.length === 0} onChange={toggleVisibleHistoryAccounts} className="checkbox-accent" aria-label={allVisibleSelected ? t(language, '取消选择当前筛选账号', 'Clear visible accounts') : t(language, '选择当前筛选账号', 'Select visible accounts')} /></th> : null}
+              <th className="w-12 px-4 py-2.5 text-left font-medium text-[var(--text-muted)]"><input type="checkbox" checked={allVisibleSelected} disabled={Boolean(batchAction) || visibleMetas.length === 0} onChange={toggleVisibleBatchRows} className="checkbox-accent" aria-label={allVisibleSelected ? t(language, '取消当前筛选的批量选择', 'Clear visible batch selection') : t(language, '批量选择当前筛选账号', 'Select filtered accounts for batch actions')} /></th>
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '账号', 'Account')}</th>
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '套餐', 'Plan')}</th>
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '主流程', 'Main flow')}</th>
@@ -1133,7 +1413,7 @@ export function KakaoAccountResults({
           </thead>
           <tbody>
             {visibleMetas.length === 0 ? (
-              <tr><td colSpan={view === 'history' ? 7 : 6} className="px-4 py-14 text-center text-sm text-[var(--text-muted)]">{loadingForView
+              <tr><td colSpan={7} className="px-4 py-14 text-center text-sm text-[var(--text-muted)]">{loadingForView
                 ? t(language, '载入结果…', 'Loading results…')
                 : view === 'history' && historyError
                   ? t(language, `账号历史加载失败：${historyError}`, `Failed to load account history: ${historyError}`)
@@ -1143,11 +1423,11 @@ export function KakaoAccountResults({
               const rowSelected = selectedItemId === meta.id || expanded
               const canRetry = ['failed', 'interrupted', 'cancelled'].includes(meta.rawStatus)
               const accountActionBusy = Boolean(meta.accountId)
-                && (refreshingSessionAccountIds.has(meta.accountId) || [verifyingAccountId, codexAccountId, cancellingAccountId].includes(meta.accountId))
+                && (batchAccountIds.has(meta.accountId) || refreshingSessionAccountIds.has(meta.accountId) || [verifyingAccountId, codexAccountId, cancellingAccountId].includes(meta.accountId))
               const cancellationActive = Boolean(meta.accountId)
                 && cancellingAccountId === meta.accountId
               const busy = accountActionBusy || retryingItemId === meta.id
-              const codexStatus = normalizeCodexStatus(meta.codex?.status)
+              const codexStatus = meta.progressModel.codexStatus
               const codexActive = CODEX_ACTIVE_STATUSES.has(codexStatus)
               return (
                 <Fragment key={meta.id}>
@@ -1156,10 +1436,10 @@ export function KakaoAccountResults({
                     aria-selected={rowSelected}
                     className={cn('cursor-pointer border-b border-[var(--border)]/50 hover:bg-[var(--bg-hover)]', rowSelected && 'bg-[var(--accent-soft)]')}
                   >
-                    {view === 'history' ? <td onClick={(event) => event.stopPropagation()} className="px-4 py-3"><input type="checkbox" checked={effectiveSelectedAccountIds.has(meta.accountId)} disabled={selectionDisabled || !meta.selectable} onChange={() => toggleHistoryAccount(meta)} className="checkbox-accent" title={meta.selectionReason || undefined} aria-label={t(language, `选择 ${meta.email}`, `Select ${meta.email}`)} /></td> : null}
+                    <td onClick={(event) => event.stopPropagation()} className="px-4 py-3"><input type="checkbox" checked={selectedRowIds.has(meta.id)} disabled={Boolean(batchAction)} onChange={() => toggleBatchRow(meta)} className="checkbox-accent" aria-label={t(language, `批量选择 ${meta.email}`, `Select ${meta.email} for batch actions`)} /></td>
                     <td className="px-4 py-3">
                       <div className="max-w-64 truncate font-medium text-[var(--text-primary)]" title={meta.email}>{meta.email}</div>
-                      <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">#{meta.accountId || meta.id}</div>
+                      <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)]"><span>#{meta.accountId || meta.id}</span>{effectiveSelectedAccountIds.has(meta.accountId) ? <Badge variant="warning" className="px-1 py-0 text-[9px]">{t(language, '下次提链优先', 'Next-run priority')}</Badge> : null}</div>
                     </td>
                     <td className="px-4 py-3"><Badge variant={meta.planLabel === 'Plus' ? 'success' : meta.planLabel === 'Free' ? 'secondary' : 'warning'}>{meta.planLabel}</Badge></td>
                     <td className="px-4 py-3">
@@ -1185,11 +1465,11 @@ export function KakaoAccountResults({
                           <DropdownMenu.Portal>
                             <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
                               <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{t(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
-                              {canRetry ? <ActionMenuItem icon={retryingItemId === meta.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />} title={t(language, '补跑该账号', 'Retry this account')} description={t(language, '仅在没有生成链接或支付副作用时允许补跑', 'Retry only when no link or payment side effect exists')} tone="amber" disabled={Boolean(retryingItemId)} onSelect={() => { void retryAccount(meta) }} /> : null}
-                              <ActionMenuItem icon={refreshingSessionAccountIds.has(meta.accountId) ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} title={t(language, '重新获取 AT', 'Refresh access token')} description={t(language, '省流无头登录并更新 AT、Session 与 Cookie', 'Low-traffic headless sign-in updates the token, session, and cookies')} tone="emerald" disabled={!meta.accountId || refreshingSessionAccountIds.has(meta.accountId)} onSelect={() => { void refreshAccountSession(meta) }} />
-                              <ActionMenuItem icon={<ShieldCheck className="h-4 w-4" />} title={t(language, '验证订阅', 'Verify subscription')} description={t(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!meta.accountId || Boolean(verifyingAccountId)} onSelect={() => { void verifySubscription(meta) }} />
-                              <ActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? t(language, 'Codex 补跑中', 'Codex follow-up running') : t(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? t(language, '状态会自动刷新', 'Status refreshes automatically') : t(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!meta.accountId || Boolean(codexAccountId) || codexActive} onSelect={() => { void rerunCodex(meta) }} />
-                              <ActionMenuItem icon={cancellationActive ? <Loader2 className="h-4 w-4 animate-spin" /> : meta.subscriptionCancelled ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={meta.subscriptionCancelled ? t(language, '已取消续订', 'Renewal cancelled') : t(language, '取消订阅', 'Cancel subscription')} description={meta.subscriptionCancelled ? t(language, '取消结果已持久化', 'Cancellation is persisted') : t(language, '使用注册代理关闭自动续订', 'Disable auto-renewal through the registration proxy')} tone={meta.subscriptionCancelled ? 'emerald' : 'red'} disabled={!meta.accountId || Boolean(cancellingAccountId) || meta.subscriptionCancelled} onSelect={() => { void cancelSubscription(meta) }} />
+                              {canRetry ? <ActionMenuItem icon={retryingItemId === meta.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />} title={t(language, '补跑该账号', 'Retry this account')} description={t(language, '仅在没有生成链接或支付副作用时允许补跑', 'Retry only when no link or payment side effect exists')} tone="amber" disabled={Boolean(retryingItemId) || Boolean(batchAction)} onSelect={() => { void retryAccount(meta) }} /> : null}
+                              <ActionMenuItem icon={refreshingSessionAccountIds.has(meta.accountId) || batchAccountIds.has(meta.accountId) && batchAction === 'refresh_session' ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} title={t(language, '重新获取 AT', 'Refresh access token')} description={t(language, '省流无头登录并更新 AT、Session 与 Cookie', 'Low-traffic headless sign-in updates the token, session, and cookies')} tone="emerald" disabled={!meta.accountId || refreshingSessionAccountIds.has(meta.accountId) || Boolean(batchAction)} onSelect={() => { void refreshAccountSession(meta) }} />
+                              <ActionMenuItem icon={<ShieldCheck className="h-4 w-4" />} title={t(language, '验证订阅', 'Verify subscription')} description={t(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!meta.accountId || Boolean(verifyingAccountId) || Boolean(batchAction)} onSelect={() => { void verifySubscription(meta) }} />
+                              <ActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? t(language, 'Codex 补跑中', 'Codex follow-up running') : t(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? t(language, '状态会自动刷新', 'Status refreshes automatically') : t(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!meta.accountId || Boolean(codexAccountId) || codexActive || Boolean(batchAction)} onSelect={() => { void rerunCodex(meta) }} />
+                              <ActionMenuItem icon={cancellationActive ? <Loader2 className="h-4 w-4 animate-spin" /> : meta.subscriptionCancelled ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={meta.subscriptionCancelled ? t(language, '已取消续订', 'Renewal cancelled') : t(language, '取消订阅', 'Cancel subscription')} description={meta.subscriptionCancelled ? t(language, '取消结果已持久化', 'Cancellation is persisted') : t(language, '使用注册代理关闭自动续订', 'Disable auto-renewal through the registration proxy')} tone={meta.subscriptionCancelled ? 'emerald' : 'red'} disabled={!meta.accountId || Boolean(cancellingAccountId) || meta.subscriptionCancelled || Boolean(batchAction)} onSelect={() => { void cancelSubscription(meta) }} />
                               <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
                               <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{t(language, '复制账号资料', 'Copy account data')}</DropdownMenu.Label>
                               <ActionMenuItem icon={<Mail className="h-4 w-4" />} title={t(language, '复制邮箱', 'Copy email')} description={t(language, '复制账号邮箱地址', 'Copy the account email')} tone="neutral" onSelect={() => { void copyAccountMaterial(meta, 'email') }} />
@@ -1203,7 +1483,7 @@ export function KakaoAccountResults({
                   </tr>
                   {expanded ? (
                     <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]/35">
-                      <td colSpan={view === 'history' ? 7 : 6} className="px-4 py-3">
+                      <td colSpan={7} className="px-4 py-3">
                         <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-3">
                           <div className="flex flex-wrap items-start justify-between gap-3">
                             <div className="min-w-0"><div className="truncate text-sm font-semibold text-[var(--text-primary)]">{meta.email}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{t(language, '每个并发账号独立记录阶段；缺少历史计时的数据明确显示 —。', 'Each concurrent account has an independent timeline; unavailable legacy timings show —.')}</div></div>
