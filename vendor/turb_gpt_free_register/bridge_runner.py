@@ -1879,6 +1879,8 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
         "roxy_challenge_wait_seconds": "ROXY_CHALLENGE_WAIT_SECONDS",
         "roxy_challenge_max_profile_attempts": "ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS",
         "roxy_proxy_cooldown_seconds": "ROXY_PROXY_COOLDOWN_SECONDS",
+        "roxy_signin_cf_retries": "ROXY_SIGNIN_CF_RETRIES",
+        "roxy_signin_cf_retry_delay": "ROXY_SIGNIN_CF_RETRY_DELAY",
     }
     for source_key, target_key in int_settings.items():
         if config.get(source_key) not in (None, ""):

@@ -8,11 +8,13 @@ import random
 import re
 import string
 import time
+import uuid
 from html import unescape
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from config import roxybrowser as _cfg
+from config import proxy as _proxy_cfg
 from config import twofa as _twofa_cfg
 from core.account_export import save_account_data
 from core.email_provider import wait_for_otp, resolve_email_source
@@ -40,6 +42,8 @@ def _is_browser_session_lost(value) -> bool:
         "chrome not reachable",
         "not connected to devtools",
         "disconnected: unable to receive message from renderer",
+        "timed out receiving message from renderer",
+        "timeout receiving message from renderer",
         "no such window",
     )
     return any(marker in text for marker in markers)
@@ -55,21 +59,110 @@ def _cookie_value(driver, name: str) -> str:
     return ""
 
 
-def _open_chatgpt_signup_entry(driver, email: str) -> dict:
-    """Use K12's proven ChatGPT session bootstrap inside the real Roxy browser."""
-    driver.get("https://chatgpt.com/")
-    _wait_for_cloudflare_exit(driver, "初始化 ChatGPT 注册会话")
-    human_delay("navigate")
-
+def _ensure_chatgpt_device_id(driver) -> str:
     device_id = _cookie_value(driver, "oai-did")
-    csrf_cookie = _cookie_value(driver, "__Host-next-auth.csrf-token")
-    csrf_token = unquote(csrf_cookie).split("|", 1)[0]
-    if not device_id or not csrf_token:
+    if device_id:
+        return device_id
+    device_id = str(uuid.uuid4())
+    try:
+        driver.add_cookie({
+            "name": "oai-did",
+            "value": device_id,
+            "domain": ".chatgpt.com",
+            "path": "/",
+            "secure": True,
+            "sameSite": "Lax",
+        })
+    except Exception as exc:
         raise RoxyChallengeError(
-            "ChatGPT 注册会话缺少 oai-did/CSRF，切换新 Profile 和代理"
-        )
+            f"ChatGPT 注册会话无法写入 oai-did：{type(exc).__name__}: {str(exc)[:120]}"
+        ) from exc
+    return device_id
 
+
+def _looks_like_cloudflare_payload(value: str) -> bool:
+    text = str(value or "").lower()
+    return any(marker in text for marker in (
+        "challenges.cloudflare.com",
+        "cdn-cgi/challenge-platform",
+        "__cf_chl",
+        "cf-chl-",
+        "just a moment",
+        "checking your browser",
+        "performing security verification",
+        "security verification",
+    ))
+
+
+def _response_diagnostic(result: dict) -> str:
+    fields = []
+    for key, label in (
+        ("status", "status"),
+        ("contentType", "content-type"),
+        ("cfRay", "cf-ray"),
+        ("url", "url"),
+    ):
+        value = str(result.get(key) or "").strip()
+        if value:
+            fields.append(f"{label}={value[:180]}")
+    return " ".join(fields) or "response metadata unavailable"
+
+
+def _fetch_chatgpt_csrf(driver) -> str:
     result = driver.execute_async_script(r"""
+    const done = arguments[arguments.length - 1];
+    fetch('/api/auth/csrf', {
+      method: 'GET',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: {accept: 'application/json'},
+    })
+      .then(async response => ({
+        status: response.status,
+        url: response.url,
+        contentType: response.headers.get('content-type') || '',
+        cfRay: response.headers.get('cf-ray') || '',
+        text: await response.text(),
+      }))
+      .then(done)
+      .catch(error => done({error: String(error)}));
+    """) or {}
+    if result.get("error"):
+        raise RoxyChallengeError(f"获取 ChatGPT CSRF 网络失败：{str(result['error'])[:180]}")
+
+    body = str(result.get("text") or "")
+    content_type = str(result.get("contentType") or "").lower()
+    if "text/html" in content_type or _looks_like_cloudflare_payload(body):
+        logger.warning(
+            "%s[Cloudflare] CSRF 接口返回验证页：%s",
+            _log_prefix(driver),
+            _response_diagnostic(result),
+        )
+        driver.get("https://chatgpt.com/api/auth/csrf")
+        _wait_for_cloudflare_exit(driver, "获取 ChatGPT CSRF")
+        try:
+            body = str(driver.find_element("tag name", "body").text or "").strip()
+        except Exception:
+            body = ""
+
+    try:
+        payload = json.loads(body)
+    except Exception as exc:
+        compact_body = re.sub(r"\s+", " ", body)[:160]
+        raise RoxyChallengeError(
+            f"ChatGPT CSRF 返回非 JSON：{_response_diagnostic(result)} body={compact_body}"
+        ) from exc
+    csrf_token = str(payload.get("csrfToken") or "") if isinstance(payload, dict) else ""
+    if not csrf_token:
+        csrf_cookie = _cookie_value(driver, "__Host-next-auth.csrf-token")
+        csrf_token = unquote(csrf_cookie).split("|", 1)[0]
+    if not csrf_token:
+        raise RoxyChallengeError(f"ChatGPT CSRF 响应缺少 csrfToken：{_response_diagnostic(result)}")
+    return csrf_token
+
+
+def _post_chatgpt_signin(driver, email: str, csrf_token: str, device_id: str) -> dict:
+    return driver.execute_async_script(r"""
     const email = arguments[0];
     const csrfToken = arguments[1];
     const deviceId = arguments[2];
@@ -92,18 +185,116 @@ def _open_chatgpt_signup_entry(driver, email: str) -> dict:
       headers: {accept: '*/*', 'content-type': 'application/x-www-form-urlencoded'},
       body: body.toString(),
     })
-      .then(async response => ({status: response.status, payload: await response.json()}))
+      .then(async response => ({
+        status: response.status,
+        url: response.url,
+        contentType: response.headers.get('content-type') || '',
+        cfRay: response.headers.get('cf-ray') || '',
+        text: await response.text(),
+      }))
       .then(done)
       .catch(error => done({error: String(error)}));
     """, email, csrf_token, device_id) or {}
 
+
+def _recover_chatgpt_signin_cloudflare(driver, response: dict, timeout: int | None = None) -> bool:
+    """Keep the current Profile alive, wait for CF to settle, then retry signin."""
+    wait_seconds = max(1, int(timeout if timeout is not None else getattr(_cfg, "ROXY_CHALLENGE_WAIT_SECONDS", 45)))
+    response_body = str(response.get("text") or response.get("body") or "")
+    challenge_url = _extract_cloudflare_challenge_url(response_body, base_url="https://chatgpt.com")
+    try:
+        if challenge_url:
+            logger.warning(
+                "%s[Cloudflare] signin POST 返回挑战页，保留当前 Profile 并打开挑战 URL，被动等待最多 %ss",
+                _log_prefix(driver),
+                wait_seconds,
+            )
+            driver.get(challenge_url)
+            _wait_for_cloudflare_exit(driver, "ChatGPT signin 安全验证", timeout=wait_seconds)
+        else:
+            # Some managed-challenge responses do not expose a reusable URL.  Returning
+            # to the same-origin page and pausing preserves the browser fingerprint,
+            # cookies and proxy session instead of immediately burning a new Profile.
+            driver.get("https://chatgpt.com/")
+            _wait_for_cloudflare_exit(driver, "ChatGPT signin 403 后恢复", timeout=wait_seconds)
+            passive_wait = min(wait_seconds, max(1, int(getattr(_cfg, "ROXY_SIGNIN_CF_RETRY_DELAY", 15) or 15)))
+            logger.warning(
+                "%s[Cloudflare] signin 响应未提供挑战 URL，保留当前 Profile 静置 %ss 后刷新 CSRF 重试",
+                _log_prefix(driver),
+                passive_wait,
+            )
+            end = time.time() + passive_wait
+            while time.time() < end:
+                _check_manual_stop()
+                time.sleep(min(1.0, max(0.0, end - time.time())))
+
+        driver.get("https://chatgpt.com/")
+        _wait_for_cloudflare_exit(driver, "signin 重试前返回 ChatGPT", timeout=wait_seconds)
+        return True
+    except RoxyChallengeError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "%s[Cloudflare] 当前 Profile 的 signin 恢复失败：%s: %s",
+            _log_prefix(driver),
+            type(exc).__name__,
+            str(exc)[:180],
+        )
+        return False
+
+
+def _open_chatgpt_signup_entry(driver, email: str) -> dict:
+    """Use K12's proven ChatGPT session bootstrap inside the real Roxy browser."""
+    driver.get("https://chatgpt.com/")
+    _wait_for_cloudflare_exit(driver, "初始化 ChatGPT 注册会话")
+    human_delay("navigate")
+
+    device_id = _ensure_chatgpt_device_id(driver)
+    same_profile_retries = max(0, int(getattr(_cfg, "ROXY_SIGNIN_CF_RETRIES", 2) or 0))
+    result = {}
+    for signin_attempt in range(1, same_profile_retries + 2):
+        csrf_token = _fetch_chatgpt_csrf(driver)
+        result = _post_chatgpt_signin(driver, email, csrf_token, device_id)
+
+        response_text = str(result.get("text") or "") if isinstance(result, dict) else ""
+        content_type = str(result.get("contentType") or "").lower() if isinstance(result, dict) else ""
+        if "text/html" not in content_type and not _looks_like_cloudflare_payload(response_text):
+            break
+
+        logger.warning(
+            "%s[Cloudflare] ChatGPT signin POST 被阻断：attempt=%s/%s %s",
+            _log_prefix(driver),
+            signin_attempt,
+            same_profile_retries + 1,
+            _response_diagnostic(result),
+        )
+        if signin_attempt > same_profile_retries:
+            raise RoxyChallengeError(
+                f"ChatGPT 注册入口返回 Cloudflare HTML，当前 Profile 内重试仍未放行：{_response_diagnostic(result)}"
+            )
+        if not _recover_chatgpt_signin_cloudflare(driver, result):
+            raise RoxyChallengeError(
+                f"ChatGPT 注册入口返回 Cloudflare HTML，当前 Profile 无法进入等待恢复：{_response_diagnostic(result)}"
+            )
+
     status = int(result.get("status") or 0) if isinstance(result, dict) else 0
-    payload = result.get("payload") if isinstance(result, dict) else None
+    response_text = str(result.get("text") or "") if isinstance(result, dict) else ""
+    content_type = str(result.get("contentType") or "").lower() if isinstance(result, dict) else ""
+    if "text/html" in content_type or _looks_like_cloudflare_payload(response_text):
+        raise RoxyChallengeError(
+            f"ChatGPT 注册入口返回 Cloudflare HTML：{_response_diagnostic(result)}"
+        )
+    try:
+        payload = json.loads(response_text) if response_text else None
+    except Exception:
+        payload = None
     auth_url = str(payload.get("url") or "") if isinstance(payload, dict) else ""
     if status != 200 or not auth_url:
         error = str(result.get("error") or "missing authorize URL") if isinstance(result, dict) else "invalid response"
+        compact_response = re.sub(r"\s+", " ", response_text)[:160]
         raise RoxyChallengeError(
-            f"K12 风格注册入口初始化失败：status={status or '-'} error={error[:160]}"
+            f"K12 风格注册入口初始化失败：{_response_diagnostic(result)} "
+            f"error={error[:120]} body={compact_response}"
         )
 
     parsed = urlparse(auth_url)
@@ -176,6 +367,12 @@ def _wait_for_cloudflare_exit(driver, stage: str, timeout: int | None = None) ->
     state = _auth_page_state(driver)
     if _is_browser_session_lost(state):
         raise RoxyChallengeError(f"{stage} 时浏览器会话已失效")
+    state_text = " ".join(str(state.get(key) or "") for key in ("url", "title", "text", "error")).lower()
+    if "chrome-error://" in state_text or any(marker in state_text for marker in (
+        "err_timed_out", "err_proxy_connection_failed", "err_tunnel_connection_failed",
+        "err_connection_reset", "err_connection_closed", "err_name_not_resolved",
+    )):
+        raise RoxyChallengeError(f"{stage} 时代理/网络访问失败：{state_text[:180]}")
     if not _is_cloudflare_challenge_state(state):
         return
 
@@ -374,7 +571,7 @@ def _create_account_response_detail(response: dict) -> str:
     return json.dumps(compact or payload, ensure_ascii=False)[:500]
 
 
-def _extract_cloudflare_challenge_url(response_body: str) -> str:
+def _extract_cloudflare_challenge_url(response_body: str, base_url: str = "https://auth.openai.com") -> str:
     value = unescape(str(response_body or ""))
     patterns = (
         r'cUPMDTk:\s*"([^"]+)"',
@@ -390,7 +587,7 @@ def _extract_cloudflare_challenge_url(response_body: str) -> str:
         if raw.startswith("http://") or raw.startswith("https://"):
             return raw
         if raw.startswith("/"):
-            return f"https://auth.openai.com{raw}"
+            return f"{base_url.rstrip('/')}{raw}"
     return ""
 
 
@@ -1261,6 +1458,21 @@ def _click_resend_email_otp(driver, timeout: int = 20) -> dict:
                         logger.info("%s[OTP] 已触发重新发送验证码：text=%s confirmation=%s", _log_prefix(driver), result.get("text") or "-", confirmation.get("reason"))
                         return {"ok": True, "text": result.get("text") or "", "confirmation": confirmation.get("reason")}
                 last = f"resend_click_not_confirmed: click={result}, confirmation={confirmation}"
+                # The current OpenAI page often keeps the resend button and body text
+                # unchanged even though its React click handler accepted the request.
+                # A real DOM click is sufficient to continue polling; treating the lack
+                # of toast/navigation as fatal incorrectly aborts otherwise healthy runs.
+                if result.get("clickFired"):
+                    logger.warning(
+                        "%s[OTP] 重发按钮点击事件已触发但页面无显式确认，继续等待新验证码：text=%s",
+                        _log_prefix(driver),
+                        result.get("text") or "-",
+                    )
+                    return {
+                        "ok": True,
+                        "text": result.get("text") or "",
+                        "confirmation": "click_event_unconfirmed",
+                    }
                 break
             last = result
         except Exception as exc:
@@ -2689,18 +2901,21 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
 
 def run_roxy_registration(email: str, name: str, birthday: str, proxy: str = None, otp_code: str = None, batch_dir: Path | None = None) -> dict:
     """Roxy 注册入口：挑战失败时冷却代理，并用新代理和新 Profile 重试。"""
-    from config import proxy as _proxy_cfg
-
     explicit_proxy = str(proxy or "").strip()
-    use_pool = bool(getattr(_cfg, "ROXY_CREATE_USE_PROXY_POOL", False)) and not explicit_proxy
-    max_profiles = max(1, int(getattr(_cfg, "ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS", 3))) if use_pool else 1
+    configured_attempts = max(1, int(getattr(_cfg, "ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS", 3)))
+    proxy_pool = [str(value or "").strip() for value in (getattr(_proxy_cfg, "PROXY_POOL", []) or []) if str(value or "").strip()]
+    use_pool = bool(proxy_pool) or bool(getattr(_cfg, "ROXY_CREATE_USE_PROXY_POOL", False))
+    max_profiles = configured_attempts if (explicit_proxy or use_pool) else 1
     excluded: set[str] = set()
     last_error: Exception | None = None
 
     for profile_attempt in range(1, max_profiles + 1):
-        selected_proxy = explicit_proxy or (_proxy_cfg.pick_proxy(exclude=set(excluded)) if use_pool else "")
+        if profile_attempt == 1 and explicit_proxy:
+            selected_proxy = explicit_proxy
+        else:
+            selected_proxy = _proxy_cfg.pick_proxy(exclude=set(excluded)) if use_pool else ""
         if use_pool and not selected_proxy:
-            last_error = RoxyChallengeError("代理池中没有未冷却且未在本轮使用过的节点")
+            last_error = RoxyChallengeError("代理池中没有未冷却且未在本轮使用过的其他节点")
             break
         logger.info(
             "[Roxy注册][恢复] 启动 Profile %s/%s，代理=%s",
@@ -2734,8 +2949,12 @@ def run_roxy_registration(email: str, name: str, birthday: str, proxy: str = Non
             if profile_attempt < max_profiles:
                 human_delay("api")
 
-    attempt_label = f"{max_profiles} 个独立 Profile/代理节点" if use_pool else "1 个独立 Profile/系统网络"
-    message = f"Cloudflare 验证持续阻断，已尝试 {attempt_label}"
+    attempted_profiles = max(1, len(excluded)) if explicit_proxy or use_pool else 1
+    if explicit_proxy or use_pool:
+        attempt_label = f"{attempted_profiles} 个独立 Profile/代理节点"
+    else:
+        attempt_label = "1 个独立 Profile/系统网络"
+    message = f"Cloudflare/注册会话持续阻断，已尝试 {attempt_label}"
     if last_error:
         message = f"{message}: {last_error}"
     try:
