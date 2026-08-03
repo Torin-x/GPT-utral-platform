@@ -83,12 +83,13 @@ def _rewrite_loopback_endpoint(value: str | None, replacement_host: str) -> str 
 
 
 def _mask_proxy(proxy_url: str) -> str:
-    parsed = urlparse(str(proxy_url or "").strip())
+    raw = str(proxy_url or "").strip()
+    parsed = urlparse(normalize_proxy_url(raw))
     if parsed.username or parsed.password:
         host = parsed.hostname or ""
         port = f":{parsed.port}" if parsed.port else ""
         return f"{parsed.scheme}://***:***@{host}{port}"
-    return str(proxy_url or "").strip()
+    return raw
 
 
 def _proxy_url_to_roxy_info(proxy_url: str) -> dict:
@@ -531,6 +532,12 @@ class RoxyBrowserClient:
                 "already creating",
                 "creation in progress",
                 "try again later",
+                "status code 503",
+                "status code 502",
+                "status code 504",
+                "http 503",
+                "http 502",
+                "http 504",
             )
         )
 
