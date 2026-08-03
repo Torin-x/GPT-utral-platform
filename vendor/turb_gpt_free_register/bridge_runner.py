@@ -1897,6 +1897,17 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
     local_proxy = str(config.get("local_proxy") or "").strip()
     if local_proxy:
         roxy_config.ROXY_PROXY_CHAIN_CLASH_URL = local_proxy
+        # The workbench resolves ``local_proxy`` from the project's global
+        # proxy setting before invoking the legacy bridge. Treat that route as
+        # the default Roxy gateway so provider SOCKS/HTTP proxies are reached
+        # through the configured local port instead of being dialled directly.
+        # Keep an explicit per-profile flag as an opt-out.
+        if "roxy_proxy_chain_enabled" not in config:
+            roxy_config.ROXY_PROXY_CHAIN_ENABLED = True
+    elif "roxy_proxy_chain_enabled" not in config:
+        # Config modules are process-global and reused by later registrations;
+        # do not leak an earlier task's local chain into a task with no route.
+        roxy_config.ROXY_PROXY_CHAIN_ENABLED = False
 
 
 @contextmanager
