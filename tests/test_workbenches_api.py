@@ -1028,6 +1028,55 @@ def test_account_list_can_sort_by_plus_confirmation_time():
     assert newer_item["plus_confirmed_at"] == "2026-07-27T02:00:00Z"
 
 
+def test_account_list_page_does_not_reload_every_matching_account(monkeypatch):
+    with Session(engine) as session:
+        session.add_all(
+            [
+                AccountModel(
+                    platform="chatgpt",
+                    email=f"paged-account-{index:03d}@example.com",
+                    password="pw",
+                )
+                for index in range(225)
+            ]
+        )
+        session.commit()
+
+    repository = WorkbenchesRepository()
+    original_list_accounts = repository.list_accounts
+    list_calls: list[tuple[int, int]] = []
+
+    def counted_list_accounts(**kwargs):
+        list_calls.append((int(kwargs["page"]), int(kwargs["page_size"])))
+        return original_list_accounts(**kwargs)
+
+    monkeypatch.setattr(repository, "list_accounts", counted_list_accounts)
+    statements: list[str] = []
+
+    def record_statement(_conn, _cursor, statement, _parameters, _context, _executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record_statement)
+    try:
+        listed = WorkbenchesService(repository).list_accounts(
+            page=2,
+            page_size=20,
+            sort_by="recent_plus",
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", record_statement)
+
+    assert listed["total"] == 225
+    assert len(listed["items"]) == 20
+    assert list_calls == [(2, 20)]
+    recent_plus_sort_queries = [
+        statement
+        for statement in statements
+        if "json_extract(workbench_run_items.result_json" in statement.lower()
+    ]
+    assert len(recent_plus_sort_queries) == 1
+
+
 def test_kakao_module_results_return_newest_runs_first(client):
     from core.account_graph import patch_account_graph
 

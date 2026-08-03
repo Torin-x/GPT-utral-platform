@@ -2090,34 +2090,12 @@ class WorkbenchesService:
             validity_status=validity_status,
             display_status=display_status,
             codex_status=normalized_codex_status,
+            codex_export_status=(
+                "" if normalized_upi_status else normalized_export_status
+            ),
             sort_by=sort_by,
             activity_module=activity_module,
         )
-
-        def load_all_base_matches() -> list[AccountModel]:
-            all_models: list[AccountModel] = []
-            source_page = 1
-            matched_total = 0
-            while True:
-                matched_total, page_models = self.repository.list_accounts(
-                    search=search,
-                    page=source_page,
-                    page_size=200,
-                    platform=platform,
-                    plan=plan,
-                    validity_status=validity_status,
-                    display_status=display_status,
-                    codex_status=normalized_codex_status,
-                    sort_by=sort_by,
-                    activity_module=activity_module,
-                )
-                if not page_models:
-                    break
-                all_models.extend(page_models)
-                if len(all_models) >= matched_total:
-                    break
-                source_page += 1
-            return all_models
 
         if normalized_upi_status and total > len(models):
             all_models = list(models)
@@ -2140,10 +2118,12 @@ class WorkbenchesService:
                 all_models.extend(page_models)
                 source_page += 1
             models = all_models
-        workflow_by_id = _latest_upi_workflows([int(model.id or 0) for model in models])
-        matched_models: list[AccountModel]
+        workflow_by_id = _latest_upi_workflows(
+            [int(model.id or 0) for model in models]
+        )
+        summary_account_ids: list[int] | None = None
         if normalized_upi_status:
-            matched_models = [
+            workflow_models = [
                 model
                 for model in models
                 if workflow_by_id.get(
@@ -2152,53 +2132,46 @@ class WorkbenchesService:
                 )["status"]
                 == normalized_upi_status
             ]
+            summary_account_ids = [int(model.id or 0) for model in workflow_models]
+            matched_models = workflow_models
+            if normalized_export_status:
+                exported_ids = self.repository.filter_account_ids_by_codex_export_status(
+                    summary_account_ids,
+                    normalized_export_status,
+                )
+                matched_models = [
+                    model
+                    for model in workflow_models
+                    if int(model.id or 0) in exported_ids
+                ]
             total = len(matched_models)
             start = (max(1, int(page or 1)) - 1) * max(1, min(int(page_size or 50), 200))
             models = matched_models[start : start + max(1, min(int(page_size or 50), 200))]
-        else:
-            if max(1, int(page or 1)) == 1 and total <= len(models):
-                matched_models = list(models)
-            else:
-                matched_models = load_all_base_matches()
-        summary_models = list(matched_models)
-        if normalized_export_status:
-            export_candidates = matched_models if normalized_upi_status else load_all_base_matches()
-            candidate_ids = [int(model.id or 0) for model in export_candidates]
-            with Session(engine) as session:
-                candidate_overviews = {
-                    int(item.account_id): item
-                    for item in session.exec(
-                        select(AccountOverviewModel).where(
-                            AccountOverviewModel.account_id.in_(candidate_ids)
-                        )
-                    ).all()
-                }
-
-            def matches_export_status(model: AccountModel) -> bool:
-                account_id = int(model.id or 0)
-                overview = candidate_overviews.get(account_id)
-                codex = dict(overview.get_summary().get("codex_oauth") or {}) if overview else {}
-                exported = int(codex.get("exported_count") or 0) > 0
-                return exported if normalized_export_status == "exported" else not exported
-
-            matched_models = [model for model in export_candidates if matches_export_status(model)]
-            total = len(matched_models)
-            start = (max(1, int(page or 1)) - 1) * max(1, min(int(page_size or 50), 200))
-            models = matched_models[start : start + max(1, min(int(page_size or 50), 200))]
-            workflow_by_id = _latest_upi_workflows([int(model.id or 0) for model in models])
         items: list[dict[str, Any]] = []
-        summary = {"total": 0, "matched": total, "plus": 0, "free": 0, "unknown": 0, "valid": 0, "invalid": 0, "exported": 0, "unexported": 0, "codex_exportable": 0, "codex_incomplete": 0, "codex_exported": 0, "codex_unexported": 0}
-        summary.update({f"codex_{status}": 0 for status in CODEX_STATUSES})
+        summary = self.repository.get_account_list_summary(
+            search=search,
+            platform=platform,
+            plan=plan,
+            validity_status=validity_status,
+            display_status=display_status,
+            codex_status=normalized_codex_status,
+            account_ids=summary_account_ids,
+        )
+        summary["matched"] = total
         page_account_ids = [int(model.id or 0) for model in models if int(model.id or 0) > 0]
         upi_pool_by_id = self.repository.get_upi_account_pool_states(page_account_ids)
         with Session(engine) as session:
-            account_query = select(AccountModel)
-            if platform:
-                account_query = account_query.where(AccountModel.platform == platform)
-            account_models = session.exec(account_query).all()
             overview_by_id = {
                 int(item.account_id): item
-                for item in session.exec(select(AccountOverviewModel)).all()
+                for item in (
+                    session.exec(
+                        select(AccountOverviewModel).where(
+                            AccountOverviewModel.account_id.in_(page_account_ids)
+                        )
+                    ).all()
+                    if page_account_ids
+                    else []
+                )
             }
             plus_confirmation_by_id: dict[int, str] = {}
             if page_account_ids:
@@ -2232,9 +2205,16 @@ class WorkbenchesService:
             } if page_account_ids else {}
             credential_keys_by_id: dict[int, set[str]] = {}
             has_token_by_id: set[int] = set()
-            for credential in session.exec(
-                select(AccountCredentialModel).where(AccountCredentialModel.scope == "platform")
-            ).all():
+            credential_rows = (
+                session.exec(
+                    select(AccountCredentialModel)
+                    .where(AccountCredentialModel.scope == "platform")
+                    .where(AccountCredentialModel.account_id.in_(page_account_ids))
+                ).all()
+                if page_account_ids
+                else []
+            )
+            for credential in credential_rows:
                 if str(credential.value or "").strip():
                     credential_keys_by_id.setdefault(int(credential.account_id), set()).add(
                         str(credential.key or "")
@@ -2273,54 +2253,6 @@ class WorkbenchesService:
                         exportable = False
                     mailbox_by_id[account_id] = (source, exportable)
             required_export_keys = {"access_token", "id_token", "account_id"}
-            summary["total"] = len(
-                {
-                    (str(model.platform or ""), str(model.email or "").strip().casefold())
-                    for model in account_models
-                }
-            )
-            summary["matched"] = len(matched_models)
-            for account_model in summary_models:
-                account_overview = overview_by_id.get(int(account_model.id or 0))
-                state = str(getattr(account_overview, "plan_state", "") or "unknown").lower()
-                name = str(getattr(account_overview, "plan_name", "") or "").lower()
-                if state == "subscribed" or name == "plus":
-                    summary["plus"] += 1
-                elif state == "free":
-                    summary["free"] += 1
-                else:
-                    summary["unknown"] += 1
-                validity = str(getattr(account_overview, "validity_status", "") or "unknown").lower()
-                if validity == "valid":
-                    summary["valid"] += 1
-                elif validity == "invalid":
-                    summary["invalid"] += 1
-                codex_state = normalize_codex_status(
-                    getattr(account_overview, "codex_status", "")
-                    if account_overview
-                    else ""
-                )
-                codex_summary = (
-                    dict(account_overview.get_summary().get("codex_oauth") or {})
-                    if account_overview
-                    else {}
-                )
-                if int(codex_summary.get("exported_count") or 0) > 0:
-                    summary["exported"] += 1
-                else:
-                    summary["unexported"] += 1
-                summary[f"codex_{codex_state}"] += 1
-                if codex_state == "succeeded":
-                    if required_export_keys.issubset(
-                        credential_keys_by_id.get(int(account_model.id or 0), set())
-                    ):
-                        summary["codex_exportable"] += 1
-                        if int(codex_summary.get("exported_count") or 0) > 0:
-                            summary["codex_exported"] += 1
-                        else:
-                            summary["codex_unexported"] += 1
-                    else:
-                        summary["codex_incomplete"] += 1
             for detached in models:
                 model = detached
                 overview = overview_by_id.get(int(model.id or 0))
