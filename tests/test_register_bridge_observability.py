@@ -258,6 +258,53 @@ def test_roxy_proxy_parser_accepts_scheme_less_authenticated_http_proxy():
     assert info["proxyPassword"] == "secret"
 
 
+def test_roxy_proxy_mask_hides_scheme_less_credentials():
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    masked = client_module._mask_proxy("proxy-user:proxy-secret@proxy.example:10000")
+
+    assert masked == "http://***:***@proxy.example:10000"
+
+
+def test_roxy_profile_create_retries_local_api_upstream_503(monkeypatch):
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    monkeypatch.setattr(client_module._cfg, "ROXY_WORKSPACE_ID", "workspace-1")
+    monkeypatch.setattr(client_module._cfg, "ROXY_PROFILE_CREATE_PAYLOAD", {"name": "test"})
+    monkeypatch.setattr(client_module._cfg, "ROXY_CREATE_WAIT_TIMEOUT", 30)
+    monkeypatch.setattr(client_module._cfg, "ROXY_CREATE_RETRY_DELAY", 2)
+    responses = iter([
+        RuntimeError("Roxy API 返回失败 POST /browser/create: Request failed with status code 503"),
+        {"code": 0, "data": {"dirId": "profile-after-503"}},
+    ])
+    sleeps = []
+    client = client_module.RoxyBrowserClient()
+
+    def fake_request(*_args, **_kwargs):
+        result = next(responses)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(client, "request", fake_request)
+    monkeypatch.setattr(client_module.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    assert client.create_profile() == "profile-after-503"
+    assert sleeps == [2.0]
+
+
 def test_roxy_profile_create_does_not_retry_ambiguous_transport_timeout(monkeypatch):
     original_path = list(sys.path)
     try:
