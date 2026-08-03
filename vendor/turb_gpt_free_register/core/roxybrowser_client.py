@@ -92,6 +92,23 @@ def _mask_proxy(proxy_url: str) -> str:
     return raw
 
 
+def _startup_params_with_headless(value: object, *, headless: bool) -> str:
+    """Keep Roxy's persisted startupParam aligned with the headless setting."""
+    if isinstance(value, (list, tuple)):
+        raw_values = value
+    else:
+        raw_values = str(value or "").split(";")
+    params = [
+        str(item).strip()
+        for item in raw_values
+        if str(item).strip()
+        and not str(item).strip().lower().startswith("--headless")
+    ]
+    if headless:
+        params.append("--headless=new")
+    return ";".join(params)
+
+
 def _proxy_url_to_roxy_info(proxy_url: str) -> dict:
     """
     将 config/proxy.py 里的代理 URL 转成 Roxy /browser/create 的 proxyInfo。
@@ -411,6 +428,7 @@ class RoxyBrowserClient:
         proxy_url: str | None = None,
         *,
         use_configured_proxy_pool: bool = True,
+        headless: bool | None = None,
     ) -> str:
         body = dict(getattr(_cfg, "ROXY_PROFILE_CREATE_PAYLOAD", {}) or {})
         default_os, random_os = _resolve_profile_os(
@@ -437,6 +455,18 @@ class RoxyBrowserClient:
             body.setdefault("projectId", project_id)
         if payload:
             body.update(payload)
+        effective_headless = (
+            bool(getattr(_cfg, "ROXY_OPEN_HEADLESS", False))
+            if headless is None
+            else bool(headless)
+        )
+        # Roxy regenerates and re-fetches random fingerprints immediately
+        # before launch. That refresh overwrites args appended only by
+        # /browser/open, so persist the Chromium flag on the profile itself.
+        body["startupParam"] = _startup_params_with_headless(
+            body.get("startupParam"),
+            headless=effective_headless,
+        )
 
         selected_proxy = str(proxy_url or "").strip()
         if selected_proxy:
@@ -562,6 +592,11 @@ class RoxyBrowserClient:
         profile_payload: dict | None = None,
     ) -> RoxyOpenResult:
         one_profile = bool(getattr(_cfg, "ROXY_ONE_PROFILE_PER_ACCOUNT", True))
+        effective_headless = (
+            bool(getattr(_cfg, "ROXY_OPEN_HEADLESS", False))
+            if headless is None
+            else bool(headless)
+        )
         configured_pid = self._normalize_profile_id(profile_id if profile_id is not None else getattr(_cfg, "ROXY_PROFILE_ID", ""))
         if one_profile and configured_pid:
             raise RuntimeError(
@@ -576,6 +611,7 @@ class RoxyBrowserClient:
                 payload=profile_payload,
                 proxy_url=proxy_url,
                 use_configured_proxy_pool=use_configured_proxy_pool,
+                headless=effective_headless,
             )
             created_by_run = True
             logger.info("[Roxy] 已创建临时环境：%s", pid)
@@ -589,11 +625,19 @@ class RoxyBrowserClient:
         params.setdefault("forceOpen", True)
         # ROXY_OPEN_HEADLESS 是显式开关，优先级应高于 ROXY_OPEN_EXTRA_PARAMS，
         # 否则 extra 里残留 headless=False 会导致 WebUI 保存无头后仍弹窗口。
-        params["headless"] = (
-            bool(getattr(_cfg, "ROXY_OPEN_HEADLESS", False))
-            if headless is None
-            else bool(headless)
-        )
+        params["headless"] = effective_headless
+        # Roxy 4.0.0 accepts the ``headless`` field but may still launch its
+        # Chromium core with launchOptions.headless=false.  Its OpenAPI route
+        # forwards ``args`` into startupParam, so keep an explicit Chromium
+        # flag in sync with the UI setting as the reliable enforcement path.
+        open_args = [
+            str(value)
+            for value in (params.get("args") or [])
+            if str(value).strip() and not str(value).strip().lower().startswith("--headless")
+        ]
+        if params["headless"]:
+            open_args.append("--headless=new")
+        params["args"] = open_args
         logger.info("[Roxy] open 参数：profile=%s headless=%s keep_open=%s", pid, params.get("headless"), getattr(_cfg, "ROXY_KEEP_BROWSER_OPEN", False))
         try:
             result = self.request(

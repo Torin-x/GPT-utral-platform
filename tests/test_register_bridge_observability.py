@@ -325,6 +325,128 @@ def test_roxy_profile_payload_enables_random_fingerprint(monkeypatch):
     assert captured["randomFingerprint"] is True
 
 
+def test_roxy_profile_open_enforces_headless_chromium_flag(monkeypatch):
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    monkeypatch.setattr(client_module._cfg, "ROXY_ONE_PROFILE_PER_ACCOUNT", False)
+    monkeypatch.setattr(client_module._cfg, "ROXY_OPEN_HEADLESS", True)
+    monkeypatch.setattr(client_module._cfg, "ROXY_OPEN_EXTRA_PARAMS", {"args": ["--disable-notifications"]})
+    captured = {}
+    client = client_module.RoxyBrowserClient()
+
+    def fake_request(_method, path, **kwargs):
+        assert path == client_module._cfg.ROXY_OPEN_PATH
+        captured.update(kwargs["json_body"])
+        return {"code": 0, "data": {"http": "127.0.0.1:9222"}}
+
+    monkeypatch.setattr(client, "request", fake_request)
+
+    opened = client.open_profile(profile_id="profile-headless")
+
+    assert opened.profile_id == "profile-headless"
+    assert captured["headless"] is True
+    assert captured["args"] == ["--disable-notifications", "--headless=new"]
+
+
+def test_roxy_profile_create_persists_headless_startup_param(monkeypatch):
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    monkeypatch.setattr(client_module._cfg, "ROXY_OPEN_HEADLESS", True)
+    monkeypatch.setattr(client_module._cfg, "ROXY_RANDOM_FINGERPRINT", True)
+    monkeypatch.setattr(client_module._cfg, "ROXY_WORKSPACE_ID", "workspace-headless")
+    monkeypatch.setattr(client_module._cfg, "ROXY_PROJECT_ID", "project-headless")
+    monkeypatch.setattr(
+        client_module._cfg,
+        "ROXY_PROFILE_CREATE_PAYLOAD",
+        {"startupParam": "--disable-notifications;--headless=old"},
+    )
+    captured = {}
+    client = client_module.RoxyBrowserClient()
+
+    def fake_request(_method, _path, **kwargs):
+        captured.update(kwargs["json_body"])
+        return {"code": 0, "data": {"dirId": "profile-created-headless"}}
+
+    monkeypatch.setattr(client, "request", fake_request)
+
+    assert client.create_profile(use_configured_proxy_pool=False) == "profile-created-headless"
+    assert captured["randomFingerprint"] is True
+    assert captured["startupParam"] == "--disable-notifications;--headless=new"
+
+
+def test_roxy_profile_open_passes_headless_to_profile_creation(monkeypatch):
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    monkeypatch.setattr(client_module._cfg, "ROXY_ONE_PROFILE_PER_ACCOUNT", True)
+    monkeypatch.setattr(client_module._cfg, "ROXY_OPEN_HEADLESS", False)
+    captured = {}
+    client = client_module.RoxyBrowserClient()
+
+    def fake_create_profile(**kwargs):
+        captured.update(kwargs)
+        return "profile-created-by-open"
+
+    def fake_request(_method, path, **kwargs):
+        assert path == client_module._cfg.ROXY_OPEN_PATH
+        return {"code": 0, "data": {"http": "127.0.0.1:9222"}}
+
+    monkeypatch.setattr(client, "create_profile", fake_create_profile)
+    monkeypatch.setattr(client, "request", fake_request)
+
+    client.open_profile(headless=True, use_configured_proxy_pool=False)
+
+    assert captured["headless"] is True
+
+
+def test_roxy_profile_open_removes_headless_flag_when_disabled(monkeypatch):
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    monkeypatch.setattr(client_module._cfg, "ROXY_ONE_PROFILE_PER_ACCOUNT", False)
+    monkeypatch.setattr(client_module._cfg, "ROXY_OPEN_HEADLESS", False)
+    monkeypatch.setattr(
+        client_module._cfg,
+        "ROXY_OPEN_EXTRA_PARAMS",
+        {"args": ["--headless=new", "--disable-notifications"]},
+    )
+    captured = {}
+    client = client_module.RoxyBrowserClient()
+
+    def fake_request(_method, _path, **kwargs):
+        captured.update(kwargs["json_body"])
+        return {"code": 0, "data": {"http": "127.0.0.1:9222"}}
+
+    monkeypatch.setattr(client, "request", fake_request)
+
+    client.open_profile(profile_id="profile-headed")
+
+    assert captured["headless"] is False
+    assert captured["args"] == ["--disable-notifications"]
+
+
 def test_roxy_registration_closes_proxy_chain_when_browser_exit_mismatches(monkeypatch):
     registration_module = _load_vendor_roxy_registration()
 
