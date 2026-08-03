@@ -2621,15 +2621,17 @@ class WorkbenchesService:
         key = _normalized_module(module_key)
         return {"run": self.repository.get_active_run(key)}
 
-    def get_run(self, run_id: str) -> dict | None:
+    def get_run(self, run_id: str, *, include_items: bool = True) -> dict | None:
         run = self.repository.get_run(str(run_id or ""))
         if not run:
             return None
-        return {
+        result = {
             "run": run,
-            "items": self.repository.list_items(run["id"]),
             "task": self._get_task(run["task_id"]),
         }
+        if include_items:
+            result["items"] = self.repository.list_items(run["id"])
+        return result
 
     def list_results(self, run_id: str, *, page: int = 1, page_size: int = 50) -> dict | None:
         run = self.repository.get_run(str(run_id or ""))
