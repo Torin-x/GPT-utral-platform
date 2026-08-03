@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import {
   Activity,
@@ -708,7 +708,8 @@ export function KakaoAccountResults({
   const [historyPageSize, setHistoryPageSize] = useState(20)
   const [expandedId, setExpandedId] = useState('')
   const [historyItems, setHistoryItems] = useState<any[]>([])
-  const [historyLoading, setHistoryLoading] = useState(true)
+  const [historyTotal, setHistoryTotal] = useState(0)
+  const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState('')
   const [copied, setCopied] = useState('')
   const [refreshing, setRefreshing] = useState(false)
@@ -722,31 +723,49 @@ export function KakaoAccountResults({
   const [verifiedPlans, setVerifiedPlans] = useState<Record<string, string>>({})
   const [codexByAccount, setCodexByAccount] = useState<Record<string, any>>({})
   const [message, setMessage] = useState('')
+  const historyRequestIdRef = useRef(0)
 
-  const loadHistory = useCallback(async () => {
+  const loadHistory = useCallback(async (signal?: AbortSignal) => {
+    const requestId = ++historyRequestIdRef.current
     setHistoryLoading(true)
     setHistoryError('')
+    setHistoryItems([])
     try {
-      const response = await apiFetch('/workbenches/kakao/results?page=1&page_size=1000')
-      setHistoryItems(Array.isArray(response?.items) ? response.items : Array.isArray(response) ? response : [])
+      const response = await apiFetch(`/workbenches/kakao/results?page=${historyPage}&page_size=${historyPageSize}`, { signal })
+      if (requestId !== historyRequestIdRef.current) return
+      const nextItems = Array.isArray(response?.items) ? response.items : Array.isArray(response) ? response : []
+      const nextTotal = Number(response?.total ?? nextItems.length)
+      setHistoryItems(nextItems)
+      setHistoryTotal(Number.isFinite(nextTotal) ? Math.max(0, nextTotal) : 0)
     } catch (caught) {
+      if (requestId !== historyRequestIdRef.current || (caught as { name?: string })?.name === 'AbortError') return
       setHistoryError(caught instanceof Error ? caught.message : String(caught))
     } finally {
-      setHistoryLoading(false)
+      if (requestId === historyRequestIdRef.current) setHistoryLoading(false)
     }
-  }, [])
+  }, [historyPage, historyPageSize])
 
-  useEffect(() => { void loadHistory() }, [loadHistory])
+  useEffect(() => {
+    if (view !== 'history') return undefined
+    const controller = new AbortController()
+    void loadHistory(controller.signal)
+    return () => controller.abort()
+  }, [loadHistory, view])
 
   const currentSourceItems = useMemo(
     () => currentRunId ? items.filter((item) => String(item?.run_id || '') === currentRunId) : items,
     [currentRunId, items],
   )
   const historySourceItems = useMemo(() => {
-    return dedupeHistoryByEmail([...historyItems, ...currentSourceItems])
-  }, [currentSourceItems, historyItems])
+    return dedupeHistoryByEmail(historyItems)
+  }, [historyItems])
 
-  const accountIds = useMemo(() => Array.from(new Set(historySourceItems.map((item) => Number(item?.account_id || runItemResult(item).account_id || 0)).filter((id) => Number.isFinite(id) && id > 0))), [historySourceItems])
+  const viewSourceItems = useMemo(
+    () => view === 'current' ? currentSourceItems : historySourceItems,
+    [currentSourceItems, historySourceItems, view],
+  )
+
+  const accountIds = useMemo(() => Array.from(new Set(viewSourceItems.map((item) => Number(item?.account_id || runItemResult(item).account_id || 0)).filter((id) => Number.isFinite(id) && id > 0))), [viewSourceItems])
   const accountIdsKey = accountIds.join(',')
 
   const loadCodexStatuses = useCallback(async () => {
@@ -779,7 +798,7 @@ export function KakaoAccountResults({
   }, [accountIdsKey, onCodexStatusesChange])
 
   const queuedFollowupKey = useMemo(
-    () => historySourceItems
+    () => viewSourceItems
       .map((item) => {
         const queued = queuedCodexFollowup(item)
         if (!queued) return ''
@@ -790,14 +809,14 @@ export function KakaoAccountResults({
       .filter(Boolean)
       .sort()
       .join(','),
-    [historySourceItems],
+    [viewSourceItems],
   )
 
   useEffect(() => {
     void loadCodexStatuses()
   }, [loadCodexStatuses, queuedFollowupKey])
 
-  const hasPendingPersistedFollowup = historySourceItems.some((item) => {
+  const hasPendingPersistedFollowup = viewSourceItems.some((item) => {
     const queued = queuedCodexFollowup(item)
     if (!queued) return false
     const result = runItemResult(item)
@@ -811,32 +830,28 @@ export function KakaoAccountResults({
     return !liveTaskId || !liveUpdatedAt || followupRecordedAt >= liveUpdatedAt
   })
   const hasActiveCodex = hasPendingPersistedFollowup
-    || Object.values(codexByAccount).some((codex: any) => CODEX_ACTIVE_STATUSES.has(normalizeCodexStatus(codex?.status)))
+    || accountIds.some((accountId) => CODEX_ACTIVE_STATUSES.has(normalizeCodexStatus(codexByAccount[String(accountId)]?.status)))
   useEffect(() => {
     if (!hasActiveCodex) return undefined
     const timer = window.setInterval(() => { void loadCodexStatuses() }, 2500)
     return () => window.clearInterval(timer)
   }, [hasActiveCodex, loadCodexStatuses])
 
-  const viewSourceItems = useMemo(
-    () => view === 'current' ? currentSourceItems : historySourceItems,
-    [currentSourceItems, historySourceItems, view],
-  )
   const viewMetas = useMemo(
     () => viewSourceItems.map((item) => buildAccountMeta(item, codexByAccount, verifiedPlans, cancelledAccounts, language, paymentEnabled, codexEnabled)),
     [cancelledAccounts, codexByAccount, codexEnabled, language, paymentEnabled, verifiedPlans, viewSourceItems],
   )
   const normalizedSearch = search.trim().toLowerCase()
+  const historyFiltersActive = Boolean(normalizedSearch) || filter !== 'all'
   const visibleMetas = viewMetas.filter((meta) => {
     const searchMatches = !normalizedSearch || meta.email.toLowerCase().includes(normalizedSearch) || meta.accountId.includes(normalizedSearch) || meta.id.includes(normalizedSearch)
     return searchMatches && matchesFilter(meta, filter)
   })
-  const historyPageCount = Math.max(1, Math.ceil(visibleMetas.length / historyPageSize))
+  const historyPageCount = Math.max(1, Math.ceil(historyTotal / historyPageSize))
   const effectiveHistoryPage = Math.min(historyPage, historyPageCount)
   const historyPageStart = (effectiveHistoryPage - 1) * historyPageSize
-  const displayedMetas = view === 'history'
-    ? visibleMetas.slice(historyPageStart, historyPageStart + historyPageSize)
-    : visibleMetas
+  const historyPageEnd = Math.min(historyPageStart + historyItems.length, historyTotal)
+  const displayedMetas = visibleMetas
   const effectiveSelectedAccountIds = selectedAccountIds || EMPTY_SELECTED_ACCOUNT_IDS
   const selectableVisibleMetas = view === 'history' ? displayedMetas.filter((meta) => meta.selectable) : []
   const allVisibleSelected = selectableVisibleMetas.length > 0
@@ -844,7 +859,6 @@ export function KakaoAccountResults({
   const runningCount = viewMetas.filter((meta) => meta.active).length
   const linkedCount = viewMetas.filter((meta) => Boolean(meta.url)).length
   const attentionCount = viewMetas.filter((meta) => meta.needsAttention).length
-  const failedOrCancelledCount = historySourceItems.filter((item) => FAILURE_STATUSES.has(String(item?.status || item?.result_status || '').trim().toLowerCase())).length
   const loadingForView = view === 'current' ? loading : historyLoading
 
   useEffect(() => {
@@ -881,11 +895,16 @@ export function KakaoAccountResults({
     onSelectedAccountIdsChange(next)
   }
 
+  const reloadVisibleResults = () => Promise.all([
+    ...(view === 'history' ? [loadHistory()] : []),
+    onHistoryChanged?.(),
+  ])
+
   const refresh = async () => {
     setRefreshing(true)
     setMessage('')
     try {
-      await Promise.all([loadHistory(), onHistoryChanged?.(), loadCodexStatuses()])
+      await Promise.all([reloadVisibleResults(), loadCodexStatuses()])
       setMessage(t(language, '状态已刷新。', 'Status refreshed.'))
     } catch (caught) {
       setMessage(caught instanceof Error ? caught.message : String(caught))
@@ -895,13 +914,13 @@ export function KakaoAccountResults({
   }
 
   const clearFailedHistory = async () => {
-    if (!window.confirm(t(language, `确认清空 ${failedOrCancelledCount} 条失败、取消或中断记录？成功提链不会删除。`, `Clear ${failedOrCancelledCount} failed, cancelled, or interrupted records? Successful links will be kept.`))) return
+    if (!window.confirm(t(language, '确认清空所有失败、取消或中断记录？成功提链不会删除。', 'Clear all failed, cancelled, or interrupted records? Successful links will be kept.'))) return
     setClearingFailed(true)
     setMessage('')
     try {
       const response = await apiFetch('/workbenches/kakao/results/clear-failed', { method: 'POST' })
       setMessage(t(language, `已清空 ${Number(response?.deleted_items || 0)} 条失败记录。`, `${Number(response?.deleted_items || 0)} failed records cleared.`))
-      await Promise.all([loadHistory(), onHistoryChanged?.()])
+      await reloadVisibleResults()
     } catch (caught) {
       setMessage(caught instanceof Error ? caught.message : String(caught))
     } finally {
@@ -957,7 +976,7 @@ export function KakaoAccountResults({
         `${meta.email} 已重新获取 AT 和 Session${response?.token_changed ? '，AT 已更新' : ''}。`,
         `${meta.email} refreshed its access token and session${response?.token_changed ? '; the token changed' : ''}.`,
       ))
-      await Promise.all([loadHistory(), onHistoryChanged?.()])
+      await reloadVisibleResults()
     } catch (caught) {
       setMessage(caught instanceof Error ? caught.message : String(caught))
     } finally {
@@ -995,7 +1014,7 @@ export function KakaoAccountResults({
       setMessage(response?.already_cancelled
         ? t(language, `${meta.email} 已经取消续订。`, `${meta.email} was already set not to renew.`)
         : t(language, `${meta.email} 已取消续订。`, `${meta.email} auto-renewal was cancelled.`))
-      await Promise.all([loadHistory(), onHistoryChanged?.()])
+      await reloadVisibleResults()
     } catch (caught) {
       setMessage(caught instanceof Error ? caught.message : String(caught))
     } finally {
@@ -1044,7 +1063,7 @@ export function KakaoAccountResults({
       const response = await apiFetch(`/workbenches/kakao/items/${encodeURIComponent(meta.id)}/retry`, { method: 'POST' })
       setMessage(t(language, '已为该账号创建新的补跑任务。', 'A new retry run was created for this account.'))
       onRunCreated?.(response)
-      await Promise.all([loadHistory(), onHistoryChanged?.()])
+      await reloadVisibleResults()
     } catch (caught) {
       setMessage(caught instanceof Error ? caught.message : String(caught))
     } finally {
@@ -1064,7 +1083,7 @@ export function KakaoAccountResults({
         <div className="flex flex-wrap gap-1 rounded-lg bg-[var(--bg-input)] p-1" role="tablist" aria-label={t(language, '账号视图', 'Account view')}>
           {([
             ['current', t(language, '当前任务', 'Current run'), currentSourceItems.length],
-            ['history', t(language, '账号历史', 'Account history'), historySourceItems.length],
+            ['history', t(language, '账号历史', 'Account history'), historyTotal],
           ] as Array<[ViewMode, string, number]>).map(([key, label, count]) => (
             <button
               key={key}
@@ -1086,10 +1105,10 @@ export function KakaoAccountResults({
               {effectiveSelectedAccountIds.size > 0 ? <Button type="button" variant="outline" size="sm" onClick={() => onSelectedAccountIdsChange(new Set())} disabled={selectionDisabled}>{t(language, '清空选择', 'Clear selection')}</Button> : null}
             </>
           ) : null}
-          <Button type="button" variant="outline" size="sm" onClick={clearFailedHistory} disabled={clearingFailed || failedOrCancelledCount === 0} className="border-red-500/25 text-red-500 hover:bg-red-500/10">
+          {view === 'history' ? <Button type="button" variant="outline" size="sm" onClick={clearFailedHistory} disabled={clearingFailed || historyTotal === 0} className="border-red-500/25 text-red-500 hover:bg-red-500/10">
             {clearingFailed ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1.5 h-3.5 w-3.5" />}
-            {t(language, `清空失败/取消 ${failedOrCancelledCount}`, `Clear failed/cancelled ${failedOrCancelledCount}`)}
-          </Button>
+            {t(language, '清空失败/取消', 'Clear failed/cancelled')}
+          </Button> : null}
           <Button type="button" variant="outline" size="sm" onClick={() => { void refresh() }} disabled={refreshing}>
             <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', refreshing && 'animate-spin')} />{t(language, '刷新状态', 'Refresh status')}
           </Button>
@@ -1112,15 +1131,15 @@ export function KakaoAccountResults({
 
       <div className="flex flex-col gap-3 border-b border-[var(--border)] px-4 py-3 lg:flex-row lg:items-end">
         <label className="min-w-0 flex-1 text-[11px] font-medium text-[var(--text-secondary)]">
-          {t(language, '搜索账号', 'Search account')}
+          {view === 'history' ? t(language, '搜索当前页账号', 'Search current page') : t(language, '搜索账号', 'Search account')}
           <span className="relative mt-1 block">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
-            <input value={search} onChange={(event) => { setSearch(event.target.value); setHistoryPage(1) }} type="search" placeholder={t(language, '邮箱或账号 ID', 'Email or account ID')} className="control-surface control-surface-compact w-full !pl-9" />
+            <input value={search} onChange={(event) => setSearch(event.target.value)} type="search" placeholder={t(language, '邮箱或账号 ID', 'Email or account ID')} className="control-surface control-surface-compact w-full !pl-9" />
           </span>
         </label>
         <label className="min-w-56 text-[11px] font-medium text-[var(--text-secondary)]">
-          {t(language, '状态筛选', 'Status filter')}
-          <select value={filter} onChange={(event) => { setFilter(event.target.value as FilterValue); setHistoryPage(1) }} className="control-surface control-surface-compact mt-1 w-full" aria-label={t(language, '状态筛选', 'Status filter')}>
+          {view === 'history' ? t(language, '筛选当前页状态', 'Filter current page') : t(language, '状态筛选', 'Status filter')}
+          <select value={filter} onChange={(event) => setFilter(event.target.value as FilterValue)} className="control-surface control-surface-compact mt-1 w-full" aria-label={t(language, '状态筛选', 'Status filter')}>
             <option value="all">{t(language, '全部状态', 'All statuses')}</option>
             {FILTER_GROUPS.map((group) => (
               <optgroup key={group.labelEn} label={t(language, group.labelZh, group.labelEn)}>
@@ -1129,8 +1148,12 @@ export function KakaoAccountResults({
             ))}
           </select>
         </label>
-        <div className="whitespace-nowrap text-[11px] text-[var(--text-muted)]">{view === 'history' && visibleMetas.length > 0
-          ? t(language, `显示 ${historyPageStart + 1}-${historyPageStart + displayedMetas.length} / ${visibleMetas.length}`, `${historyPageStart + 1}-${historyPageStart + displayedMetas.length} / ${visibleMetas.length} visible`)
+        <div className="whitespace-nowrap text-[11px] text-[var(--text-muted)]">{view === 'history'
+          ? historyFiltersActive
+            ? t(language, `当前页匹配 ${visibleMetas.length} / ${viewMetas.length} · 历史 ${historyTotal}`, `${visibleMetas.length} / ${viewMetas.length} match this page · ${historyTotal} total`)
+            : historyItems.length > 0
+              ? t(language, `显示 ${historyPageStart + 1}-${historyPageEnd} / ${historyTotal}`, `Showing ${historyPageStart + 1}-${historyPageEnd} / ${historyTotal}`)
+              : t(language, `历史 ${historyTotal}`, `${historyTotal} total`)
           : t(language, `显示 ${visibleMetas.length} / ${viewMetas.length}`, `${visibleMetas.length} / ${viewMetas.length} visible`)}</div>
       </div>
 
@@ -1255,12 +1278,12 @@ export function KakaoAccountResults({
           </tbody>
         </table>
       </div>
-      {view === 'history' && visibleMetas.length > 0 ? (
+      {view === 'history' && historyTotal > 0 ? (
         <div className="flex flex-col gap-2 border-t border-[var(--border)] bg-[var(--bg-pane)]/35 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="text-[11px] text-[var(--text-muted)]">{t(
             language,
-            `第 ${effectiveHistoryPage} / ${historyPageCount} 页 · 本页 ${displayedMetas.length} 个账号`,
-            `Page ${effectiveHistoryPage} / ${historyPageCount} · ${displayedMetas.length} accounts on this page`,
+            `第 ${effectiveHistoryPage} / ${historyPageCount} 页 · 本页 ${displayedMetas.length} 个匹配账号`,
+            `Page ${effectiveHistoryPage} / ${historyPageCount} · ${displayedMetas.length} matching accounts`,
           )}</div>
           <div className="flex flex-wrap items-center gap-2">
             <label className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
