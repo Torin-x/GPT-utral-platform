@@ -477,8 +477,8 @@ def list_workbench_runs(
 
 
 @router.get("/runs/{run_id}")
-def get_workbench_run(run_id: str):
-    result = service.get_run(run_id)
+def get_workbench_run(run_id: str, include_items: bool = True):
+    result = service.get_run(run_id, include_items=include_items)
     if not result:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "工作台运行不存在")
     return result

@@ -3555,9 +3555,13 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     }
   }, [config, saveProfile])
 
-  const loadRun = useCallback(async (id: string) => {
+  const loadRun = useCallback(async (
+    id: string,
+    { includeItems = moduleKey !== 'kakao' }: { includeItems?: boolean } = {},
+  ) => {
     if (!id) return
-    const response = await apiFetch(`/workbenches/runs/${encodeURIComponent(id)}`)
+    const query = includeItems ? '' : '?include_items=false'
+    const response = await apiFetch(`/workbenches/runs/${encodeURIComponent(id)}${query}`)
     const nextRun = normalizeRun(response)
     if (nextRun) setRun(nextRun)
     if (response?.task) setTask(response.task)
@@ -3647,7 +3651,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       if (closed || document.hidden || inFlight) return
       inFlight = true
       try {
-        await Promise.all([loadRun(runId), loadResults(runId)])
+        await Promise.all([
+          loadRun(runId, { includeItems: false }),
+          loadResults(runId),
+        ])
       } catch {
         // Keep the last known run state while the backend is busy.
       } finally {

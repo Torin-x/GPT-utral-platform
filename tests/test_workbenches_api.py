@@ -287,6 +287,71 @@ def test_workbench_api_serializes_naive_database_timestamps_as_utc(client):
     assert payload["run"]["created_at"] == "2026-07-31T08:13:34Z"
 
 
+def test_workbench_run_detail_can_omit_items_for_status_polling(client, monkeypatch):
+    from api import workbenches as workbenches_api
+
+    run = WorkbenchRunModel(
+        id="run_status_poll_without_items",
+        task_id="task_status_poll_without_items",
+        module_key="kakao",
+        entry_mode="existing_accounts",
+        status="running",
+        stage="payment",
+        total=1,
+    )
+    item = WorkbenchRunItemModel(
+        run_id=run.id,
+        sequence=1,
+        status="running",
+        stage="payment",
+    )
+    WorkbenchesRepository().create_run(run, [item])
+    monkeypatch.setattr(
+        workbenches_api.service,
+        "_get_task",
+        lambda task_id: {"id": task_id, "status": "running"},
+    )
+
+    response = client.get(
+        f"/api/workbenches/runs/{run.id}?include_items=false"
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert "items" not in payload
+    assert payload["run"]["id"] == run.id
+    assert payload["task"] == {"id": run.task_id, "status": "running"}
+
+
+def test_workbench_run_detail_includes_items_by_default(client, monkeypatch):
+    from api import workbenches as workbenches_api
+
+    run = WorkbenchRunModel(
+        id="run_detail_with_items",
+        task_id="task_detail_with_items",
+        module_key="register",
+        entry_mode="auto_register",
+        status="running",
+        stage="registering",
+        total=1,
+    )
+    item = WorkbenchRunItemModel(
+        run_id=run.id,
+        sequence=1,
+        status="running",
+        stage="registering",
+    )
+    WorkbenchesRepository().create_run(run, [item])
+    monkeypatch.setattr(workbenches_api.service, "_get_task", lambda _task_id: None)
+
+    response = client.get(f"/api/workbenches/runs/{run.id}")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert len(payload["items"]) == 1
+    assert payload["items"][0]["run_id"] == run.id
+
+
 def test_upi_inventory_preparation_reuses_safe_failures_before_registration():
     service = WorkbenchesService()
     selected = _save_chatgpt_account("selected@example.com")
