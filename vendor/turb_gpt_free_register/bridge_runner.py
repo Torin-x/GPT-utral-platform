@@ -1846,6 +1846,7 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
         "roxy_default_os": "ROXY_DEFAULT_OS",
         "roxy_default_os_version": "ROXY_DEFAULT_OS_VERSION",
         "roxy_proxy_check_channel": "ROXY_PROXY_CHECK_CHANNEL",
+        "roxy_proxy_exit_check_url": "ROXY_PROXY_EXIT_CHECK_URL",
     }
     for source_key, target_key in string_settings.items():
         value = str(config.get(source_key) or "").strip()
@@ -1860,6 +1861,7 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
         "roxy_create_use_proxy_pool": "ROXY_CREATE_USE_PROXY_POOL",
         "roxy_refresh_system_fallback": "ROXY_REFRESH_SYSTEM_FALLBACK",
         "roxy_proxy_chain_enabled": "ROXY_PROXY_CHAIN_ENABLED",
+        "roxy_verify_proxy_exit": "ROXY_VERIFY_PROXY_EXIT",
     }
     for source_key, target_key in bool_settings.items():
         if source_key in config:
@@ -1879,6 +1881,7 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
         "roxy_challenge_wait_seconds": "ROXY_CHALLENGE_WAIT_SECONDS",
         "roxy_challenge_max_profile_attempts": "ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS",
         "roxy_proxy_cooldown_seconds": "ROXY_PROXY_COOLDOWN_SECONDS",
+        "roxy_proxy_preflight_timeout": "ROXY_PROXY_PREFLIGHT_TIMEOUT",
         "roxy_signin_cf_retries": "ROXY_SIGNIN_CF_RETRIES",
         "roxy_signin_cf_retry_delay": "ROXY_SIGNIN_CF_RETRY_DELAY",
     }
