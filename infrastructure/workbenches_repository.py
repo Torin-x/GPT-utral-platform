@@ -4,7 +4,7 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 
-from sqlalchemy import case, or_, update
+from sqlalchemy import Integer, and_, case, cast, or_, update
 from sqlmodel import Session, func, select
 
 from core.db import (
@@ -1840,6 +1840,7 @@ class WorkbenchesRepository:
         validity_status: str = "",
         display_status: str = "",
         codex_status: str = "",
+        codex_export_status: str = "",
         sort_by: str = "created_at",
         activity_module: str = "",
     ) -> tuple[int, list[AccountModel]]:
@@ -1934,6 +1935,25 @@ class WorkbenchesRepository:
             elif normalized_codex:
                 query = query.where(AccountOverviewModel.codex_status == normalized_codex)
                 total_query = total_query.where(AccountOverviewModel.codex_status == normalized_codex)
+            normalized_export = str(codex_export_status or "").strip().lower()
+            if normalized_export:
+                exported_count = func.coalesce(
+                    cast(
+                        func.json_extract(
+                            AccountOverviewModel.summary_json,
+                            "$.codex_oauth.exported_count",
+                        ),
+                        Integer,
+                    ),
+                    0,
+                )
+                export_condition = exported_count > 0
+                if normalized_export == "unexported":
+                    export_condition = exported_count <= 0
+                elif normalized_export != "exported":
+                    raise ValueError(f"unsupported Codex export status: {normalized_export}")
+                query = query.where(export_condition)
+                total_query = total_query.where(export_condition)
             total = int(session.exec(total_query).one() or 0)
             if normalized_sort == "recent_plus":
                 kakao_plus_time = func.json_extract(
@@ -2060,6 +2080,251 @@ class WorkbenchesRepository:
             for item in items:
                 session.expunge(item)
             return total, list(items)
+
+    def get_account_list_summary(
+        self,
+        *,
+        search: str = "",
+        platform: str = "chatgpt",
+        plan: str = "",
+        validity_status: str = "",
+        display_status: str = "",
+        codex_status: str = "",
+        account_ids: list[int] | None = None,
+    ) -> dict[str, int]:
+        """Aggregate account-directory counters without materializing accounts.
+
+        ``account_ids`` is used by the workflow-status filter, whose status is
+        derived in Python.  All ordinary directory filters stay in SQL.
+        """
+
+        canonical_ids_query = select(func.min(AccountModel.id).label("account_id"))
+        if platform:
+            canonical_ids_query = canonical_ids_query.where(
+                AccountModel.platform == platform
+            ).group_by(func.lower(AccountModel.email))
+        else:
+            canonical_ids_query = canonical_ids_query.group_by(
+                AccountModel.platform,
+                func.lower(AccountModel.email),
+            )
+        canonical_ids = canonical_ids_query.subquery()
+        canonical_condition = AccountModel.id.in_(select(canonical_ids.c.account_id))
+
+        filtered = (
+            select(
+                AccountModel.id.label("account_id"),
+                AccountOverviewModel.plan_state.label("plan_state"),
+                AccountOverviewModel.plan_name.label("plan_name"),
+                AccountOverviewModel.validity_status.label("validity_status"),
+                AccountOverviewModel.codex_status.label("codex_status"),
+                AccountOverviewModel.summary_json.label("summary_json"),
+            )
+            .join(
+                AccountOverviewModel,
+                AccountOverviewModel.account_id == AccountModel.id,
+                isouter=True,
+            )
+            .where(canonical_condition)
+        )
+        if platform:
+            filtered = filtered.where(AccountModel.platform == platform)
+        normalized_ids = sorted(
+            {int(value) for value in (account_ids or []) if int(value or 0) > 0}
+        )
+        if account_ids is not None:
+            if normalized_ids:
+                filtered = filtered.where(AccountModel.id.in_(normalized_ids))
+            else:
+                filtered = filtered.where(AccountModel.id < 0)
+
+        normalized_search = str(search or "").strip()
+        if normalized_search:
+            pattern = f"%{normalized_search}%"
+            search_condition = AccountModel.email.ilike(pattern)
+            if normalized_search.isdigit():
+                search_condition = or_(
+                    search_condition,
+                    AccountModel.id == int(normalized_search),
+                )
+            filtered = filtered.where(search_condition)
+
+        normalized_plan = str(plan or "").strip().lower()
+        if normalized_plan == "plus":
+            filtered = filtered.where(
+                or_(
+                    AccountOverviewModel.plan_state == "subscribed",
+                    func.lower(AccountOverviewModel.plan_name) == "plus",
+                )
+            )
+        elif normalized_plan == "free":
+            filtered = filtered.where(AccountOverviewModel.plan_state == "free")
+        elif normalized_plan == "unknown":
+            filtered = filtered.where(
+                or_(
+                    AccountOverviewModel.account_id.is_(None),
+                    AccountOverviewModel.plan_state.in_(["", "unknown"]),
+                )
+            )
+        elif normalized_plan:
+            filtered = filtered.where(
+                func.lower(AccountOverviewModel.plan_name) == normalized_plan
+            )
+
+        normalized_validity = str(validity_status or "").strip().lower()
+        if normalized_validity:
+            filtered = filtered.where(
+                AccountOverviewModel.validity_status == normalized_validity
+            )
+        normalized_display = str(display_status or "").strip().lower()
+        if normalized_display:
+            filtered = filtered.where(
+                AccountOverviewModel.display_status == normalized_display
+            )
+        normalized_codex = str(codex_status or "").strip().lower()
+        if normalized_codex == "not_run":
+            filtered = filtered.where(
+                or_(
+                    AccountOverviewModel.account_id.is_(None),
+                    AccountOverviewModel.codex_status.in_(["", "not_run"]),
+                )
+            )
+        elif normalized_codex:
+            filtered = filtered.where(
+                AccountOverviewModel.codex_status == normalized_codex
+            )
+        filtered_rows = filtered.subquery()
+
+        required_keys = ("access_token", "id_token", "account_id")
+        credential_counts = (
+            select(
+                AccountCredentialModel.account_id.label("account_id"),
+                func.count(func.distinct(AccountCredentialModel.key)).label(
+                    "required_key_count"
+                ),
+            )
+            .where(AccountCredentialModel.scope == "platform")
+            .where(func.trim(AccountCredentialModel.value) != "")
+            .where(AccountCredentialModel.key.in_(required_keys))
+            .group_by(AccountCredentialModel.account_id)
+            .subquery()
+        )
+        plan_state = func.lower(func.coalesce(filtered_rows.c.plan_state, "unknown"))
+        plan_name = func.lower(func.coalesce(filtered_rows.c.plan_name, ""))
+        validity = func.lower(
+            func.coalesce(filtered_rows.c.validity_status, "unknown")
+        )
+        codex = func.lower(func.coalesce(filtered_rows.c.codex_status, "not_run"))
+        exported_count = func.coalesce(
+            cast(
+                func.json_extract(
+                    filtered_rows.c.summary_json,
+                    "$.codex_oauth.exported_count",
+                ),
+                Integer,
+            ),
+            0,
+        )
+        exportable = func.coalesce(credential_counts.c.required_key_count, 0) >= len(
+            required_keys
+        )
+        is_plus = or_(plan_state == "subscribed", plan_name == "plus")
+        total_accounts = (
+            select(func.count()).select_from(canonical_ids).scalar_subquery()
+        )
+        count_if = lambda condition: func.coalesce(  # noqa: E731
+            func.sum(case((condition, 1), else_=0)),
+            0,
+        )
+        statement = select(
+            total_accounts.label("total"),
+            func.count(filtered_rows.c.account_id).label("matched"),
+            count_if(is_plus).label("plus"),
+            count_if(and_(~is_plus, plan_state == "free")).label("free"),
+            count_if(and_(~is_plus, plan_state != "free")).label("unknown"),
+            count_if(validity == "valid").label("valid"),
+            count_if(validity == "invalid").label("invalid"),
+            count_if(exported_count > 0).label("exported"),
+            count_if(exported_count <= 0).label("unexported"),
+            count_if(and_(codex == "succeeded", exportable)).label(
+                "codex_exportable"
+            ),
+            count_if(and_(codex == "succeeded", ~exportable)).label(
+                "codex_incomplete"
+            ),
+            count_if(
+                and_(codex == "succeeded", exportable, exported_count > 0)
+            ).label("codex_exported"),
+            count_if(
+                and_(codex == "succeeded", exportable, exported_count <= 0)
+            ).label("codex_unexported"),
+            *[
+                count_if(codex == status).label(f"codex_{status}")
+                for status in (
+                    "not_run",
+                    "queued",
+                    "running",
+                    "succeeded",
+                    "failed",
+                    "cancelled",
+                    "interrupted",
+                    "skipped",
+                    "deactivated",
+                )
+            ],
+        ).select_from(
+            filtered_rows.outerjoin(
+                credential_counts,
+                credential_counts.c.account_id == filtered_rows.c.account_id,
+            )
+        )
+        with Session(engine) as session:
+            row = session.exec(statement).one()
+        return {key: int(value or 0) for key, value in row._mapping.items()}
+
+    def filter_account_ids_by_codex_export_status(
+        self,
+        account_ids: list[int],
+        export_status: str,
+    ) -> set[int]:
+        normalized_ids = sorted(
+            {int(value) for value in account_ids if int(value or 0) > 0}
+        )
+        if not normalized_ids:
+            return set()
+        normalized_status = str(export_status or "").strip().lower()
+        exported_count = func.coalesce(
+            cast(
+                func.json_extract(
+                    AccountOverviewModel.summary_json,
+                    "$.codex_oauth.exported_count",
+                ),
+                Integer,
+            ),
+            0,
+        )
+        condition = exported_count > 0
+        if normalized_status == "unexported":
+            condition = or_(
+                AccountOverviewModel.account_id.is_(None),
+                exported_count <= 0,
+            )
+        elif normalized_status != "exported":
+            raise ValueError(f"unsupported Codex export status: {normalized_status}")
+        with Session(engine) as session:
+            return {
+                int(value)
+                for value in session.exec(
+                    select(AccountModel.id)
+                    .join(
+                        AccountOverviewModel,
+                        AccountOverviewModel.account_id == AccountModel.id,
+                        isouter=True,
+                    )
+                    .where(AccountModel.id.in_(normalized_ids))
+                    .where(condition)
+                ).all()
+            }
 
     def list_never_run_workbench_accounts(
         self,
