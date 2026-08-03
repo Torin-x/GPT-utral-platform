@@ -3624,10 +3624,17 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
   useEffect(() => {
     if (!['register', 'upi', 'kakao'].includes(moduleKey)) return
-    void loadEmailInventory()
-    const timer = window.setInterval(loadEmailInventory, 10000)
-    return () => window.clearInterval(timer)
-  }, [loadEmailInventory, moduleKey])
+    const refreshVisibleInventory = () => {
+      if (!document.hidden) void loadEmailInventory()
+    }
+    refreshVisibleInventory()
+    const timer = window.setInterval(refreshVisibleInventory, isInventoryWorkbench ? 30000 : 10000)
+    document.addEventListener('visibilitychange', refreshVisibleInventory)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refreshVisibleInventory)
+    }
+  }, [isInventoryWorkbench, loadEmailInventory, moduleKey])
 
   useEffect(() => {
     sessionStorage.setItem(`workbench:${moduleKey}:mode`, mode)

@@ -631,6 +631,7 @@ def test_invalid_free_without_hard_block_is_available_for_recheck():
     summary = WorkbenchesRepository().get_upi_inventory_summary()
 
     assert summary["eligible_in_window"] == 1
+    assert summary["unused_total"] == 1
     assert summary["unused_free"] == 1
 
 
@@ -667,6 +668,7 @@ def test_invalid_free_with_hard_block_stays_out_of_inventory(summary_updates):
     summary = WorkbenchesRepository().get_upi_inventory_summary()
 
     assert summary["eligible_in_window"] == 0
+    assert summary["unused_total"] == 0
     assert summary["unused_free"] == 0
 
 
@@ -756,6 +758,81 @@ def test_upi_inventory_summary_counts_only_confirmed_free_as_free_stock():
     assert summary["invalid_free_in_window"] == 0
     assert summary["newest_account_id"] == used["id"]
     assert summary["selection_order"] == "created_at_desc"
+
+
+def test_inventory_summary_limits_account_window_and_classifies_only_attempted_accounts(
+    monkeypatch,
+):
+    import infrastructure.workbenches_repository as repository_module
+
+    unattempted = [
+        _save_chatgpt_account(f"inventory-unattempted-{index}@example.com")
+        for index in range(5)
+    ]
+    attempted = _save_chatgpt_account("inventory-attempted@example.com")
+    _record_workbench_attempt(
+        attempted,
+        module_key="upi",
+        suffix="bounded-summary",
+        result={"upi_state": {"terminal": "plus_confirmed"}},
+    )
+
+    classified_account_ids: list[list[int]] = []
+    original = repository_module._upi_pool_states_for_accounts
+
+    def capture_attempted_ids(session, account_ids):
+        classified_account_ids.append(list(account_ids))
+        return original(session, account_ids)
+
+    monkeypatch.setattr(
+        repository_module,
+        "_upi_pool_states_for_accounts",
+        capture_attempted_ids,
+    )
+
+    summary = WorkbenchesRepository().get_upi_inventory_summary(scan_limit=2)
+
+    assert classified_account_ids == [[attempted["id"]]]
+    assert summary["scanned_total"] == 2
+    assert summary["newest_account_id"] == attempted["id"]
+    assert summary["eligible_in_window"] == 1
+    assert summary["unused_total"] == len(unattempted)
+
+
+def test_workbench_inventory_reuses_mailbox_summary_within_short_ttl(monkeypatch):
+    import application.account_tools as account_tools_module
+    import application.workbenches as workbenches_module
+
+    class InventoryRepository:
+        def get_workbench_inventory_summary(self, module_key, *, scan_limit):
+            return {
+                "module_key": module_key,
+                "scan_limit": scan_limit,
+                "unused_total": 3,
+            }
+
+    calls: list[tuple[str, str, int]] = []
+
+    def fake_list_email_pool(self, *, source, status, limit):
+        calls.append((source, status, limit))
+        return {
+            "summary": {"available": 7, "total": 9},
+            "source_summaries": {"outlook": {"available": 7, "total": 9}},
+        }
+
+    monkeypatch.setattr(
+        account_tools_module.AccountToolsService,
+        "list_email_pool",
+        fake_list_email_pool,
+    )
+    monkeypatch.setattr(workbenches_module, "_WORKBENCH_MAILBOX_INVENTORY_CACHE", None)
+
+    first = WorkbenchesService(InventoryRepository()).get_workbench_inventory("upi")
+    second = WorkbenchesService(InventoryRepository()).get_workbench_inventory("kakao")
+
+    assert calls == [("all", "available", 1)]
+    assert first["mailboxes"]["available"] == 7
+    assert second["mailboxes"] == first["mailboxes"]
 
 
 def test_upi_inventory_rejects_selection_larger_than_fixed_batch_target():
