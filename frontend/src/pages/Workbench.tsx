@@ -2510,15 +2510,22 @@ function structuredLogFromPayload(payload: any): StructuredLog | null {
   }
 }
 
+function structuredLogIdentity(log: StructuredLog) {
+  const rawId = String(log.id || '')
+  const taskEvent = rawId.match(/^(?:task-event-)?(\d+)$/)
+  return taskEvent ? `task-event:${taskEvent[1]}` : rawId
+}
+
 const MAX_LOG_BUFFER = 1500
 const MAX_RENDERED_LOGS = 300
 const LOG_BATCH_INTERVAL_MS = 150
+const LOG_EVENT_PAGE_SIZE = 500
 
 function StructuredLogPanel({ taskId, runId, terminal = false, language, selectedItem, accountScope = 'all', onAccountScopeChange }: { taskId?: string; runId?: string; terminal?: boolean; language: string; selectedItem?: any; accountScope?: LogAccountScope; onAccountScopeChange?: (scope: LogAccountScope) => void }) {
   const [logs, setLogs] = useState<StructuredLog[]>([])
   const [accountHistoryLogs, setAccountHistoryLogs] = useState<StructuredLog[]>([])
   const [accountHistoryLoaded, setAccountHistoryLoaded] = useState(false)
-  const [accountHistoryAccountId, setAccountHistoryAccountId] = useState('')
+  const [accountHistoryKey, setAccountHistoryKey] = useState('')
   const [connection, setConnection] = useState<LogConnection>(taskId ? 'connecting' : 'idle')
   const [levelFilter, setLevelFilter] = useState('')
   const [stageFilter, setStageFilter] = useState('')
@@ -2572,12 +2579,17 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
     let sseConnected = false
     let polling = false
 
-    const poll = async () => {
-      if (closed || document.hidden || polling || sseConnected) return
+    const poll = async ({ drain = false, allowConnected = false }: { drain?: boolean; allowConnected?: boolean } = {}) => {
+      if (closed || document.hidden || polling || (sseConnected && !allowConnected)) return
       polling = true
       try {
-        const response = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/events?since=${cursorRef.current}`)
-        normalizeList(response).forEach(append)
+        while (!closed) {
+          const previousCursor = cursorRef.current
+          const response = await apiFetch(`/tasks/${encodeURIComponent(taskId)}/events?since=${previousCursor}&limit=${LOG_EVENT_PAGE_SIZE}`)
+          const batch = normalizeList(response)
+          batch.forEach(append)
+          if (!drain || batch.length < LOG_EVENT_PAGE_SIZE || cursorRef.current <= previousCursor) break
+        }
         if (terminal) setConnection('closed')
         else if (!source || source.readyState !== EventSource.OPEN) setConnection('polling')
       } catch {
@@ -2587,42 +2599,39 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
       }
     }
 
-    void poll()
-    if (terminal) {
-      return () => {
-        closed = true
-        if (flushTimerRef.current !== null) window.clearTimeout(flushTimerRef.current)
-        flushTimerRef.current = null
-        pendingLogsRef.current = []
+    const connect = async () => {
+      await poll({ drain: true, allowConnected: true })
+      if (closed || terminal) return
+      source = new EventSource(`${API_BASE}/tasks/${encodeURIComponent(taskId)}/logs/stream`)
+      source.onopen = () => {
+        if (closed) return
+        sseConnected = true
+        setConnection('connected')
+        void poll({ drain: true, allowConnected: true })
+      }
+      source.onmessage = (event) => {
+        try {
+          append(JSON.parse(event.data))
+        } catch {
+          append({ line: event.data })
+        }
+      }
+      source.onerror = () => {
+        if (closed) return
+        sseConnected = false
+        setConnection('polling')
       }
     }
-    source = new EventSource(`${API_BASE}/tasks/${encodeURIComponent(taskId)}/logs/stream`)
-    source.onopen = () => {
-      if (closed) return
-      sseConnected = true
-      setConnection('connected')
-    }
-    source.onmessage = (event) => {
-      try {
-        append(JSON.parse(event.data))
-      } catch {
-        append({ line: event.data })
-      }
-    }
-    source.onerror = () => {
-      if (closed) return
-      sseConnected = false
-      setConnection('polling')
-    }
-    const timer = window.setInterval(poll, 1800)
+    void connect()
+    const timer = terminal ? null : window.setInterval(poll, 1800)
     const onVisibilityChange = () => {
       if (!document.hidden && !sseConnected) void poll()
     }
-    document.addEventListener('visibilitychange', onVisibilityChange)
+    if (!terminal) document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       closed = true
       source?.close()
-      window.clearInterval(timer)
+      if (timer !== null) window.clearInterval(timer)
       if (flushTimerRef.current !== null) window.clearTimeout(flushTimerRef.current)
       flushTimerRef.current = null
       pendingLogsRef.current = []
@@ -2631,31 +2640,38 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
   }, [append, taskId, runId, terminal])
 
   const loadAccountHistory = useCallback(async () => {
-    if (!selectedAccountId) return
+    const historyKey = selectedRunItemId
+      ? `run-item:${selectedRunItemId}`
+      : selectedAccountId
+        ? `account:${selectedAccountId}`
+        : ''
+    if (!historyKey) return
     try {
-      const response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(selectedAccountId)}/activity?limit=3000`)
+      const response = await apiFetch(selectedRunItemId
+        ? `/workbenches/run-items/${encodeURIComponent(selectedRunItemId)}/activity?limit=3000`
+        : `/workbenches/accounts/${encodeURIComponent(selectedAccountId)}/activity?limit=3000`)
       const next = normalizeList(response).map(structuredLogFromPayload).filter(Boolean) as StructuredLog[]
       setAccountHistoryLogs(next)
-      setAccountHistoryAccountId(selectedAccountId)
+      setAccountHistoryKey(historyKey)
       setAccountHistoryLoaded(true)
     } catch {
       setAccountHistoryLoaded(false)
     }
-  }, [selectedAccountId])
+  }, [selectedAccountId, selectedRunItemId])
 
   useEffect(() => {
-    if (accountScope !== 'selected' || !selectedAccountId) return undefined
+    if (accountScope !== 'selected' || (!selectedRunItemId && !selectedAccountId)) return undefined
     const initial = window.setTimeout(() => {
       void loadAccountHistory()
     }, 0)
-    const timer = window.setInterval(() => {
+    const timer = terminal ? null : window.setInterval(() => {
       void loadAccountHistory()
     }, 2500)
     return () => {
       window.clearTimeout(initial)
-      window.clearInterval(timer)
+      if (timer !== null) window.clearInterval(timer)
     }
-  }, [accountScope, loadAccountHistory, selectedAccountId])
+  }, [accountScope, loadAccountHistory, selectedAccountId, selectedRunItemId, terminal])
 
   const accountScopedLogs = useMemo(() => {
     if (accountScope === 'all' || !selectedItem) return logs
@@ -2665,12 +2681,17 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
       || (selectedAccountId && log.accountId === selectedAccountId)
       || (normalizedLabel && log.item.trim().toLowerCase() === normalizedLabel)
     ))
-    if (!accountHistoryLoaded || accountHistoryAccountId !== selectedAccountId) return live
+    const expectedHistoryKey = selectedRunItemId
+      ? `run-item:${selectedRunItemId}`
+      : selectedAccountId
+        ? `account:${selectedAccountId}`
+        : ''
+    if (!accountHistoryLoaded || accountHistoryKey !== expectedHistoryKey) return live
     const merged = new Map<string, StructuredLog>()
-    accountHistoryLogs.forEach((log) => merged.set(String(log.id), log))
-    live.forEach((log) => merged.set(String(log.id), log))
+    accountHistoryLogs.forEach((log) => merged.set(structuredLogIdentity(log), log))
+    live.forEach((log) => merged.set(structuredLogIdentity(log), log))
     return Array.from(merged.values()).sort((left, right) => String(left.time).localeCompare(String(right.time)))
-  }, [accountHistoryAccountId, accountHistoryLoaded, accountHistoryLogs, accountScope, logs, selectedAccountId, selectedAccountLabel, selectedItem, selectedRunItemId])
+  }, [accountHistoryKey, accountHistoryLoaded, accountHistoryLogs, accountScope, logs, selectedAccountId, selectedAccountLabel, selectedItem, selectedRunItemId])
   const stages = Array.from(new Set(accountScopedLogs.map((log) => log.stage).filter(Boolean)))
   const effectiveStageFilter = stages.includes(stageFilter) ? stageFilter : ''
   const filtered = useMemo(() => accountScopedLogs.filter((log) => {
@@ -3269,38 +3290,55 @@ function UpiRunReviewPanel({ items, historicalBanned = [], language }: { items: 
 // Kept temporarily for history-data compatibility; the visible Codex review now lives in each UPI account row.
 void UpiRunReviewPanel
 
-function RecentRegistrationSuccesses({ language, refreshKey }: { language: string; refreshKey: string }) {
-  const [items, setItems] = useState<any[]>([])
-  const [loading, setLoading] = useState(false)
-
-  const load = useCallback(async () => {
-    setLoading(true)
-    try {
-      const response = await apiFetch('/workbenches/register/recent-successes?limit=20')
-      setItems(normalizeList(response))
-    } catch {
-      setItems([])
-    } finally {
-      setLoading(false)
-    }
-  }, [])
-
-  useEffect(() => { void load() }, [load, refreshKey])
-
+function RegistrationBatchAccounts({ items, loading, language, runId, stages, selectedItemId, onSelectItem }: {
+  items: any[]
+  loading: boolean
+  language: string
+  runId: string
+  stages: string[]
+  selectedItemId: string
+  onSelectItem: (item: any, itemId: string) => void
+}) {
+  const running = items.filter((item) => {
+    const status = String(item?.status || '')
+    return !TERMINAL_RUN_STATUSES.has(status) && Boolean(item?.started_at || ['running', 'claimed'].includes(status))
+  }).length
+  const succeeded = items.filter((item) => String(item?.status || '') === 'succeeded').length
+  const failed = items.filter((item) => String(item?.status || '') === 'failed').length
+  const stopped = items.filter((item) => ['cancelled', 'interrupted'].includes(String(item?.status || ''))).length
   return (
     <Card className="overflow-hidden p-0">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-4 py-3">
-        <div>
-          <h3 className="text-sm font-semibold text-[var(--text-primary)]">{text(language, '最近注册成功', 'Recent registrations')}</h3>
-          <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '只显示注册工作台成功完成的账号，最新在前。', 'Only successful registration workbench results are shown, newest first.')}</p>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">{text(language, '本批注册账号', 'Registration batch accounts')}</h3>
+            {runId ? <span className="font-mono text-[10px] text-[var(--text-muted)]">{shortId(runId)}</span> : null}
+          </div>
+          <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '等待、运行中、完成和失败账号都会持续保留；点击账号可在上方公共日志板查看该账号的实时与历史日志。', 'Pending, running, completed, and failed accounts remain visible. Select an account to view its live and persisted logs in the shared panel above.')}</p>
         </div>
-        <Button type="button" variant="outline" size="sm" onClick={load} disabled={loading}><RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', loading && 'animate-spin')} />{text(language, '刷新', 'Refresh')}</Button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--text-muted)]" /> : null}
+          <Badge variant="secondary">{text(language, `总数 ${items.length}`, `${items.length} total`)}</Badge>
+          <Badge variant={running > 0 ? 'default' : 'secondary'}>{text(language, `运行中 ${running}`, `${running} running`)}</Badge>
+          <Badge variant={succeeded > 0 ? 'success' : 'secondary'}>{text(language, `完成 ${succeeded}`, `${succeeded} completed`)}</Badge>
+          <Badge variant={failed > 0 ? 'danger' : 'secondary'}>{text(language, `失败 ${failed}`, `${failed} failed`)}</Badge>
+          {stopped > 0 ? <Badge variant="warning">{text(language, `终止 ${stopped}`, `${stopped} stopped`)}</Badge> : null}
+        </div>
       </div>
       <div className="max-h-[360px] overflow-auto">
-        {items.length === 0 ? <div className="flex min-h-28 items-center justify-center text-sm text-[var(--text-muted)]">{loading ? text(language, '正在读取…', 'Loading…') : text(language, '暂无成功记录', 'No successful registrations yet')}</div> : (
-          <table className="w-full min-w-[760px] text-xs">
-            <thead className="sticky top-0 bg-[var(--bg-pane)]"><tr className="border-b border-[var(--border)] text-left"><th className="px-4 py-2.5">{text(language, '邮箱', 'Email')}</th><th className="px-4 py-2.5">{text(language, '状态', 'Status')}</th><th className="px-4 py-2.5">{text(language, '完成时间', 'Completed')}</th><th className="px-4 py-2.5">{text(language, '耗时', 'Elapsed')}</th><th className="px-4 py-2.5">Run</th></tr></thead>
-            <tbody>{items.map((item) => <tr key={item.id} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-hover)]"><td className="px-4 py-3 font-medium text-[var(--text-primary)]">{item.email || '-'}</td><td className="px-4 py-3"><Badge variant="success">{text(language, '注册完成', 'Registered')}</Badge></td><td className="px-4 py-3 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(item.finished_at || item.updated_at)}</td><td className="px-4 py-3 text-[var(--text-muted)]">{formatDuration(item.started_at, effectiveFinishedAt(item.status || 'succeeded', item.finished_at, item.updated_at))}</td><td className="px-4 py-3 font-mono text-[11px] text-[var(--text-muted)]">{shortId(item.run_id)}</td></tr>)}</tbody>
+        {items.length === 0 ? <div className="flex min-h-28 items-center justify-center text-sm text-[var(--text-muted)]">{loading ? text(language, '正在读取…', 'Loading…') : text(language, '暂无注册批次记录', 'No registration batch yet')}</div> : (
+          <table className="w-full min-w-[900px] text-xs">
+            <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]"><tr className="border-b border-[var(--border)] text-left"><th className="px-4 py-2.5">#</th><th className="px-4 py-2.5">{text(language, '邮箱 / 账号', 'Email / account')}</th><th className="px-4 py-2.5">{text(language, '状态', 'Status')}</th><th className="px-4 py-2.5">{text(language, '当前阶段', 'Current stage')}</th><th className="px-4 py-2.5">{text(language, '账号进度', 'Account progress')}</th><th className="px-4 py-2.5">{text(language, '耗时', 'Elapsed')}</th><th className="px-4 py-2.5">{text(language, '结果 / 错误', 'Result / error')}</th></tr></thead>
+            <tbody>{items.map((item, index) => {
+              const itemId = String(item?.id || item?.run_item_id || '')
+              const itemStatus = String(item?.status || 'pending')
+              const selected = itemId === selectedItemId
+              const itemStage = resolveItemStage(item, 'register', stages)
+              const progress = itemProgressPercent(item, 'register', stages)
+              const resultMessage = String(item?.error_message || (itemStatus === 'succeeded' ? text(language, '账号已注册并入库', 'Account registered and saved') : ''))
+              const choose = () => itemId && onSelectItem(item, itemId)
+              return <tr key={itemId || `${runId}-${index}`} tabIndex={0} role="button" aria-selected={selected} onClick={choose} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose() } }} className={cn('cursor-pointer border-b border-[var(--border)]/60 outline-none transition-colors hover:bg-[var(--bg-hover)] focus:bg-[var(--bg-hover)]', selected && 'bg-[var(--accent-soft)] ring-1 ring-inset ring-[var(--accent)]/30')}><td className="px-4 py-3 font-mono text-[11px] text-[var(--text-muted)]">{item?.sequence || index + 1}</td><td className="px-4 py-3"><div className="flex items-center gap-2"><UserRound className="h-3.5 w-3.5 shrink-0 text-sky-500" /><div className="min-w-0"><div className="max-w-64 truncate font-medium text-[var(--text-primary)]" title={String(item?.email || '')}>{item?.email || text(language, `账号 #${item?.sequence || index + 1}`, `Account #${item?.sequence || index + 1}`)}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{itemId ? `Item ${shortId(itemId)}` : '-'}</div></div></div></td><td className="px-4 py-3"><Badge variant={statusVariant(itemStatus)}>{!TERMINAL_RUN_STATUSES.has(itemStatus) && item?.started_at ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : null}{statusLabel(itemStatus, language)}</Badge></td><td className="px-4 py-3 text-[var(--text-secondary)]">{STAGE_LABELS[itemStage]?.[language === 'zh-CN' ? 0 : 1] || itemStage || '-'}</td><td className="px-4 py-3"><div className="flex min-w-28 items-center gap-2"><div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--bg-base)]"><div className={cn('h-full rounded-full', itemStatus === 'failed' ? 'bg-red-500' : itemStatus === 'succeeded' ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${progress}%` }} /></div><span className="w-9 text-right font-mono text-[10px] text-[var(--text-muted)]">{progress}%</span></div></td><td className="px-4 py-3 text-[var(--text-muted)]"><LiveDuration startedAt={item?.started_at} finishedAt={effectiveFinishedAt(itemStatus, item?.finished_at, item?.updated_at)} active={!TERMINAL_RUN_STATUSES.has(itemStatus) && Boolean(item?.started_at)} /></td><td className={cn('max-w-80 truncate px-4 py-3', itemStatus === 'failed' ? 'text-red-500' : 'text-[var(--text-muted)]')} title={resultMessage}>{resultMessage || text(language, '等待运行', 'Waiting')}</td></tr>
+            })}</tbody>
           </table>
         )}
       </div>
@@ -3350,6 +3388,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const [workbenchInventory, setWorkbenchInventory] = useState<Record<string, any>>({ accounts: {}, mailboxes: {} })
   const [foargePool, setFoargePool] = useState<Record<string, any>>({ total: 0, available: 0, cooldown: 0, invalid: 0, usable: 0, items: [] })
   const refreshedProfileRunRef = useRef('')
+  const logPanelRef = useRef<HTMLDivElement>(null)
 
   const runStatus = String(run?.status || task?.status || '')
   const runActive = Boolean(run && !TERMINAL_RUN_STATUSES.has(runStatus))
@@ -3832,10 +3871,16 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     else if (activeItemStatus === 'failed') currentStage = moduleKey === 'pix' ? 'extracting' : mode === 'manual_token' ? 'parse_credentials' : 'registering'
     else currentStage = stages[0]
   }
-  const total = Number(run?.total || task?.total || runItems.length || 0)
-  const success = Number(run?.success_count ?? run?.success ?? task?.success ?? runItems.filter((item) => item.status === 'succeeded').length)
-  const failed = Number(run?.error_count ?? run?.failed_count ?? task?.error_count ?? runItems.filter((item) => item.status === 'failed').length)
-  const completed = Math.min(total || success + failed, success + failed)
+  const total = Number(run?.total || task?.total || progressItems.length || 0)
+  const success = progressItems.length > 0
+    ? progressItems.filter((item) => String(item?.status || '') === 'succeeded').length
+    : Number(run?.success_count ?? run?.success ?? task?.success ?? 0)
+  const failed = progressItems.length > 0
+    ? progressItems.filter((item) => String(item?.status || '') === 'failed').length
+    : Number(run?.error_count ?? run?.failed_count ?? task?.error_count ?? 0)
+  const completed = progressItems.length > 0
+    ? Math.min(total || progressItems.length, progressItems.filter((item) => TERMINAL_RUN_STATUSES.has(String(item?.status || ''))).length)
+    : Math.min(total || success + failed, success + failed)
   const progressPercent = total > 0 ? Math.round((completed / total) * 100) : runStatus === 'succeeded' ? 100 : 0
   const selectedProgressPercent = activeItem
     ? activeUpiProgress?.progress ?? activeKakaoProgress?.progress ?? itemProgressPercent(activeItem, moduleKey, stages)
@@ -3847,10 +3892,11 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const progressHeadline = codexProgressVisible
     ? codexProgressLabel(activeCodexStatus, language)
     : statusLabel(activeItemStatus || runStatus, language)
+  const progressAccountItem = moduleKey === 'register' ? selectedProgressItem : activeItem
   const selectedProgressAccount = String(
-    activeItem?.email
-    || activeItem?.account_email
-    || activeItem?.subject
+    progressAccountItem?.email
+    || progressAccountItem?.account_email
+    || progressAccountItem?.subject
     || '',
   )
   const displayedAccountProgressItems = moduleKey === 'kakao'
@@ -3864,6 +3910,21 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
           : []
   const runningCount = runningItems.length
   const waitingCount = runActive ? Math.max(0, total - completed - runningCount) : 0
+  const displayedProgressPercent = moduleKey === 'register' ? progressPercent : selectedProgressPercent
+  const displayedProgressValue = moduleKey === 'register'
+    ? `${completed}/${total || progressItems.length || 0} · ${progressPercent}%`
+    : `${selectedProgressPercent}%`
+  const displayedProgressHeadline = moduleKey === 'register'
+    ? statusLabel(runStatus, language)
+    : progressHeadline
+  const displayedProgressStatus = moduleKey === 'register' ? runStatus : activeItemStatus
+  const displayedStartedAt = moduleKey === 'register' ? run?.started_at : activeItem?.started_at || run?.started_at
+  const displayedFinishedAt = moduleKey === 'register'
+    ? effectiveFinishedAt(runStatus, run?.finished_at, run?.updated_at)
+    : effectiveFinishedAt(activeItemStatus || runStatus, activeItem?.finished_at || run?.finished_at, activeItem?.updated_at || run?.updated_at)
+  const displayedDurationActive = moduleKey === 'register'
+    ? runActive
+    : runActive || Boolean(activeItem && !TERMINAL_RUN_STATUSES.has(activeItemStatus))
   useEffect(() => {
     if (progressItems.length === 0) {
       if (selectedProgressItem) return
@@ -3871,7 +3932,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       return
     }
     if (selectedProgressItem) return
-    if (moduleKey === 'kakao' || moduleKey === 'upi') {
+    if (moduleKey === 'register' || moduleKey === 'kakao' || moduleKey === 'upi') {
       if (selectedProgressItemId) setSelectedProgressItemId('')
       return
     }
@@ -3880,6 +3941,19 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     ) || progressItems[0]
     setSelectedProgressItemId(String(next?.id || next?.run_item_id || ''))
   }, [moduleKey, progressItems, selectedProgressItem, selectedProgressItemId])
+
+  const selectProgressItem = (item: any | null, itemId?: string) => {
+    const nextId = String(itemId || item?.id || item?.run_item_id || '')
+    if (nextId) {
+      setSelectedProgressItemId(nextId)
+      if (['upi', 'kakao'].includes(moduleKey)) setSelectedExternalProgressItem(item)
+      setLogAccountScope('selected')
+      window.requestAnimationFrame(() => logPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+    } else if (moduleKey !== 'upi') {
+      setSelectedProgressItemId('')
+      setLogAccountScope('all')
+    }
+  }
 
   return (
     <div className="workbench-page space-y-5 text-[15px]">
@@ -4204,8 +4278,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
         )}
 
         <div className="min-w-0 space-y-4">
-          <div className="min-w-0">
-            <StructuredLogPanel key={taskId || `idle-${moduleKey}`} taskId={taskId || undefined} runId={runId || undefined} terminal={runTerminal} language={language} selectedItem={selectedProgressItem || activeItem} accountScope={logAccountScope} onAccountScopeChange={setLogAccountScope} />
+          <div ref={logPanelRef} className="min-w-0 scroll-mt-24">
+            <StructuredLogPanel key={taskId || `idle-${moduleKey}`} taskId={taskId || undefined} runId={runId || undefined} terminal={runTerminal} language={language} selectedItem={selectedProgressItem || (moduleKey === 'register' ? undefined : activeItem)} accountScope={logAccountScope} onAccountScopeChange={setLogAccountScope} />
           </div>
           <Card>
             <div className="flex flex-wrap items-center gap-3">
@@ -4213,13 +4287,13 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 <div className={cn('flex h-10 w-10 shrink-0 items-center justify-center rounded-lg', runActive || codexProgressRunning ? 'bg-sky-500/12 text-sky-500' : runStatus === 'succeeded' && !codexProgressVisible ? 'bg-emerald-500/12 text-emerald-500' : runStatus === 'failed' || codexProgressFailed ? 'bg-red-500/12 text-red-500' : 'bg-[var(--chip-bg)] text-[var(--text-muted)]')}>
                   {runActive || codexProgressRunning ? <Activity className="h-5 w-5 animate-pulse" /> : runStatus === 'succeeded' && !codexProgressVisible ? <CheckCircle2 className="h-5 w-5" /> : runStatus === 'failed' || codexProgressFailed ? <AlertCircle className="h-5 w-5" /> : <Clock3 className="h-5 w-5" />}
                 </div>
-                <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h2 className="text-base font-semibold text-[var(--text-primary)]">{run ? progressHeadline : text(language, '等待开始', 'Ready to start')}</h2>{runId ? <span className="font-mono text-[11px] text-[var(--text-muted)]">{shortId(runId)}</span> : null}</div><p className="mt-0.5 truncate text-xs text-[var(--text-muted)]">{run ? `${selectedProgressAccount ? `${selectedProgressAccount} · ` : ''}${text(language, '当前阶段', 'Current stage')}: ${STAGE_LABELS[currentStage]?.[language === 'zh-CN' ? 0 : 1] || currentStage}` : moduleKey === 'upi' ? text(language, '配置完成后在顶部启动 UPI 流程', 'Configure the workbench and start the UPI flow above') : text(language, '配置完成后开始任务', 'Configure the workbench and start the run')}</p></div>
+                <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h2 className="text-base font-semibold text-[var(--text-primary)]">{run ? displayedProgressHeadline : text(language, '等待开始', 'Ready to start')}</h2>{runId ? <span className="font-mono text-[11px] text-[var(--text-muted)]">{shortId(runId)}</span> : null}</div><p className="mt-0.5 truncate text-xs text-[var(--text-muted)]">{run ? `${selectedProgressAccount ? `${selectedProgressAccount} · ` : ''}${text(language, selectedProgressAccount ? '选中账号阶段' : '当前阶段', selectedProgressAccount ? 'Selected account stage' : 'Current stage')}: ${STAGE_LABELS[currentStage]?.[language === 'zh-CN' ? 0 : 1] || currentStage}` : moduleKey === 'upi' ? text(language, '配置完成后在顶部启动 UPI 流程', 'Configure the workbench and start the UPI flow above') : text(language, '配置完成后开始任务', 'Configure the workbench and start the run')}</p></div>
               </div>
               <div className="grid grid-cols-3 gap-2 text-center sm:grid-cols-6">
-                {[[text(language, activeItem ? '账号进度' : '进度', activeItem ? 'Account progress' : 'Progress'), `${selectedProgressPercent}%`], [text(language, '运行中', 'Running'), runningCount], [text(language, '等待', 'Waiting'), waitingCount], [text(language, '成功', 'Success'), success], [text(language, '失败', 'Failed'), failed], [text(language, '耗时', 'Elapsed'), <LiveDuration startedAt={activeItem?.started_at || run?.started_at} finishedAt={effectiveFinishedAt(activeItemStatus || runStatus, activeItem?.finished_at || run?.finished_at, activeItem?.updated_at || run?.updated_at)} active={runActive || Boolean(activeItem && !TERMINAL_RUN_STATUSES.has(activeItemStatus))} />]].map(([label, value]) => <div key={String(label)} className="min-w-16 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2 py-2"><div className="text-[11px] text-[var(--text-muted)]">{label}</div><div className="mt-0.5 truncate text-sm font-semibold text-[var(--text-primary)]">{value}</div></div>)}
+                {[[text(language, moduleKey === 'register' ? '总进度' : activeItem ? '账号进度' : '进度', moduleKey === 'register' ? 'Batch progress' : activeItem ? 'Account progress' : 'Progress'), displayedProgressValue], [text(language, '运行中', 'Running'), runningCount], [text(language, '等待', 'Waiting'), waitingCount], [text(language, moduleKey === 'register' ? '完成' : '成功', 'Success'), success], [text(language, '失败', 'Failed'), failed], [text(language, '耗时', 'Elapsed'), <LiveDuration startedAt={displayedStartedAt} finishedAt={displayedFinishedAt} active={displayedDurationActive} />]].map(([label, value]) => <div key={String(label)} className="min-w-16 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-2 py-2"><div className="text-[11px] text-[var(--text-muted)]">{label}</div><div className="mt-0.5 truncate text-sm font-semibold text-[var(--text-primary)]">{value}</div></div>)}
               </div>
             </div>
-            <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-[var(--bg-input)]"><div className={cn('h-full rounded-full transition-all duration-500', activeItemStatus === 'failed' || codexProgressFailed ? 'bg-red-500' : activeItemStatus === 'succeeded' && !codexProgressVisible ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${Math.max(runActive || codexProgressRunning ? 3 : 0, selectedProgressPercent)}%` }} /></div>
+            <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-[var(--bg-input)]"><div className={cn('h-full rounded-full transition-all duration-500', displayedProgressStatus === 'failed' || (moduleKey !== 'register' && codexProgressFailed) ? 'bg-red-500' : ['succeeded', 'partially_succeeded'].includes(displayedProgressStatus) && (moduleKey === 'register' || !codexProgressVisible) ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${Math.max(runActive || (moduleKey !== 'register' && codexProgressRunning) ? 3 : 0, displayedProgressPercent)}%` }} /></div>
             {moduleKey === 'upi' ? displayedAccountProgressItems.length > 0 ? (
               <div className="mt-4">
                 <div className="grid gap-3 2xl:grid-cols-2">
@@ -4326,8 +4400,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       </div>
 
       {moduleKey === 'register'
-        ? <RecentRegistrationSuccesses language={language} refreshKey={`${runStatus}-${success}-${run?.updated_at || ''}`} />
-        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={(item, itemId) => { const nextId = String(itemId || item?.id || item?.run_item_id || ''); if (nextId) { setSelectedProgressItemId(nextId); if (['upi', 'kakao'].includes(moduleKey)) setSelectedExternalProgressItem(item); setLogAccountScope('selected') } else if (moduleKey !== 'upi') { setSelectedProgressItemId(''); setLogAccountScope('all') } }} onCodexStatusesChange={['upi', 'kakao'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={['upi', 'kakao'].includes(moduleKey) && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={moduleKey === 'kakao' ? selectedAccounts : undefined} onSelectedAccountIdsChange={moduleKey === 'kakao' ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
+        ? <RegistrationBatchAccounts items={progressItems} loading={resultsLoading} language={language} runId={runId} stages={stages} selectedItemId={selectedProgressItemId} onSelectItem={selectProgressItem} />
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={selectProgressItem} onCodexStatusesChange={['upi', 'kakao'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={['upi', 'kakao'].includes(moduleKey) && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={moduleKey === 'kakao' ? selectedAccounts : undefined} onSelectedAccountIdsChange={moduleKey === 'kakao' ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
 
       {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' ? null : (
         <Card className="overflow-hidden p-0">

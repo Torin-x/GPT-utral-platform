@@ -768,6 +768,115 @@ class WorkbenchesService:
             )
             session.commit()
 
+    def get_run_item_activity(
+        self,
+        run_item_id: int,
+        *,
+        limit: int = 1000,
+    ) -> dict[str, Any]:
+        normalized_run_item_id = int(run_item_id or 0)
+        if normalized_run_item_id <= 0:
+            raise ValueError("运行账号 ID 无效")
+        normalized_limit = max(1, min(int(limit or 1000), 5000))
+        with Session(engine) as session:
+            item = session.get(WorkbenchRunItemModel, normalized_run_item_id)
+            if not item:
+                raise ValueError("运行账号不存在")
+            run = session.get(WorkbenchRunModel, item.run_id)
+            if not run:
+                raise ValueError("工作台运行不存在")
+            task_events = session.exec(
+                select(TaskEventModel)
+                .where(TaskEventModel.task_id == run.task_id)
+                .order_by(TaskEventModel.created_at, TaskEventModel.id)
+            ).all()
+
+        email = str(item.email or "").strip()
+        account_id = int(item.account_id or 0)
+        expected_subtask_id = f"workbench_item_{normalized_run_item_id}"
+        events: list[dict[str, Any]] = []
+        for event in task_events:
+            detail = event.get_detail()
+            try:
+                event_run_item_id = int(detail.get("run_item_id") or 0)
+            except (TypeError, ValueError):
+                event_run_item_id = 0
+            event_subtask_id = str(detail.get("subtask_id") or "")
+            event_label = str(
+                detail.get("subtask_label")
+                or detail.get("email")
+                or detail.get("account")
+                or ""
+            ).strip()
+            belongs = (
+                event_run_item_id == normalized_run_item_id
+                or event_subtask_id == expected_subtask_id
+                or (
+                    event_run_item_id <= 0
+                    and not event_subtask_id
+                    and email
+                    and event_label.casefold() == email.casefold()
+                )
+            )
+            if not belongs:
+                continue
+            events.append(
+                {
+                    "id": f"task-event-{event.id}",
+                    "task_id": event.task_id,
+                    "type": event.type,
+                    "level": event.level,
+                    "message": str(event.message or ""),
+                    "line": str(event.message or ""),
+                    "detail": {
+                        **detail,
+                        "run_item_id": normalized_run_item_id,
+                        "account_id": account_id or None,
+                        "email": email,
+                    },
+                    "created_at": event.created_at,
+                }
+            )
+
+        events.append(
+            {
+                "id": f"workbench-item-{normalized_run_item_id}",
+                "task_id": run.task_id,
+                "type": "summary",
+                "level": (
+                    "error"
+                    if item.status == "failed"
+                    else "warning"
+                    if item.status in {"cancelled", "interrupted"}
+                    else "success"
+                    if item.status == "succeeded"
+                    else "info"
+                ),
+                "message": (
+                    f"{run.module_key.upper()} 账号流程状态：{item.status}"
+                    f"{f'；{item.error_message}' if item.error_message else ''}"
+                ),
+                "line": "",
+                "detail": {
+                    "stage": item.stage,
+                    "run_item_id": normalized_run_item_id,
+                    "account_id": account_id or None,
+                    "email": email,
+                    "source": "workbench_summary",
+                },
+                "created_at": item.finished_at or item.updated_at,
+            }
+        )
+        events.sort(key=lambda entry: str(entry.get("created_at") or ""))
+        return {
+            "run_item_id": normalized_run_item_id,
+            "run_id": str(item.run_id or ""),
+            "task_id": str(run.task_id or ""),
+            "account_id": account_id or None,
+            "email": email,
+            "items": events[-normalized_limit:],
+        }
+
     def get_account_activity(self, account_id: int, *, limit: int = 1000) -> dict[str, Any]:
         normalized_account_id = int(account_id or 0)
         if normalized_account_id <= 0:

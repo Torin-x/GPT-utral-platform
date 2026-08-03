@@ -194,6 +194,17 @@ def get_account_activity(
         _raise_validation(exc)
 
 
+@router.get("/run-items/{run_item_id}/activity")
+def get_run_item_activity(
+    run_item_id: int,
+    limit: int = Query(1000, ge=1, le=5000),
+):
+    try:
+        return service.get_run_item_activity(run_item_id, limit=limit)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
 @router.post("/accounts/{account_id}/session/refresh", status_code=status.HTTP_202_ACCEPTED)
 def refresh_account_session(account_id: int):
     try:

@@ -2618,6 +2618,84 @@ def test_register_recent_successes_only_returns_successful_items_newest_first(cl
     assert "credential" not in response.json()["items"][0]
 
 
+def test_register_run_item_activity_persists_before_account_is_created(client):
+    with Session(engine) as session:
+        run = WorkbenchRunModel(
+            id="register-live-activity",
+            task_id="task-register-live-activity",
+            module_key="register",
+            entry_mode="auto_register",
+            status="running",
+            stage="registering",
+            total=2,
+        )
+        selected = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=1,
+            email="running-register@example.com",
+            status="running",
+            stage="registering",
+        )
+        other = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=2,
+            email="other-register@example.com",
+            status="pending",
+            stage="preparing",
+        )
+        session.add(run)
+        session.add(selected)
+        session.add(other)
+        session.commit()
+        session.refresh(selected)
+        session.refresh(other)
+
+        selected_event = TaskEventModel(
+            task_id=run.task_id,
+            type="log",
+            level="info",
+            message="registration browser started",
+        )
+        selected_event.set_detail(
+            {
+                "run_item_id": int(selected.id or 0),
+                "subtask_id": f"workbench_item_{int(selected.id or 0)}",
+                "subtask_label": selected.email,
+                "stage": "registering",
+            }
+        )
+        other_event = TaskEventModel(
+            task_id=run.task_id,
+            type="log",
+            level="info",
+            message="other account event",
+        )
+        other_event.set_detail(
+            {
+                "run_item_id": int(other.id or 0),
+                "subtask_id": f"workbench_item_{int(other.id or 0)}",
+                "subtask_label": other.email,
+            }
+        )
+        session.add(selected_event)
+        session.add(other_event)
+        session.commit()
+        selected_id = int(selected.id or 0)
+
+    response = client.get(
+        f"/api/workbenches/run-items/{selected_id}/activity?limit=100"
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["run_item_id"] == selected_id
+    assert body["account_id"] is None
+    messages = [entry["message"] for entry in body["items"]]
+    assert "registration browser started" in messages
+    assert "other account event" not in messages
+    assert any(entry["type"] == "summary" for entry in body["items"])
+
+
 def test_workbench_run_config_hides_suffixed_credentials(client):
     with Session(engine) as session:
         run = WorkbenchRunModel(
