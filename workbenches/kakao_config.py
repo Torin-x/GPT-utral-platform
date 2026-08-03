@@ -140,6 +140,12 @@ def canonical_kakao_config(config: dict[str, Any]) -> dict[str, Any]:
     api_payment["plus_verify_interval"] = _bounded_int(
         api_payment.get("plus_verify_interval"), 5, 1, 60
     )
+    api_payment["plus_recheck_mode"] = (
+        "strong"
+        if str(api_payment.get("plus_recheck_mode") or "weak").strip().lower()
+        == "strong"
+        else "weak"
+    )
     api_payment.pop("api_key", None)
     api_payment.pop("at_verify_interval", None)
     api_payment.pop("codes", None)

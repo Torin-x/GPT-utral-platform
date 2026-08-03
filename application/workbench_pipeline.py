@@ -986,6 +986,80 @@ def _run_kakao_customer_api_flow(
             )
 
         if _kakao_order_plus_confirmed(order):
+            recheck_mode = (
+                str(payment.get("plus_recheck_mode") or "weak").strip().lower()
+            )
+            if recheck_mode != "strong":
+                state["remote_plus_confirmed"] = True
+                state["status"] = status or "COMPLETED"
+                final_result["last_stage"] = "plus_recheck"
+                release()
+                record(
+                    "payment_confirmed",
+                    message="Customer API payment callback completed",
+                    order_id=order_id,
+                )
+                final_result["payment"] = state
+                repository.update_item(
+                    run_item_id,
+                    result=final_result,
+                    stage="plus_recheck",
+                )
+                postcheck, plus_sources = _run_kakao_weak_plus_recheck(
+                    payment_source=KAKAO_CUSTOMER_API,
+                    token=_access_token_from_session_credential(session_cookie),
+                    config=config,
+                    item_index=item_index,
+                    registration=registration,
+                    run_item_id=run_item_id,
+                    final_result=final_result,
+                    repository=repository,
+                    logger=logger,
+                )
+                checked_at = str(
+                    postcheck.get("checked_at")
+                    or _utcnow().isoformat().replace("+00:00", "Z")
+                )
+                state.update(
+                    {
+                        "plus_confirmed": True,
+                        "plus_sources": plus_sources,
+                        "postcheck": postcheck,
+                        "confirmed_at": checked_at,
+                        "recheck_mode": "weak",
+                    }
+                )
+                _mark_account_plus(
+                    account_id,
+                    {
+                        "plan": "plus",
+                        "source": "+".join(plus_sources),
+                        "checked_at": checked_at,
+                    },
+                )
+                record(
+                    "plus_confirmed",
+                    message=(
+                        "Payment callback confirmed Plus; original AT also confirmed Plus"
+                        if postcheck.get("verified")
+                        else f"Payment callback confirmed Plus; AT weak recheck returned "
+                        f"{postcheck.get('plan') or 'unknown'}"
+                    ),
+                    order_id=order_id,
+                )
+                final_result["payment"] = state
+                repository.update_item(
+                    run_item_id,
+                    result=final_result,
+                    stage="plus_confirmed",
+                )
+                logger.log(
+                    "Customer API payment confirmed; non-blocking Plus recheck completed",
+                    event_type="state",
+                    detail={"stage": "plus_confirmed", "run_item_id": run_item_id},
+                )
+                return state
+
             state["remote_plus_confirmed"] = True
             state["status"] = "refreshing_session"
             final_result["last_stage"] = "plus_recheck"
@@ -1293,6 +1367,73 @@ def _run_kakao_payment_link_api_flow(
             raise RuntimeError("Kakao Payment Link API 支付链接已失效")
 
         if status == "completed":
+            recheck_mode = (
+                str(payment.get("plus_recheck_mode") or "weak").strip().lower()
+            )
+            if recheck_mode != "strong":
+                final_result["last_stage"] = "plus_recheck"
+                final_result["payment"] = state
+                repository.update_item(
+                    run_item_id,
+                    result=final_result,
+                    stage="plus_recheck",
+                )
+                postcheck, plus_sources = _run_kakao_weak_plus_recheck(
+                    payment_source=KAKAO_PAYMENT_LINK_API,
+                    token=token,
+                    config=config,
+                    item_index=item_index,
+                    registration=registration,
+                    run_item_id=run_item_id,
+                    final_result=final_result,
+                    repository=repository,
+                    logger=logger,
+                )
+                checked_at = str(
+                    postcheck.get("checked_at")
+                    or _utcnow().isoformat().replace("+00:00", "Z")
+                )
+                state.update(
+                    {
+                        "plus_confirmed": True,
+                        "plus_sources": plus_sources,
+                        "postcheck": postcheck,
+                        "confirmed_at": checked_at,
+                        "recheck_mode": "weak",
+                    }
+                )
+                _mark_account_plus(
+                    account_id,
+                    {
+                        "plan": "plus",
+                        "source": "+".join(plus_sources),
+                        "checked_at": checked_at,
+                    },
+                )
+                release()
+                record(
+                    "plus_confirmed",
+                    message=(
+                        "Payment completed; original AT also confirmed Plus"
+                        if postcheck.get("verified")
+                        else f"Payment completed; AT weak recheck returned "
+                        f"{postcheck.get('plan') or 'unknown'}"
+                    ),
+                    submission_id=submission_id,
+                )
+                final_result["payment"] = state
+                repository.update_item(
+                    run_item_id,
+                    result=final_result,
+                    stage="plus_confirmed",
+                )
+                logger.log(
+                    "Kakao Payment Link API payment confirmed; non-blocking Plus recheck completed",
+                    event_type="state",
+                    detail={"stage": "plus_confirmed", "run_item_id": run_item_id},
+                )
+                return state
+
             final_result["last_stage"] = "plus_recheck"
             repository.update_item(run_item_id, result=final_result, stage="plus_recheck")
             logger.log(
@@ -1415,6 +1556,111 @@ def _kakao_at_verification_config(
     verification_config["registration_proxy_pool"] = "\n".join(rotated)
     verification_config["upi_inout_proxy_pool"] = "\n".join(rotated)
     return verification_config, rotated[0]
+
+
+def _access_token_from_session_credential(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+
+    def find_token(node: Any) -> str:
+        if isinstance(node, dict):
+            for key in ("accessToken", "access_token", "token"):
+                token = node.get(key)
+                if isinstance(token, str) and token.strip():
+                    return token.strip()
+            for child in node.values():
+                token = find_token(child)
+                if token:
+                    return token
+        elif isinstance(node, list):
+            for child in node:
+                token = find_token(child)
+                if token:
+                    return token
+        return ""
+
+    try:
+        token = find_token(json.loads(raw))
+        if token:
+            return token
+    except (json.JSONDecodeError, TypeError):
+        pass
+
+    parsed = parse_credentials(raw)
+    return parsed[0].token if parsed else ""
+
+
+def _run_kakao_weak_plus_recheck(
+    *,
+    payment_source: str,
+    token: str,
+    config: dict[str, Any],
+    item_index: int,
+    registration: dict[str, Any] | None,
+    run_item_id: int,
+    final_result: dict[str, Any],
+    repository: WorkbenchesRepository,
+    logger,
+) -> tuple[dict[str, Any], list[str]]:
+    """Accept payment confirmation and use the current AT only as optional evidence."""
+
+    checked_at = _utcnow().isoformat().replace("+00:00", "Z")
+    postcheck: dict[str, Any] = {
+        "mode": "weak",
+        "required": False,
+        "verified": False,
+        "plan": "unknown",
+        "source": "",
+        "checked_at": checked_at,
+    }
+    verification_token = str(token or "").strip()
+    if not verification_token:
+        postcheck["skipped"] = "missing_access_token"
+    else:
+        try:
+            verification_config, verification_proxy = _kakao_at_verification_config(
+                config,
+                item_index=item_index,
+                registration=registration,
+            )
+            postcheck["proxy"] = _masked_proxy(verification_proxy)
+            checked = _verify_upi_subscription(
+                run_item_id=run_item_id,
+                token=verification_token,
+                config=verification_config,
+                on_event=lambda event: _handle_bridge_event(
+                    repository,
+                    run_item_id,
+                    logger,
+                    event,
+                    final_result=final_result,
+                ),
+                should_cancel=logger.is_cancel_requested,
+            )
+            postcheck.update(checked)
+            postcheck["verified"] = str(checked.get("plan") or "").lower() == "plus"
+        except Exception as exc:
+            if logger.is_cancel_requested():
+                raise
+            postcheck.update(
+                {
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
+                }
+            )
+            logger.log(
+                "Kakao AT weak recheck failed without blocking payment: "
+                f"{type(exc).__name__}: {exc}",
+                level="warning",
+                event_type="state",
+                detail={"stage": "plus_recheck", "run_item_id": run_item_id},
+            )
+
+    plus_sources = [payment_source]
+    if postcheck.get("verified"):
+        plus_sources.append("access_token")
+    return postcheck, plus_sources
 
 
 def _run_kakao_open_api_flow(

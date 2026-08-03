@@ -99,6 +99,12 @@ def test_kakao_config_keeps_provider_cdk_pools_separate():
     assert payment["payment_link_cdk_pool"] == "PAYMENT-CDK"
     assert payment["base_url"] == "https://customer.i7wap.xyz"
     assert payment["payment_link_base_url"] == "https://kakao.546789.shop"
+    assert payment["plus_recheck_mode"] == "weak"
+
+    strong = canonical_kakao_config(
+        {"api_payment": {"plus_recheck_mode": "strong"}}
+    )
+    assert strong["api_payment"]["plus_recheck_mode"] == "strong"
 
 
 def test_repository_claims_cdk_from_selected_provider_pool():
@@ -122,7 +128,7 @@ def test_repository_claims_cdk_from_selected_provider_pool():
     )
 
 
-def test_payment_link_flow_waits_for_completed_then_verifies_plus(monkeypatch):
+def test_payment_link_flow_uses_non_blocking_weak_recheck_after_completed(monkeypatch):
     from application import workbench_pipeline as pipeline
     from workbenches import kakao_payment_link_api
 
@@ -159,22 +165,15 @@ def test_payment_link_flow_waits_for_completed_then_verifies_plus(monkeypatch):
     monkeypatch.setattr(
         pipeline,
         "_refresh_chatgpt_session_headless",
-        lambda **_kwargs: flow_order.append("headless_refresh") or {
-            "access_token": "FRESH_AT",
-            "session": '{"accessToken":"FRESH_AT"}',
-            "session_token": "fresh-session",
-            "cookies": "cookie=fresh",
-            "proxy_used": "http://register.example:8080",
-            "refreshed_at": "2026-08-01T08:00:00Z",
-            "token_changed": True,
-            "driver": "headless_low_traffic",
-        },
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("weak recheck must not refresh the ChatGPT session")
+        ),
     )
     monkeypatch.setattr(
         pipeline,
         "_verify_upi_subscription",
         lambda **kwargs: flow_order.append(f"verify:{kwargs['token']}") or {
-            "plan": "plus",
+            "plan": "free",
             "source": "access_token",
             "checked_at": "2026-08-01T08:00:00Z",
         },
@@ -227,9 +226,12 @@ def test_payment_link_flow_waits_for_completed_then_verifies_plus(monkeypatch):
     assert state["provider"] == "payment_link_api"
     assert state["status"] == "completed"
     assert state["plus_confirmed"] is True
-    assert state["session_refresh"]["driver"] == "headless_low_traffic"
-    assert state["postcheck"]["verified"] is True
-    assert flow_order == ["headless_refresh", "verify:FRESH_AT"]
+    assert state["recheck_mode"] == "weak"
+    assert state["plus_sources"] == ["payment_link_api"]
+    assert "session_refresh" not in state
+    assert state["postcheck"]["verified"] is False
+    assert state["postcheck"]["plan"] == "free"
+    assert flow_order == ["verify:access-token"]
     assert repository.records[-1][1]["outcome"] == "plus_confirmed"
     assert repository.records[-1][1]["provider"] == "payment_link_api"
     assert any(update.get("stage") == "plus_recheck" for _, update in repository.updates)
