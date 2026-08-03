@@ -14,6 +14,7 @@ import { I18nProvider, useI18n } from "@/lib/i18n-context";
 import type { TranslationKey } from "@/lib/i18n";
 import {
   FALLBACK_WORKBENCHES,
+  DIRECT_CARD_WORKBENCH,
   getWorkbenchManifests,
   type WorkbenchManifest,
 } from "@/lib/workbenches";
@@ -22,6 +23,7 @@ import Accounts from "@/pages/Accounts";
 import AccountTools from "@/pages/AccountTools";
 import SmsPoolBlacklist from "@/pages/SmsPoolBlacklist";
 import Workbench from "@/pages/Workbench";
+import DirectCardWorkbench from "@/pages/DirectCardWorkbench";
 import Proxies from "@/pages/Proxies";
 import SettingsPage from "@/pages/SettingsPage";
 import TaskHistory from "@/pages/TaskHistory";
@@ -46,6 +48,7 @@ import {
   UserRoundPlus,
   WalletCards,
   Archive,
+  CreditCard,
   ListFilter,
   MailPlus,
   Wrench,
@@ -230,6 +233,25 @@ function Sidebar({
             </NavLink>
           );
         })}
+        {(() => {
+          const active = location.pathname === DIRECT_CARD_WORKBENCH.route;
+          const label = language === "zh-CN"
+            ? DIRECT_CARD_WORKBENCH.titleZh
+            : DIRECT_CARD_WORKBENCH.titleEn;
+          return (
+            <NavLink
+              to={DIRECT_CARD_WORKBENCH.route}
+              className={navLinkClass(active)}
+              title={collapsed ? label : undefined}
+            >
+              <CreditCard className={iconClass(active)} />
+              {!collapsed && <span className="truncate">{label}</span>}
+              {!collapsed && active && (
+                <span className="ml-auto h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+              )}
+            </NavLink>
+          );
+        })()}
 
         {!collapsed && (
           <div className="!my-2 mx-1 border-t border-[var(--border)]" />
@@ -592,6 +614,10 @@ function Shell({
             <Route
               path="/workbench/kakao"
               element={<Workbench key="kakao" moduleKey="kakao" />}
+            />
+            <Route
+              path="/workbench/direct-card"
+              element={<DirectCardWorkbench />}
             />
             <Route path="/ctf-gpt-plus" element={<CtfGptPlus />} />
             <Route path="/gopay-gpt-plus" element={<GoPayGptPlus />} />

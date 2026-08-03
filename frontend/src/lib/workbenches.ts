@@ -4,6 +4,28 @@ import { apiFetch } from '@/lib/utils'
 export type WorkbenchKey = 'register' | 'pix' | 'upi' | 'kakao'
 export type WorkbenchEntryMode = 'auto_register' | 'existing_accounts' | 'manual_token'
 
+export type LocalWorkbenchManifest = {
+  key: 'direct-card'
+  titleZh: string
+  titleEn: string
+  route: string
+  descriptionZh: string
+  descriptionEn: string
+  order: number
+}
+
+// The direct-card protocol is an isolated local extension. Keep it outside
+// WorkbenchKey so the generic Workbench pipeline never attempts to load it.
+export const DIRECT_CARD_WORKBENCH: LocalWorkbenchManifest = {
+  key: 'direct-card',
+  titleZh: '直卡协议',
+  titleEn: 'Direct card',
+  route: '/workbench/direct-card',
+  descriptionZh: '独立的提链、绑卡与支付流程',
+  descriptionEn: 'Isolated link, card binding, and payment flow',
+  order: 50,
+}
+
 export type WorkbenchManifest = {
   key: WorkbenchKey
   title: string

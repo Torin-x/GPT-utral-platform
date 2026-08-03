@@ -25,6 +25,7 @@ echo "[2/3] 打包后端..."
   --add-data="infrastructure:infrastructure" \
   --add-data="domain:domain" \
   --add-data="workbenches:workbenches" \
+  --add-data="extensions:extensions" \
   --add-data="vendor/turb_gpt_free_register:vendor/turb_gpt_free_register" \
   --add-data="static:static" \
   --add-binary="${DRIVER_DIR}/node:playwright/driver" \
