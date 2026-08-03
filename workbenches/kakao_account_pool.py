@@ -18,6 +18,15 @@ KAKAO_POOL_COMPLETED = "completed"
 KAKAO_POOL_BLOCKED = "blocked"
 
 _ACTIVE_ITEM_STATUSES = {"pending", "queued", "claimed", "running", "cancel_requested"}
+_PAYMENT_SUCCESS_STATUSES = {"completed", "succeeded", "success", "paid", "done"}
+_PAYMENT_FAILURE_STATUSES = {
+    "error",
+    "failed",
+    "rejected",
+    "expired",
+    "cancelled",
+    "canceled",
+}
 
 
 def _normalized(value: Any) -> str:
@@ -37,8 +46,8 @@ def _pool_result(
 ) -> dict[str, Any]:
     return {
         "status": status,
-        # Automatic inventory still accepts only AVAILABLE. Explicit history
-        # selection may also override an old link or payment-side failure.
+        # Automatic inventory accepts only AVAILABLE. Explicit history
+        # selection may still override a RECONCILING state after operator review.
         "selectable": status
         in {
             KAKAO_POOL_AVAILABLE,
@@ -141,6 +150,27 @@ def classify_kakao_account_pool_state(
             payment_risk="payment_started",
         )
 
+    payment_status = _normalized(payment.get("status"))
+    payment_succeeded = bool(
+        payment.get("remote_plus_confirmed")
+        or payment.get("payment_callback_received")
+        or payment_status in _PAYMENT_SUCCESS_STATUSES
+    )
+    if payment_succeeded:
+        return _pool_result(
+            KAKAO_POOL_COMPLETED,
+            workflow_status=workflow_status,
+            reason="payment_succeeded_plus_unconfirmed",
+            payment_risk="payment_succeeded",
+        )
+
+    if payment_status in _PAYMENT_FAILURE_STATUSES:
+        return _pool_result(
+            KAKAO_POOL_AVAILABLE,
+            workflow_status=workflow_status,
+            reason="payment_failed_retryable",
+        )
+
     link_present = bool(
         payload.get("link")
         or payload.get("url")
@@ -168,10 +198,9 @@ def classify_kakao_account_pool_state(
         )
     if link_present:
         return _pool_result(
-            KAKAO_POOL_HOLDING_LINK,
+            KAKAO_POOL_AVAILABLE,
             workflow_status=workflow_status,
-            reason="link_generated",
-            payment_risk="link_only",
+            reason="link_generated_without_payment_success",
         )
     if workflow_status == "completed":
         return _pool_result(

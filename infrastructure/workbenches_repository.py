@@ -1676,10 +1676,15 @@ class WorkbenchesRepository:
                         else classify_kakao_account_pool_state
                     )
                     item_result = item.get_result()
-                    if int(item.id or 0) in linked_item_ids and not any(
+                    link_present = int(item.id or 0) in linked_item_ids or any(
                         item_result.get(key) for key in ("link", "url", "long_link")
-                    ):
-                        item_result = {**item_result, "link": "persisted://extracted-link"}
+                    )
+                    if normalized_module == "kakao" and link_present:
+                        # Returning the account to automatic inventory must not
+                        # make a successfully extracted link eligible for the
+                        # destructive "clear failed results" action.
+                        retained_items += 1
+                        continue
                     pool_state = classifier(
                         item_status=effective_status,
                         item_stage=item.stage,
@@ -2026,9 +2031,9 @@ class WorkbenchesRepository:
     ) -> list[dict]:
         """Return eligible accounts from a module's newest inventory window.
 
-        Accounts with conclusively no irreversible link or payment side effect
-        can return to inventory. The newest window is still cut before
-        eligibility filtering, preserving account ordering and scan limits.
+        Accounts whose module-specific pool state is AVAILABLE can return to
+        inventory. The newest window is still cut before eligibility filtering,
+        preserving account ordering and scan limits.
         """
 
         normalized_module = str(module_key or "").strip().lower()
@@ -2382,7 +2387,7 @@ class WorkbenchesRepository:
                 # An invalid subscription probe excludes the account from
                 # automatic inventory, but must not erase the separate
                 # history-selection decision. Explicit selections remain safe
-                # when the workflow classifier found no payment side effect.
+                # when there is no successful or unresolved payment evidence.
                 manual_selectable = not completed and bool(
                     states.get(account_id, {}).get("selectable")
                 )

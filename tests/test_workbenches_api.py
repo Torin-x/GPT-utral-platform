@@ -862,7 +862,7 @@ def test_kakao_history_selection_allows_safe_link_only_account_marked_invalid():
     assert [item["account_id"] for item in prepared] == [account["id"]]
 
 
-def test_kakao_payment_failure_allows_manual_selection_but_not_auto_inventory():
+def test_kakao_payment_failure_returns_to_auto_inventory():
     service = WorkbenchesService()
     account = _save_chatgpt_account("kakao-payment-failed-manual@example.com")
     _record_workbench_attempt(
@@ -883,9 +883,9 @@ def test_kakao_payment_failure_allows_manual_selection_but_not_auto_inventory():
 
     repository = WorkbenchesRepository()
     pool_state = repository.get_kakao_account_pool_state(account["id"])
-    assert pool_state["status"] == "reconciling"
+    assert pool_state["status"] == "available"
     assert pool_state["selectable"] is True
-    assert account["id"] not in {
+    assert account["id"] in {
         item["account_id"]
         for item in repository.list_never_run_workbench_accounts(
             "kakao",
@@ -904,6 +904,71 @@ def test_kakao_payment_failure_allows_manual_selection_but_not_auto_inventory():
         },
     )
     assert [item["account_id"] for item in prepared] == [account["id"]]
+
+
+def test_kakao_uncertain_payment_remains_out_of_auto_inventory():
+    account = _save_chatgpt_account("kakao-payment-uncertain@example.com")
+    _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix="payment-uncertain",
+        result={
+            "link": "https://pay.example/kakao-payment-uncertain",
+            "failed_stage": "api_payment",
+            "payment": {
+                "provider": "payment_link_api",
+                "status": "timeout_released",
+                "submission_id": "submission-uncertain",
+                "plus_confirmed": False,
+            },
+        },
+        error_message="payment status request timed out",
+    )
+
+    repository = WorkbenchesRepository()
+    pool_state = repository.get_kakao_account_pool_state(account["id"])
+    assert pool_state["status"] == "reconciling"
+    assert account["id"] not in {
+        item["account_id"]
+        for item in repository.list_never_run_workbench_accounts(
+            "kakao",
+            scan_limit=200,
+            limit=100,
+        )
+    }
+
+
+def test_kakao_completed_payment_never_returns_to_auto_inventory():
+    account = _save_chatgpt_account("kakao-payment-completed-no-plus@example.com")
+    _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix="payment-completed-no-plus",
+        result={
+            "link": "https://pay.example/kakao-payment-completed-no-plus",
+            "failed_stage": "plus_recheck",
+            "payment": {
+                "provider": "payment_link_api",
+                "status": "completed",
+                "plus_confirmed": False,
+            },
+        },
+        error_message="payment completed but Plus verification failed",
+    )
+
+    repository = WorkbenchesRepository()
+    pool_state = repository.get_kakao_account_pool_state(account["id"])
+    assert pool_state["status"] == "completed"
+    assert pool_state["selectable"] is False
+    assert pool_state["reason"] == "payment_succeeded_plus_unconfirmed"
+    assert account["id"] not in {
+        item["account_id"]
+        for item in repository.list_never_run_workbench_accounts(
+            "kakao",
+            scan_limit=200,
+            limit=100,
+        )
+    }
 
 
 def test_account_list_can_sort_by_latest_workbench_activity():
