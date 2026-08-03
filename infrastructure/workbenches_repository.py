@@ -1565,8 +1565,8 @@ class WorkbenchesRepository:
                 ).one()
                 or 0
             )
-            rows = session.exec(
-                select(WorkbenchRunItemModel, WorkbenchRunModel)
+            page_rows = session.exec(
+                select(WorkbenchRunItemModel.id, WorkbenchRunItemModel.run_id)
                 .join(
                     WorkbenchRunModel,
                     WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
@@ -1581,8 +1581,30 @@ class WorkbenchesRepository:
                 .offset((page - 1) * page_size)
                 .limit(page_size)
             ).all()
-            items = [item for item, _run in rows]
-            item_ids = [int(item.id or 0) for item in items if int(item.id or 0) > 0]
+            item_ids = [int(item_id) for item_id, _run_id in page_rows]
+            run_ids = list(dict.fromkeys(str(run_id) for _item_id, run_id in page_rows))
+            items = (
+                session.exec(
+                    select(WorkbenchRunItemModel).where(
+                        WorkbenchRunItemModel.id.in_(item_ids)
+                    )
+                ).all()
+                if item_ids
+                else []
+            )
+            runs = (
+                session.exec(
+                    select(WorkbenchRunModel).where(WorkbenchRunModel.id.in_(run_ids))
+                ).all()
+                if run_ids
+                else []
+            )
+            item_by_id = {int(item.id or 0): item for item in items}
+            run_by_id = {str(run.id): run for run in runs}
+            rows = [
+                (item_by_id[item_id], run_by_id[str(run_id)])
+                for item_id, run_id in page_rows
+            ]
             account_ids = [
                 int(item.account_id or 0)
                 for item in items

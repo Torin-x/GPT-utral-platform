@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from sqlalchemy import UniqueConstraint, event, inspect
+from sqlalchemy import Index, UniqueConstraint, event, inspect
 from sqlmodel import Field, SQLModel, Session, create_engine, select
 
 
@@ -368,6 +368,7 @@ class WorkbenchRunModel(SQLModel, table=True):
     __table_args__ = (
         UniqueConstraint("task_id", name="uq_workbench_runs_task_id"),
         UniqueConstraint("client_request_id", name="uq_workbench_runs_client_request_id"),
+        Index("ix_workbench_runs_module_created_at", "module_key", "created_at"),
     )
 
     id: str = Field(primary_key=True)
@@ -642,6 +643,11 @@ def init_db():
     _ensure_column("account_overviews", "codex_updated_at", "DATETIME")
     _ensure_index("account_overviews", "ix_account_overviews_codex_status", "codex_status")
     _ensure_index("account_overviews", "ix_account_overviews_codex_task_id", "codex_task_id")
+    _ensure_composite_index(
+        "workbench_runs",
+        "ix_workbench_runs_module_created_at",
+        ("module_key", "created_at"),
+    )
     SQLModel.metadata.create_all(engine)
 
     with Session(engine) as session:
@@ -677,6 +683,20 @@ def _ensure_index(table: str, name: str, column: str) -> None:
         return
     with engine.begin() as conn:
         conn.exec_driver_sql(f'CREATE INDEX "{name}" ON "{table}" ("{column}")')
+
+
+def _ensure_composite_index(table: str, name: str, columns: tuple[str, ...]) -> None:
+    inspector = inspect(engine)
+    if table not in set(inspector.get_table_names()):
+        return
+    existing = {item["name"] for item in inspector.get_indexes(table)}
+    if name in existing:
+        return
+    quoted_columns = ", ".join(f'"{column}"' for column in columns)
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            f'CREATE INDEX "{name}" ON "{table}" ({quoted_columns})'
+        )
 
 
 def _cleanup_empty_provider_settings():
