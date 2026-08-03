@@ -2830,6 +2830,8 @@ class WorkbenchesRepository:
         if normalized_module not in {"upi", "kakao"}:
             raise ValueError(f"unsupported inventory workbench: {normalized_module}")
 
+        normalized_scan_limit = max(1, min(int(scan_limit or 200), 1_000_000))
+
         token_exists = (
             select(AccountCredentialModel.id)
             .where(AccountCredentialModel.account_id == AccountModel.id)
@@ -2848,8 +2850,36 @@ class WorkbenchesRepository:
             .where(AccountCredentialModel.value != "")
             .exists()
         )
+        lifecycle = func.lower(
+            func.trim(func.coalesce(AccountOverviewModel.lifecycle_status, ""))
+        )
+        validity = func.lower(
+            func.trim(func.coalesce(AccountOverviewModel.validity_status, ""))
+        )
+        plan_state = func.lower(
+            func.trim(func.coalesce(AccountOverviewModel.plan_state, ""))
+        )
+        plan_name = func.lower(
+            func.trim(func.coalesce(AccountOverviewModel.plan_name, ""))
+        )
+        structured_claimable = and_(
+            ~lifecycle.in_(["invalid", "expired", "subscribed", "trial"]),
+            ~plan_state.in_(["expired", "subscribed", "trial", "plus", "team"]),
+            ~plan_name.in_(["plus", "team"]),
+            or_(validity != "invalid", plan_state == "free"),
+        )
+        module_attempt_exists = (
+            select(WorkbenchRunItemModel.id)
+            .join(
+                WorkbenchRunModel,
+                WorkbenchRunItemModel.run_id == WorkbenchRunModel.id,
+            )
+            .where(WorkbenchRunModel.module_key == normalized_module)
+            .where(WorkbenchRunItemModel.account_id == AccountModel.id)
+            .exists()
+        )
         with Session(engine) as session:
-            query = (
+            base_query = (
                 select(AccountModel, AccountOverviewModel)
                 .join(
                     AccountOverviewModel,
@@ -2858,22 +2888,82 @@ class WorkbenchesRepository:
                 )
                 .where(AccountModel.platform == "chatgpt")
                 .where(token_exists)
-                .order_by(AccountModel.created_at.desc(), AccountModel.id.desc())
             )
-            rows = session.exec(query).all()
-            account_ids = [int(account.id or 0) for account, _overview in rows]
-            pool_states = (
+            window_rows = session.exec(
+                base_query.order_by(
+                    AccountModel.created_at.desc(),
+                    AccountModel.id.desc(),
+                ).limit(normalized_scan_limit)
+            ).all()
+
+            structured_claimable_total = int(
+                session.exec(
+                    select(func.count(AccountModel.id))
+                    .join(
+                        AccountOverviewModel,
+                        AccountOverviewModel.account_id == AccountModel.id,
+                        isouter=True,
+                    )
+                    .where(AccountModel.platform == "chatgpt")
+                    .where(token_exists)
+                    .where(structured_claimable)
+                ).one()
+                or 0
+            )
+            invalid_free_overviews = session.exec(
+                select(AccountOverviewModel)
+                .join(AccountModel, AccountOverviewModel.account_id == AccountModel.id)
+                .where(AccountModel.platform == "chatgpt")
+                .where(token_exists)
+                .where(structured_claimable)
+                .where(validity == "invalid")
+            ).all()
+            hard_blocked_invalid_total = sum(
+                1
+                for overview in invalid_free_overviews
+                if not _is_claimable_upi_overview(overview, normalized_module)
+            )
+
+            # Never-run candidates have the default AVAILABLE pool state. Keep
+            # their global total in SQL and deserialize workbench history only
+            # for accounts that actually have module attempts.
+            attempted_rows = session.exec(
+                base_query.where(structured_claimable).where(module_attempt_exists)
+            ).all()
+            attempted_eligible_ids = [
+                int(account.id or 0)
+                for account, overview in attempted_rows
+                if int(account.id or 0) > 0
+                and _is_claimable_upi_overview(overview, normalized_module)
+            ]
+            attempted_pool_states = (
                 _upi_pool_states_for_accounts(
                     session,
-                    account_ids,
+                    attempted_eligible_ids,
                 )
                 if normalized_module == "upi"
-                else _kakao_pool_states_for_accounts(session, account_ids)
+                else _kakao_pool_states_for_accounts(session, attempted_eligible_ids)
             )
         available_status = UPI_POOL_AVAILABLE if normalized_module == "upi" else KAKAO_POOL_AVAILABLE
         completed_status = UPI_POOL_COMPLETED if normalized_module == "upi" else KAKAO_POOL_COMPLETED
         blocked_status = UPI_POOL_BLOCKED if normalized_module == "upi" else KAKAO_POOL_BLOCKED
-        for account, overview in rows:
+        pool_states = {
+            int(account.id or 0): dict(
+                attempted_pool_states.get(
+                    int(account.id or 0),
+                    {
+                        "status": available_status,
+                        "selectable": True,
+                        "workflow_status": "not_run",
+                        "reason": "not_run",
+                        "payment_risk": "none",
+                    },
+                )
+            )
+            for account, _overview in window_rows
+            if int(account.id or 0) > 0
+        }
+        for account, overview in window_rows:
             if _is_claimable_upi_overview(overview, normalized_module):
                 continue
             account_id = int(account.id or 0)
@@ -2892,20 +2982,23 @@ class WorkbenchesRepository:
                 "reason": "account_subscribed" if completed else "account_ineligible",
                 "payment_risk": "none",
             }
-        normalized_scan_limit = max(1, min(int(scan_limit or 200), 1_000_000))
-        window_rows = rows[:normalized_scan_limit]
         eligible_rows = [
             (account, overview)
             for account, overview in window_rows
             if _is_claimable_upi_overview(overview, normalized_module)
             and pool_states.get(int(account.id or 0), {}).get("status") == available_status
         ]
-        all_eligible_rows = [
-            (account, overview)
-            for account, overview in rows
-            if _is_claimable_upi_overview(overview, normalized_module)
-            and pool_states.get(int(account.id or 0), {}).get("status") == available_status
-        ]
+        unavailable_attempted_total = sum(
+            1
+            for state in attempted_pool_states.values()
+            if state.get("status") != available_status
+        )
+        unused_total = max(
+            0,
+            structured_claimable_total
+            - hard_blocked_invalid_total
+            - unavailable_attempted_total,
+        )
         unused_free = sum(
             1
             for _account, overview in eligible_rows
@@ -2960,11 +3053,11 @@ class WorkbenchesRepository:
         banned_items = self.list_upi_banned_accounts(limit=200) if normalized_module == "upi" else []
         banned_total = sum(
             1
-            for state in pool_states.values()
+            for state in attempted_pool_states.values()
             if state.get("reason") == "account_banned_401"
         )
         return {
-            "unused_total": len(all_eligible_rows),
+            "unused_total": unused_total,
             "scan_limit": normalized_scan_limit,
             "scanned_total": len(window_rows),
             "eligible_in_window": len(eligible_rows),

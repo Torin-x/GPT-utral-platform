@@ -87,6 +87,9 @@ CODEX_STATUS_ALIASES = {
     "canceled": "cancelled",
 }
 _WORKBENCH_INVENTORY_CREATE_LOCK = threading.Lock()
+_WORKBENCH_MAILBOX_INVENTORY_LOCK = threading.Lock()
+_WORKBENCH_MAILBOX_INVENTORY_TTL_SECONDS = 15.0
+_WORKBENCH_MAILBOX_INVENTORY_CACHE: tuple[float, dict[str, Any]] | None = None
 _SESSION_REFRESH_LOCK = threading.RLock()
 _SESSION_REFRESH_FUTURES: dict[int, tuple[str, Future]] = {}
 try:
@@ -570,28 +573,20 @@ def _latest_upi_workflows(account_ids: list[int]) -> dict[int, dict[str, Any]]:
     return latest
 
 
-class WorkbenchesService:
-    def __init__(self, repository: WorkbenchesRepository | None = None):
-        self.repository = repository or WorkbenchesRepository()
+def _mailbox_inventory_summary() -> dict[str, Any]:
+    """Reuse the legacy three-source mailbox summary across inventory polls."""
 
-    def list_workbenches(self) -> dict:
-        return {"items": list_workbenches()}
+    from application.account_tools import AccountToolsService
 
-    def get_workbench_inventory(
-        self,
-        module_key: str,
-        *,
-        scan_limit: int = 200,
-    ) -> dict[str, Any]:
-        from application.account_tools import AccountToolsService
-
-        key = _normalized_module(module_key)
-        if key not in {"upi", "kakao"}:
-            raise ValueError("该工作台不支持账号库存调度")
-        accounts = self.repository.get_workbench_inventory_summary(
-            key,
-            scan_limit=scan_limit,
-        )
+    global _WORKBENCH_MAILBOX_INVENTORY_CACHE
+    now = time.monotonic()
+    with _WORKBENCH_MAILBOX_INVENTORY_LOCK:
+        cached = _WORKBENCH_MAILBOX_INVENTORY_CACHE
+        if cached is not None and now - cached[0] < _WORKBENCH_MAILBOX_INVENTORY_TTL_SECONDS:
+            return {
+                **cached[1],
+                "sources": dict(cached[1].get("sources") or {}),
+            }
         try:
             mailbox_pool = AccountToolsService().list_email_pool(
                 source="all",
@@ -609,6 +604,34 @@ class WorkbenchesService:
                 "sources": {},
                 "error": f"{type(exc).__name__}: {exc}",
             }
+        _WORKBENCH_MAILBOX_INVENTORY_CACHE = (time.monotonic(), mailboxes)
+        return {
+            **mailboxes,
+            "sources": dict(mailboxes.get("sources") or {}),
+        }
+
+
+class WorkbenchesService:
+    def __init__(self, repository: WorkbenchesRepository | None = None):
+        self.repository = repository or WorkbenchesRepository()
+
+    def list_workbenches(self) -> dict:
+        return {"items": list_workbenches()}
+
+    def get_workbench_inventory(
+        self,
+        module_key: str,
+        *,
+        scan_limit: int = 200,
+    ) -> dict[str, Any]:
+        key = _normalized_module(module_key)
+        if key not in {"upi", "kakao"}:
+            raise ValueError("该工作台不支持账号库存调度")
+        accounts = self.repository.get_workbench_inventory_summary(
+            key,
+            scan_limit=scan_limit,
+        )
+        mailboxes = _mailbox_inventory_summary()
         return {
             "accounts": accounts,
             "mailboxes": mailboxes,
