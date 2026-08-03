@@ -240,6 +240,14 @@ def test_export_sub2api_batches_accounts_into_one_import_document():
         "sub2api-0@test.com",
         "sub2api-1@test.com",
     }
+    credentials_by_email = {
+        item["credentials"]["email"]: item["credentials"]
+        for item in payload["accounts"]
+    }
+    assert credentials_by_email["sub2api-0@test.com"]["refresh_token"] == "rt-0"
+    assert credentials_by_email["sub2api-1@test.com"]["refresh_token"] == "rt-1"
+    assert credentials_by_email["sub2api-0@test.com"]["id_token"]
+    assert credentials_by_email["sub2api-1@test.com"]["id_token"]
 
 
 def test_export_email_api_txt_uses_selected_chatgpt_accounts():

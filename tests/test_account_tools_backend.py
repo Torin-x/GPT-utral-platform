@@ -1100,6 +1100,10 @@ def test_codex_cpa_and_sub2api_exports_use_source_compatible_batch_formats(
         assert [item["credentials"]["email"] for item in payload["accounts"]] == [
             "sub2api-ok@example.com"
         ]
+        assert payload["accounts"][0]["credentials"]["refresh_token"] == (
+            "refresh-acct-sub2api-ok"
+        )
+        assert payload["accounts"][0]["credentials"]["id_token"]
     with Session(engine) as session:
         succeeded = session.get(AccountOverviewModel, succeeded_id)
         failed = session.get(AccountOverviewModel, failed_id)
