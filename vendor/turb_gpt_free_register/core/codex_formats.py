@@ -69,6 +69,7 @@ def build_sub2api_account(
         raise ValueError("Codex credential root must be an object")
     access_token = str(credential.get("access_token") or "").strip()
     id_token = str(credential.get("id_token") or "").strip()
+    refresh_token = str(credential.get("refresh_token") or "").strip()
     if not access_token or not id_token:
         raise ValueError("Codex credential is missing access_token or id_token")
 
@@ -121,6 +122,12 @@ def build_sub2api_account(
             "last_refresh": str(credential.get("last_refresh") or _format_utc(exported_at)),
         },
     }
+    # Keep the complete OAuth credential set. The CPA/Codex source already
+    # contains these values, and Sub2API needs the refresh token to renew the
+    # short-lived access token after it expires.
+    entry["credentials"]["id_token"] = id_token
+    if refresh_token:
+        entry["credentials"]["refresh_token"] = refresh_token
     if proxy_key:
         entry["proxy_key"] = str(proxy_key)
     return entry
