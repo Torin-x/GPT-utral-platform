@@ -1533,7 +1533,7 @@ class WorkbenchesRepository:
                 )
                 .where(WorkbenchRunModel.module_key == normalized_module)
                 .order_by(
-                    WorkbenchRunModel.created_at.asc(),
+                    WorkbenchRunModel.created_at.desc(),
                     WorkbenchRunItemModel.sequence.asc(),
                     WorkbenchRunItemModel.attempt_no.asc(),
                     WorkbenchRunItemModel.id.asc(),

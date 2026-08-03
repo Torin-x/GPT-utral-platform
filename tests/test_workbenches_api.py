@@ -4,7 +4,7 @@ import base64
 import io
 import json
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import event
@@ -1028,7 +1028,7 @@ def test_account_list_can_sort_by_plus_confirmation_time():
     assert newer_item["plus_confirmed_at"] == "2026-07-27T02:00:00Z"
 
 
-def test_kakao_module_results_append_runs_in_persistent_order(client):
+def test_kakao_module_results_return_newest_runs_first(client):
     from core.account_graph import patch_account_graph
 
     first = _save_chatgpt_account("history-first@example.com")
@@ -1050,11 +1050,84 @@ def test_kakao_module_results_append_runs_in_persistent_order(client):
     body = response.json()
     assert body["total"] == 2
     assert [item["email"] for item in body["items"]] == [
-        "history-first@example.com",
         "history-second@example.com",
+        "history-first@example.com",
     ]
-    assert body["items"][0]["plan_state"] == "free"
+    assert body["items"][1]["plan_state"] == "free"
     assert body["items"][0]["run_id"] != body["items"][1]["run_id"]
+
+
+def test_kakao_latest_run_remains_available_after_module_history_exceeds_page_limit(client):
+    older_created_at = datetime.now(timezone.utc) - timedelta(days=1)
+    latest_created_at = datetime.now(timezone.utc)
+    older_run_id = "run_kakao_history_overflow_older"
+    latest_run_id = "run_kakao_history_overflow_latest"
+
+    with Session(engine) as session:
+        session.add(
+            WorkbenchRunModel(
+                id=older_run_id,
+                task_id="task_kakao_history_overflow_older",
+                module_key="kakao",
+                entry_mode="existing_accounts",
+                status="succeeded",
+                stage="completed",
+                total=1000,
+                created_at=older_created_at,
+            )
+        )
+        session.add(
+            WorkbenchRunModel(
+                id=latest_run_id,
+                task_id="task_kakao_history_overflow_latest",
+                module_key="kakao",
+                entry_mode="existing_accounts",
+                status="succeeded",
+                stage="completed",
+                total=1,
+                created_at=latest_created_at,
+            )
+        )
+        session.add_all(
+            [
+                WorkbenchRunItemModel(
+                    run_id=older_run_id,
+                    sequence=index + 1,
+                    email=f"history-overflow-{index}@example.com",
+                    status="succeeded",
+                    stage="completed",
+                )
+                for index in range(1000)
+            ]
+        )
+        session.add(
+            WorkbenchRunItemModel(
+                run_id=latest_run_id,
+                sequence=1,
+                email="history-overflow-latest@example.com",
+                status="succeeded",
+                stage="completed",
+            )
+        )
+        session.commit()
+
+    history_response = client.get("/api/workbenches/kakao/results?page=1&page_size=1000")
+    current_response = client.get(
+        f"/api/workbenches/runs/{latest_run_id}/results?page=1&page_size=200"
+    )
+
+    assert history_response.status_code == 200
+    history = history_response.json()
+    assert history["total"] == 1001
+    assert history["items"][0]["run_id"] == latest_run_id
+    assert any(item["run_id"] == latest_run_id for item in history["items"])
+
+    assert current_response.status_code == 200
+    current = current_response.json()
+    assert current["total"] == 1
+    assert [item["email"] for item in current["items"]] == [
+        "history-overflow-latest@example.com"
+    ]
 
 
 def test_kakao_run_item_records_stage_timings_for_account_timeline():

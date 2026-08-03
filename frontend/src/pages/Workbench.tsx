@@ -3512,18 +3512,16 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   }, [moduleKey])
 
   const loadResults = useCallback(async (id: string) => {
-    if (!id && moduleKey !== 'kakao') return
+    if (!id) return
     setResultsLoading(true)
     try {
-      const response = await apiFetch(moduleKey === 'kakao'
-        ? '/workbenches/kakao/results?page=1&page_size=1000'
-        : `/workbenches/runs/${encodeURIComponent(id)}/results?page=1&page_size=200`)
+      const response = await apiFetch(`/workbenches/runs/${encodeURIComponent(id)}/results?page=1&page_size=200`)
       const items = normalizeList(response)
       if (items.length > 0 || Number(response?.total || 0) === 0) setRunItems(items)
     } finally {
       setResultsLoading(false)
     }
-  }, [moduleKey])
+  }, [])
 
   useEffect(() => {
     let alive = true
@@ -3577,10 +3575,6 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     const timer = window.setInterval(loadEmailInventory, 10000)
     return () => window.clearInterval(timer)
   }, [loadEmailInventory, moduleKey])
-
-  useEffect(() => {
-    if (moduleKey === 'kakao') loadResults('').catch(() => {})
-  }, [loadResults, moduleKey])
 
   useEffect(() => {
     sessionStorage.setItem(`workbench:${moduleKey}:mode`, mode)
@@ -3707,7 +3701,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       const nextRun = normalizeRun(response)
       setRun(nextRun)
       setTask(response?.task || null)
-      if (moduleKey !== 'kakao') setRunItems([])
+      setRunItems([])
       if (nextRun?.id || nextRun?.run_id) loadRun(String(nextRun.id || nextRun.run_id)).catch(() => {})
       if (moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao') void loadEmailInventory()
     } catch (caught) {
@@ -4333,7 +4327,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
       {moduleKey === 'register'
         ? <RecentRegistrationSuccesses language={language} refreshKey={`${runStatus}-${success}-${run?.updated_at || ''}`} />
-        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={(item, itemId) => { const nextId = String(itemId || item?.id || item?.run_item_id || ''); if (nextId) { setSelectedProgressItemId(nextId); if (['upi', 'kakao'].includes(moduleKey)) setSelectedExternalProgressItem(item); setLogAccountScope('selected') } else if (moduleKey !== 'upi') { setSelectedProgressItemId(''); setLogAccountScope('all') } }} onCodexStatusesChange={['upi', 'kakao'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={moduleKey === 'kakao' ? () => loadResults('') : moduleKey === 'upi' && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={moduleKey === 'kakao' ? selectedAccounts : undefined} onSelectedAccountIdsChange={moduleKey === 'kakao' ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={(item, itemId) => { const nextId = String(itemId || item?.id || item?.run_item_id || ''); if (nextId) { setSelectedProgressItemId(nextId); if (['upi', 'kakao'].includes(moduleKey)) setSelectedExternalProgressItem(item); setLogAccountScope('selected') } else if (moduleKey !== 'upi') { setSelectedProgressItemId(''); setLogAccountScope('all') } }} onCodexStatusesChange={['upi', 'kakao'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={['upi', 'kakao'].includes(moduleKey) && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={moduleKey === 'kakao' ? selectedAccounts : undefined} onSelectedAccountIdsChange={moduleKey === 'kakao' ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
 
       {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' ? null : (
         <Card className="overflow-hidden p-0">
