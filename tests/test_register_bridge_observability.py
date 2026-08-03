@@ -1,10 +1,33 @@
 from __future__ import annotations
 
+import importlib
 import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+
+def _load_vendor_roxy_registration():
+    vendor_root = Path(__file__).resolve().parents[1] / "vendor" / "turb_gpt_free_register"
+    original_path = list(sys.path)
+    displaced = {
+        key: value
+        for key, value in list(sys.modules.items())
+        if key == "core" or key.startswith("core.") or key == "config" or key.startswith("config.")
+    }
+    try:
+        for key in displaced:
+            sys.modules.pop(key, None)
+        sys.path.insert(0, str(vendor_root))
+        return importlib.import_module("core.roxy_registration")
+    finally:
+        for key in list(sys.modules):
+            if key == "core" or key.startswith("core.") or key == "config" or key.startswith("config."):
+                sys.modules.pop(key, None)
+        sys.modules.update(displaced)
+        sys.path[:] = original_path
 
 
 def test_register_bridge_instrumentation_emits_core_phases_and_restores(monkeypatch):
@@ -250,12 +273,132 @@ def test_roxy_proxy_parser_accepts_scheme_less_authenticated_http_proxy():
     )
 
     assert info["protocol"] == "HTTP"
+    assert info["proxyCategory"] == "HTTP"
     assert info["host"] == "proxy.example"
     assert info["port"] == "10000"
     assert info["proxyUserName"] == (
         "USER000000-zone-custom-region-JP-session-76877611-sessTime-180-sessAuto-1"
     )
     assert info["proxyPassword"] == "secret"
+
+
+def test_roxy_proxy_parser_keeps_socks5_category():
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    info = client_module._proxy_url_to_roxy_info(
+        "socks5h://proxy-user:proxy-secret@proxy.example:10000"
+    )
+
+    assert info["protocol"] == "SOCKS5"
+    assert info["proxyCategory"] == "SOCKS5"
+
+
+def test_roxy_profile_payload_enables_random_fingerprint(monkeypatch):
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    monkeypatch.setattr(client_module._cfg, "ROXY_WORKSPACE_ID", "workspace-1")
+    monkeypatch.setattr(client_module._cfg, "ROXY_PROJECT_ID", "")
+    monkeypatch.setattr(client_module._cfg, "ROXY_PROFILE_CREATE_PAYLOAD", {})
+    monkeypatch.setattr(client_module._cfg, "ROXY_RANDOM_FINGERPRINT", True)
+    captured = {}
+    client = client_module.RoxyBrowserClient()
+
+    def fake_request(*_args, **kwargs):
+        captured.update(kwargs["json_body"])
+        return {"code": 0, "data": {"dirId": "profile-random"}}
+
+    monkeypatch.setattr(client, "request", fake_request)
+
+    assert client.create_profile(use_configured_proxy_pool=False) == "profile-random"
+    assert captured["randomFingerprint"] is True
+
+
+def test_roxy_registration_closes_proxy_chain_when_browser_exit_mismatches(monkeypatch):
+    registration_module = _load_vendor_roxy_registration()
+
+    events = []
+
+    class FakeChain:
+        def __init__(self, upstream_proxy, clash_proxy):
+            events.append(("chain_init", upstream_proxy, clash_proxy))
+
+        def start(self):
+            events.append(("chain_start",))
+            return "http://127.0.0.1:34567"
+
+        def close(self):
+            events.append(("chain_close",))
+
+    class FakeClient:
+        def open_profile(self, proxy_url=None, profile_payload=None):
+            events.append(("open_profile", proxy_url, profile_payload))
+            return SimpleNamespace(profile_id="profile-1", raw={}, created_by_run=True)
+
+        def cleanup_profile(self, opened):
+            events.append(("cleanup_profile", opened.profile_id))
+
+    class FakeDriver:
+        def set_page_load_timeout(self, timeout):
+            events.append(("timeout", timeout))
+
+        def quit(self):
+            events.append(("driver_quit",))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "core.proxy_chain",
+        SimpleNamespace(BrowserProxyChain=FakeChain),
+    )
+    monkeypatch.setattr(registration_module, "RoxyBrowserClient", FakeClient)
+    monkeypatch.setattr(registration_module, "_build_driver", lambda _opened: FakeDriver())
+    monkeypatch.setattr(registration_module, "_center_browser_window", lambda _driver: None)
+    monkeypatch.setattr(
+        registration_module,
+        "_preflight_proxy_exit",
+        lambda _proxy: {"ip": "203.0.113.10", "country": "KR"},
+    )
+    monkeypatch.setattr(
+        registration_module,
+        "_verify_roxy_proxy_exit",
+        lambda _driver, _expected: (_ for _ in ()).throw(
+            registration_module.RoxyChallengeError("browser exit mismatch")
+        ),
+    )
+    monkeypatch.setattr(registration_module._cfg, "ROXY_PROXY_CHAIN_ENABLED", True)
+    monkeypatch.setattr(registration_module._cfg, "ROXY_PROXY_CHAIN_CLASH_URL", "http://127.0.0.1:7897")
+    monkeypatch.setattr(registration_module._cfg, "ROXY_VERIFY_PROXY_EXIT", True)
+    monkeypatch.setattr(registration_module._cfg, "ROXY_USE_K12_OTP_PRELUDE", False)
+    monkeypatch.setattr(registration_module._cfg, "ROXY_KEEP_BROWSER_OPEN", False)
+    monkeypatch.setattr(registration_module._cfg, "ROXY_SELENIUM_TIMEOUT", 90)
+
+    with pytest.raises(registration_module.RoxyChallengeError, match="browser exit mismatch"):
+        registration_module._run_roxy_registration_once(
+            "fixture@example.invalid",
+            "Fixture",
+            "1995-05-15",
+            proxy="socks5h://provider-user:provider-pass@proxy.example:10000",
+        )
+
+    assert (
+        "open_profile",
+        "socks5h://provider-user:provider-pass@proxy.example:10000",
+        None,
+    ) in events
+    assert ("driver_quit",) in events
+    assert ("cleanup_profile", "profile-1") in events
+    assert events[-1] == ("chain_close",)
 
 
 def test_roxy_proxy_mask_hides_scheme_less_credentials():

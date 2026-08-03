@@ -124,9 +124,9 @@ def _proxy_url_to_roxy_info(proxy_url: str) -> dict:
     info = {
         "moduleId": 0,
         "proxyMethod": "custom",
-        # Roxy's /browser/create contract uses noproxy for custom endpoints;
-        # the actual transport belongs exclusively in the protocol field.
-        "proxyCategory": "noproxy",
+        # Roxy selects the tunnel implementation from proxyCategory.  Setting
+        # this to ``noproxy`` silently routes through the system/direct path.
+        "proxyCategory": protocol,
         "ipType": "IPV4",
         "protocol": protocol,
         "host": parsed.hostname,
@@ -425,6 +425,9 @@ class RoxyBrowserClient:
         elif random_os:
             # A fixed version can be invalid for the randomly selected OS.
             body.pop("osVersion", None)
+        body["randomFingerprint"] = bool(
+            getattr(_cfg, "ROXY_RANDOM_FINGERPRINT", True)
+        )
         workspace_id = _workspace_id_value()
         if workspace_id:
             # Roxy 官方 /browser/create 要求 workspaceId。

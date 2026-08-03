@@ -13,6 +13,8 @@ from html import unescape
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+import requests
+
 from config import roxybrowser as _cfg
 from config import proxy as _proxy_cfg
 from config import twofa as _twofa_cfg
@@ -2710,6 +2712,75 @@ def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str 
     return openai_password
 
 
+def _normalize_proxy_exit_payload(payload) -> dict:
+    if not isinstance(payload, dict):
+        raise RoxyChallengeError("代理出口检测返回格式异常")
+    ip = str(payload.get("ip") or payload.get("query") or "").strip()
+    if not ip:
+        raise RoxyChallengeError("代理出口检测响应缺少 IP")
+    return {
+        "ip": ip,
+        "country": str(
+            payload.get("country")
+            or payload.get("country_code")
+            or payload.get("countryCode")
+            or ""
+        ).strip(),
+    }
+
+
+def _preflight_proxy_exit(proxy_url: str) -> dict:
+    check_url = str(getattr(_cfg, "ROXY_PROXY_EXIT_CHECK_URL", "https://ipinfo.io/json") or "").strip()
+    timeout = max(1, int(getattr(_cfg, "ROXY_PROXY_PREFLIGHT_TIMEOUT", 20)))
+    try:
+        response = requests.get(
+            check_url,
+            proxies={"http": proxy_url, "https": proxy_url},
+            headers={"Accept": "application/json"},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+    except Exception as exc:
+        raise RoxyChallengeError(
+            f"代理链预检失败，已阻止注册：{type(exc).__name__}: {str(exc)[:180]}"
+        ) from exc
+    try:
+        payload = response.json()
+    except Exception as exc:
+        raise RoxyChallengeError("代理出口检测返回的不是有效 JSON") from exc
+    return _normalize_proxy_exit_payload(payload)
+
+
+def _browser_proxy_exit(driver) -> dict:
+    check_url = str(getattr(_cfg, "ROXY_PROXY_EXIT_CHECK_URL", "https://ipinfo.io/json") or "").strip()
+    try:
+        driver.get(check_url)
+        raw = driver.execute_script(
+            "return document.body ? (document.body.innerText || document.body.textContent || '') : '';"
+        )
+        payload = json.loads(str(raw or "").strip())
+    except Exception as exc:
+        raise RoxyChallengeError(
+            f"Roxy 浏览器出口检测失败，已阻止注册：{type(exc).__name__}: {str(exc)[:180]}"
+        ) from exc
+    return _normalize_proxy_exit_payload(payload)
+
+
+def _verify_roxy_proxy_exit(driver, expected: dict) -> dict:
+    actual = _browser_proxy_exit(driver)
+    if actual["ip"] != expected["ip"]:
+        raise RoxyChallengeError(
+            "Roxy 浏览器未使用指定代理链，已阻止注册："
+            f"预检出口={expected['ip']}，浏览器出口={actual['ip']}"
+        )
+    logger.info(
+        "[Roxy注册][代理校验] 出口一致：ip=%s country=%s",
+        actual["ip"],
+        actual.get("country") or expected.get("country") or "-",
+    )
+    return actual
+
+
 def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str = None, otp_code: str = None, batch_dir: Path | None = None) -> dict:
     """在一个固定代理和一个全新 Roxy Profile 内执行一次注册。"""
     client = RoxyBrowserClient()
@@ -2718,12 +2789,36 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
     email_consumed = False
     force_cleanup = False
     openai_password: str | None = None
+    proxy_chain = None
+    roxy_proxy = str(proxy or "").strip() or None
+    request_proxy = roxy_proxy
     try:
+        if roxy_proxy and bool(getattr(_cfg, "ROXY_PROXY_CHAIN_ENABLED", False)):
+            from core.proxy_chain import BrowserProxyChain
+
+            proxy_chain = BrowserProxyChain(
+                upstream_proxy=roxy_proxy,
+                clash_proxy=str(getattr(_cfg, "ROXY_PROXY_CHAIN_CLASH_URL", "") or "").strip(),
+            )
+            request_proxy = proxy_chain.start()
+            logger.info(
+                "[Roxy注册][代理链] 前置请求使用独立本地链；Roxy Profile 使用原始代理并由 Roxy 套用系统代理"
+            )
+
+        expected_exit = None
+        if request_proxy and bool(getattr(_cfg, "ROXY_VERIFY_PROXY_EXIT", True)):
+            expected_exit = _preflight_proxy_exit(request_proxy)
+            logger.info(
+                "[Roxy注册][代理预检] 可用：ip=%s country=%s",
+                expected_exit["ip"],
+                expected_exit.get("country") or "-",
+            )
+
         k12_prelude = None
         profile_payload = None
         if bool(getattr(_cfg, "ROXY_USE_K12_OTP_PRELUDE", True)):
             logger.info("[Roxy注册][K12前置] 开始 Sentinel + 邮箱 OTP 校验，后续仍由 Roxy 完成")
-            k12_prelude, openai_password = _run_k12_otp_prelude(email, proxy, otp_code)
+            k12_prelude, openai_password = _run_k12_otp_prelude(email, request_proxy, otp_code)
             email_consumed = True
             profile_payload = _k12_device_profile_payload(k12_prelude.get("deviceProfile"))
             logger.info(
@@ -2732,10 +2827,12 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
                 profile_payload.get("os") or "Roxy默认",
             )
 
-        opened = client.open_profile(proxy_url=proxy, profile_payload=profile_payload)
+        opened = client.open_profile(proxy_url=roxy_proxy, profile_payload=profile_payload)
         driver = _build_driver(opened)
         _center_browser_window(driver)
         driver.set_page_load_timeout(int(_cfg.ROXY_SELENIUM_TIMEOUT))
+        if expected_exit:
+            _verify_roxy_proxy_exit(driver, expected_exit)
         _install_email_otp_response_hook(driver)
         logger.info("[Roxy注册] 开始：%s，profile=%s", email, opened.profile_id)
 
@@ -2890,13 +2987,17 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
         return {"success": False, "email": email, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
     finally:
         should_cleanup = force_cleanup or not bool(_cfg.ROXY_KEEP_BROWSER_OPEN)
-        if driver and should_cleanup:
-            try:
-                driver.quit()
-            except Exception:
-                pass
-        if should_cleanup:
-            client.cleanup_profile(opened)
+        try:
+            if driver and should_cleanup:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+            if should_cleanup:
+                client.cleanup_profile(opened)
+        finally:
+            if proxy_chain is not None and should_cleanup:
+                proxy_chain.close()
 
 
 def run_roxy_registration(email: str, name: str, birthday: str, proxy: str = None, otp_code: str = None, batch_dir: Path | None = None) -> dict:
