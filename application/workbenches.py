@@ -2572,6 +2572,21 @@ class WorkbenchesService:
         if not run:
             return None
         total, items = self.repository.list_results(run["id"], page=page, page_size=page_size)
+        key = str(run.get("module_key") or "").strip().lower()
+        if key in {"upi", "kakao"}:
+            account_ids = [
+                int(item.get("account_id") or 0)
+                for item in items
+                if int(item.get("account_id") or 0) > 0
+            ]
+            pool_states = (
+                self.repository.get_upi_account_pool_states(account_ids)
+                if key == "upi"
+                else self.repository.get_kakao_account_pool_states(account_ids)
+            )
+            for item in items:
+                account_id = int(item.get("account_id") or 0)
+                item["account_pool"] = dict(pool_states.get(account_id) or {})
         return {"total": total, "page": max(1, int(page or 1)), "items": items}
 
     def list_module_results(

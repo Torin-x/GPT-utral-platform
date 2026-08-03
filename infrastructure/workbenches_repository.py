@@ -1468,6 +1468,11 @@ class WorkbenchesRepository:
                 .limit(page_size)
             ).all()
             item_ids = [int(item.id or 0) for item in items if int(item.id or 0) > 0]
+            account_ids = [
+                int(item.account_id or 0)
+                for item in items
+                if int(item.account_id or 0) > 0
+            ]
             links = (
                 session.exec(
                     select(ExtractedLinkModel)
@@ -1477,9 +1482,21 @@ class WorkbenchesRepository:
                 if item_ids
                 else []
             )
+            overviews = (
+                session.exec(
+                    select(AccountOverviewModel).where(
+                        AccountOverviewModel.account_id.in_(account_ids)
+                    )
+                ).all()
+                if account_ids
+                else []
+            )
             link_by_item: dict[int, ExtractedLinkModel] = {}
             for link in links:
                 link_by_item.setdefault(int(link.run_item_id), link)
+            overview_by_account = {
+                int(overview.account_id): overview for overview in overviews
+            }
             results: list[dict] = []
             for item in items:
                 link = link_by_item.get(int(item.id or 0))
@@ -1488,15 +1505,38 @@ class WorkbenchesRepository:
                     module_key=run.module_key,
                     link_url=link.url if link else "",
                 )
+                overview = overview_by_account.get(int(item.account_id or 0))
+                overview_summary = overview.get_summary() if overview else {}
+                cancellation = overview_summary.get("subscription_cancellation")
+                if not isinstance(cancellation, dict):
+                    cancellation = {}
+                item_result = item.get_result()
+                result_plan = str(
+                    item_result.get("preflight_plan")
+                    or item_result.get("plan")
+                    or ""
+                ).strip().lower()
+                plan_state = str(
+                    getattr(overview, "plan_state", "") or result_plan or "unknown"
+                ).strip().lower()
                 serialized.update(
                     {
                         "run_item_id": item.id,
                         "module_key": run.module_key,
                         "entry_mode": run.entry_mode,
+                        "run_status": run.status,
+                        "run_created_at": run.created_at,
                         "url": link.url if link else "",
                         "link_type": link.link_type if link else "",
                         "url_fingerprint": link.url_fingerprint if link else "",
                         "details": link.get_details() if link else {},
+                        "plan_state": plan_state,
+                        "plan_name": str(
+                            getattr(overview, "plan_name", "")
+                            or (plan_state.title() if plan_state != "unknown" else "")
+                        ),
+                        "plan_checked_at": getattr(overview, "checked_at", None),
+                        "subscription_cancellation": dict(cancellation),
                     }
                 )
                 results.append(serialized)

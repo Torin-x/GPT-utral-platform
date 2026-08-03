@@ -1057,6 +1057,39 @@ def test_kakao_module_results_return_newest_runs_first(client):
     assert body["items"][0]["run_id"] != body["items"][1]["run_id"]
 
 
+def test_kakao_run_results_include_account_plan_and_pool_state(client):
+    from core.account_graph import patch_account_graph
+
+    account = _save_chatgpt_account("current-plan-fields@example.com")
+    with Session(engine) as session:
+        model = session.get(AccountModel, account["id"])
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={
+                "valid": True,
+                "plan_state": "subscribed",
+                "plan_name": "Plus",
+            },
+        )
+        session.commit()
+    item_id = _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix="current-plan-fields",
+    )
+    item = WorkbenchesRepository().get_item_model(item_id)
+
+    response = client.get(f"/api/workbenches/runs/{item.run_id}/results")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["total"] == 1
+    assert body["items"][0]["plan_state"] == "subscribed"
+    assert body["items"][0]["plan_name"] == "Plus"
+    assert body["items"][0]["account_pool"]["status"] == "completed"
+
+
 def test_kakao_latest_run_remains_available_after_module_history_exceeds_page_limit(client):
     older_created_at = datetime.now(timezone.utc) - timedelta(days=1)
     latest_created_at = datetime.now(timezone.utc)
