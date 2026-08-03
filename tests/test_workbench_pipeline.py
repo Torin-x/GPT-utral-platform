@@ -75,7 +75,7 @@ def _seed_run(module_key: str, entry_mode: str, total: int):
     return repository, run, stored
 
 
-def test_registration_operation_selects_headless_or_roxy():
+def test_registration_operation_selects_headless_roxy_or_cloak():
     from application.workbench_pipeline import _registration_operation
 
     assert _registration_operation({}) == "register.headless"
@@ -83,8 +83,31 @@ def test_registration_operation_selects_headless_or_roxy():
     assert _registration_operation({"registration_driver": "headless_login"}) == "register.headless"
     assert _registration_operation({"registration_driver": "roxy"}) == "register.roxy"
     assert _registration_operation({"registration_driver": "fingerprint"}) == "register.roxy"
+    assert _registration_operation({"registration_driver": "cloak"}) == "register.cloak"
+    assert _registration_operation({"registration_driver": "cloakbrowser"}) == "register.cloak"
     with pytest.raises(RuntimeError, match="不支持的注册方式"):
         _registration_operation({"registration_driver": "unknown"})
+
+
+def test_cloak_free_registration_is_forced_to_serial(monkeypatch):
+    from application.workbench_pipeline import _effective_pipeline_concurrency
+
+    monkeypatch.delenv("CLOAK_LICENSE_KEY", raising=False)
+    assert _effective_pipeline_concurrency(
+        "register",
+        {"registration_driver": "cloak", "cloak_license_key": ""},
+        5,
+    ) == 1
+    assert _effective_pipeline_concurrency(
+        "register",
+        {"registration_driver": "cloak", "cloak_license_key": "pro-key"},
+        5,
+    ) == 5
+    assert _effective_pipeline_concurrency(
+        "register",
+        {"registration_driver": "roxy"},
+        5,
+    ) == 5
 
 
 def test_concurrency_slot_covers_complete_account_flow(monkeypatch):
@@ -373,7 +396,9 @@ def test_kakao_workbench_reuses_registration_queue_and_dispatches_kakao_extract(
     def fake_bridge(operation, *, run_item_id, input_data=None, **_kwargs):
         operations.append(operation)
         if operation == "register.headless":
-            assert input_data["proxy"] == "http://register.example:8080"
+            # Pool selection is delegated to the isolated registration worker
+            # so its persistent cursor is shared by initial attempts/retries.
+            assert input_data["proxy"] == ""
             return {
                 "ok": True,
                 "registration": {

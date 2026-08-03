@@ -873,6 +873,183 @@ print(proxy.pick_proxy())
     assert not list(tmp_path.glob("*.tmp"))
 
 
+def test_proxy_cursor_retry_continues_after_concurrent_initial_claims(tmp_path):
+    state_path = tmp_path / "proxy-state.json"
+    pool = [f"http://proxy-{index}.example:8080" for index in range(1, 9)]
+    script = f"""
+import os
+from pathlib import Path
+from config import proxy
+proxy._PROXY_STATE_FILE = Path(os.environ["PROXY_STATE_PATH"])
+proxy.PROXY_POOL = {pool!r}
+print(proxy.pick_proxy())
+"""
+    processes = [
+        subprocess.Popen(
+            [sys.executable, "-c", script],
+            cwd=LEGACY_ROOT,
+            env=_legacy_env(PROXY_STATE_PATH=str(state_path)),
+            text=True,
+            encoding="utf-8",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        for _ in range(6)
+    ]
+    results = [process.communicate(timeout=30) for process in processes]
+
+    initial_claims = []
+    for process, (stdout, stderr) in zip(processes, results):
+        assert process.returncode == 0, stderr
+        initial_claims.append(stdout.strip())
+
+    assert set(initial_claims) == set(pool[:6])
+    retry = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=LEGACY_ROOT,
+        env=_legacy_env(PROXY_STATE_PATH=str(state_path)),
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert retry.returncode == 0, retry.stderr
+    assert retry.stdout.strip() == pool[6]
+
+    last_in_cycle = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=LEGACY_ROOT,
+        env=_legacy_env(PROXY_STATE_PATH=str(state_path)),
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert last_in_cycle.returncode == 0, last_in_cycle.stderr
+    assert last_in_cycle.stdout.strip() == pool[7]
+
+    next_cycle = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=LEGACY_ROOT,
+        env=_legacy_env(PROXY_STATE_PATH=str(state_path)),
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert next_cycle.returncode == 0, next_cycle.stderr
+    assert next_cycle.stdout.strip() == pool[0]
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["cursor"] == 9
+
+
+def test_proxy_cursors_are_isolated_between_alternating_pools(tmp_path):
+    result = _run_legacy(
+        """
+import json
+import os
+from pathlib import Path
+from config import proxy
+
+proxy._PROXY_STATE_FILE = Path(os.environ["PROXY_STATE_PATH"])
+pool_a = [
+    "http://register-one.example:8080",
+    "http://register-two.example:8080",
+    "http://register-three.example:8080",
+]
+pool_b = [
+    "http://oauth-one.example:8080",
+    "http://oauth-two.example:8080",
+]
+claims = []
+for pool in (pool_a, pool_a, pool_b, pool_a, pool_b, pool_a):
+    proxy.PROXY_POOL = pool
+    claims.append(proxy.pick_proxy())
+state = json.loads(proxy._PROXY_STATE_FILE.read_text(encoding="utf-8"))
+print(json.dumps({
+    "claims": claims,
+    "version": state.get("version"),
+    "pool_count": len(state.get("pools") or {}),
+    "cursor_a": state["pools"][proxy._pool_fingerprint(pool_a)]["cursor"],
+    "cursor_b": state["pools"][proxy._pool_fingerprint(pool_b)]["cursor"],
+}))
+""",
+        PROXY_STATE_PATH=str(tmp_path / "proxy-state.json"),
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip())
+    assert payload == {
+        "claims": [
+            "http://register-one.example:8080",
+            "http://register-two.example:8080",
+            "http://oauth-one.example:8080",
+            "http://register-three.example:8080",
+            "http://oauth-two.example:8080",
+            "http://register-one.example:8080",
+        ],
+        "version": 2,
+        "pool_count": 2,
+        "cursor_a": 4,
+        "cursor_b": 2,
+    }
+
+
+def test_proxy_state_migrates_legacy_cursor_without_rewinding(tmp_path):
+    result = _run_legacy(
+        """
+import json
+import os
+from pathlib import Path
+from config import proxy
+
+proxy._PROXY_STATE_FILE = Path(os.environ["PROXY_STATE_PATH"])
+pool_a = [
+    "http://register-one.example:8080",
+    "http://register-two.example:8080",
+    "http://register-three.example:8080",
+]
+pool_b = ["http://oauth-one.example:8080"]
+fingerprint_a = proxy._pool_fingerprint(pool_a)
+proxy._PROXY_STATE_FILE.write_text(json.dumps({
+    "cursor": 2,
+    "pool_fingerprint": fingerprint_a,
+    "cooldowns": {},
+}), encoding="utf-8")
+
+proxy.PROXY_POOL = pool_a
+claim_a_before = proxy.pick_proxy()
+proxy.PROXY_POOL = pool_b
+claim_b = proxy.pick_proxy()
+proxy.PROXY_POOL = pool_a
+claim_a_after = proxy.pick_proxy()
+state = json.loads(proxy._PROXY_STATE_FILE.read_text(encoding="utf-8"))
+print(json.dumps({
+    "claims": [claim_a_before, claim_b, claim_a_after],
+    "version": state.get("version"),
+    "cursor_a": state["pools"][fingerprint_a]["cursor"],
+    "cursor_b": state["pools"][proxy._pool_fingerprint(pool_b)]["cursor"],
+}))
+""",
+        PROXY_STATE_PATH=str(tmp_path / "proxy-state.json"),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip()) == {
+        "claims": [
+            "http://register-three.example:8080",
+            "http://oauth-one.example:8080",
+            "http://register-one.example:8080",
+        ],
+        "version": 2,
+        "cursor_a": 4,
+        "cursor_b": 1,
+    }
+
+
 def test_roxy_proxy_selection_skips_excluded_and_cooled_nodes(tmp_path):
     result = _run_legacy(
         """

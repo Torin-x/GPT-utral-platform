@@ -2802,7 +2802,8 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             )
             request_proxy = proxy_chain.start()
             logger.info(
-                "[Roxy注册][代理链] 前置请求使用独立本地链；Roxy Profile 使用原始代理并由 Roxy 套用系统代理"
+                "[Roxy注册][代理链] 前置请求经本地链连接供应商；Roxy Profile 保留原始代理并继承系统代理：%s",
+                str(getattr(_cfg, "ROXY_PROXY_CHAIN_CLASH_URL", "") or "").strip(),
             )
 
         expected_exit = None
@@ -2827,6 +2828,12 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
                 profile_payload.get("os") or "Roxy默认",
             )
 
+        # Roxy's roxynet layer cannot use a loopback proxyInfo endpoint: doing
+        # so produces ERR_TUNNEL_CONNECTION_FAILED before the relay receives
+        # any bytes.  Keep the provider proxy in the Profile.  On Windows,
+        # roxynet inherits the configured system proxy (the same project-local
+        # route used by BrowserProxyChain), and the strict browser exit check
+        # below proves that both paths reached the same provider exit.
         opened = client.open_profile(proxy_url=roxy_proxy, profile_payload=profile_payload)
         driver = _build_driver(opened)
         _center_browser_window(driver)

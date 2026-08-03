@@ -104,7 +104,36 @@ def _registration_operation(config: dict[str, Any]) -> str:
         return "register.headless"
     if driver in {"roxy", "roxybrowser", "fingerprint", "browser"}:
         return "register.roxy"
+    if driver in {"cloak", "cloakbrowser"}:
+        return "register.cloak"
     raise RuntimeError(f"不支持的注册方式: {driver or '-'}")
+
+
+def _cloak_license_configured(config: dict[str, Any]) -> bool:
+    return bool(
+        str(
+            config.get("cloak_license_key")
+            or os.getenv("CLOAK_LICENSE_KEY")
+            or ""
+        ).strip()
+    )
+
+
+def _effective_pipeline_concurrency(
+    module_key: str,
+    config: dict[str, Any],
+    requested: Any,
+) -> int:
+    concurrency = max(1, min(int(requested or 1), 10))
+    if (
+        str(module_key or "").strip().lower() == "register"
+        and _registration_operation(config) == "register.cloak"
+        and not _cloak_license_configured(config)
+    ):
+        # CloakBrowser's free build advertises one concurrent session.  Keep
+        # account count unchanged but run those registrations serially.
+        return 1
+    return concurrency
 
 
 def _masked_proxy(value: str) -> str:
@@ -2467,7 +2496,6 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
     config = dict(payload.get("config_snapshot") or payload.get("profile") or {})
     config["local_proxy"] = _resolve_local_proxy(config)
     raw_items = [dict(item) for item in payload.get("items") or [] if isinstance(item, dict)]
-    concurrency = max(1, min(int(payload.get("concurrency") or 1), 10))
     if not run_id or module_key not in {"register", "pix", "upi", "kakao"}:
         logger.finish("failed", error="工作台任务参数不完整")
         return
@@ -2475,6 +2503,22 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         repository.update_run(run_id, status="failed", stage="completed", finished_at=_utcnow())
         logger.finish("failed", error="没有可运行的账号或凭证")
         return
+
+    requested_concurrency = max(1, min(int(payload.get("concurrency") or 1), 10))
+    concurrency = _effective_pipeline_concurrency(module_key, config, requested_concurrency)
+    if concurrency != requested_concurrency:
+        repository.update_run(run_id, concurrency=concurrency)
+        logger.log(
+            "Cloak 免费版限制为单浏览器会话，已自动改为串行注册",
+            level="warning",
+            event_type="state",
+            detail={
+                "run_id": run_id,
+                "requested_concurrency": requested_concurrency,
+                "effective_concurrency": concurrency,
+                "registration_driver": "cloak",
+            },
+        )
 
     initial_run = repository.mark_run_started(
         run_id,
@@ -2602,10 +2646,18 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         sequence = int(item.get("sequence") or index + 1)
         email = str(item.get("email") or "").strip()
         registration_operation = _registration_operation(config)
-        registration_driver = "roxy" if registration_operation == "register.roxy" else "headless"
+        registration_driver = {
+            "register.roxy": "roxy",
+            "register.cloak": "cloak",
+        }.get(registration_operation, "headless")
         repository.update_item(item_id, stage="registering")
+        registration_labels = {
+            "headless": "省流无头",
+            "roxy": "Roxy 指纹",
+            "cloak": "Cloak 随机指纹",
+        }
         logger.log(
-            "开始 Roxy 指纹注册" if registration_driver == "roxy" else "开始省流无头注册",
+            f"开始{registration_labels[registration_driver]}注册",
             detail={
                 "stage": "registering",
                 "run_item_id": item_id,
@@ -2616,9 +2668,17 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             str(config.get("registration_proxy_pool") or "")
         )
         registration_proxy = str(item.get("proxy") or "").strip()
-        if not registration_proxy and registration_proxies:
-            registration_proxy = registration_proxies[index % len(registration_proxies)]
-        if module_key in {"upi", "kakao"} and not registration_proxy:
+        # Do not preselect a pool entry with ``index % len(pool)`` here.  The
+        # legacy registration worker owns one process-safe persistent cursor,
+        # and both the initial attempt and every retry must claim from that
+        # same cursor.  Otherwise six initial explicit assignments (1..6)
+        # leave the retry cursor at zero and the first retry incorrectly reuses
+        # entry 1 instead of advancing to entry 7.
+        if (
+            module_key in {"upi", "kakao"}
+            and not registration_proxy
+            and not registration_proxies
+        ):
             raise RuntimeError("自动注册需要注册代理池，禁止使用本地 IP 直连")
         registration_result = legacy_engine_bridge.run(
             registration_operation,
@@ -3398,6 +3458,12 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         configured_inventory_target = concurrency
     inventory_target = max(concurrency, configured_inventory_target, 1)
     registration_workers = max(1, min(inventory_target, 10))
+    if (
+        module_key in {"register", "upi", "kakao"}
+        and _registration_operation(config) == "register.cloak"
+        and not _cloak_license_configured(config)
+    ):
+        registration_workers = 1
     main_futures: dict[Future, tuple[int, dict[str, Any]]] = {}
     registration_futures: dict[Future, tuple[int, dict[str, Any]]] = {}
     completed = 0

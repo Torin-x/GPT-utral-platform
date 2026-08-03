@@ -24,6 +24,21 @@ from core.roxy_registration import (  # noqa: F401
 logger = logging.getLogger(__name__)
 
 
+def _capture_cloak_failure_artifacts(driver, email: str) -> dict[str, str]:
+    page = getattr(driver, "page", None) if driver else None
+    if page is None:
+        return {}
+    try:
+        # Bridge mode replaces this helper so artifacts land in the main
+        # project's runtime data directory instead of the vendor source tree.
+        from core import headless_registration
+
+        return dict(headless_registration._failure_artifacts(page, email) or {})
+    except Exception as exc:
+        logger.debug("[Cloak注册] 保存失败现场失败：%s: %s", type(exc).__name__, exc)
+        return {}
+
+
 def run_cloak_registration(email: str, name: str, birthday: str, proxy: str = None, otp_code: str = None, batch_dir: Path | None = None) -> dict:
     """CloakBrowser 自动化注册入口。"""
     driver = None
@@ -140,6 +155,9 @@ def run_cloak_registration(email: str, name: str, birthday: str, proxy: str = No
     except Exception as exc:
         logger.error("[Cloak注册] 失败：%s: %s", type(exc).__name__, exc)
         logger.debug("[Cloak注册] 失败详情", exc_info=True)
+        artifacts = _capture_cloak_failure_artifacts(driver, email)
+        if artifacts:
+            logger.error("[Cloak注册] 失败现场：%s", artifacts)
         try:
             from core.email_provider import release_email
             error_text = f"{type(exc).__name__}: {exc}"
@@ -157,7 +175,12 @@ def run_cloak_registration(email: str, name: str, birthday: str, proxy: str = No
             )
         except Exception:
             pass
-        return {"success": False, "email": email, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+        return {
+            "success": False,
+            "email": email,
+            "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+            "artifacts": artifacts,
+        }
     finally:
         if driver and not bool(_cfg.CLOAK_KEEP_BROWSER_OPEN):
             try:

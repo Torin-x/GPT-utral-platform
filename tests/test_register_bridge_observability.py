@@ -218,7 +218,32 @@ def test_roxy_registration_runtime_config_is_mapped_from_workbench_profile():
     assert roxy_config.ROXY_CREATE_RETRY_DELAY == 7
     assert roxy_config.ROXY_OPEN_HEADLESS is True
     assert roxy_config.ROXY_PROXY_CHAIN_CLASH_URL == "http://127.0.0.1:8899"
+    assert roxy_config.ROXY_PROXY_CHAIN_ENABLED is True
     assert bridge_runner.OPERATIONS["register.roxy"] is bridge_runner.run_register
+
+
+def test_roxy_registration_allows_explicit_local_proxy_chain_opt_out():
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+    finally:
+        sys.path[:] = original_path
+
+    roxy_config = SimpleNamespace(
+        ROXY_PROXY_CHAIN_ENABLED=True,
+        ROXY_PROXY_CHAIN_CLASH_URL="http://127.0.0.1:7897",
+    )
+
+    bridge_runner._configure_roxy_registration(
+        {
+            "local_proxy": "http://127.0.0.1:45120",
+            "roxy_proxy_chain_enabled": False,
+        },
+        roxy_config,
+    )
+
+    assert roxy_config.ROXY_PROXY_CHAIN_CLASH_URL == "http://127.0.0.1:45120"
+    assert roxy_config.ROXY_PROXY_CHAIN_ENABLED is False
 
 
 def test_roxy_profile_create_waits_for_capacity_and_retries(monkeypatch):
@@ -364,11 +389,11 @@ def test_roxy_registration_closes_proxy_chain_when_browser_exit_mismatches(monke
     monkeypatch.setattr(registration_module, "RoxyBrowserClient", FakeClient)
     monkeypatch.setattr(registration_module, "_build_driver", lambda _opened: FakeDriver())
     monkeypatch.setattr(registration_module, "_center_browser_window", lambda _driver: None)
-    monkeypatch.setattr(
-        registration_module,
-        "_preflight_proxy_exit",
-        lambda _proxy: {"ip": "203.0.113.10", "country": "KR"},
-    )
+    def fake_preflight(proxy):
+        events.append(("preflight", proxy))
+        return {"ip": "203.0.113.10", "country": "KR"}
+
+    monkeypatch.setattr(registration_module, "_preflight_proxy_exit", fake_preflight)
     monkeypatch.setattr(
         registration_module,
         "_verify_roxy_proxy_exit",
@@ -396,6 +421,7 @@ def test_roxy_registration_closes_proxy_chain_when_browser_exit_mismatches(monke
         "socks5h://provider-user:provider-pass@proxy.example:10000",
         None,
     ) in events
+    assert ("preflight", "http://127.0.0.1:34567") in events
     assert ("driver_quit",) in events
     assert ("cleanup_profile", "profile-1") in events
     assert events[-1] == ("chain_close",)

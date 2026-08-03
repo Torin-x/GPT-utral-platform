@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import logging
 import re
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from config import cloakbrowser as _cfg
 
@@ -16,10 +19,23 @@ logger = logging.getLogger(__name__)
 _CLOAK_LAUNCH_LOCK = threading.Lock()
 
 
+def _close_resource(resource: Any) -> None:
+    """Close browser side resources and temporary profiles uniformly."""
+    closer = getattr(resource, "close", None)
+    if not callable(closer):
+        closer = getattr(resource, "cleanup", None)
+    if callable(closer):
+        closer()
+
+
 @dataclass
 class CloakOpenResult:
     profile_id: str = "cloakbrowser"
     raw: dict | None = None
+
+
+class CloakProxyGeoMismatchError(RuntimeError):
+    """The proxy label requests one country but the measured exit is elsewhere."""
 
 
 class CloakElement:
@@ -212,7 +228,7 @@ class CloakSeleniumDriver:
             pass
         for resource in reversed(self._resources):
             try:
-                resource.close()
+                _close_resource(resource)
             except Exception:
                 pass
         self._resources.clear()
@@ -390,7 +406,22 @@ def _detect_cloak_exit_geo(proxy_url: str | None = None) -> dict:
     return {}
 
 
-def _build_cloak_locale_options(proxy_url: str | None = None) -> dict:
+def _proxy_expected_country(proxy_url: str | None) -> str:
+    raw = str(proxy_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        username = unquote(urlsplit(raw).username or "")
+    except Exception:
+        username = raw
+    match = re.search(r"(?:^|[-_])region[-_=]?([A-Za-z]{2})(?=[-_]|$)", username, re.IGNORECASE)
+    return str(match.group(1) if match else "").upper()
+
+
+def _build_cloak_locale_options(
+    proxy_url: str | None = None,
+    expected_proxy_url: str | None = None,
+) -> dict:
     """生成 Cloak/Playwright 双层语言时区配置。"""
     explicit_locale = str(getattr(_cfg, "CLOAK_LOCALE", "") or "").strip()
     explicit_timezone = str(getattr(_cfg, "CLOAK_TIMEZONE", "") or "").strip()
@@ -406,13 +437,32 @@ def _build_cloak_locale_options(proxy_url: str | None = None) -> dict:
     if not bool(getattr(_cfg, "CLOAK_GEOIP", True)):
         return out
     try:
-        from config.browser import build_browser_environment
+        from config.browser import COUNTRY_LOCALE_PROFILE_MAP, build_browser_environment
         geo = _detect_cloak_exit_geo(proxy_url)
+        expected_country = _proxy_expected_country(expected_proxy_url or proxy_url)
+        actual_country = str(geo.get("country") or "").strip().upper()
+        if expected_country and actual_country and expected_country != actual_country:
+            logger.warning(
+                "[Cloak] 代理出口国家不匹配：expected=%s actual=%s ip=%s",
+                expected_country,
+                actual_country,
+                geo.get("ip") or "?",
+            )
+            raise CloakProxyGeoMismatchError(
+                f"Cloak 代理出口国家不匹配: expected={expected_country} actual={actual_country}"
+            )
         profile = build_browser_environment(geo)
+        if actual_country and actual_country not in COUNTRY_LOCALE_PROFILE_MAP:
+            # The shared protocol profile intentionally defaults to Japanese,
+            # which is unsafe for an unmapped browser exit such as BD/IN/BR.
+            profile["navigator_language"] = "en-US"
+            profile["accept_language"] = "en-US,en;q=0.9"
         out.setdefault("locale", str(profile.get("navigator_language") or ""))
         out.setdefault("timezone", str(profile.get("timezone_iana") or ""))
         out.setdefault("accept_language", str(profile.get("accept_language") or ""))
         out["geo"] = geo
+    except CloakProxyGeoMismatchError:
+        raise
     except Exception as exc:
         logger.debug("[Cloak] 构建自动语言/时区失败：%s: %s", type(exc).__name__, exc)
     return {k: v for k, v in out.items() if v}
@@ -454,7 +504,7 @@ def build_cloak_driver(proxy: str | None = None) -> tuple[CloakSeleniumDriver, C
         proxy_url = chain.start()
         resources.append(chain)
         logger.info("[Cloak] 已启用链式代理：local=%s clash=%s upstream=%s", mask_proxy_url(proxy_url), mask_proxy_url(clash_url), mask_proxy_url(upstream_proxy_url))
-    locale_opts = _build_cloak_locale_options(proxy_url)
+    locale_opts = _build_cloak_locale_options(proxy_url, upstream_proxy_url)
     # geoip=True 交给 CloakBrowser 根据当前出口 IP 自动匹配 timezone/locale/WebRTC。
     # 之前只有显式 proxy_url 时才开启；如果用户走系统代理/VPN/透明代理，代码层面
     # 看不到 proxy_url，会误关 geoip，导致语言/时区不跟随出口。这里改为完全尊重配置。
@@ -475,42 +525,53 @@ def build_cloak_driver(proxy: str | None = None) -> tuple[CloakSeleniumDriver, C
     if license_key:
         opts["license_key"] = license_key
 
-    user_data_dir = str(getattr(_cfg, "CLOAK_USER_DATA_DIR", "") or "").strip()
+    configured_user_data_dir = str(getattr(_cfg, "CLOAK_USER_DATA_DIR", "") or "").strip()
+    user_data_dir = configured_user_data_dir
+    temporary_profile = None
+    if not user_data_dir:
+        # A normal browser.new_context() is an incognito context.  CloakBrowser's
+        # persistent API avoids that detectable signal while this temporary
+        # directory still guarantees one clean, unlinkable profile per launch.
+        temporary_profile = tempfile.TemporaryDirectory(prefix="cloakbrowser-profile-")
+        user_data_dir = temporary_profile.name
+        resources.append(temporary_profile)
     logger.info(
-        "[Cloak] 启动 CloakBrowser：headless=%s humanize=%s geoip=%s proxy=%s locale=%s timezone=%s accept_language=%s persistent=%s",
+        "[Cloak] 启动 CloakBrowser：headless=%s humanize=%s geoip=%s proxy=%s locale=%s timezone=%s accept_language=%s persistent=%s temporary_profile=%s",
         opts.get("headless"), opts.get("humanize"), opts.get("geoip"),
         mask_proxy_url(proxy_url), opts.get("locale") or "自动/默认", opts.get("timezone") or "自动/默认",
-        locale_opts.get("accept_language") or "自动/默认", bool(user_data_dir),
+        locale_opts.get("accept_language") or "自动/默认", True, bool(temporary_profile),
     )
-    context_kwargs = {}
-    if locale_opts.get("locale"):
-        context_kwargs["locale"] = locale_opts["locale"]
-    if locale_opts.get("timezone"):
-        context_kwargs["timezone_id"] = locale_opts["timezone"]
-    if locale_opts.get("accept_language"):
-        context_kwargs["extra_http_headers"] = {"Accept-Language": locale_opts["accept_language"]}
 
     try:
         # The browser package downloads its binary lazily inside launch().
         # Serialize startup so a fresh cache triggers one download/extraction.
         with _CLOAK_LAUNCH_LOCK:
-            if user_data_dir:
-                context = cloak_browser.launch_persistent_context(user_data_dir, **opts)
-                page = context.new_page()
-                browser = getattr(context, "browser", None) or context
-                # persistent context 的 locale/timezone 已通过 launch_persistent_context 参数传入。
-            else:
-                browser = cloak_browser.launch(**opts)
-                context = browser.new_context(**context_kwargs)
-                page = context.new_page()
+            context = cloak_browser.launch_persistent_context(user_data_dir, **opts)
+            pages = list(getattr(context, "pages", []) or [])
+            page = pages[0] if pages else context.new_page()
+            browser = getattr(context, "browser", None) or context
+            # locale/timezone are passed as Cloak binary flags, not Playwright
+            # CDP emulation, by launch_persistent_context().
     except Exception:
         for resource in reversed(resources):
             try:
-                resource.close()
+                _close_resource(resource)
             except Exception:
                 pass
         raise
 
     driver = CloakSeleniumDriver(browser=browser, context=context, page=page, resources=resources)
     driver.set_page_load_timeout(int(getattr(_cfg, "CLOAK_SELENIUM_TIMEOUT", 90) or 90))
-    return driver, CloakOpenResult(raw={"driver": "cloakbrowser", "proxy": upstream_proxy_url, "local_chain_proxy": proxy_url if resources else None, "locale": locale_opts, "options": {k: v for k, v in opts.items() if k != "license_key"}})
+    profile_id = Path(user_data_dir).name or "cloakbrowser"
+    return driver, CloakOpenResult(
+        profile_id=profile_id,
+        raw={
+            "driver": "cloakbrowser",
+            "proxy": upstream_proxy_url,
+            "local_chain_proxy": proxy_url if any(resource is not temporary_profile for resource in resources) else None,
+            "locale": locale_opts,
+            "persistent_profile": True,
+            "temporary_profile": bool(temporary_profile),
+            "options": {k: v for k, v in opts.items() if k != "license_key"},
+        },
+    )

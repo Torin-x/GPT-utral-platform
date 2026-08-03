@@ -153,24 +153,84 @@ def _active_cooldowns(value) -> dict[str, float]:
     return active
 
 
+def _normalized_cursor_state(value) -> dict:
+    raw = value if isinstance(value, dict) else {}
+    try:
+        cursor = max(0, int(raw.get("cursor") or 0))
+    except (TypeError, ValueError):
+        cursor = 0
+    try:
+        updated_at_epoch = max(0.0, float(raw.get("updated_at_epoch") or 0.0))
+    except (TypeError, ValueError):
+        updated_at_epoch = 0.0
+    return {
+        "cursor": cursor,
+        "cooldowns": _active_cooldowns(raw.get("cooldowns")),
+        "updated_at_epoch": updated_at_epoch,
+    }
+
+
+def _empty_proxy_state() -> dict:
+    return {
+        "version": 2,
+        # Keep the top-level fields as a backwards-compatible view of the
+        # most recently touched pool.  The authoritative values live in
+        # ``pools[fingerprint]``.
+        "cursor": 0,
+        "pool_fingerprint": "",
+        "cooldowns": {},
+        "pools": {},
+    }
+
+
 def _load_proxy_state() -> dict:
     if not _PROXY_STATE_FILE.is_file():
-        return {"cursor": 0, "pool_fingerprint": "", "cooldowns": {}}
+        return _empty_proxy_state()
     try:
         data = json.loads(_PROXY_STATE_FILE.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("invalid proxy state")
     except (OSError, ValueError):
-        return {"cursor": 0, "pool_fingerprint": "", "cooldowns": {}}
-    try:
-        cursor = max(0, int(data.get("cursor") or 0))
-    except (TypeError, ValueError):
-        cursor = 0
+        return _empty_proxy_state()
+
+    pools: dict[str, dict] = {}
+    raw_pools = data.get("pools") if isinstance(data.get("pools"), dict) else {}
+    for raw_fingerprint, raw_state in raw_pools.items():
+        fingerprint = str(raw_fingerprint or "").strip()
+        if fingerprint:
+            pools[fingerprint] = _normalized_cursor_state(raw_state)
+
+    # Version-1 files held only one pool at the top level.  Import that entry
+    # once so deploying this change continues from the existing cursor rather
+    # than starting the active registration pool from zero.
+    active_fingerprint = str(data.get("pool_fingerprint") or "").strip()
+    if active_fingerprint and active_fingerprint not in pools:
+        pools[active_fingerprint] = _normalized_cursor_state(data)
+
+    active = pools.get(active_fingerprint, _normalized_cursor_state({}))
     return {
-        "cursor": cursor,
-        "pool_fingerprint": str(data.get("pool_fingerprint") or ""),
-        "cooldowns": _active_cooldowns(data.get("cooldowns")),
+        "version": 2,
+        "cursor": active["cursor"],
+        "pool_fingerprint": active_fingerprint,
+        "cooldowns": active["cooldowns"],
+        "pools": pools,
     }
+
+
+def _state_for_pool(document: dict, fingerprint: str) -> dict:
+    pools = document.get("pools") if isinstance(document.get("pools"), dict) else {}
+    return _normalized_cursor_state(pools.get(fingerprint))
+
+
+def _set_state_for_pool(document: dict, fingerprint: str, state: dict) -> None:
+    normalized = _normalized_cursor_state(state)
+    normalized["updated_at_epoch"] = time.time()
+    pools = document.setdefault("pools", {})
+    pools[fingerprint] = normalized
+    document["version"] = 2
+    document["pool_fingerprint"] = fingerprint
+    document["cursor"] = normalized["cursor"]
+    document["cooldowns"] = normalized["cooldowns"]
 
 
 @contextmanager
@@ -221,10 +281,20 @@ def _proxy_state_process_lock(timeout: float = 15.0):
 
 
 def _save_proxy_state(state: dict) -> None:
+    raw_pools = state.get("pools") if isinstance(state.get("pools"), dict) else {}
+    pools = {
+        str(fingerprint): _normalized_cursor_state(pool_state)
+        for fingerprint, pool_state in raw_pools.items()
+        if str(fingerprint or "").strip()
+    }
+    active_fingerprint = str(state.get("pool_fingerprint") or "").strip()
+    active = pools.get(active_fingerprint, _normalized_cursor_state({}))
     payload = {
-        "cursor": max(0, int(state.get("cursor") or 0)),
-        "pool_fingerprint": str(state.get("pool_fingerprint") or ""),
-        "cooldowns": _active_cooldowns(state.get("cooldowns")),
+        "version": 2,
+        "cursor": active["cursor"],
+        "pool_fingerprint": active_fingerprint,
+        "cooldowns": active["cooldowns"],
+        "pools": pools,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     _PROXY_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -258,13 +328,8 @@ def pick_proxy(exclude: set[str] | None = None) -> str:
     fingerprint = _pool_fingerprint(pool)
     with _PROXY_LOCK:
         with _proxy_state_process_lock():
-            state = _load_proxy_state()
-            if state["pool_fingerprint"] != fingerprint:
-                state = {
-                    "cursor": 0,
-                    "pool_fingerprint": fingerprint,
-                    "cooldowns": {},
-                }
+            document = _load_proxy_state()
+            state = _state_for_pool(document, fingerprint)
             cooldowns = _active_cooldowns(state.get("cooldowns"))
             start = state["cursor"] % len(pool)
             index = None
@@ -277,7 +342,8 @@ def pick_proxy(exclude: set[str] | None = None) -> str:
                 state["cursor"] += offset + 1
                 break
             state["cooldowns"] = cooldowns
-            _save_proxy_state(state)
+            _set_state_for_pool(document, fingerprint, state)
+            _save_proxy_state(document)
     if index is None:
         logger.warning(
             "[代理池] 当前没有未排除且未冷却的注册代理：pool=%s exclude=%s cooldown=%s",
@@ -307,20 +373,16 @@ def cooldown_proxy(proxy: str, seconds: int = 900) -> None:
     key = _proxy_key(normalized)
     with _PROXY_LOCK:
         with _proxy_state_process_lock():
-            state = _load_proxy_state()
-            if state["pool_fingerprint"] != fingerprint:
-                state = {
-                    "cursor": 0,
-                    "pool_fingerprint": fingerprint,
-                    "cooldowns": {},
-                }
+            document = _load_proxy_state()
+            state = _state_for_pool(document, fingerprint)
             cooldowns = _active_cooldowns(state.get("cooldowns"))
             if duration:
                 cooldowns[key] = time.time() + duration
             else:
                 cooldowns.pop(key, None)
             state["cooldowns"] = cooldowns
-            _save_proxy_state(state)
+            _set_state_for_pool(document, fingerprint, state)
+            _save_proxy_state(document)
     logger.info(
         "[代理池] 注册代理冷却：proxy=%s seconds=%s",
         mask_proxy_url(normalized),
@@ -336,8 +398,8 @@ def proxy_cursor_status() -> dict:
     fingerprint = _pool_fingerprint(pool)
     with _PROXY_LOCK:
         with _proxy_state_process_lock():
-            state = _load_proxy_state()
-            cursor = state["cursor"] if state["pool_fingerprint"] == fingerprint else 0
+            document = _load_proxy_state()
+            cursor = _state_for_pool(document, fingerprint)["cursor"]
     return {
         "pool_count": len(pool),
         "cursor": cursor,

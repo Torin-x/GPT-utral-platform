@@ -1811,6 +1811,8 @@ def _normalized_registration_driver(config: dict[str, Any]) -> str:
         return "headless"
     if driver in {"roxy", "roxybrowser", "fingerprint", "browser"}:
         return "roxy"
+    if driver in {"cloak", "cloakbrowser"}:
+        return "cloak"
     raise ValueError(f"不支持的注册方式: {driver or '-'}")
 
 
@@ -1897,6 +1899,75 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
     local_proxy = str(config.get("local_proxy") or "").strip()
     if local_proxy:
         roxy_config.ROXY_PROXY_CHAIN_CLASH_URL = local_proxy
+        # The workbench resolves ``local_proxy`` from the project's global
+        # proxy setting before invoking the legacy bridge.  Treat that route
+        # as the default Roxy gateway so provider SOCKS/HTTP proxies are
+        # reached through the configured local port instead of being dialled
+        # directly.  Keep an explicit per-profile flag as an opt-out.
+        if "roxy_proxy_chain_enabled" not in config:
+            roxy_config.ROXY_PROXY_CHAIN_ENABLED = True
+    elif "roxy_proxy_chain_enabled" not in config:
+        # Config modules are process-global and reused by later registrations;
+        # do not leak an earlier task's local chain into a task with no route.
+        roxy_config.ROXY_PROXY_CHAIN_ENABLED = False
+
+
+def _configure_cloak_registration(config: dict[str, Any], cloak_config: Any) -> None:
+    string_settings = {
+        "cloak_license_key": "CLOAK_LICENSE_KEY",
+        "cloak_user_data_dir": "CLOAK_USER_DATA_DIR",
+        "cloak_proxy_chain_clash_url": "CLOAK_PROXY_CHAIN_CLASH_URL",
+    }
+    for source_key, target_key in string_settings.items():
+        value = str(config.get(source_key) or "").strip()
+        if value:
+            setattr(cloak_config, target_key, value)
+
+    random_fingerprint = _config_bool(config.get("cloak_random_fingerprint", True))
+    if random_fingerprint:
+        cloak_config.CLOAK_FINGERPRINT_SEED = ""
+        cloak_config.CLOAK_USER_DATA_DIR = ""
+        cloak_config.CLOAK_EXTRA_ARGS = [
+            value
+            for value in list(getattr(cloak_config, "CLOAK_EXTRA_ARGS", []) or [])
+            if not str(value).strip().lower().startswith("--fingerprint=")
+        ]
+    else:
+        cloak_config.CLOAK_FINGERPRINT_SEED = str(
+            config.get("cloak_fingerprint_seed") or ""
+        ).strip()
+
+    geoip = _config_bool(config.get("cloak_geoip", True))
+    if geoip:
+        cloak_config.CLOAK_LOCALE = ""
+        cloak_config.CLOAK_TIMEZONE = ""
+    else:
+        for source_key, target_key in {
+            "cloak_locale": "CLOAK_LOCALE",
+            "cloak_timezone": "CLOAK_TIMEZONE",
+        }.items():
+            if source_key in config:
+                setattr(cloak_config, target_key, str(config.get(source_key) or "").strip())
+
+    bool_settings = {
+        "cloak_humanize": "CLOAK_HUMANIZE",
+        "cloak_geoip": "CLOAK_GEOIP",
+        "cloak_use_proxy": "CLOAK_USE_PROXY",
+        "cloak_proxy_chain_enabled": "CLOAK_PROXY_CHAIN_ENABLED",
+        "cloak_keep_browser_open": "CLOAK_KEEP_BROWSER_OPEN",
+    }
+    for source_key, target_key in bool_settings.items():
+        if source_key in config:
+            setattr(cloak_config, target_key, _config_bool(config.get(source_key)))
+
+    if config.get("cloak_selenium_timeout") not in (None, ""):
+        cloak_config.CLOAK_SELENIUM_TIMEOUT = max(1, int(config["cloak_selenium_timeout"]))
+    cloak_config.CLOAK_HEADLESS = _config_bool(
+        config.get("cloak_headless", config.get("headless", False))
+    )
+    local_proxy = str(config.get("local_proxy") or "").strip()
+    if local_proxy:
+        cloak_config.CLOAK_PROXY_CHAIN_CLASH_URL = local_proxy
 
 
 @contextmanager
@@ -1919,10 +1990,15 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     data = dict(request.get("input") or {})
     config = dict(request.get("config") or {})
     registration_driver = _normalized_registration_driver(config)
+    preparing_messages = {
+        "headless": "正在准备省流无头注册环境",
+        "roxy": "正在准备 Roxy 指纹注册环境",
+        "cloak": "正在准备 Cloak 随机指纹注册环境",
+    }
     emit(
         "progress",
         stage="registration_preparing",
-        message="正在准备 Roxy 指纹注册环境" if registration_driver == "roxy" else "正在准备省流无头注册环境",
+        message=preparing_messages[registration_driver],
         data={"registration_driver": registration_driver},
     )
     runtime = configure_legacy_runtime(config)
@@ -1930,12 +2006,19 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     from config import email as email_config
 
     roxy_registration = None
+    cloak_registration = None
     if registration_driver == "roxy":
         from config import roxybrowser as roxy_config
         from core import roxy_registration as source_roxy_registration
 
         _configure_roxy_registration(config, roxy_config)
         roxy_registration = source_roxy_registration
+    elif registration_driver == "cloak":
+        from config import cloakbrowser as cloak_config
+        from core import cloakbrowser_registration as source_cloak_registration
+
+        _configure_cloak_registration(config, cloak_config)
+        cloak_registration = source_cloak_registration
 
     _install_icloud_mailbox_adapter()
 
@@ -1963,6 +2046,8 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     headless_registration.save_account_data = capture_account
     if roxy_registration is not None:
         roxy_registration.save_account_data = capture_account
+    if cloak_registration is not None:
+        cloak_registration.save_account_data = capture_account
     headless_registration._cfg.HEADLESS_BROWSER_HEADLESS = bool(config.get("headless", True))
     headless_registration._cfg.HEADLESS_BROWSER_LOW_TRAFFIC = bool(config.get("low_traffic", True))
     headless_registration._cfg.HEADLESS_BROWSER_STATIC_CACHE = bool(config.get("static_cache", True))
@@ -2087,7 +2172,7 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         emit("progress", stage="registration_material_ready", message="注册邮箱材料已就绪")
     name, birthday = _resolve_registration_identity(name, birthday)
     explicit_registration_proxy = str(data.get("proxy") or "").strip()
-    from config.proxy import pick_proxy
+    from config import proxy as proxy_config
 
     retry_value = config.get("max_retries")
     retry_count = 2 if retry_value in (None, "") else max(0, int(retry_value))
@@ -2100,7 +2185,20 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
             message="正在选择注册代理",
             data={"attempt": attempt, "attempts": attempts},
         )
-        resolved_registration_proxy = explicit_registration_proxy or pick_proxy()
+        # Pool-backed registrations claim here for *every* attempt.  This is
+        # deliberately the only initial-allocation seam: config.proxy keeps a
+        # process-safe persistent cursor, and Roxy challenge retries use the
+        # same picker.  Consequently concurrent attempts 1..6 consume entries
+        # 1..6 and the first retry consumes entry 7 rather than reusing 1.
+        resolved_registration_proxy = (
+            explicit_registration_proxy or proxy_config.pick_proxy()
+        )
+        if (
+            not resolved_registration_proxy
+            and not explicit_registration_proxy
+            and proxy_config.PROXY_POOL
+        ):
+            raise RuntimeError("注册代理池暂无可用节点，已阻止本地 IP 直连")
         reporter = _RegistrationProgress(
             attempt=attempt,
             attempts=attempts,
@@ -2122,6 +2220,15 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
                 reporter.transition("roxy_profile_starting", "正在创建并打开 Roxy 指纹环境")
                 with _forward_legacy_logging("registering"):
                     result = roxy_registration.run_roxy_registration(
+                        email=email,
+                        name=name,
+                        birthday=birthday,
+                        proxy=resolved_registration_proxy or None,
+                    )
+            elif cloak_registration is not None:
+                reporter.transition("cloak_browser_starting", "正在启动 Cloak 随机指纹浏览器")
+                with _forward_legacy_logging("registering"):
+                    result = cloak_registration.run_cloak_registration(
                         email=email,
                         name=name,
                         birthday=birthday,
@@ -2973,6 +3080,7 @@ OPERATIONS = {
     "kakao.subscription_cancel": run_kakao_subscription_cancel,
     "register.headless": run_register,
     "register.roxy": run_register,
+    "register.cloak": run_register,
     "chatgpt.session.refresh_headless": run_headless_session_refresh,
 }
 

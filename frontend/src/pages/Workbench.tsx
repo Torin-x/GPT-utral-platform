@@ -195,6 +195,17 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     roxy_selenium_timeout: 90,
     roxy_create_wait_timeout: 900,
     roxy_create_retry_delay: 5,
+    cloak_random_fingerprint: true,
+    cloak_humanize: true,
+    cloak_geoip: true,
+    cloak_use_proxy: true,
+    cloak_headless: false,
+    cloak_keep_browser_open: false,
+    cloak_license_key: '',
+    cloak_fingerprint_seed: '',
+    cloak_locale: '',
+    cloak_timezone: '',
+    cloak_selenium_timeout: 90,
     max_retries: 2,
   },
   pix: {
@@ -3397,6 +3408,9 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const runId = String(run?.id || run?.run_id || '')
   const taskId = String(task?.id || task?.task_id || run?.task_id || '')
   const isInventoryWorkbench = ['upi', 'kakao'].includes(moduleKey)
+  const registrationDriver = String(config.registration_driver || 'headless').trim().toLowerCase()
+  const fingerprintRegistration = ['roxy', 'cloak'].includes(registrationDriver)
+  const cloakFreeMode = registrationDriver === 'cloak' && !String(config.cloak_license_key || '').trim()
   const smartAccountRefill = Boolean(config.smart_account_refill ?? true)
   const accountScanLimit = Math.max(1, Number(config.account_scan_limit || 200))
   const effectiveAccountBatchTarget = Math.max(Number(config.account_batch_target || 10), selectedAccounts.size)
@@ -3682,7 +3696,6 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       return
     }
     const requestedRegistrationCount = selectedMailboxes.size || Number(config.count || 1)
-    const registrationDriver = String(config.registration_driver || 'headless').trim().toLowerCase()
     if (moduleKey === 'register' && mode === 'auto_register' && registrationDriver === 'roxy') {
       if (!String(config.roxy_api_base || '').trim()) {
         setPageError(text(language, 'Roxy API 地址不能为空。', 'Roxy API address is required.'))
@@ -3695,6 +3708,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
         setPageError(text(language, 'Roxy 注册需要填写工作区 ID；仅在关闭“一号一环境”并填写固定环境 ID 时可省略。', 'Roxy registration needs a workspace ID unless one-profile-per-account is disabled and a fixed profile ID is configured.'))
         return
       }
+    }
+    if (moduleKey === 'register' && mode === 'auto_register' && registrationDriver === 'cloak' && !(config.cloak_random_fingerprint ?? true) && !String(config.cloak_fingerprint_seed || '').trim()) {
+      setPageError(text(language, '关闭 Cloak 随机指纹后必须填写固定指纹 Seed。', 'A fixed fingerprint seed is required when Cloak random fingerprinting is disabled.'))
+      return
     }
     if (moduleKey === 'register' && mode === 'auto_register' && requestedRegistrationCount > Number(emailInventory.available || 0)) {
       setPageError(text(language, `未使用邮箱只剩 ${Number(emailInventory.available || 0)} 个，少于本次注册数量。`, `Only ${Number(emailInventory.available || 0)} unused mailboxes remain, fewer than this run requires.`))
@@ -3710,7 +3727,11 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     }
     setStarting(true)
     try {
-      const savedProfile = await saveProfile(true)
+      const runConfig = cloakFreeMode && Number(config.concurrency || 1) !== 1
+        ? { ...config, concurrency: 1 }
+        : config
+      if (runConfig !== config) setConfig(runConfig)
+      const savedProfile = await saveProfile(true, runConfig)
       const selectedParsed = parsedCredentials.filter((item) => selectedCredentials.has(item.key))
       const inventoryTarget = Math.max(
         Number(config.account_batch_target || 10),
@@ -3722,7 +3743,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
           entry_mode: mode,
           profile_id: savedProfile?.id || profile?.id,
           client_request_id: crypto.randomUUID(),
-          concurrency: Number(config.concurrency || 1),
+          concurrency: Number(runConfig.concurrency || 1),
           count: Number(isInventoryWorkbench && mode === 'existing_accounts' ? inventoryTarget : moduleKey === 'register' && mode === 'auto_register' && selectedMailboxes.size ? selectedMailboxes.size : config.count || 1),
           account_ids: mode === 'existing_accounts' ? Array.from(selectedAccounts) : undefined,
           account_batch_target: isInventoryWorkbench && mode === 'existing_accounts' ? inventoryTarget : undefined,
@@ -3734,7 +3755,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             : mode === 'manual_token'
             ? selectedParsed.map((item) => ({ credential_input_id: item.credentialInputId, fingerprint: item.fingerprint, value: item.raw }))
             : undefined,
-          options: config,
+          options: runConfig,
         }),
       })
       const nextRun = normalizeRun(response)
@@ -4128,13 +4149,14 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 {moduleKey === 'register' ? (
                   <div>
                     <FieldLabel>{text(language, '注册方式', 'Registration method')}</FieldLabel>
-                    <div className="grid gap-2 sm:grid-cols-2">
+                    <div className="grid gap-2 sm:grid-cols-3">
                       {[
                         { key: 'headless', icon: Cpu, titleZh: '省流无头注册', titleEn: 'Low-traffic headless', descriptionZh: '使用当前 Camoufox/Playwright 省流流程，支持静态缓存和请求拦截。', descriptionEn: 'Use the current Camoufox/Playwright flow with request blocking and shared static cache.' },
                         { key: 'roxy', icon: Fingerprint, titleZh: 'Roxy 指纹注册', titleEn: 'Roxy fingerprint', descriptionZh: '调用本机 RoxyBrowser API，一号一独立指纹环境，通过 Selenium 完成注册。', descriptionEn: 'Use the local RoxyBrowser API and an isolated fingerprint profile per account through Selenium.' },
+                        { key: 'cloak', icon: ShieldCheck, titleZh: 'Cloak 随机指纹注册', titleEn: 'Cloak random fingerprint', descriptionZh: '调用项目内置 CloakBrowser 注册接口；默认每次启动生成新指纹，并按出口 IP 匹配环境。', descriptionEn: 'Use the bundled CloakBrowser registration flow with a fresh fingerprint per launch and exit-IP environment matching.' },
                       ].map((item) => {
                         const Icon = item.icon
-                        const selected = String(config.registration_driver || 'headless') === item.key
+                        const selected = registrationDriver === item.key
                         return <button key={item.key} type="button" disabled={runActive} onClick={() => updateConfig('registration_driver', item.key)} className={cn('rounded-lg border p-3 text-left transition-colors disabled:opacity-60', selected ? 'border-[var(--accent)] bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)] hover:bg-[var(--bg-hover)]')}><div className="flex items-center gap-2"><span className={cn('flex h-8 w-8 items-center justify-center rounded-lg', selected ? 'bg-[var(--accent)] text-white' : 'bg-[var(--chip-bg)] text-[var(--text-muted)]')}><Icon className="h-4 w-4" /></span><span className="text-sm font-semibold text-[var(--text-primary)]">{text(language, item.titleZh, item.titleEn)}</span>{selected ? <Badge variant="default" className="ml-auto">{text(language, '当前', 'Selected')}</Badge> : null}</div><p className="mt-2 text-[11px] leading-5 text-[var(--text-muted)]">{text(language, item.descriptionZh, item.descriptionEn)}</p></button>
                       })}
                     </div>
@@ -4160,14 +4182,33 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     </div>
                   </div>
                 ) : null}
+                {moduleKey === 'register' && registrationDriver === 'cloak' ? (
+                  <div className="space-y-3 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 p-3">
+                    <div className="flex items-start gap-2"><ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" /><div><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, 'CloakBrowser 随机指纹配置', 'CloakBrowser random fingerprint')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '随机指纹开启时会清空固定 Seed，让 CloakBrowser 每次启动生成新画像；原有省流无头和 Roxy 流程保持不变。', 'When random fingerprinting is enabled, the fixed seed is cleared so CloakBrowser generates a new profile on every launch; the existing headless and Roxy flows remain unchanged.')}</div></div></div>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      {!(config.cloak_random_fingerprint ?? true) ? <div><FieldLabel>{text(language, '固定指纹 Seed', 'Fixed fingerprint seed')}</FieldLabel><input value={String(config.cloak_fingerprint_seed || '')} disabled={runActive} onChange={(event) => updateConfig('cloak_fingerprint_seed', event.target.value)} placeholder="123456789" className="control-surface" /></div> : null}
+                      <div><FieldLabel>{text(language, 'Pro License（可留空）', 'Pro license (optional)')}</FieldLabel><input type="password" value={String(config.cloak_license_key || '')} disabled={runActive} onChange={(event) => updateConfig('cloak_license_key', event.target.value)} placeholder={text(language, '留空则读取旧项目 .env 或使用免费版本', 'Use legacy .env or the free build when empty')} className="control-surface" /></div>
+                      <div><FieldLabel>{text(language, '语言（可留空）', 'Locale (optional)')}</FieldLabel><input value={String(config.cloak_locale || '')} disabled={runActive || Boolean(config.cloak_geoip ?? true)} onChange={(event) => updateConfig('cloak_locale', event.target.value)} placeholder="en-US" className="control-surface" /></div>
+                      <div><FieldLabel>{text(language, '时区（可留空）', 'Timezone (optional)')}</FieldLabel><input value={String(config.cloak_timezone || '')} disabled={runActive || Boolean(config.cloak_geoip ?? true)} onChange={(event) => updateConfig('cloak_timezone', event.target.value)} placeholder="America/New_York" className="control-surface" /></div>
+                      <div><FieldLabel>{text(language, 'Selenium 兼容层超时（秒）', 'Selenium adapter timeout (seconds)')}</FieldLabel><input type="number" min="30" max="600" value={Number(config.cloak_selenium_timeout || 90)} disabled={runActive} onChange={(event) => updateConfig('cloak_selenium_timeout', Number(event.target.value))} className="control-surface" /></div>
+                    </div>
+                    <div className="grid gap-2 sm:grid-cols-3">
+                      <Checkbox checked={Boolean(config.cloak_random_fingerprint ?? true)} disabled={runActive} onChange={(value) => updateConfig('cloak_random_fingerprint', value)} label={text(language, '每次随机指纹', 'Fresh fingerprint each launch')} description={text(language, '默认开启；不传固定 Seed，由 CloakBrowser 随机生成浏览器画像。', 'Enabled by default; omit a fixed seed and let CloakBrowser generate the browser profile.')} />
+                      <Checkbox checked={Boolean(config.cloak_humanize ?? true)} disabled={runActive} onChange={(value) => updateConfig('cloak_humanize', value)} label={text(language, 'Humanize 行为', 'Humanized behavior')} description={text(language, '启用 CloakBrowser 自带的人类化交互。', 'Enable CloakBrowser built-in humanized interactions.')} />
+                      <Checkbox checked={Boolean(config.cloak_geoip ?? true)} disabled={runActive} onChange={(value) => updateConfig('cloak_geoip', value)} label={text(language, '按出口 IP 匹配', 'Match exit IP')} description={text(language, '自动匹配语言、时区和 WebRTC；关闭后可手动填写。', 'Automatically match locale, timezone, and WebRTC; disable for manual values.')} />
+                      <Checkbox checked={Boolean(config.cloak_use_proxy ?? true)} disabled={runActive} onChange={(value) => updateConfig('cloak_use_proxy', value)} label={text(language, '使用注册代理', 'Use registration proxy')} description={text(language, '把下方注册代理池分配的代理传给 CloakBrowser。', 'Pass the registration proxy assigned below to CloakBrowser.')} />
+                      <Checkbox checked={Boolean(config.cloak_keep_browser_open)} disabled={runActive} onChange={(value) => updateConfig('cloak_keep_browser_open', value)} label={text(language, '保留浏览器窗口', 'Keep browser open')} description={text(language, '仅用于人工调试，批量注册建议关闭。', 'For manual debugging only; disable for batch registration.')} />
+                    </div>
+                  </div>
+                ) : null}
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div><FieldLabel>{selectedMailboxes.size ? text(language, '已选注册数量', 'Selected registration count') : text(language, '注册数量', 'Registration count')}</FieldLabel><input type="number" min="1" max="1000" value={selectedMailboxes.size || config.count || 1} disabled={runActive || selectedMailboxes.size > 0} onChange={(event) => updateConfig('count', Number(event.target.value))} className="control-surface" /></div>
-                  <div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={config.concurrency || 1} disabled={runActive} onChange={(event) => updateConfig('concurrency', Number(event.target.value))} className="control-surface" /></div>
+                  <div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max={cloakFreeMode ? 1 : 10} value={cloakFreeMode ? 1 : config.concurrency || 1} disabled={runActive || cloakFreeMode} onChange={(event) => updateConfig('concurrency', Number(event.target.value))} className="control-surface" />{cloakFreeMode ? <div className="mt-1 text-[10px] leading-4 text-[var(--text-muted)]">{text(language, '未填写 Pro License 时按 Cloak 免费版限制串行运行，账号数量不受影响。', 'Without a Pro license, Cloak runs serially; the account count is unchanged.')}</div> : null}</div>
                 </div>
                 <div className="grid gap-2 sm:grid-cols-3">
-                  <Checkbox checked={Boolean(config.low_traffic)} disabled={runActive || String(config.registration_driver || 'headless') === 'roxy'} onChange={(value) => updateConfig('low_traffic', value)} label={text(language, '省流模式', 'Low traffic')} description={String(config.registration_driver || 'headless') === 'roxy' ? text(language, '仅适用于省流无头注册。', 'Available only for low-traffic headless registration.') : text(language, '拦截非必要图片、字体和遥测。', 'Block nonessential images, fonts, and telemetry.')} />
-                  <Checkbox checked={Boolean(config.static_cache)} disabled={runActive || String(config.registration_driver || 'headless') === 'roxy'} onChange={(value) => updateConfig('static_cache', value)} label={text(language, '共享 JS/CSS 缓存', 'Shared JS/CSS cache')} description={String(config.registration_driver || 'headless') === 'roxy' ? text(language, 'Roxy 环境不使用工作台静态缓存。', 'Roxy profiles do not use the workbench static cache.') : text(language, '跨任务复用公开 JS/CSS；不共享 Cookie、登录态或指纹上下文。', 'Reuse public JS/CSS across tasks; never share cookies, sessions, or fingerprint context.')} />
-                  <Checkbox checked={Boolean(config.headless)} disabled={runActive} onChange={(value) => updateConfig('headless', value)} label={String(config.registration_driver || 'headless') === 'roxy' ? text(language, 'Roxy 无头启动', 'Open Roxy headless') : text(language, '无头浏览器', 'Headless')} description={String(config.registration_driver || 'headless') === 'roxy' ? text(language, '由 Roxy /browser/open 的 headless 参数控制。', 'Controls the headless flag sent to Roxy /browser/open.') : text(language, '后台运行；每个账号独立启动浏览器和上下文。', 'Run in background with a fresh browser and context per account.')} />
+                  <Checkbox checked={Boolean(config.low_traffic)} disabled={runActive || fingerprintRegistration} onChange={(value) => updateConfig('low_traffic', value)} label={text(language, '省流模式', 'Low traffic')} description={registrationDriver === 'roxy' ? text(language, '仅适用于省流无头注册。', 'Available only for low-traffic headless registration.') : registrationDriver === 'cloak' ? text(language, 'Cloak 使用自身网络与指纹环境，不启用省流拦截。', 'Cloak uses its own network and fingerprint environment without low-traffic interception.') : text(language, '拦截非必要图片、字体和遥测。', 'Block nonessential images, fonts, and telemetry.')} />
+                  <Checkbox checked={Boolean(config.static_cache)} disabled={runActive || fingerprintRegistration} onChange={(value) => updateConfig('static_cache', value)} label={text(language, '共享 JS/CSS 缓存', 'Shared JS/CSS cache')} description={registrationDriver === 'roxy' ? text(language, 'Roxy 环境不使用工作台静态缓存。', 'Roxy profiles do not use the workbench static cache.') : registrationDriver === 'cloak' ? text(language, 'Cloak 每个账号使用独立临时持久化画像，不复用工作台静态缓存。', 'Cloak uses a separate temporary persistent profile per account and does not reuse the workbench cache.') : text(language, '跨任务复用公开 JS/CSS；不共享 Cookie、登录态或指纹上下文。', 'Reuse public JS/CSS across tasks; never share cookies, sessions, or fingerprint context.')} />
+                  <Checkbox checked={registrationDriver === 'cloak' ? Boolean(config.cloak_headless) : Boolean(config.headless)} disabled={runActive} onChange={(value) => updateConfig(registrationDriver === 'cloak' ? 'cloak_headless' : 'headless', value)} label={registrationDriver === 'roxy' ? text(language, 'Roxy 无头启动', 'Open Roxy headless') : registrationDriver === 'cloak' ? text(language, 'Cloak 无头启动', 'Open Cloak headless') : text(language, '无头浏览器', 'Headless')} description={registrationDriver === 'roxy' ? text(language, '由 Roxy /browser/open 的 headless 参数控制。', 'Controls the headless flag sent to Roxy /browser/open.') : registrationDriver === 'cloak' ? text(language, '控制 CloakBrowser 后台运行；默认关闭以便观察首次运行和依赖下载。', 'Run CloakBrowser in the background; disabled by default so the first run and dependency download remain visible.') : text(language, '后台运行；每个账号独立启动浏览器和上下文。', 'Run in background with a fresh browser and context per account.')} />
                 </div>
                 <div className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-input)]">
                   <CompactProxyPoolRow
