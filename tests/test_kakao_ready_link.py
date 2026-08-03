@@ -302,16 +302,9 @@ def test_local_link_is_paid_and_cdk_is_released_after_plus(monkeypatch):
     monkeypatch.setattr(
         pipeline,
         "_refresh_chatgpt_session_headless",
-        lambda **_kwargs: flow_order.append("headless_refresh") or {
-            "access_token": "FRESH_AT",
-            "session": '{"accessToken":"FRESH_AT"}',
-            "session_token": "fresh-session",
-            "cookies": "cookie=fresh",
-            "proxy_used": "http://register.example:8080",
-            "refreshed_at": "2026-08-01T00:00:00Z",
-            "token_changed": True,
-            "driver": "headless_low_traffic",
-        },
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("weak recheck must not refresh the ChatGPT session")
+        ),
     )
     monkeypatch.setattr(
         pipeline,
@@ -351,9 +344,10 @@ def test_local_link_is_paid_and_cdk_is_released_after_plus(monkeypatch):
     assert released == ["AAAA-BBBB-CCCC-DDDD"]
     assert result["mode"] == "READY_LINK"
     assert result["plus_confirmed"] is True
-    assert result["plus_sources"] == ["access_token"]
-    assert result["session_refresh"]["driver"] == "headless_low_traffic"
-    assert flow_order == ["headless_refresh", "verify:FRESH_AT"]
+    assert result["recheck_mode"] == "weak"
+    assert result["plus_sources"] == ["customer_api", "access_token"]
+    assert "session_refresh" not in result
+    assert flow_order == ["verify:AT"]
     assert all(update.get("stage") != "subscription_cancel" for update in updates)
 
 
