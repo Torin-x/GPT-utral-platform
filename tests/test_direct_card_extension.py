@@ -243,7 +243,7 @@ def test_remote_http_proxy_uses_kakao_compatible_bridge(monkeypatch):
 def test_configured_general_proxy_never_silently_falls_back_to_direct(monkeypatch):
     from extensions.direct_card import proxy_transport
 
-    monkeypatch.setattr(proxy_transport, "resolve_outer_proxy", lambda _value: "")
+    monkeypatch.setattr(proxy_transport, "local_proxy_is_listening", lambda _value: False)
 
     with pytest.raises(RuntimeError, match="通用代理未监听"):
         with proxy_transport.routed_proxy(
