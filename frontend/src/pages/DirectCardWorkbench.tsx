@@ -28,6 +28,7 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { CompactProxyPoolRow } from '@/pages/Workbench'
 import { useI18n } from '@/lib/i18n-context'
 import { apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
 
@@ -1129,51 +1130,45 @@ export default function DirectCardWorkbench() {
             </div>
             <Badge variant="secondary">{proxyCount(bindProxyPool)} + {proxyCount(promoProxyPool)}</Badge>
           </div>
-          <div className="mt-3 grid gap-3 md:grid-cols-2">
-            <label>
-              <span className="flex flex-wrap items-center gap-2 text-xs font-medium text-[var(--text-secondary)]">
-                {tr(language, '代理池 1 · 绑卡 / 支付', 'Pool 1 · bind / payment')}
-                <Badge variant="secondary">{proxyCountryLabel(bindProxyCountry, language)}</Badge>
-              </span>
-              <textarea
-                value={bindProxyPool}
-                disabled={running}
-                autoComplete="off"
-                spellCheck={false}
-                onChange={(event) => setBindProxyPool(event.target.value)}
-                placeholder={`${bindProxyCountry} · http://user:pass@host:port`}
-                className="control-surface control-surface-mono mt-1.5 min-h-32 resize-y"
-              />
-              <span className="mt-1 block text-[10px] text-[var(--text-muted)]">
-                {tr(
-                  language,
-                  `${bindProxyCountry} 出口 · ${bindProxyCurrency} 绑卡区域；用于 US 指纹、SetupIntent 与支付确认。`,
-                  `${bindProxyCountry} exit · ${bindProxyCurrency} binding region; used for the US fingerprint, SetupIntent, and payment confirmation.`,
-                )}
-              </span>
-            </label>
-            <label>
-              <span className="flex flex-wrap items-center gap-2 text-xs font-medium text-[var(--text-secondary)]">
-                {tr(language, '代理池 2 · 提链', 'Pool 2 · link extraction')}
-                <Badge variant="secondary">{proxyCountryLabel(promoProxyCountry, language)}</Badge>
-              </span>
-              <textarea
-                value={promoProxyPool}
-                disabled={running}
-                autoComplete="off"
-                spellCheck={false}
-                onChange={(event) => setPromoProxyPool(event.target.value)}
-                placeholder={`${promoProxyCountry} · http://user:pass@host:port`}
-                className="control-surface control-surface-mono mt-1.5 min-h-32 resize-y"
-              />
-              <span className="mt-1 block text-[10px] text-[var(--text-muted)]">
-                {tr(
-                  language,
-                  `${promoProxyCountry} 出口 · ${promoProxyCurrency} 提链区域；用于首次与二次 checkout 提取。`,
-                  `${promoProxyCountry} exit · ${promoProxyCurrency} link region; used for initial and refreshed checkout extraction.`,
-                )}
-              </span>
-            </label>
+          <div className="mt-3 overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-input)]">
+            <CompactProxyPoolRow
+              label={`${tr(language, '代理池 1', 'Pool 1')} · ${proxyCountryLabel(bindProxyCountry, language)} · ${tr(language, '绑卡 / 支付', 'Bind / payment')}`}
+              description={tr(
+                language,
+                `${bindProxyCountry} 出口 · ${bindProxyCurrency} 绑卡区域；用于 US 指纹、SetupIntent 与支付确认。`,
+                `${bindProxyCountry} exit · ${bindProxyCurrency} binding region; used for the US fingerprint, SetupIntent, and payment confirmation.`,
+              )}
+              routeLabel={`${proxyCountryLabel(bindProxyCountry, language)} · ${bindProxyCurrency} · SetupIntent / Payment`}
+              value={bindProxyPool}
+              disabled={running}
+              placeholder={`${bindProxyCountry} · http://user:pass@host:port`}
+              language={language}
+              testKind="direct_card_us"
+              persistenceLabel={tr(language, '仅保存在当前页面内存', 'Stored only in current page memory')}
+              onSave={async (value) => {
+                setBindProxyPool(value)
+                return true
+              }}
+            />
+            <CompactProxyPoolRow
+              label={`${tr(language, '代理池 2', 'Pool 2')} · ${proxyCountryLabel(promoProxyCountry, language)} · ${tr(language, '提链', 'Link extraction')}`}
+              description={tr(
+                language,
+                `${promoProxyCountry} 出口 · ${promoProxyCurrency} 提链区域；用于首次与二次 checkout 提取。`,
+                `${promoProxyCountry} exit · ${promoProxyCurrency} link region; used for initial and refreshed checkout extraction.`,
+              )}
+              routeLabel={`${proxyCountryLabel(promoProxyCountry, language)} · ${promoProxyCurrency} · Checkout`}
+              value={promoProxyPool}
+              disabled={running}
+              placeholder={`${promoProxyCountry} · http://user:pass@host:port`}
+              language={language}
+              testKind="direct_card_ph"
+              persistenceLabel={tr(language, '仅保存在当前页面内存', 'Stored only in current page memory')}
+              onSave={async (value) => {
+                setPromoProxyPool(value)
+                return true
+              }}
+            />
           </div>
         </Card>
 

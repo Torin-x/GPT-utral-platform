@@ -532,6 +532,53 @@ def test_service_routes_kr_pool_to_me_preflight(monkeypatch):
     assert result["full_scan"] is True
 
 
+@pytest.mark.parametrize(
+    ("kind", "expected_country"),
+    [("direct_card_us", "US"), ("direct_card_ph", "PH")],
+)
+def test_service_routes_direct_card_pool_to_country_preflight(
+    monkeypatch,
+    kind,
+    expected_country,
+):
+    captured = {}
+
+    def fake_preflight(pool, **kwargs):
+        captured["pool"] = pool
+        captured.update(kwargs)
+        return {
+            "ok": True,
+            "total": 1,
+            "success_count": 1,
+            "failure_count": 0,
+            "results": [],
+        }
+
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "http://127.0.0.1:7890",
+    )
+    monkeypatch.setattr(
+        "workbenches.kakao_proxy_preflight.preflight_kakao_proxy_pool",
+        fake_preflight,
+    )
+
+    result = WorkbenchesService().test_proxy_pool(
+        {
+            "proxy_pool": "http://user:pass@proxy.example:8080",
+            "kind": kind,
+            "full_scan": True,
+        }
+    )
+
+    assert result["ok"] is True
+    assert captured["role"] == "promotion"
+    assert captured["expected_country"] == expected_country
+    assert captured["access_token"] == ""
+    assert captured["access_tokens"] == []
+    assert captured["outer_proxy"] == "http://127.0.0.1:7890"
+
+
 def test_proxy_pool_event_stream_reports_progress_before_completion(monkeypatch):
     service = WorkbenchesService()
 

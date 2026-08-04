@@ -1868,6 +1868,8 @@ class WorkbenchesService:
             "kakao_vn",
             "ideal_nl",
             "ideal_vn",
+            "direct_card_us",
+            "direct_card_ph",
         }:
             raise ValueError("代理测试类型无效")
         local_proxy = str(data.get("local_proxy") or "").strip()
@@ -1875,16 +1877,31 @@ class WorkbenchesService:
             from application.workbench_pipeline import _resolve_local_proxy
 
             local_proxy = _resolve_local_proxy({})
-        if kind in {"kakao_kr", "kakao_vn", "ideal_nl", "ideal_vn"}:
+        if kind in {
+            "kakao_kr",
+            "kakao_vn",
+            "ideal_nl",
+            "ideal_vn",
+            "direct_card_us",
+            "direct_card_ph",
+        }:
             from application.workbench_pipeline import _resolve_local_proxy
             from workbenches.kakao_proxy_preflight import preflight_kakao_proxy_pool
 
-            module_key = "ideal" if kind.startswith("ideal_") else "kakao"
-            profile = self.repository.get_profile(module_key) or {}
+            module_key = (
+                "ideal"
+                if kind.startswith("ideal_")
+                else "kakao"
+                if kind.startswith("kakao_")
+                else ""
+            )
+            profile = (self.repository.get_profile(module_key) or {}) if module_key else {}
             config = (
                 canonical_ideal_config(dict(profile.get("config") or {}))
                 if module_key == "ideal"
                 else canonical_kakao_config(dict(profile.get("config") or {}))
+                if module_key == "kakao"
+                else {}
             )
             outer_proxy = str(
                 config.get("ideal_outer_proxy")
@@ -1951,6 +1968,10 @@ class WorkbenchesService:
                     if kind == "ideal_vn"
                     else "KR"
                     if kind == "kakao_kr"
+                    else "US"
+                    if kind == "direct_card_us"
+                    else "PH"
+                    if kind == "direct_card_ph"
                     else "VN"
                 ),
                 on_progress=progress_callback,

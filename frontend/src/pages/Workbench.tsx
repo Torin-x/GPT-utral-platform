@@ -1055,7 +1055,7 @@ function ProxyTextarea({ label, value, onChange, placeholder, disabled, helper, 
   )
 }
 
-function CompactProxyPoolRow({
+export function CompactProxyPoolRow({
   label,
   description,
   routeLabel,
@@ -1067,6 +1067,7 @@ function CompactProxyPoolRow({
   onSave,
   testKind = 'upi',
   compact = false,
+  persistenceLabel,
 }: {
   label: string
   description: string
@@ -1079,6 +1080,7 @@ function CompactProxyPoolRow({
   onSave: (value: string) => Promise<boolean>
   testKind?: string
   compact?: boolean
+  persistenceLabel?: string
 }) {
   const [open, setOpen] = useState(false)
   const [draft, setDraft] = useState(value)
@@ -1093,7 +1095,7 @@ function CompactProxyPoolRow({
   const draftStats = proxyLineStats(draft)
   const configured = stats.unique > 0
   const needsAttention = stats.invalid > 0
-  const supportsBulkPreflight = ['kakao_kr', 'kakao_vn', 'ideal_nl', 'ideal_vn'].includes(testKind)
+  const supportsBulkPreflight = ['kakao_kr', 'kakao_vn', 'ideal_nl', 'ideal_vn', 'direct_card_us', 'direct_card_ph'].includes(testKind)
 
   const handleOpenChange = (next: boolean) => {
     if (saving || testing || cleaning) return
@@ -1364,7 +1366,7 @@ function CompactProxyPoolRow({
           </div>
           <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border)] bg-[var(--bg-pane)]/55 px-4 py-3">
             <span className="text-[10px] text-[var(--text-muted)]">
-              {savedAt ? `${text(language, '上次保存', 'Last saved')} ${formatTime(savedAt)}` : text(language, '首次保存后将跨模式复用', 'The saved pool is shared across modes')}
+              {persistenceLabel || (savedAt ? `${text(language, '上次保存', 'Last saved')} ${formatTime(savedAt)}` : text(language, '首次保存后将跨模式复用', 'The saved pool is shared across modes'))}
             </span>
             <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
               {supportsBulkPreflight ? <Button type="button" variant="outline" size="sm" onClick={cleanPool} disabled={saving || testing || cleaning || !draft.trim()}>{cleaning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}{text(language, '并发预检并清理', 'Preflight and clean')}</Button> : null}
