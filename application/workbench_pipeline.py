@@ -9,7 +9,6 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import func
 from sqlmodel import Session, select
@@ -77,25 +76,7 @@ def _resolve_local_proxy(config: dict[str, Any]) -> str:
     explicit = str(config.get("local_proxy") or config.get("global_local_proxy") or "").strip()
     if explicit:
         return explicit
-    global_config = ConfigRepository().get_flat()
-    raw_url = str(global_config.get("global_local_proxy_url") or "").strip()
-    raw_port = str(global_config.get("global_local_proxy_port") or "").strip()
-    if not raw_url and raw_port:
-        return f"http://127.0.0.1:{raw_port}"
-    if not raw_url or not raw_port:
-        return raw_url
-    candidate = raw_url if "://" in raw_url else f"http://{raw_url}"
-    parsed = urlsplit(candidate)
-    host = parsed.hostname or "127.0.0.1"
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    auth = ""
-    if parsed.username:
-        auth = parsed.username
-        if parsed.password:
-            auth += f":{parsed.password}"
-        auth += "@"
-    return urlunsplit((parsed.scheme or "http", f"{auth}{host}:{raw_port}", parsed.path, parsed.query, parsed.fragment))
+    return ConfigRepository().get_global_local_proxy_url()
 
 
 def _registration_operation(config: dict[str, Any]) -> str:

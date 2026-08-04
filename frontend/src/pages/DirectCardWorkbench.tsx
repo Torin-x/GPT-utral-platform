@@ -110,7 +110,6 @@ type DirectCardConfig = {
 }
 
 type ProfileSaveState = 'loading' | 'saved' | 'saving' | 'failed'
-
 type StripeCardElement = {
   mount: (target: HTMLElement) => void
   unmount: () => void
@@ -582,7 +581,6 @@ export default function DirectCardWorkbench() {
       active = false
     }
   }, [])
-
   useEffect(() => {
     preflightRef.current.clear()
   }, [bindProxyPool, promoProxyPool, mode])
@@ -724,6 +722,7 @@ export default function DirectCardWorkbench() {
     setStripeLoading(true)
     setPageError('')
     try {
+      await persistProfile(directCardConfig)
       const preflight = await ensurePreflight(first, 0)
       const publishableKey = String(preflight.publishable_key || '')
       if (!publishableKey.startsWith('pk_')) throw new Error('Preflight did not return a Stripe publishable key')
@@ -1259,8 +1258,8 @@ export default function DirectCardWorkbench() {
               <p className="mt-1 text-xs text-[var(--text-muted)]">
                 {tr(
                   language,
-                  `国家要求：代理池 1 使用 ${bindProxyCountry}，代理池 2 使用 ${promoProxyCountry}；系统不会自动识别出口国家。代理按行、逗号或分号分隔，并保存到项目数据库。`,
-                  `Country requirement: Pool 1 uses ${bindProxyCountry}; Pool 2 uses ${promoProxyCountry}. Exit countries are not detected automatically. Separate proxies by line, comma, or semicolon; values are saved in the project database.`,
+                  `国家要求：代理池 1 使用 ${bindProxyCountry}，代理池 2 使用 ${promoProxyCountry}；系统不会自动识别出口国家。代理按行、逗号或分号分隔，并保存到项目数据库；CONNECT 外层路由读取设置页的完整通用代理 URL。`,
+                  `Country requirement: Pool 1 uses ${bindProxyCountry}; Pool 2 uses ${promoProxyCountry}. Exit countries are not detected automatically. Separate proxies by line, comma, or semicolon; values are saved in the project database. The CONNECT outer route uses the complete general proxy URL from settings.`,
                 )}
               </p>
             </div>
@@ -1368,7 +1367,7 @@ export default function DirectCardWorkbench() {
                 {tr(language, '先对队首账号执行预检取得 pk，再动态加载 Stripe.js。原始卡号、有效期和 CVC 不进入本项目 API。', 'Preflight the first account for its pk, then load Stripe.js dynamically. Raw PAN, expiry, and CVC never enter this application API.')}
               </p>
             </div>
-            <Button variant="outline" onClick={() => void initializeCard()} disabled={running || stripeLoading || queue.length === 0}>
+            <Button variant="outline" onClick={() => void initializeCard()} disabled={running || stripeLoading}>
               {stripeLoading ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-1.5 h-4 w-4" />}
               {stripeKey ? tr(language, '重新加载卡片', 'Reload card') : tr(language, '预检并加载卡片', 'Preflight & load card')}
             </Button>

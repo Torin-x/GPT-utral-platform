@@ -10,6 +10,7 @@ Kakao workflow, and existing task/database behavior unchanged.
 - FastAPI adapter: `extensions/direct_card/service.py` and `api/direct_card.py`
 - Configuration snapshot: `extensions/direct_card/config.json`
 - Sticky fingerprints: `${APP_DATA_DIR}/direct_card/fingerprint_profiles.json`
+- Saved business proxy pools: project database profile `direct_card`
 - Tasks: process memory only; an application restart clears them
 - Stop behavior: stop scheduling new accounts while submitted accounts finish
 - Capacity: at most 100 queued/running tasks in the process
@@ -17,15 +18,21 @@ Kakao workflow, and existing task/database behavior unchanged.
 - Proxy roles: pool 1 uses the configured US/USD bind-payment region; pool 2
   uses the configured PH/PHP checkout-link region
 
-The browser creates Stripe PaymentMethods through Stripe Elements. Raw card
+Remote HTTP proxy nodes use the same local HTTP/1.0 CONNECT compatibility
+bridge as the Kakao workbench. The outer route is read from the complete
+`global_local_proxy_url` value in general settings; the separate port field is
+ignored. The browser creates Stripe PaymentMethods through Stripe Elements. Raw card
 numbers and CVC values never enter the application API, and billing addresses
 come from the vendored address-only provider. The task adapter also
-does not persist Access Tokens, proxy credentials, PaymentMethod IDs, or billing
-addresses in the application database or task results.
+does not persist Access Tokens, PaymentMethod IDs, or billing addresses in the
+application database or task results. Business proxy credentials are persisted
+only when the user saves the direct-card proxy pools.
 
 ## API
 
 - `GET /api/direct-card/info`
+- `GET /api/direct-card/profile`
+- `PUT /api/direct-card/profile`
 - `POST /api/direct-card/fingerprints/allocate`
 - `POST /api/direct-card/fingerprints/allocate-batch`
 - `POST /api/direct-card/billing-address`
