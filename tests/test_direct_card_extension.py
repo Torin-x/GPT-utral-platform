@@ -51,6 +51,14 @@ def test_info_exposes_isolated_capabilities():
     assert info["raw_card_data_on_server"] is False
     assert info["aligned_batch_limit"] == 50
     assert info["max_active_tasks"] == 100
+    assert info["proxy_regions"] == {
+        "bind_payment": {
+            "country": "US",
+            "currency": "USD",
+            "fingerprint_region": "US",
+        },
+        "link_extraction": {"country": "PH", "currency": "PHP"},
+    }
     assert info["modes"] == ["full", "bind_only", "link_pay", "link_only"]
 
 

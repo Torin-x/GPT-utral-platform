@@ -14,6 +14,8 @@ Kakao workflow, and existing task/database behavior unchanged.
 - Stop behavior: stop scheduling new accounts while submitted accounts finish
 - Capacity: at most 100 queued/running tasks in the process
 - Network access: loopback only unless `APP_PASSWORD` enables application auth
+- Proxy roles: pool 1 uses the configured US/USD bind-payment region; pool 2
+  uses the configured PH/PHP checkout-link region
 
 The browser creates Stripe PaymentMethods through Stripe Elements. Raw card
 numbers and CVC values never enter the application API, and billing addresses

@@ -55,6 +55,25 @@ def _load_config() -> dict[str, Any]:
         return dict(data)
 
 
+def runtime_proxy_regions() -> dict[str, dict[str, str]]:
+    """Expose the configured country/currency contract for each proxy role."""
+
+    config = _load_config()
+    return {
+        "bind_payment": {
+            "country": _text(config.get("bind_country") or "US").upper(),
+            "currency": _text(config.get("bind_currency") or "USD").upper(),
+            "fingerprint_region": _text(
+                config.get("fingerprint_region") or "US"
+            ).upper(),
+        },
+        "link_extraction": {
+            "country": _text(config.get("country") or "PH").upper(),
+            "currency": _text(config.get("currency") or "PHP").upper(),
+        },
+    }
+
+
 def _preflight_key(ctx: dict[str, Any]) -> str:
     return f"{ctx['account_id']}\n{ctx['promo_pool'][0]}"
 

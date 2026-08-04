@@ -95,6 +95,10 @@ type ServiceInfo = {
   aligned_batch_limit?: number
   raw_card_data_on_server?: boolean
   stop_behavior?: string
+  proxy_regions?: {
+    bind_payment?: { country?: string; currency?: string; fingerprint_region?: string }
+    link_extraction?: { country?: string; currency?: string }
+  }
 }
 
 type StripeCardElement = {
@@ -324,6 +328,13 @@ function formatTimestamp(value?: number) {
   return new Date(value * 1000).toLocaleString()
 }
 
+function proxyCountryLabel(code: string, language: string) {
+  const normalized = code.trim().toUpperCase()
+  if (normalized === 'US') return tr(language, 'US · 美国', 'US · United States')
+  if (normalized === 'PH') return tr(language, 'PH · 菲律宾', 'PH · Philippines')
+  return normalized || tr(language, '未知地区', 'Unknown region')
+}
+
 async function copyText(value: string) {
   if (navigator.clipboard?.writeText) {
     await navigator.clipboard.writeText(value)
@@ -495,6 +506,10 @@ export default function DirectCardWorkbench() {
   const queuedKeys = useMemo(() => new Set(queue.map((item) => item.key)), [queue])
   const totalPages = Math.max(1, Math.ceil(libraryTotal / libraryPageSize))
   const selectedMode = MODE_OPTIONS.find((item) => item.value === mode) || MODE_OPTIONS[0]
+  const bindProxyCountry = String(serviceInfo?.proxy_regions?.bind_payment?.country || 'US').toUpperCase()
+  const bindProxyCurrency = String(serviceInfo?.proxy_regions?.bind_payment?.currency || 'USD').toUpperCase()
+  const promoProxyCountry = String(serviceInfo?.proxy_regions?.link_extraction?.country || 'PH').toUpperCase()
+  const promoProxyCurrency = String(serviceInfo?.proxy_regions?.link_extraction?.currency || 'PHP').toUpperCase()
 
   const addLibraryAccount = (account: any) => {
     const token = accessTokenFromAccount(account)
@@ -1105,37 +1120,59 @@ export default function DirectCardWorkbench() {
                 {tr(language, '双代理池', 'Dual proxy pools')}
               </h2>
               <p className="mt-1 text-xs text-[var(--text-muted)]">
-                {tr(language, '代理按行、逗号或分号分隔；只保存在当前页面内存。', 'Separate proxies by line, comma, or semicolon; values stay only in page memory.')}
+                {tr(
+                  language,
+                  `国家要求：代理池 1 使用 ${bindProxyCountry}，代理池 2 使用 ${promoProxyCountry}；系统不会自动识别出口国家。代理按行、逗号或分号分隔，只保存在当前页面内存。`,
+                  `Country requirement: Pool 1 uses ${bindProxyCountry}; Pool 2 uses ${promoProxyCountry}. Exit countries are not detected automatically. Separate proxies by line, comma, or semicolon; values stay only in page memory.`,
+                )}
               </p>
             </div>
             <Badge variant="secondary">{proxyCount(bindProxyPool)} + {proxyCount(promoProxyPool)}</Badge>
           </div>
           <div className="mt-3 grid gap-3 md:grid-cols-2">
             <label>
-              <span className="text-xs font-medium text-[var(--text-secondary)]">{tr(language, '代理池 1 · 绑卡 / 支付', 'Pool 1 · bind / payment')}</span>
+              <span className="flex flex-wrap items-center gap-2 text-xs font-medium text-[var(--text-secondary)]">
+                {tr(language, '代理池 1 · 绑卡 / 支付', 'Pool 1 · bind / payment')}
+                <Badge variant="secondary">{proxyCountryLabel(bindProxyCountry, language)}</Badge>
+              </span>
               <textarea
                 value={bindProxyPool}
                 disabled={running}
                 autoComplete="off"
                 spellCheck={false}
                 onChange={(event) => setBindProxyPool(event.target.value)}
-                placeholder="http://user:pass@host:port"
+                placeholder={`${bindProxyCountry} · http://user:pass@host:port`}
                 className="control-surface control-surface-mono mt-1.5 min-h-32 resize-y"
               />
-              <span className="mt-1 block text-[10px] text-[var(--text-muted)]">{tr(language, 'SetupIntent 与支付确认专用', 'Dedicated to SetupIntent and payment confirmation')}</span>
+              <span className="mt-1 block text-[10px] text-[var(--text-muted)]">
+                {tr(
+                  language,
+                  `${bindProxyCountry} 出口 · ${bindProxyCurrency} 绑卡区域；用于 US 指纹、SetupIntent 与支付确认。`,
+                  `${bindProxyCountry} exit · ${bindProxyCurrency} binding region; used for the US fingerprint, SetupIntent, and payment confirmation.`,
+                )}
+              </span>
             </label>
             <label>
-              <span className="text-xs font-medium text-[var(--text-secondary)]">{tr(language, '代理池 2 · 提链', 'Pool 2 · link extraction')}</span>
+              <span className="flex flex-wrap items-center gap-2 text-xs font-medium text-[var(--text-secondary)]">
+                {tr(language, '代理池 2 · 提链', 'Pool 2 · link extraction')}
+                <Badge variant="secondary">{proxyCountryLabel(promoProxyCountry, language)}</Badge>
+              </span>
               <textarea
                 value={promoProxyPool}
                 disabled={running}
                 autoComplete="off"
                 spellCheck={false}
                 onChange={(event) => setPromoProxyPool(event.target.value)}
-                placeholder="http://user:pass@host:port"
+                placeholder={`${promoProxyCountry} · http://user:pass@host:port`}
                 className="control-surface control-surface-mono mt-1.5 min-h-32 resize-y"
               />
-              <span className="mt-1 block text-[10px] text-[var(--text-muted)]">{tr(language, '首次与二次 checkout 提取专用', 'Dedicated to first and refreshed checkout extraction')}</span>
+              <span className="mt-1 block text-[10px] text-[var(--text-muted)]">
+                {tr(
+                  language,
+                  `${promoProxyCountry} 出口 · ${promoProxyCurrency} 提链区域；用于首次与二次 checkout 提取。`,
+                  `${promoProxyCountry} exit · ${promoProxyCurrency} link region; used for initial and refreshed checkout extraction.`,
+                )}
+              </span>
             </label>
           </div>
         </Card>

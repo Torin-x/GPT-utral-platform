@@ -15,6 +15,7 @@ from .flow import (
     fetch_billing_address as fetch_protocol_billing_address,
     preflight,
     run_flow,
+    runtime_proxy_regions,
     validate_payload,
 )
 
@@ -165,6 +166,7 @@ class DirectCardTaskService:
             "fingerprint_batch_limit": FINGERPRINT_BATCH_LIMIT,
             "aligned_batch_limit": ALIGNED_BATCH_LIMIT,
             "max_active_tasks": MAX_ACTIVE_TASKS,
+            "proxy_regions": runtime_proxy_regions(),
             "task_count": total,
             "active_task_count": active,
             "modes": ["full", "bind_only", "link_pay", "link_only"],
