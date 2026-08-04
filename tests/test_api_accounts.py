@@ -5,8 +5,16 @@ import base64
 import json
 from datetime import datetime, timedelta, timezone
 
+from sqlmodel import Session
+
 from application.account_exports import AccountExportsService
 from application.phone_binding import PhoneBindingService, SmsApiPhoneCallback, parse_phone_bind_lines
+from core.db import (
+    ExtractedLinkModel,
+    WorkbenchRunItemModel,
+    WorkbenchRunModel,
+    engine,
+)
 from domain.accounts import AccountCreateCommand, AccountExportSelection
 from infrastructure.accounts_repository import AccountsRepository
 
@@ -74,6 +82,83 @@ def test_delete_account(client):
     # Verify it's gone
     get_resp = client.get(f"/api/accounts/{account_id}")
     assert get_resp.status_code == 404
+
+
+def test_delete_account_cleans_workbench_history(client):
+    account_id = _create_account(client, email="delete@test.com").json()["id"]
+    survivor_id = _create_account(client, email="keep@test.com").json()["id"]
+    run_id = "run_delete_account_history"
+
+    with Session(engine) as session:
+        session.add(WorkbenchRunModel(
+            id=run_id,
+            task_id="task_delete_account_history",
+            module_key="register",
+            entry_mode="manual",
+            status="failed",
+            stage="completed",
+            total=3,
+            success_count=2,
+            error_count=1,
+        ))
+        session.flush()
+        target_item = WorkbenchRunItemModel(
+            run_id=run_id,
+            sequence=1,
+            account_id=account_id,
+            status="failed",
+            stage="completed",
+        )
+        survivor_item = WorkbenchRunItemModel(
+            run_id=run_id,
+            sequence=2,
+            account_id=survivor_id,
+            status="succeeded",
+            stage="completed",
+        )
+        session.add(target_item)
+        session.add(survivor_item)
+        session.flush()
+        target_item_id = int(target_item.id or 0)
+        retry_item = WorkbenchRunItemModel(
+            run_id=run_id,
+            sequence=1,
+            attempt_no=2,
+            retry_of_item_id=target_item_id,
+            account_id=survivor_id,
+            status="succeeded",
+            stage="completed",
+        )
+        session.add(retry_item)
+        link = ExtractedLinkModel(
+            module_key="register",
+            run_id=run_id,
+            run_item_id=target_item_id,
+            account_id=account_id,
+            link_type="test",
+            url_fingerprint="delete-account-link",
+        )
+        session.add(link)
+        session.commit()
+        retry_item_id = int(retry_item.id or 0)
+        link_id = int(link.id or 0)
+
+    del_resp = client.delete(f"/api/accounts/{account_id}")
+    assert del_resp.status_code == 200
+    assert del_resp.json()["ok"] is True
+
+    with Session(engine) as session:
+        assert session.get(WorkbenchRunItemModel, target_item_id) is None
+        retry_item = session.get(WorkbenchRunItemModel, retry_item_id)
+        assert retry_item is not None
+        assert retry_item.retry_of_item_id is None
+        assert session.get(ExtractedLinkModel, link_id) is None
+        run = session.get(WorkbenchRunModel, run_id)
+        assert run is not None
+        assert run.total == 2
+        assert run.success_count == 2
+        assert run.error_count == 0
+        assert run.status == "succeeded"
 
 
 def test_update_account(client):

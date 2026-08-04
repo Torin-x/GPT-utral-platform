@@ -877,6 +877,84 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     }
   }
 
+  const deleteAccounts = async (targets: Array<{ id: number | string; email?: string }>) => {
+    const byId = new Map<number, { id: number; email: string }>()
+    targets.forEach((target) => {
+      const id = Number(target?.id || 0)
+      if (Number.isFinite(id) && id > 0) {
+        byId.set(id, { id, email: String(target?.email || '') })
+      }
+    })
+    const normalized = Array.from(byId.values())
+    if (normalized.length === 0) return
+
+    const activeCount = normalized.filter((target) => (
+      ['queued', 'running'].includes(codexStatusById.current.get(String(target.id)) || '')
+    )).length
+    if (activeCount > 0) {
+      addActivity(text(
+        language,
+        `选中账号中有 ${activeCount} 个正在补跑，请等待任务结束或先取消任务。`,
+        `${activeCount} selected account(s) are running. Wait for completion or cancel the task first.`,
+      ), 'warning')
+      return
+    }
+
+    const subject = normalized.length === 1
+      ? normalized[0].email || `ID ${normalized[0].id}`
+      : text(language, `${normalized.length} 个账号`, `${normalized.length} accounts`)
+    const confirmed = window.confirm(text(
+      language,
+      `确定永久删除 ${subject} 吗？\n\n账号凭证和关联的补跑记录会一并删除；已经下载的导出文件不会受影响。此操作无法撤销。`,
+      `Permanently delete ${subject}?\n\nAccount credentials and related follow-up history will be removed. Previously downloaded exports are not affected. This cannot be undone.`,
+    ))
+    if (!confirmed) return
+
+    const action = normalized.length === 1
+      ? `delete-account-${normalized[0].id}`
+      : 'delete-accounts'
+    setBusyAction(action)
+    const deletedIds: number[] = []
+    const failures: string[] = []
+    try {
+      for (const target of normalized) {
+        try {
+          const response = await apiFetch(`/accounts/${target.id}`, { method: 'DELETE' })
+          if (!response?.ok) throw new Error('Delete was not acknowledged.')
+          deletedIds.push(target.id)
+        } catch (error) {
+          failures.push(`${target.email || `ID ${target.id}`}: ${errorMessage(error)}`)
+        }
+      }
+      const deletedSet = new Set(deletedIds.map(String))
+      setSelected((current) => new Set(Array.from(current).filter((id) => !deletedSet.has(id))))
+      deletedIds.forEach((id) => {
+        codexStatusById.current.delete(String(id))
+        exportableById.current.delete(String(id))
+      })
+      setPage((current) => Math.min(
+        current,
+        Math.max(1, Math.ceil(Math.max(0, directoryTotal - deletedIds.length) / PAGE_SIZE)),
+      ))
+      if (failures.length > 0) {
+        addActivity(text(
+          language,
+          `已删除 ${deletedIds.length} 个账号，${failures.length} 个失败：${failures[0]}`,
+          `Deleted ${deletedIds.length} account(s); ${failures.length} failed: ${failures[0]}`,
+        ), deletedIds.length > 0 ? 'warning' : 'danger')
+      } else {
+        addActivity(text(
+          language,
+          `已永久删除 ${deletedIds.length} 个账号。`,
+          `Permanently deleted ${deletedIds.length} account(s).`,
+        ), 'success')
+      }
+      await loadAccounts({ quiet: true })
+    } finally {
+      setBusyAction('')
+    }
+  }
+
   const previewLines = useMemo(() => importText.split(/\r?\n/).map((line, index) => {
     const value = line.trim()
     if (!value) return null
@@ -1241,6 +1319,11 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                             <AccountActionMenuItem icon={<FileKey2 className="h-4 w-4" />} title={text(language, '复制 Token', 'Copy token')} description={text(language, '复制 ChatGPT Access Token', 'Copy the ChatGPT access token')} tone="amber" disabled={!item.has_token || Boolean(busyAction)} onSelect={() => { void copyAccountMaterial(item, 'token') }} />
                             <AccountActionMenuItem icon={<Clipboard className="h-4 w-4" />} title={mailboxSource === 'icloud' ? text(language, '复制 iCloud 导出行', 'Copy iCloud export row') : text(language, '复制整行', 'Copy full row')} description={mailboxSource === 'icloud' ? text(language, '复制邮箱、取件密钥和接码地址', 'Copy the email, pickup key, and pickup URL') : text(language, '复制邮箱管理器格式的完整凭证', 'Copy the mailbox-manager credential row')} tone="emerald" disabled={!canCopyFullRow || Boolean(busyAction)} onSelect={() => { void copyAccountMaterial(item, 'line') }} />
                             <AccountActionMenuItem icon={busyAction === `confirm-export-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />} title={accountExported ? text(language, '已确认导出', 'Export confirmed') : text(language, '确认已导出', 'Confirm exported')} description={accountExported ? text(language, '该账号不会再次进入未导出列表', 'This account will not appear in the unexported list again') : text(language, '确认整行凭证已复制，并排除后续重复导出', 'Confirm the full row was copied and prevent duplicate export')} tone="emerald" disabled={accountExported || Boolean(busyAction)} onSelect={() => { void confirmAccountExported(item) }} />
+                            {mode === 'filter' ? <>
+                              <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
+                              <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '危险操作', 'Danger zone')}</DropdownMenu.Label>
+                              <AccountActionMenuItem icon={busyAction === `delete-account-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />} title={text(language, '永久删除账号', 'Permanently delete')} description={text(language, '同时清理凭证和关联的补跑记录', 'Also remove credentials and related follow-up history')} tone="red" disabled={codexActive || Boolean(busyAction)} onSelect={() => { void deleteAccounts([{ id, email: item.email }]) }} />
+                            </> : null}
                           </DropdownMenu.Content>
                         </DropdownMenu.Portal>
                       </DropdownMenu.Root>
@@ -1371,6 +1454,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
               <Button type="button" variant="outline" size="sm" onClick={() => submitCodex(Array.from(selected).map(Number).filter(Number.isFinite))} disabled={busyAction === 'run-codex' || selected.size === 0}>{busyAction === 'run-codex' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <FileKey2 className="mr-1.5 h-4 w-4" />}{text(language, '选中账号补跑', 'Run selected')}</Button>
               <Button type="button" variant="outline" size="sm" onClick={() => submitCodex(selectedFailedIds, true)} disabled={busyAction === 'retry-codex' || selectedFailedIds.length === 0}>{busyAction === 'retry-codex' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <RotateCcw className="mr-1.5 h-4 w-4" />}{text(language, `重跑选中失败 ${selectedFailedIds.length}`, `Retry failures ${selectedFailedIds.length}`)}</Button>
               {mode === 'filter' ? <Button type="button" variant="outline" size="sm" onClick={exportSelectedIcloud} disabled={Boolean(busyAction) || selected.size === 0}>{busyAction === 'export-icloud' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Download className="mr-1.5 h-4 w-4" />}{text(language, `导出所选 iCloud ${selected.size}`, `Export selected iCloud ${selected.size}`)}</Button> : null}
+              {mode === 'filter' ? <Button type="button" variant="destructive" size="sm" onClick={() => deleteAccounts(Array.from(selected).map((id) => ({ id, email: items.find((item) => String(item?.id) === id)?.email })))} disabled={Boolean(busyAction) || selected.size === 0}>{busyAction === 'delete-accounts' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Trash2 className="mr-1.5 h-4 w-4" />}{text(language, `删除选中 ${selected.size}`, `Delete selected ${selected.size}`)}</Button> : null}
               {mode === 'codex' ? <><div className="flex overflow-hidden rounded-lg border border-[var(--border)]">{(['cpa', 'sub2api', 'json'] as const).map((format) => <button key={format} type="button" onClick={() => setExportFormat(format)} className={cn('px-3 py-2 text-xs font-semibold transition-colors', exportFormat === format ? 'bg-[var(--accent)] text-white' : 'bg-[var(--bg-input)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{format === 'sub2api' ? 'Sub2API' : format.toUpperCase()}</button>)}</div><Button type="button" variant="outline" size="sm" onClick={() => exportCodex('selected')} disabled={busyAction.startsWith('export') || selectedExportableCount === 0}>{busyAction === 'export-selected' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Download className="mr-1.5 h-4 w-4" />}{text(language, `导出已选 ${selectedExportableCount}`, `Export selected ${selectedExportableCount}`)}</Button><Button type="button" variant="outline" size="sm" onClick={() => exportCodex('unexported')} disabled={busyAction.startsWith('export') || countValue(summary.codex_unexported) === 0}>{busyAction === 'export-unexported' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Download className="mr-1.5 h-4 w-4" />}{text(language, `一键导出未导出 ${countValue(summary.codex_unexported)}`, `Export unexported ${countValue(summary.codex_unexported)}`)}</Button><Button type="button" size="sm" onClick={() => exportCodex('filtered')} disabled={busyAction.startsWith('export') || readiness === 'incomplete'}>{busyAction === 'export-filtered' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : exportFormat === 'json' ? <FileJson2 className="mr-1.5 h-4 w-4" /> : <Download className="mr-1.5 h-4 w-4" />}{text(language, '导出全部筛选可用', 'Export all filtered ready')}</Button></> : null}
             </div>
           </div>

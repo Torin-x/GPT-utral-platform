@@ -8,7 +8,13 @@ from sqlmodel import Session, select
 
 from core.datetime_utils import serialize_datetime
 from core.account_display import build_account_display_summary
-from core.db import AccountModel, engine
+from core.db import (
+    AccountModel,
+    ExtractedLinkModel,
+    WorkbenchRunItemModel,
+    WorkbenchRunModel,
+    engine,
+)
 from core.account_graph import (
     compute_account_stats,
     load_account_graphs,
@@ -44,6 +50,84 @@ def _build_summary_updates(
     if trial_end_time is not None:
         summary["trial_end_time"] = int(trial_end_time or 0)
     return summary or None
+
+
+_TERMINAL_WORKBENCH_ITEM_STATUSES = frozenset(
+    {"succeeded", "failed", "cancelled", "interrupted"}
+)
+
+
+def _purge_account_workbench_history(session: Session, account_id: int) -> None:
+    """Remove workbench rows that would otherwise keep an account undeletable."""
+    run_items = session.exec(
+        select(WorkbenchRunItemModel).where(
+            WorkbenchRunItemModel.account_id == account_id
+        )
+    ).all()
+    item_ids = [int(item.id or 0) for item in run_items if int(item.id or 0) > 0]
+    affected_run_ids = {str(item.run_id) for item in run_items}
+
+    if item_ids:
+        retry_items = session.exec(
+            select(WorkbenchRunItemModel).where(
+                WorkbenchRunItemModel.retry_of_item_id.in_(item_ids)
+            )
+        ).all()
+        for item in retry_items:
+            item.retry_of_item_id = None
+            session.add(item)
+
+    links_by_id: dict[int, ExtractedLinkModel] = {}
+    for link in session.exec(
+        select(ExtractedLinkModel).where(
+            ExtractedLinkModel.account_id == account_id
+        )
+    ).all():
+        links_by_id[int(link.id or 0)] = link
+    if item_ids:
+        for link in session.exec(
+            select(ExtractedLinkModel).where(
+                ExtractedLinkModel.run_item_id.in_(item_ids)
+            )
+        ).all():
+            links_by_id[int(link.id or 0)] = link
+    for link in links_by_id.values():
+        session.delete(link)
+    for item in run_items:
+        session.delete(item)
+    session.flush()
+
+    for run_id in affected_run_ids:
+        run = session.get(WorkbenchRunModel, run_id)
+        if not run:
+            continue
+        remaining = session.exec(
+            select(WorkbenchRunItemModel).where(
+                WorkbenchRunItemModel.run_id == run_id
+            )
+        ).all()
+        if not remaining:
+            session.delete(run)
+            continue
+        run.total = len(remaining)
+        run.success_count = sum(1 for item in remaining if item.status == "succeeded")
+        run.error_count = sum(1 for item in remaining if item.status == "failed")
+        if all(
+            item.status in _TERMINAL_WORKBENCH_ITEM_STATUSES
+            for item in remaining
+        ):
+            run.status = (
+                "partially_succeeded"
+                if run.success_count and run.error_count
+                else "succeeded"
+                if run.success_count
+                else "cancelled"
+                if all(item.status == "cancelled" for item in remaining)
+                else "failed"
+            )
+            run.stage = "completed"
+        run.updated_at = datetime.now(timezone.utc)
+        session.add(run)
 
 
 def _build_credential_updates(
@@ -236,6 +320,7 @@ class AccountsRepository:
             model = session.get(AccountModel, account_id)
             if not model:
                 return False
+            _purge_account_workbench_history(session, account_id)
             purge_account_graph(session, account_id)
             session.delete(model)
             session.commit()
