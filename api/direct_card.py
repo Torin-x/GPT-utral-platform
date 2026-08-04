@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
+from application.direct_card_settings import direct_card_settings_service
 from extensions.direct_card.service import direct_card_service, safe_error
 
 
@@ -49,6 +50,11 @@ class DirectCardBatchRequest(BaseModel):
     start_delay_ms: int = Field(default=250, ge=100, le=1000)
 
 
+class DirectCardProfileSaveRequest(BaseModel):
+    config: dict[str, Any] = Field(default_factory=dict)
+    expected_revision: int | None = None
+
+
 def _bad_request(exc: Exception) -> HTTPException:
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=safe_error(exc))
 
@@ -56,6 +62,28 @@ def _bad_request(exc: Exception) -> HTTPException:
 @router.get("/info")
 def get_direct_card_info():
     return direct_card_service.info()
+
+
+@router.get("/profile")
+def get_direct_card_profile():
+    return direct_card_settings_service.get_profile()
+
+
+@router.put("/profile")
+def save_direct_card_profile(body: DirectCardProfileSaveRequest):
+    try:
+        return direct_card_settings_service.save_profile(
+            body.config,
+            expected_revision=body.expected_revision,
+        )
+    except ValueError as exc:
+        detail = str(exc)
+        code = (
+            status.HTTP_409_CONFLICT
+            if detail == "profile_revision_conflict"
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=code, detail=detail) from exc
 
 
 @router.post("/fingerprints/allocate")

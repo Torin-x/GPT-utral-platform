@@ -357,6 +357,47 @@ def test_direct_card_api_routes(client, monkeypatch):
     assert preflight.json()["publishable_key"] == "pk_test_direct"
 
 
+def test_direct_card_profile_persists_page_configuration(client):
+    saved = client.put(
+        "/api/direct-card/profile",
+        json={
+            "config": {
+                "bind_proxy_pool": "http://us-user:us-pass@us.example:8080",
+                "promo_proxy_pool": "http://ph-user:ph-pass@ph.example:8080",
+                "flow_mode": "link_pay",
+                "concurrency": 12,
+                "manual_access_tokens": ["must-not-be-persisted"],
+                "card_number": "4242424242424242",
+            },
+            "expected_revision": 0,
+        },
+    )
+
+    assert saved.status_code == 200
+    profile = saved.json()["profile"]
+    assert profile["module_key"] == "direct_card"
+    assert profile["config"] == {
+        "bind_proxy_pool": "http://us-user:us-pass@us.example:8080",
+        "promo_proxy_pool": "http://ph-user:ph-pass@ph.example:8080",
+        "flow_mode": "link_pay",
+        "concurrency": 12,
+    }
+
+    loaded = client.get("/api/direct-card/profile")
+    assert loaded.status_code == 200
+    assert loaded.json()["profile"]["config"] == profile["config"]
+
+    conflict = client.put(
+        "/api/direct-card/profile",
+        json={
+            "config": profile["config"],
+            "expected_revision": 0,
+        },
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"] == "profile_revision_conflict"
+
+
 def test_batch_api_validates_limit(client):
     response = client.post(
         "/api/direct-card/tasks/batch",

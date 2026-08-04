@@ -102,6 +102,15 @@ type ServiceInfo = {
   }
 }
 
+type DirectCardConfig = {
+  bind_proxy_pool: string
+  promo_proxy_pool: string
+  flow_mode: FlowMode
+  concurrency: number
+}
+
+type ProfileSaveState = 'loading' | 'saved' | 'saving' | 'failed'
+
 type StripeCardElement = {
   mount: (target: HTMLElement) => void
   unmount: () => void
@@ -412,6 +421,13 @@ export default function DirectCardWorkbench() {
   const [promoProxyPool, setPromoProxyPool] = useState('')
   const [mode, setMode] = useState<FlowMode>('full')
   const [concurrency, setConcurrency] = useState(5)
+  const [profileSaveState, setProfileSaveState] = useState<ProfileSaveState>('loading')
+  const [profileUpdatedAt, setProfileUpdatedAt] = useState('')
+  const [profileLoaded, setProfileLoaded] = useState(false)
+  const profileRef = useRef<any>(null)
+  const lastSavedConfigRef = useRef('')
+  const profileSaveQueueRef = useRef<Promise<unknown>>(Promise.resolve())
+  const profilePendingSavesRef = useRef(0)
 
   const [stripeKey, setStripeKey] = useState('')
   const [stripeLoading, setStripeLoading] = useState(false)
@@ -448,6 +464,42 @@ export default function DirectCardWorkbench() {
   const [copiedKey, setCopiedKey] = useState('')
   const [serviceInfo, setServiceInfo] = useState<ServiceInfo | null>(null)
   const [serviceInfoError, setServiceInfoError] = useState('')
+
+  const persistProfile = useCallback((config: DirectCardConfig, force = false) => {
+    const serialized = JSON.stringify(config)
+    if (!force && serialized === lastSavedConfigRef.current) return Promise.resolve(true)
+    profilePendingSavesRef.current += 1
+    setProfileSaveState('saving')
+
+    const save = async () => {
+      const response = await apiFetch('/direct-card/profile', {
+        method: 'PUT',
+        body: JSON.stringify({
+          config,
+          expected_revision: Number(profileRef.current?.revision || 0),
+        }),
+      })
+      profileRef.current = response?.profile || null
+      lastSavedConfigRef.current = serialized
+      setProfileUpdatedAt(String(response?.profile?.updated_at || new Date().toISOString()))
+      return true
+    }
+
+    const pending = profileSaveQueueRef.current.then(save, save)
+    profileSaveQueueRef.current = pending.catch(() => undefined)
+    return pending.then(
+      (result) => {
+        profilePendingSavesRef.current = Math.max(0, profilePendingSavesRef.current - 1)
+        if (profilePendingSavesRef.current === 0) setProfileSaveState('saved')
+        return result
+      },
+      (error) => {
+        profilePendingSavesRef.current = Math.max(0, profilePendingSavesRef.current - 1)
+        if (profilePendingSavesRef.current === 0) setProfileSaveState('failed')
+        throw error
+      },
+    )
+  }, [])
 
   const loadLibrary = useCallback(async () => {
     setLibraryLoading(true)
@@ -492,6 +544,46 @@ export default function DirectCardWorkbench() {
   }, [])
 
   useEffect(() => {
+    let active = true
+    setProfileSaveState('loading')
+    apiFetch('/direct-card/profile')
+      .then((response) => {
+        if (!active) return
+        const profile = response?.profile || null
+        const config = (profile?.config || response?.config || {}) as Partial<DirectCardConfig>
+        const nextMode = ['full', 'bind_only', 'link_pay', 'link_only'].includes(String(config.flow_mode))
+          ? config.flow_mode as FlowMode
+          : 'full'
+        const nextConfig: DirectCardConfig = {
+          bind_proxy_pool: String(config.bind_proxy_pool || ''),
+          promo_proxy_pool: String(config.promo_proxy_pool || ''),
+          flow_mode: nextMode,
+          concurrency: Math.max(1, Math.min(50, Number(config.concurrency || 5))),
+        }
+        profileRef.current = profile
+        lastSavedConfigRef.current = profile ? JSON.stringify(nextConfig) : ''
+        setBindProxyPool(nextConfig.bind_proxy_pool)
+        setPromoProxyPool(nextConfig.promo_proxy_pool)
+        setMode(nextConfig.flow_mode)
+        setConcurrency(nextConfig.concurrency)
+        setProfileUpdatedAt(String(profile?.updated_at || ''))
+        setProfileSaveState('saved')
+      })
+      .catch((error) => {
+        if (!active) return
+        lastSavedConfigRef.current = ''
+        setProfileSaveState('failed')
+        setPageError(errorMessage(error))
+      })
+      .finally(() => {
+        if (active) setProfileLoaded(true)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => {
     preflightRef.current.clear()
   }, [bindProxyPool, promoProxyPool, mode])
 
@@ -511,6 +603,34 @@ export default function DirectCardWorkbench() {
   const bindProxyCurrency = String(serviceInfo?.proxy_regions?.bind_payment?.currency || 'USD').toUpperCase()
   const promoProxyCountry = String(serviceInfo?.proxy_regions?.link_extraction?.country || 'PH').toUpperCase()
   const promoProxyCurrency = String(serviceInfo?.proxy_regions?.link_extraction?.currency || 'PHP').toUpperCase()
+  const directCardConfig = useMemo<DirectCardConfig>(() => ({
+    bind_proxy_pool: bindProxyPool,
+    promo_proxy_pool: promoProxyPool,
+    flow_mode: mode,
+    concurrency,
+  }), [bindProxyPool, concurrency, mode, promoProxyPool])
+  const profileBusy = !profileLoaded || profileSaveState === 'loading' || profileSaveState === 'saving'
+
+  useEffect(() => {
+    if (!profileLoaded || running || profileSaveState === 'loading' || profileSaveState === 'saving') return
+    if (JSON.stringify(directCardConfig) === lastSavedConfigRef.current) return
+    const timer = window.setTimeout(() => {
+      void persistProfile(directCardConfig).catch((error) => setPageError(errorMessage(error)))
+    }, 750)
+    return () => window.clearTimeout(timer)
+  }, [directCardConfig, persistProfile, profileLoaded, profileSaveState, running])
+
+  const saveProxyPool = useCallback(async (key: 'bind_proxy_pool' | 'promo_proxy_pool', value: string) => {
+    const nextConfig = { ...directCardConfig, [key]: value }
+    if (key === 'bind_proxy_pool') setBindProxyPool(value)
+    else setPromoProxyPool(value)
+    try {
+      return await persistProfile(nextConfig, true)
+    } catch (error) {
+      setPageError(errorMessage(error))
+      return false
+    }
+  }, [directCardConfig, persistProfile])
 
   const addLibraryAccount = (account: any) => {
     const token = accessTokenFromAccount(account)
@@ -742,6 +862,12 @@ export default function DirectCardWorkbench() {
       setPageError(validation)
       return
     }
+    try {
+      await persistProfile(directCardConfig)
+    } catch (error) {
+      setPageError(errorMessage(error))
+      return
+    }
     const accounts = [...queue]
     const waveSize = Math.max(1, Math.min(50, Number(concurrency) || 1))
     const initialRows: RunRow[] = accounts.map((account, index) => ({
@@ -911,6 +1037,16 @@ export default function DirectCardWorkbench() {
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Badge variant={profileSaveState === 'failed' ? 'danger' : profileSaveState === 'saved' ? 'success' : 'default'}>
+            {profileSaveState === 'loading' || profileSaveState === 'saving' ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : profileSaveState === 'saved' ? <Check className="mr-1 h-3 w-3" /> : <AlertCircle className="mr-1 h-3 w-3" />}
+            {profileSaveState === 'loading'
+              ? tr(language, '正在加载配置', 'Loading configuration')
+              : profileSaveState === 'saving'
+                ? tr(language, '正在保存配置', 'Saving configuration')
+                : profileSaveState === 'saved'
+                  ? tr(language, '配置已存数据库', 'Configuration saved in database')
+                  : tr(language, '配置保存失败', 'Configuration save failed')}
+          </Badge>
           <Badge variant={serviceInfo?.raw_card_data_on_server === false ? 'success' : 'secondary'}><ShieldCheck className="mr-1 h-3 w-3" />{tr(language, '卡号仅进入 Stripe iframe', 'Card data stays in Stripe iframe')}</Badge>
           <Badge variant={serviceInfo?.task_persistence === 'memory' ? 'success' : 'secondary'}>
             {serviceInfo?.task_persistence === 'memory' ? tr(language, '任务仅存内存', 'Memory-only tasks') : tr(language, '正在确认任务存储', 'Checking task storage')}
@@ -1123,8 +1259,8 @@ export default function DirectCardWorkbench() {
               <p className="mt-1 text-xs text-[var(--text-muted)]">
                 {tr(
                   language,
-                  `国家要求：代理池 1 使用 ${bindProxyCountry}，代理池 2 使用 ${promoProxyCountry}；系统不会自动识别出口国家。代理按行、逗号或分号分隔，只保存在当前页面内存。`,
-                  `Country requirement: Pool 1 uses ${bindProxyCountry}; Pool 2 uses ${promoProxyCountry}. Exit countries are not detected automatically. Separate proxies by line, comma, or semicolon; values stay only in page memory.`,
+                  `国家要求：代理池 1 使用 ${bindProxyCountry}，代理池 2 使用 ${promoProxyCountry}；系统不会自动识别出口国家。代理按行、逗号或分号分隔，并保存到项目数据库。`,
+                  `Country requirement: Pool 1 uses ${bindProxyCountry}; Pool 2 uses ${promoProxyCountry}. Exit countries are not detected automatically. Separate proxies by line, comma, or semicolon; values are saved in the project database.`,
                 )}
               </p>
             </div>
@@ -1140,15 +1276,13 @@ export default function DirectCardWorkbench() {
               )}
               routeLabel={`${proxyCountryLabel(bindProxyCountry, language)} · ${bindProxyCurrency} · SetupIntent / Payment`}
               value={bindProxyPool}
-              disabled={running}
+              savedAt={profileUpdatedAt}
+              disabled={running || profileBusy}
               placeholder={`${bindProxyCountry} · http://user:pass@host:port`}
               language={language}
               testKind="direct_card_us"
-              persistenceLabel={tr(language, '仅保存在当前页面内存', 'Stored only in current page memory')}
-              onSave={async (value) => {
-                setBindProxyPool(value)
-                return true
-              }}
+              persistenceLabel={tr(language, '保存到项目数据库', 'Saved in the project database')}
+              onSave={(value) => saveProxyPool('bind_proxy_pool', value)}
             />
             <CompactProxyPoolRow
               label={`${tr(language, '代理池 2', 'Pool 2')} · ${proxyCountryLabel(promoProxyCountry, language)} · ${tr(language, '提链', 'Link extraction')}`}
@@ -1159,15 +1293,13 @@ export default function DirectCardWorkbench() {
               )}
               routeLabel={`${proxyCountryLabel(promoProxyCountry, language)} · ${promoProxyCurrency} · Checkout`}
               value={promoProxyPool}
-              disabled={running}
+              savedAt={profileUpdatedAt}
+              disabled={running || profileBusy}
               placeholder={`${promoProxyCountry} · http://user:pass@host:port`}
               language={language}
               testKind="direct_card_ph"
-              persistenceLabel={tr(language, '仅保存在当前页面内存', 'Stored only in current page memory')}
-              onSave={async (value) => {
-                setPromoProxyPool(value)
-                return true
-              }}
+              persistenceLabel={tr(language, '保存到项目数据库', 'Saved in the project database')}
+              onSave={(value) => saveProxyPool('promo_proxy_pool', value)}
             />
           </div>
         </Card>
@@ -1188,7 +1320,7 @@ export default function DirectCardWorkbench() {
               <button
                 key={item.value}
                 type="button"
-                disabled={running}
+                disabled={running || profileBusy}
                 onClick={() => setMode(item.value)}
                 className={cn(
                   'rounded-lg border px-3 py-2.5 text-left transition-colors',
@@ -1209,7 +1341,7 @@ export default function DirectCardWorkbench() {
                 type="number"
                 min={1}
                 max={50}
-                disabled={running}
+                disabled={running || profileBusy}
                 value={concurrency}
                 onChange={(event) => setConcurrency(Math.max(1, Math.min(50, Number(event.target.value) || 1)))}
                 className="control-surface mt-1.5"
@@ -1286,7 +1418,7 @@ export default function DirectCardWorkbench() {
                 {stopRequested ? tr(language, '等待收尾', 'Draining') : tr(language, '停止后续波次', 'Stop future waves')}
               </Button>
             ) : (
-              <Button onClick={() => void startRun()} disabled={queue.length === 0}>
+              <Button onClick={() => void startRun()} disabled={queue.length === 0 || profileBusy}>
                 <Play className="mr-1.5 h-4 w-4" />
                 {tr(language, '开始运行', 'Start run')}
               </Button>
