@@ -9,7 +9,10 @@ from vendor.turb_gpt_free_register.core.kakao_extract import (
     close_proxy_bridge,
     start_chained_proxy_bridge,
 )
-from vendor.turb_gpt_free_register.core.kakao_proxy_bridge import resolve_outer_proxy
+from vendor.turb_gpt_free_register.core.kakao_proxy_bridge import (
+    local_proxy_is_listening,
+    normalize_outer_proxy,
+)
 
 
 def _is_loopback_proxy(proxy: str) -> bool:
@@ -27,8 +30,8 @@ def _resolve_outer_proxy(value: str) -> str:
     configured = str(value or "").strip()
     if not configured:
         return ""
-    resolved = resolve_outer_proxy(configured)
-    if not resolved:
+    resolved = normalize_outer_proxy(configured)
+    if not resolved or not local_proxy_is_listening(resolved):
         raise RuntimeError("通用代理未监听，请检查设置中的完整代理 URL")
     return resolved
 
