@@ -274,6 +274,13 @@ def test_upi_foarge(body: FoargeTestRequest):
         _raise_validation(exc)
 
 
+@router.get("/ideal/payment-api")
+def get_ideal_payment_api_status():
+    from workbenches.ideal_payment_api import integration_status
+
+    return integration_status()
+
+
 @router.get("/{module_key}/inventory")
 def get_workbench_inventory(
     module_key: str,

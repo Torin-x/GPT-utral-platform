@@ -1,4 +1,4 @@
-"""Execution pipeline shared by the register, PIX, UPI and Kakao workbenches."""
+"""Execution pipeline shared by the register, PIX, UPI, Kakao and iDEAL workbenches."""
 from __future__ import annotations
 
 import json
@@ -24,6 +24,7 @@ from infrastructure.workbenches_repository import (
 )
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 from workbenches.credential_parser import parse_credentials
+from workbenches.ideal_config import canonical_ideal_config
 from workbenches.kakao_config import (
     KAKAO_CUSTOMER_API,
     KAKAO_PAYMENT_LINK_API,
@@ -43,7 +44,6 @@ from workbenches.upi_state_machine import (
     extract_link_window,
     poll_plus_subscription,
     reconcile_payment_and_subscription,
-    require_free_subscription,
     should_poll_plus_subscription,
     validate_foarge_terminal,
 )
@@ -2496,7 +2496,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
     config = dict(payload.get("config_snapshot") or payload.get("profile") or {})
     config["local_proxy"] = _resolve_local_proxy(config)
     raw_items = [dict(item) for item in payload.get("items") or [] if isinstance(item, dict)]
-    if not run_id or module_key not in {"register", "pix", "upi", "kakao"}:
+    if not run_id or module_key not in {"register", "pix", "upi", "kakao", "ideal"}:
         logger.finish("failed", error="工作台任务参数不完整")
         return
     if not raw_items:
@@ -2619,6 +2619,26 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             assignment["local_proxy"] = config.get("local_proxy") or ""
         logger.log(
             "韩国提链 KR/VN 两池游标已原子领取",
+            detail={"run_id": run_id, "proxy_usage": proxy_usage},
+        )
+
+    elif module_key == "ideal":
+        from workbenches.ideal_proxy_allocator import reserve_ideal_proxy_assignments
+
+        canonical = canonical_ideal_config(config)
+        profile_id = int(payload.get("profile_id") or 1)
+        proxy_assignments, proxy_usage = reserve_ideal_proxy_assignments(
+            profile_id,
+            canonical,
+            len(raw_items),
+        )
+        for assignment in proxy_assignments:
+            assignment.update(
+                {key: value for key, value in config.items() if key not in assignment}
+            )
+            assignment["local_proxy"] = config.get("local_proxy") or ""
+        logger.log(
+            "iDEAL NL/VN proxy cursors reserved",
             detail={"run_id": run_id, "proxy_usage": proxy_usage},
         )
 
@@ -2845,7 +2865,8 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         sequence = int(item.get("sequence") or index + 1)
         label = str(item.get("email") or f"账号 #{sequence}")
         logger.set_subtask(f"workbench_item_{item_id}", label)
-        repository.update_item(item_id, status="running", stage="preflight", started_at=_utcnow())
+        initial_stage = "preparing" if module_key == "upi" else "preflight"
+        repository.update_item(item_id, status="running", stage=initial_stage, started_at=_utcnow())
         account_id = int(item.get("account_id") or 0) or None
         email = str(item.get("email") or "").strip()
         token = _token_from_payload(item)
@@ -2868,7 +2889,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         upi_evidence: UpiBridgeEvidence | None = None
         item_config = dict(
             proxy_assignments[index]
-            if module_key in {"upi", "kakao"}
+            if module_key in {"upi", "kakao", "ideal"}
             else config
         )
         if module_key == "upi":
@@ -2924,40 +2945,6 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     "provider_reuses_channel": True,
                 }
                 assert upi_recorder is not None
-                upi_recorder.transition(
-                    "preflight_checking",
-                    "正在提链前检查 AT 套餐",
-                )
-                try:
-                    precheck = _verify_upi_subscription(
-                        run_item_id=item_id,
-                        token=token,
-                        config=item_config,
-                        on_event=lambda event: _handle_bridge_event(
-                            repository,
-                            item_id,
-                            logger,
-                            event,
-                            final_result=final_result,
-                        ),
-                        should_cancel=logger.is_cancel_requested,
-                    )
-                except Exception as exc:
-                    raise UpiWorkflowError(
-                        f"AT 提链预检异常：{exc}",
-                        code="preflight_uncertain",
-                        stage="preflight_checking",
-                        terminal="cancelled" if logger.is_cancel_requested() else "unknown",
-                        details={"error_type": type(exc).__name__},
-                    ) from exc
-                upi_recorder.set_evidence(
-                    "precheck",
-                    precheck,
-                    stage="preflight_free",
-                    message=f"AT 预检套餐：{precheck.get('plan') or 'unknown'}",
-                )
-                _mark_account_subscription(account_id, precheck)
-                require_free_subscription(precheck)
 
             if module_key == "register":
                 final_result["last_stage"] = "save_account"
@@ -2985,6 +2972,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     "upi": "upi.extract",
                     "pix": "pix.extract",
                     "kakao": "kakao.extract",
+                    "ideal": "ideal.extract",
                 }[module_key]
                 extraction_result: dict[str, Any] = {}
                 bridge_error: Exception | None = None
@@ -3017,7 +3005,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 except Exception as exc:
                     bridge_error = exc
 
-                if module_key in {"pix", "kakao"}:
+                if module_key in {"pix", "kakao", "ideal"}:
                     if bridge_error is not None:
                         raise bridge_error
                     final_result.update(extraction_result)

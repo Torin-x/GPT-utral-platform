@@ -25,6 +25,7 @@ from infrastructure.workbenches_repository import (
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 from workbenches.credential_parser import ParsedCredential, parse_credentials
 from workbenches.icloud_mailbox import build_icloud_pickup_url
+from workbenches.ideal_config import canonical_ideal_config
 from workbenches.kakao_account_pool import classify_kakao_account_pool_state
 from workbenches.kakao_config import (
     KAKAO_PAYMENT_LINK_API,
@@ -406,7 +407,7 @@ def _workflow_message(
         "not_run": "该账号还没有 UPI 工作台记录",
         "queued": "等待 UPI 工作台分配执行槽",
         "registering": "正在完成账号注册",
-        "free_preflight": "正在检查账号是否为 Free 套餐",
+        "free_preflight": "正在准备 UPI 提链",
         "extracting_link": "正在生成 UPI 支付链接",
         "link_ready": "UPI 支付链接已生成",
         "waiting_payment": "UPI 链接已生成，等待支付",
@@ -720,6 +721,8 @@ class WorkbenchesService:
             normalized_config["api_payment"] = payment
         elif key == "kakao":
             normalized_config = canonical_kakao_config(normalized_config)
+        elif key == "ideal":
+            normalized_config = canonical_ideal_config(normalized_config)
         try:
             profile = self.repository.save_profile(
                 key,
@@ -1863,6 +1866,8 @@ class WorkbenchesService:
             "kakao",
             "kakao_kr",
             "kakao_vn",
+            "ideal_nl",
+            "ideal_vn",
         }:
             raise ValueError("代理测试类型无效")
         local_proxy = str(data.get("local_proxy") or "").strip()
@@ -1870,14 +1875,20 @@ class WorkbenchesService:
             from application.workbench_pipeline import _resolve_local_proxy
 
             local_proxy = _resolve_local_proxy({})
-        if kind in {"kakao_kr", "kakao_vn"}:
+        if kind in {"kakao_kr", "kakao_vn", "ideal_nl", "ideal_vn"}:
             from application.workbench_pipeline import _resolve_local_proxy
             from workbenches.kakao_proxy_preflight import preflight_kakao_proxy_pool
 
-            profile = self.repository.get_profile("kakao") or {}
-            config = canonical_kakao_config(dict(profile.get("config") or {}))
+            module_key = "ideal" if kind.startswith("ideal_") else "kakao"
+            profile = self.repository.get_profile(module_key) or {}
+            config = (
+                canonical_ideal_config(dict(profile.get("config") or {}))
+                if module_key == "ideal"
+                else canonical_kakao_config(dict(profile.get("config") or {}))
+            )
             outer_proxy = str(
-                config.get("kakao_outer_proxy")
+                config.get("ideal_outer_proxy")
+                or config.get("kakao_outer_proxy")
                 or local_proxy
                 or _resolve_local_proxy(config)
                 or ""
@@ -1885,7 +1896,7 @@ class WorkbenchesService:
             access_token = ""
             token_account = ""
             access_tokens: list[tuple[str, str]] = []
-            if kind == "kakao_kr":
+            if kind in {"kakao_kr", "ideal_nl"}:
                 with Session(engine) as session:
                     credentials = session.exec(
                         select(AccountCredentialModel, AccountModel)
@@ -1927,12 +1938,21 @@ class WorkbenchesService:
                 raise ValueError("代理预检并发数或抽样数必须是数字") from exc
             result = preflight_kakao_proxy_pool(
                 proxy_pool,
-                role="checkout" if kind == "kakao_kr" else "promotion",
+                role="checkout" if kind in {"kakao_kr", "ideal_nl"} else "promotion",
                 access_token=access_token,
                 access_tokens=access_tokens,
                 outer_proxy=outer_proxy,
                 concurrency=concurrency,
                 sample_size=None if bool(data.get("full_scan")) else sample_size,
+                expected_country=(
+                    "NL"
+                    if kind == "ideal_nl"
+                    else "VN"
+                    if kind == "ideal_vn"
+                    else "KR"
+                    if kind == "kakao_kr"
+                    else "VN"
+                ),
                 on_progress=progress_callback,
             )
             result["token_account"] = str(result.get("token_account") or token_account)
@@ -2536,6 +2556,12 @@ class WorkbenchesService:
                 config_snapshot["api_payment"] = payment
         elif key == "kakao":
             config_snapshot = canonical_kakao_config(config_snapshot)
+        elif key == "ideal":
+            config_snapshot = canonical_ideal_config(config_snapshot)
+            if not str(config_snapshot.get("ideal_nl_proxy_pool") or "").strip():
+                raise ValueError("iDEAL Netherlands NL proxy pool is required")
+            if not str(config_snapshot.get("ideal_vn_proxy_pool") or "").strip():
+                raise ValueError("iDEAL Vietnam VN promotion proxy pool is required")
 
         def prepare_and_create() -> dict:
             if client_request_id:

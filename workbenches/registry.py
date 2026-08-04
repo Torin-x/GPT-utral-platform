@@ -54,6 +54,14 @@ _MANIFESTS = (
         order=40,
         entry_modes=("existing_accounts", "manual_token"),
     ),
+    WorkbenchManifest(
+        key="ideal",
+        title="iDEAL 提链",
+        route="/workbench/ideal",
+        description="荷兰 NL Checkout/Provider + VN Promotion 的 iDEAL 批量提链",
+        order=50,
+        entry_modes=("existing_accounts", "manual_token"),
+    ),
 )
 
 

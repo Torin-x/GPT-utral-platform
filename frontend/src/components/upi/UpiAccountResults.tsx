@@ -88,7 +88,7 @@ const STATUS_LABELS: Record<WorkflowStatus, [string, string]> = {
   not_run: ['未运行', 'Not run'],
   queued: ['排队中', 'Queued'],
   registering: ['注册中', 'Registering'],
-  free_preflight: ['Free 预检', 'Free preflight'],
+  free_preflight: ['账号准备', 'Account setup'],
   extracting_link: ['提链中', 'Extracting link'],
   link_ready: ['链接已生成', 'Link ready'],
   waiting_payment: ['等待支付', 'Waiting payment'],
@@ -289,7 +289,7 @@ function planVariant(plan: string): BadgeVariant {
 }
 
 const UPI_STAGE_DEFINITIONS: Array<Pick<StageDetail, 'key' | 'zh' | 'en'>> = [
-  { key: 'preflight', zh: 'Free 预检', en: 'Free preflight' },
+  { key: 'preflight', zh: '账号准备', en: 'Account setup' },
   { key: 'link', zh: '生成链接', en: 'Generate link' },
   { key: 'payment', zh: 'API 支付', en: 'API payment' },
   { key: 'plus', zh: 'Plus 复检', en: 'Plus recheck' },
@@ -346,11 +346,11 @@ function stageValue(meta: AccountMeta, key: StageDetail['key'], tone: StageTone,
     return meta.errorMessage || t(language, ...STATUS_LABELS[meta.status])
   }
   if (key === 'preflight') {
-    if (tone === 'active') return t(language, '正在检查套餐', 'Checking plan')
+    if (tone === 'active') return t(language, '正在准备提链', 'Preparing link extraction')
     const preflightPlan = normalized(result.preflight_plan || state.preflight_plan || state.precheck?.plan)
     if (preflightPlan === 'free') return t(language, 'Free · 已通过', 'Free · passed')
     if (preflightPlan === 'plus') return t(language, 'Plus · 不符合条件', 'Plus · not eligible')
-    return meta.plan
+    return t(language, '准备完成', 'Ready')
   }
   if (key === 'link') {
     if (tone === 'active') {
