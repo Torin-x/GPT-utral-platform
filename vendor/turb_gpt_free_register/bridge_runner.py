@@ -1480,6 +1480,45 @@ def run_kakao(request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def run_ideal(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    token = str(data.get("access_token") or "").strip()
+    if not token:
+        raise ValueError("iDEAL extraction requires an access token")
+
+    from core.ideal_extract import run_ideal_extract
+
+    configured_outer = str(config.get("ideal_outer_proxy") or "").strip()
+    if configured_outer.lower() == "auto":
+        outer_proxy = str(config.get("local_proxy") or "").strip()
+    elif configured_outer.lower() in {"off", "none", "direct"}:
+        outer_proxy = ""
+    else:
+        outer_proxy = configured_outer or str(config.get("local_proxy") or "").strip()
+
+    return run_ideal_extract(
+        token=token,
+        nl_proxy_pool=str(config.get("ideal_nl_proxy_pool") or ""),
+        vn_proxy_pool=str(config.get("ideal_vn_proxy_pool") or ""),
+        max_attempts=max(1, min(10, int(config.get("ideal_max_attempts") or 3))),
+        timeout=max(60, min(900, int(config.get("ideal_timeout") or 240))),
+        approve_workers=max(
+            1, min(16, int(config.get("ideal_approve_workers") or 6))
+        ),
+        approve_attempts=max(
+            1, min(32, int(config.get("ideal_approve_attempts") or 8))
+        ),
+        poll_seconds=max(1, min(300, int(config.get("ideal_poll_seconds") or 40))),
+        outer_proxy=outer_proxy,
+        run_item_id=int(request.get("run_item_id") or 0),
+        progress=lambda stage, message: emit(
+            "progress", stage=stage, message=safe_message(message)
+        ),
+        should_cancel=_CANCEL_REQUESTED.is_set,
+    )
+
+
 def run_kakao_subscription_cancel(request: dict[str, Any]) -> dict[str, Any]:
     data = dict(request.get("input") or {})
     config = dict(request.get("config") or {})
@@ -3077,6 +3116,7 @@ OPERATIONS = {
     "upi.foarge_test": run_upi_foarge_test,
     "pix.extract": run_pix,
     "kakao.extract": run_kakao,
+    "ideal.extract": run_ideal,
     "kakao.subscription_cancel": run_kakao_subscription_cancel,
     "register.headless": run_register,
     "register.roxy": run_register,

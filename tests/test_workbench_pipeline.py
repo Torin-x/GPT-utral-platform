@@ -168,6 +168,76 @@ def test_concurrency_slot_covers_complete_account_flow(monkeypatch):
     assert repository.get_run(run.id)["success_count"] == 5
 
 
+def test_ideal_pipeline_dispatches_extract_and_saves_link(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from services import workbench_backup
+    from workbenches import ideal_proxy_allocator
+
+    repository, run, stored = _seed_run("ideal", "manual_token", 1)
+    operations = []
+
+    def fake_bridge(operation, *, config, **_kwargs):
+        operations.append(operation)
+        assert config["ideal_nl_proxy_pool"] == "http://nl.example:8080"
+        assert config["ideal_vn_proxy_pool"] == "http://vn.example:8080"
+        return {
+            "ok": True,
+            "link": "https://pay.ideal.nl/transactions/test-ideal",
+            "extraction": {"payment_method": "ideal"},
+        }
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(
+        ideal_proxy_allocator,
+        "reserve_ideal_proxy_assignments",
+        lambda *_args, **_kwargs: (
+            [
+                {
+                    "ideal_nl_proxy_pool": "http://nl.example:8080",
+                    "ideal_vn_proxy_pool": "http://vn.example:8080",
+                }
+            ],
+            {"channel": {}, "promotion": {}},
+        ),
+    )
+    monkeypatch.setattr(
+        workbench_backup.workbench_backup,
+        "request_snapshot",
+        lambda *_args, **_kwargs: None,
+    )
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "ideal",
+            "entry_mode": "manual_token",
+            "concurrency": 1,
+            "profile_id": 1,
+            "config_snapshot": {
+                "ideal_nl_proxy_pool": "http://nl.example:8080",
+                "ideal_vn_proxy_pool": "http://vn.example:8080",
+            },
+            "items": [
+                {
+                    "run_item_id": stored[0]["id"],
+                    "sequence": stored[0]["sequence"],
+                    "email": stored[0]["email"],
+                    "access_token": stored[0]["credential"]["access_token"],
+                }
+            ],
+        },
+        logger,
+    )
+
+    assert operations == ["ideal.extract"]
+    assert logger.success == 1
+    assert logger.finished == "succeeded"
+    saved = repository.list_items(run.id, include_secret=True)[0]
+    assert saved["result"]["link"] == "https://pay.ideal.nl/transactions/test-ideal"
+
+
 def test_kakao_stop_request_drains_running_item_and_cancels_unstarted(monkeypatch):
     from application.workbench_pipeline import execute_workbench_pipeline
     from services import legacy_engine_bridge as bridge_module
@@ -981,9 +1051,13 @@ def test_upi_registration_pool_prepares_and_persists_before_main_flow(monkeypatc
         }
 
     monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+
+    def unexpected_subscription_check(**_kwargs):
+        raise AssertionError("UPI extraction must not run a Free-plan preflight")
+
     monkeypatch.setattr(
         "application.workbench_pipeline._verify_upi_subscription",
-        lambda **_kwargs: {"plan": "free", "source": "test"},
+        unexpected_subscription_check,
     )
     monkeypatch.setattr(
         proxy_allocator,
@@ -1205,7 +1279,7 @@ def test_upi_checkout_extraction_failure_skips_plus_recheck(monkeypatch):
     )
 
     failed = repository.list_items(run.id, include_secret=True)[0]
-    assert subscription_checks == 1
+    assert subscription_checks == 0
     assert failed["status"] == "failed"
     assert failed["error_code"] == "upi_link_extraction_failed"
     assert failed["result"]["upi_state"]["current_stage"] == "terminal_failed"
