@@ -38,39 +38,43 @@ if not "%REMOTE_BRANCH%"=="main" (
     exit /b 1
 )
 
+set "WORKTREE_DIRTY="
 git diff --quiet --ignore-submodules --
-if errorlevel 1 (
-    echo [ERROR] Tracked files have local changes. Refusing to start a version that differs from %UPSTREAM%.
-    pause
-    exit /b 1
-)
+if errorlevel 1 set "WORKTREE_DIRTY=1"
 git diff --cached --quiet --ignore-submodules --
-if errorlevel 1 (
-    echo [ERROR] Staged files differ from %UPSTREAM%. Refusing to start.
-    pause
-    exit /b 1
-)
+if errorlevel 1 set "WORKTREE_DIRTY=1"
 
-echo Verifying %UPSTREAM%...
-git fetch "%REMOTE_NAME%" "%REMOTE_BRANCH%"
-if errorlevel 1 (
-    echo [ERROR] Failed to fetch %UPSTREAM%.
-    pause
-    exit /b 1
-)
-git merge --ff-only "%UPSTREAM%"
-if errorlevel 1 (
-    echo [ERROR] Local main cannot be fast-forwarded to %UPSTREAM%.
-    pause
-    exit /b 1
+if defined WORKTREE_DIRTY (
+    echo [WARN] Tracked files have local changes. Starting the current main working tree.
+    echo [WARN] Automatic fetch and merge from %UPSTREAM% are skipped to preserve those changes.
+) else (
+    echo Verifying %UPSTREAM%...
+    git fetch "%REMOTE_NAME%" "%REMOTE_BRANCH%"
+    if errorlevel 1 (
+        echo [ERROR] Failed to fetch %UPSTREAM%.
+        pause
+        exit /b 1
+    )
+    git merge --ff-only "%UPSTREAM%"
+    if errorlevel 1 (
+        echo [ERROR] Local main cannot be fast-forwarded to %UPSTREAM%.
+        pause
+        exit /b 1
+    )
 )
 
 for /f "delims=" %%I in ('git rev-parse HEAD') do set "SOURCE_COMMIT=%%I"
-for /f "delims=" %%I in ('git rev-parse "%UPSTREAM%"') do set "REMOTE_COMMIT=%%I"
-if not "%SOURCE_COMMIT%"=="%REMOTE_COMMIT%" (
-    echo [ERROR] Local main %SOURCE_COMMIT% does not exactly match %UPSTREAM% %REMOTE_COMMIT%.
-    pause
-    exit /b 1
+set "SOURCE_VERSION=%SOURCE_COMMIT%"
+if defined WORKTREE_DIRTY (
+    for /f "delims=" %%I in ('git diff HEAD --binary --ignore-submodules ^| git hash-object --stdin') do set "WORKTREE_HASH=%%I"
+    set "SOURCE_VERSION=!SOURCE_COMMIT!-dirty-!WORKTREE_HASH!"
+) else (
+    for /f "delims=" %%I in ('git rev-parse "%UPSTREAM%"') do set "REMOTE_COMMIT=%%I"
+    if not "!SOURCE_COMMIT!"=="!REMOTE_COMMIT!" (
+        echo [ERROR] Local main !SOURCE_COMMIT! does not exactly match %UPSTREAM% !REMOTE_COMMIT!.
+        pause
+        exit /b 1
+    )
 )
 
 if exist ".venv\Scripts\python.exe" (
@@ -98,7 +102,7 @@ if errorlevel 1 (
 
 set "BUILT_COMMIT="
 if exist "%FRONTEND_STAMP%" set /p BUILT_COMMIT=<"%FRONTEND_STAMP%"
-if not "%BUILT_COMMIT%"=="%SOURCE_COMMIT%" (
+if not "%BUILT_COMMIT%"=="%SOURCE_VERSION%" (
     where npm >nul 2>nul
     if errorlevel 1 (
         echo [ERROR] The frontend is not built and Node.js/npm was not found.
@@ -121,19 +125,19 @@ if not "%BUILT_COMMIT%"=="%SOURCE_COMMIT%" (
         pause
         exit /b 1
     )
-    >"%FRONTEND_STAMP%" echo %SOURCE_COMMIT%
+    >"%FRONTEND_STAMP%" echo %SOURCE_VERSION%
 )
 
 curl.exe --silent --fail --max-time 2 "%HEALTH_URL%" 2>nul | findstr /c:"account-manager-v2" >nul
 if not errorlevel 1 (
     set "RUNNING_COMMIT="
     if exist "%RUNTIME_STAMP%" set /p RUNNING_COMMIT=<"%RUNTIME_STAMP%"
-    if "!RUNNING_COMMIT!"=="%SOURCE_COMMIT%" (
-        echo %UPSTREAM% %SOURCE_COMMIT% is already running. Opening %APP_URL%
+    if "!RUNNING_COMMIT!"=="%SOURCE_VERSION%" (
+        echo %SOURCE_VERSION% is already running. Opening %APP_URL%
         start "" "%APP_URL%"
         exit /b 0
     )
-    echo Stopping an older project instance before starting %SOURCE_COMMIT%...
+    echo Stopping an older project instance before starting %SOURCE_VERSION%...
     powershell -NoProfile -Command "$connection = Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1; if ($connection) { Stop-Process -Id $connection.OwningProcess -Force }"
     if errorlevel 1 (
         echo [ERROR] Failed to stop the older project instance.
@@ -143,8 +147,8 @@ if not errorlevel 1 (
 )
 
 if not exist "logs" mkdir "logs"
->"%RUNTIME_STAMP%" echo %SOURCE_COMMIT%
-echo Starting exact %UPSTREAM% commit %SOURCE_COMMIT% at %APP_URL%
+>"%RUNTIME_STAMP%" echo %SOURCE_VERSION%
+echo Starting %SOURCE_VERSION% at %APP_URL%
 start "" /b powershell -NoProfile -WindowStyle Hidden -Command "$url = '%APP_URL%'; $health = '%HEALTH_URL%'; for ($attempt = 0; $attempt -lt 90; $attempt++) { curl.exe --silent --fail --max-time 1 $health 2>$null | Select-String 'account-manager-v2' >$null; if ($LASTEXITCODE -eq 0) { Start-Process $url; exit }; Start-Sleep -Seconds 1 }"
 "%PYTHON_EXE%" -m uvicorn main:app --host 0.0.0.0 --port 8000
 
