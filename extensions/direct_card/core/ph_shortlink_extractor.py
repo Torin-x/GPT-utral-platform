@@ -188,7 +188,7 @@ def normalize_proxy(raw: str) -> str:
       host:port
       host:port:user:pass
     """
-    value = str(raw or "").strip().strip("\"'")
+    value = str(raw or "").lstrip("\ufeff").strip().strip("\"'")
     if not value:
         return ""
 

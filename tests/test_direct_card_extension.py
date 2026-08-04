@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+from contextlib import contextmanager
 
 import pytest
 from fastapi import HTTPException, Request
@@ -117,10 +118,7 @@ def test_link_only_does_not_require_card_or_bind_proxy():
     assert validated["flow_mode"] == "link_only"
     assert validated["payment_method_id"] == ""
     assert validated["bind_pool"] == []
-    assert validated["promo_pool"] == [
-        "http://127.0.0.2:8080",
-        "https://127.0.0.2:8080",
-    ]
+    assert validated["promo_pool"] == ["http://127.0.0.2:8080"]
 
 
 def test_link_only_flow_returns_after_checkout_extraction(monkeypatch):
@@ -164,6 +162,12 @@ def test_card_flow_rotates_bind_proxy_after_transport_failure(monkeypatch):
     monkeypatch.setattr(flow, "_attach_fingerprint", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(flow, "_take_preflight", lambda _ctx: checkout)
 
+    @contextmanager
+    def passthrough_proxy(proxy, **_kwargs):
+        yield proxy
+
+    monkeypatch.setattr(flow, "routed_proxy", passthrough_proxy)
+
     def fake_payment(_config, *, proxy, **_kwargs):
         calls.append(proxy)
         if len(calls) == 1:
@@ -180,7 +184,10 @@ def test_card_flow_rotates_bind_proxy_after_transport_failure(monkeypatch):
     payload = {
         "access_token": token(),
         "flow_mode": "bind_only",
-        "bind_proxy_pool": ["https://bind.example:8080"],
+        "bind_proxy_pool": [
+            "http://bind-one.example:8080",
+            "http://bind-two.example:8080",
+        ],
         "promo_proxy_pool": ["http://promo.example:8081"],
         "payment_method_id": "pm_direct_fixture",
         "card_last4": "4242",
@@ -197,7 +204,76 @@ def test_card_flow_rotates_bind_proxy_after_transport_failure(monkeypatch):
     result = flow.run_flow(payload)
 
     assert result["ok"] is True
-    assert calls == ["https://bind.example:8080", "http://bind.example:8080"]
+    assert calls == [
+        "http://bind-one.example:8080",
+        "http://bind-two.example:8080",
+    ]
+
+
+def test_remote_http_proxy_uses_kakao_compatible_bridge(monkeypatch):
+    from extensions.direct_card import proxy_transport
+
+    closed: list[str] = []
+
+    class FakeServer:
+        def shutdown(self):
+            closed.append("shutdown")
+
+        def server_close(self):
+            closed.append("close")
+
+    monkeypatch.setattr(proxy_transport, "_is_loopback_proxy", lambda _proxy: False)
+    monkeypatch.setattr(
+        proxy_transport,
+        "_resolve_outer_proxy",
+        lambda _value: "http://127.0.0.1:7897",
+    )
+    monkeypatch.setattr(
+        proxy_transport,
+        "_start_http1_bridge",
+        lambda _proxy, _outer, _logger: (FakeServer(), "http://127.0.0.1:43123"),
+    )
+
+    with proxy_transport.routed_proxy("http://user:pass@proxy.example:10000") as runtime:
+        assert runtime == "http://127.0.0.1:43123"
+
+    assert closed == ["shutdown", "close"]
+
+
+def test_configured_general_proxy_never_silently_falls_back_to_direct(monkeypatch):
+    from extensions.direct_card import proxy_transport
+
+    monkeypatch.setattr(proxy_transport, "resolve_outer_proxy", lambda _value: "")
+
+    with pytest.raises(RuntimeError, match="通用代理未监听"):
+        with proxy_transport.routed_proxy(
+            "http://proxy.example:10000",
+            outer_proxy="http://127.0.0.1:45120",
+        ):
+            pass
+
+
+def test_direct_card_service_injects_complete_general_proxy(monkeypatch):
+    from extensions.direct_card import service as service_module
+
+    captured: list[dict] = []
+    monkeypatch.setattr(
+        service_module.ConfigRepository,
+        "get_global_local_proxy_url",
+        lambda _self: "http://user:pass@127.0.0.1:45120",
+    )
+    monkeypatch.setattr(
+        service_module,
+        "preflight",
+        lambda payload: captured.append(dict(payload)) or {"ok": True},
+    )
+
+    result = DirectCardTaskService().preflight(
+        {"access_token": token(), "outer_proxy": "http://ignored.example:9999"}
+    )
+
+    assert result == {"ok": True}
+    assert captured[0]["outer_proxy"] == "http://user:pass@127.0.0.1:45120"
 
 
 def test_fingerprint_is_sticky_and_stored_outside_source(tmp_path, monkeypatch):
@@ -347,7 +423,6 @@ def test_direct_card_api_routes(client, monkeypatch):
             "email": payload.get("email", ""),
         },
     )
-
     info = client.get("/api/direct-card/info")
     preflight = client.post("/api/direct-card/preflight", json={"email": "api@example.com"})
 

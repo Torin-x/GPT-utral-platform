@@ -1371,7 +1371,7 @@ def test_mark_kakao_blocked_projects_permanent_retry_lock():
         assert summary["link_workbench_block_code"] == "account_blocked"
 
 
-def test_global_local_proxy_port_overrides_url_port(monkeypatch):
+def test_global_local_proxy_uses_complete_url_and_ignores_separate_port(monkeypatch):
     from application.workbench_pipeline import _resolve_local_proxy
 
     monkeypatch.setattr(
@@ -1381,7 +1381,7 @@ def test_global_local_proxy_port_overrides_url_port(monkeypatch):
             "global_local_proxy_port": "8899",
         },
     )
-    assert _resolve_local_proxy({}) == "socks5h://user:pass@127.0.0.1:8899"
+    assert _resolve_local_proxy({}) == "socks5h://user:pass@127.0.0.1:7890"
 
 
 def test_registration_mailbox_status_requires_persisted_chatgpt_account(monkeypatch):

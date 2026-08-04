@@ -214,7 +214,7 @@ function GeneralTab({
               type="text"
               value={form.global_local_proxy_url || ''}
               onChange={(e) => setForm((f) => ({ ...f, global_local_proxy_url: e.target.value }))}
-              placeholder="http://127.0.0.1"
+              placeholder="http://user:pass@127.0.0.1:45120"
               className="control-surface"
             />
           </SettingRow>
@@ -228,14 +228,17 @@ function GeneralTab({
               placeholder="7897"
               className="control-surface"
             />
+            <p className="mt-1 text-[10px] text-[var(--text-muted)]">
+              {language === 'zh-CN' ? '暂不参与通用代理；请在上方 URL 中填写完整端口。' : 'Ignored by the general proxy; include the port in the complete URL above.'}
+            </p>
           </SettingRow>
           <div className="flex items-center justify-between gap-4 px-4 py-3">
             <span className="text-sm text-[var(--text-muted)]">
-              {language === 'zh-CN' ? '组合预览' : 'Combined preview'}
+              {language === 'zh-CN' ? '当前通用代理' : 'Active general proxy'}
             </span>
             <code className="rounded-md border border-[var(--border)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-accent)]">
               {form.global_local_proxy_url
-                ? `${String(form.global_local_proxy_url).replace(/:\d+\/?$/, '')}${form.global_local_proxy_port ? `:${form.global_local_proxy_port}` : ''}`
+                ? String(form.global_local_proxy_url)
                 : language === 'zh-CN' ? '未配置' : 'Not configured'}
             </code>
           </div>

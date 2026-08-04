@@ -9,6 +9,8 @@ import time
 import uuid
 from typing import Any
 
+from infrastructure.config_repository import ConfigRepository
+
 from .flow import (
     allocate_fingerprint,
     allocate_fingerprints,
@@ -173,6 +175,12 @@ class DirectCardTaskService:
         }
 
     @staticmethod
+    def _with_global_proxy(payload: dict[str, Any]) -> dict[str, Any]:
+        prepared = dict(payload)
+        prepared["outer_proxy"] = ConfigRepository().get_global_local_proxy_url()
+        return prepared
+
+    @staticmethod
     def allocate_fingerprint(payload: dict[str, Any]) -> dict[str, Any]:
         return allocate_fingerprint(payload)
 
@@ -193,7 +201,7 @@ class DirectCardTaskService:
 
     @staticmethod
     def preflight(payload: dict[str, Any]) -> dict[str, Any]:
-        return preflight(payload)
+        return preflight(DirectCardTaskService._with_global_proxy(payload))
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -213,7 +221,8 @@ class DirectCardTaskService:
         return {"ok": True, "removed": len(removable), "active": active}
 
     def submit(self, payload: dict[str, Any]) -> dict[str, Any]:
-        validate_payload(payload, require_payment_method=True)
+        prepared_payload = self._with_global_proxy(payload)
+        validate_payload(prepared_payload, require_payment_method=True)
         task_id = uuid.uuid4().hex
         with self._lock:
             self._ensure_capacity_locked(1)
@@ -227,7 +236,7 @@ class DirectCardTaskService:
             self._prune_locked()
         threading.Thread(
             target=self._run_task,
-            args=(task_id, dict(payload)),
+            args=(task_id, prepared_payload),
             daemon=True,
             name=f"direct-card-{task_id[:8]}",
         ).start()
@@ -252,8 +261,9 @@ class DirectCardTaskService:
             payload = item.get("payload")
             if not isinstance(payload, dict):
                 raise ValueError("task payload must be an object")
-            validate_payload(payload, require_payment_method=True)
-            prepared.append((client_id, dict(payload), uuid.uuid4().hex))
+            prepared_payload = self._with_global_proxy(payload)
+            validate_payload(prepared_payload, require_payment_method=True)
+            prepared.append((client_id, prepared_payload, uuid.uuid4().hex))
 
         start_group = uuid.uuid4().hex
         delay_ms = max(100, min(1000, int(start_delay_ms or 250)))

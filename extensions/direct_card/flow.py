@@ -25,6 +25,7 @@ from .core.ph_shortlink_extractor import (
     Mode8Extractor,
     normalize_proxy,
 )
+from .proxy_transport import routed_proxy
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = Path(os.getenv("DIRECT_CARD_CONFIG_PATH") or ROOT / "config.json")
@@ -143,19 +144,8 @@ def _pool(value: Any) -> list[str]:
         proxy = normalize_proxy(raw)
         if not proxy:
             continue
-        scheme, endpoint = proxy.split("://", 1)
-        fallback_schemes = {
-            "http": ("http", "https"),
-            "https": ("https", "http"),
-            "socks4": ("socks4", "socks4a"),
-            "socks4a": ("socks4a", "socks4"),
-            "socks5": ("socks5", "socks5h"),
-            "socks5h": ("socks5h", "socks5"),
-        }.get(scheme.lower(), (scheme.lower(),))
-        for candidate_scheme in fallback_schemes:
-            candidate = f"{candidate_scheme}://{endpoint}"
-            if candidate not in result:
-                result.append(candidate)
+        if proxy not in result:
+            result.append(proxy)
     return result[:500]
 
 
@@ -235,6 +225,7 @@ def validate_payload(payload: dict[str, Any], *, require_payment_method: bool = 
         "email": email,
         "bind_pool": bind_pool,
         "promo_pool": promo_pool,
+        "outer_proxy": _text(payload.get("outer_proxy")),
         "flow_mode": mode,
         "payment_method_id": payment_method_id,
         "card_last4": re.sub(r"\D", "", _text(payload.get("card_last4")))[-4:],
@@ -385,21 +376,26 @@ def _extract_checkout(ctx: dict[str, Any], config: dict[str, Any], logger: Calla
     for index, proxy in enumerate(candidates, start=1):
         logger(f"提链代理尝试 {index}/{len(candidates)}")
         try:
-            result = Mode8Extractor(
-                Mode8Config(
-                    token=ctx["access_token"],
-                    country=country,
-                    currency=currency,
-                    promo_campaign=_text(config.get("promo_campaign") or "plus-1-month-free"),
-                    require_oaics=True,
-                    reject_nonzero=bool(config.get("reject_nonzero", True)),
-                    timeout=max(30, min(1800, int(config.get("timeout") or 900))),
-                    diagnose_coupon=bool(config.get("coupon_diagnostic", False)),
-                    fingerprint_profile=dict(ctx.get("fingerprint_profile") or {}),
-                    device_id=_text(ctx.get("device_id")),
-                ),
+            with routed_proxy(
+                proxy,
+                outer_proxy=_text(ctx.get("outer_proxy")),
                 logger=logger,
-            ).run(proxy, proxy)
+            ) as runtime_proxy:
+                result = Mode8Extractor(
+                    Mode8Config(
+                        token=ctx["access_token"],
+                        country=country,
+                        currency=currency,
+                        promo_campaign=_text(config.get("promo_campaign") or "plus-1-month-free"),
+                        require_oaics=True,
+                        reject_nonzero=bool(config.get("reject_nonzero", True)),
+                        timeout=max(30, min(1800, int(config.get("timeout") or 900))),
+                        diagnose_coupon=bool(config.get("coupon_diagnostic", False)),
+                        fingerprint_profile=dict(ctx.get("fingerprint_profile") or {}),
+                        device_id=_text(ctx.get("device_id")),
+                    ),
+                    logger=logger,
+                ).run(runtime_proxy, runtime_proxy)
             checkout_id = _text(result.get("checkout_id"))
             key = _text(result.get("_publishable_key"))
             if not result.get("ok") or not checkout_id.startswith("oaics_") or not key.startswith("pk_"):
@@ -485,8 +481,13 @@ def run_flow(payload: dict[str, Any], logger: Callable[[str], None] = lambda _me
     for index, bind_proxy in enumerate(bind_candidates, start=1):
         logger(f"绑卡/支付代理尝试 {index}/{len(bind_candidates)}")
         try:
-            result = run_card_payment(
-                CardPaymentConfig(
+            with routed_proxy(
+                bind_proxy,
+                outer_proxy=_text(ctx.get("outer_proxy")),
+                logger=logger,
+            ) as runtime_proxy:
+                result = run_card_payment(
+                    CardPaymentConfig(
                     token=ctx["access_token"],
                     account_id=ctx["account_id"],
                     country=country,
@@ -509,11 +510,11 @@ def run_flow(payload: dict[str, Any], logger: Callable[[str], None] = lambda _me
                     strong_bind_direct=True,
                     stop_after_bind=bind_only,
                     fast_verify=bool(config.get("fast_verify", True)),
-                ),
-                proxy=bind_proxy,
-                logger=logger,
-                refresh_checkout=None if bind_only else refresh_checkout,
-            )
+                    ),
+                    proxy=runtime_proxy,
+                    logger=logger,
+                    refresh_checkout=None if bind_only else refresh_checkout,
+                )
             break
         except Exception as exc:  # noqa: BLE001
             last_bind_error = exc

@@ -38,6 +38,11 @@ class ConfigRepository:
             if key in allowed
         }
 
+    def get_global_local_proxy_url(self) -> str:
+        """Return the complete proxy URL from general settings."""
+
+        return str(self.get_flat().get("global_local_proxy_url") or "").strip()
+
     def update_flat(self, data: dict[str, str]) -> list[str]:
         allowed = self.get_allowed_keys()
         safe = {key: value for key, value in data.items() if key in allowed}
