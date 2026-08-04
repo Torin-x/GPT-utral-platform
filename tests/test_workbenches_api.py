@@ -1509,6 +1509,7 @@ def test_manifest_profile_and_credential_parse_api(client):
         "pix",
         "upi",
         "kakao",
+        "ideal",
     ]
 
     saved = client.put(
@@ -1544,6 +1545,16 @@ def test_manifest_profile_and_credential_parse_api(client):
     assert body["total"] == 1
     assert body["items"][0]["email"] == "worker@example.com"
     assert "signature" not in body["items"][0]["token_preview"]
+
+    payment_api = client.get("/api/workbenches/ideal/payment-api")
+    assert payment_api.status_code == 200
+    assert payment_api.json()["enabled"] is False
+    assert payment_api.json()["configured"] is False
+    assert payment_api.json()["capabilities"] == {
+        "submit": False,
+        "status": False,
+        "callback": False,
+    }
 
 
 def test_foarge_pool_migrates_legacy_credential_and_never_returns_plaintext(client):

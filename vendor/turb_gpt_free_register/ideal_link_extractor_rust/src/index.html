@@ -1,0 +1,1094 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>iDEAL 链接提取器</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+      :root {
+        --bg-gradient-start: #000000;
+        --bg-gradient-end: #0a0a0a;
+        --surface: rgba(20, 20, 20, 0.6);
+        --surface-solid: #111111;
+        --ink: #f8fafc;
+        --ink-muted: #94a3b8;
+        --border: rgba(255, 255, 255, 0.1);
+        --border-hover: rgba(255, 255, 255, 0.2);
+        --accent: #3b82f6;
+        --accent-hover: #60a5fa;
+        --accent-glow: rgba(59, 130, 246, 0.6);
+        --ok: #10b981;
+        --ok-bg: rgba(16, 185, 129, 0.1);
+        --bad: #ef4444;
+        --bad-bg: rgba(239, 68, 68, 0.1);
+        --warning: #f59e0b;
+        
+        --font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+        --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Consolas, monospace;
+        
+        --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.5);
+        --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.6), 0 2px 4px -1px rgba(0, 0, 0, 0.4);
+        --shadow-lg: 0 20px 25px -5px rgba(0, 0, 0, 0.8), 0 10px 10px -5px rgba(0, 0, 0, 0.6);
+        --shadow-glow: 0 0 20px var(--accent-glow);
+        
+        --radius-sm: 8px;
+        --radius-md: 16px;
+        --radius-lg: 24px;
+        --radius-full: 9999px;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        background-color: #000000;
+        background-image: 
+          radial-gradient(circle at 15% 50%, rgba(59, 130, 246, 0.15), transparent 25%),
+          radial-gradient(circle at 85% 30%, rgba(139, 92, 246, 0.15), transparent 25%);
+        color: var(--ink);
+        font-family: var(--font-ui);
+        -webkit-font-smoothing: antialiased;
+        min-height: 100vh;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        padding: 40px 20px;
+        position: relative;
+        overflow-x: hidden;
+      }
+
+      /* Noise overlay for premium texture */
+      body::before {
+        content: "";
+        position: fixed;
+        top: 0; left: 0; width: 100vw; height: 100vh;
+        background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noiseFilter'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noiseFilter)'/%3E%3C/svg%3E");
+        opacity: 0.03;
+        z-index: 9999;
+        pointer-events: none;
+      }
+
+      main.layout {
+        display: grid;
+        grid-template-columns: 320px 1fr;
+        width: 100%;
+        max-width: 1100px;
+        background: var(--surface);
+        backdrop-filter: blur(24px);
+        -webkit-backdrop-filter: blur(24px);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+        box-shadow: var(--shadow-lg), inset 0 1px 0 rgba(255,255,255,0.05);
+        min-height: 650px;
+        overflow: hidden;
+        transition: all 0.3s ease;
+      }
+
+      @media (max-width: 860px) {
+        main.layout {
+          grid-template-columns: 1fr;
+          min-height: auto;
+        }
+      }
+
+      .sidebar {
+        padding: 40px 32px;
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        background: rgba(10, 10, 10, 0.4);
+        z-index: 1;
+      }
+
+      @media (max-width: 860px) {
+        .sidebar {
+          border-right: none;
+          border-bottom: 1px solid var(--border);
+          padding: 32px 24px;
+        }
+      }
+
+      .brand {
+        margin-bottom: 40px;
+      }
+
+      .brand h1 {
+        font-size: 32px;
+        font-weight: 800;
+        margin: 0;
+        background: linear-gradient(to right, #fff, #a1a1aa);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        letter-spacing: -0.03em;
+        display: inline-block;
+      }
+      
+      .brand p {
+        margin: 4px 0 0 0;
+        font-size: 13px;
+        color: var(--accent);
+        font-weight: 600;
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+      }
+
+      .account-section {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 14px;
+        margin-bottom: 24px;
+        padding-bottom: 24px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .account-status {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .status-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--ink-muted);
+        transition: background 0.3s ease;
+      }
+      
+      .account-status.logged-in .status-dot {
+        background: var(--ok);
+        box-shadow: 0 0 10px rgba(16, 185, 129, 0.8);
+      }
+
+      #account-note {
+        font-weight: 500;
+        color: var(--ink-muted);
+      }
+      .account-status.logged-in #account-note {
+        color: var(--ink);
+      }
+
+      #account-pill {
+        font-weight: 600;
+        color: var(--ink);
+        background: rgba(255, 255, 255, 0.1);
+        padding: 4px 10px;
+        border-radius: var(--radius-full);
+        font-size: 12px;
+        border: 1px solid rgba(255, 255, 255, 0.05);
+      }
+
+      #auth-panel {
+        margin-bottom: 40px;
+      }
+
+      .btn {
+        display: inline-flex;
+        justify-content: center;
+        align-items: center;
+        gap: 8px;
+        padding: 12px 20px;
+        font-size: 14px;
+        font-weight: 600;
+        border-radius: var(--radius-md);
+        text-decoration: none;
+        cursor: pointer;
+        transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+        border: 1px solid transparent;
+        width: 100%;
+        outline: none;
+      }
+      
+      .btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+        pointer-events: none;
+      }
+      
+      .btn:active:not(:disabled) {
+        transform: scale(0.97);
+      }
+
+      .btn-primary {
+        background: var(--ink);
+        color: #000;
+        box-shadow: var(--shadow-sm);
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        background: #fff;
+        box-shadow: 0 0 20px rgba(255,255,255,0.2);
+      }
+
+      .btn-secondary {
+        background: rgba(255,255,255,0.05);
+        color: var(--ink);
+        border: 1px solid var(--border);
+        box-shadow: var(--shadow-sm);
+      }
+
+      .btn-secondary:hover:not(:disabled) {
+        background: rgba(255,255,255,0.1);
+        border-color: var(--border-hover);
+      }
+
+      .btn-danger {
+        background: rgba(239, 68, 68, 0.12);
+        color: #fecaca;
+        border: 1px solid rgba(239, 68, 68, 0.35);
+        box-shadow: var(--shadow-sm);
+      }
+
+      .btn-danger:hover:not(:disabled) {
+        background: rgba(239, 68, 68, 0.2);
+        border-color: rgba(239, 68, 68, 0.55);
+      }
+
+      .btn-ghost {
+        background: transparent;
+        color: var(--ink-muted);
+        font-size: 13px;
+        padding: 6px 12px;
+        width: auto;
+        font-weight: 500;
+      }
+
+      .btn-ghost:hover {
+        color: var(--ink);
+        background: rgba(255, 255, 255, 0.1);
+      }
+      
+      .btn-ghost.hidden {
+        display: none !important;
+      }
+
+      .cdk-section {
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+        margin-top: auto;
+      }
+
+      .quota-display {
+        font-family: var(--font-mono);
+        font-size: 13px;
+        line-height: 1.6;
+        padding: 16px;
+        background: rgba(0, 0, 0, 0.4);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        color: var(--ink);
+        white-space: pre-line;
+      }
+
+      .cdk-form {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .cdk-form label {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--ink-muted);
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin-left: 2px;
+      }
+
+      .cdk-input-group {
+        display: flex;
+        position: relative;
+      }
+
+      #cdk-input {
+        flex: 1;
+        background: rgba(0, 0, 0, 0.4);
+        border: 1px solid var(--border);
+        padding: 12px 44px 12px 16px;
+        border-radius: var(--radius-md);
+        font-family: var(--font-mono);
+        font-size: 13px;
+        color: var(--ink);
+        outline: none;
+        min-width: 0;
+        transition: all 0.2s;
+      }
+
+      #cdk-input:focus {
+        border-color: var(--ink);
+        background: rgba(255, 255, 255, 0.05);
+      }
+      
+      #cdk-input:disabled {
+        background: rgba(0, 0, 0, 0.2);
+        color: var(--ink-muted);
+      }
+      
+      #cdk-input::placeholder {
+        color: var(--ink-muted);
+      }
+
+      #bind-cdk {
+        position: absolute;
+        right: 4px;
+        top: 4px;
+        bottom: 4px;
+        width: 36px;
+        background: var(--ink);
+        color: #000;
+        border: none;
+        border-radius: calc(var(--radius-md) - 4px);
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        transition: all 0.2s;
+      }
+      
+      #bind-cdk:hover:not(:disabled) {
+        background: #fff;
+        box-shadow: 0 0 10px rgba(255,255,255,0.2);
+      }
+
+      #bind-cdk:disabled {
+        background: rgba(255,255,255,0.1);
+        cursor: not-allowed;
+        color: var(--ink-muted);
+      }
+
+      .meta-text {
+        font-size: 13px;
+        color: var(--ink-muted);
+        line-height: 1.6;
+        margin: 0;
+        padding: 12px;
+        background: rgba(0, 0, 0, 0.3);
+        border-radius: var(--radius-md);
+        border: 1px solid var(--border);
+      }
+
+      .main-content {
+        padding: 48px 56px;
+        display: flex;
+        flex-direction: column;
+        background: transparent;
+        position: relative;
+      }
+
+      @media (max-width: 860px) {
+        .main-content {
+          padding: 32px 24px;
+        }
+      }
+
+      .extract-form {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+      }
+
+      .input-group {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        flex: 1;
+      }
+
+      .input-group label {
+        font-size: 16px;
+        font-weight: 600;
+        color: var(--ink);
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      
+	      .input-group label::before {
+	        content: "";
+	        display: inline-block;
+	        width: 4px;
+	        height: 16px;
+	        background: var(--ink);
+	        border-radius: 2px;
+	      }
+
+	      .mode-group {
+	        display: grid;
+	        grid-template-columns: repeat(2, minmax(0, 1fr));
+	        gap: 6px;
+	        width: min(320px, 100%);
+	        padding: 4px;
+	        margin-bottom: 18px;
+	        border: 1px solid var(--border);
+	        border-radius: var(--radius-md);
+	        background: rgba(0, 0, 0, 0.3);
+	      }
+
+	      .mode-button {
+	        min-height: 38px;
+	        border: 0;
+	        border-radius: calc(var(--radius-md) - 3px);
+	        background: transparent;
+	        color: var(--ink-muted);
+	        font: inherit;
+	        font-size: 13px;
+	        font-weight: 700;
+	        cursor: pointer;
+	      }
+
+	      .mode-button.active {
+	        background: var(--ink);
+	        color: #000;
+	        box-shadow: 0 6px 18px rgba(255, 255, 255, 0.12);
+	      }
+
+	      .mode-button:disabled {
+	        cursor: not-allowed;
+	        opacity: 0.55;
+	      }
+
+	      #access-token {
+	        flex: 1;
+        min-height: 280px;
+        background: rgba(0, 0, 0, 0.4);
+        border: 1px solid var(--border);
+        border-radius: var(--radius-md);
+        padding: 20px;
+        font-family: var(--font-mono);
+        font-size: 14px;
+        line-height: 1.6;
+        color: var(--ink);
+        resize: vertical;
+        outline: none;
+        transition: all 0.2s ease;
+      }
+
+      #access-token:focus {
+        border-color: var(--ink);
+        background: rgba(255, 255, 255, 0.02);
+      }
+
+      #access-token:disabled {
+        background: rgba(0, 0, 0, 0.2);
+        color: var(--ink-muted);
+      }
+      
+      #access-token::placeholder {
+        color: var(--ink-muted);
+      }
+
+      .actions-row {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        margin-top: 24px;
+        flex-wrap: wrap;
+      }
+      
+      .actions-row .btn {
+        width: auto;
+        min-width: 120px;
+      }
+
+      .status-msg {
+        font-size: 13px;
+        font-weight: 500;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        animation: fadeIn 0.3s ease;
+      }
+      
+      .status-msg:empty {
+        display: none;
+      }
+      
+      @keyframes fadeIn {
+        from { opacity: 0; transform: translateY(-4px); }
+        to { opacity: 1; transform: translateY(0); }
+      }
+
+      .status-msg.error {
+        color: var(--bad);
+      }
+
+      .status-msg.ok {
+        color: var(--ok);
+      }
+
+      .status-msg.queued,
+      .status-msg.running {
+        color: var(--warning);
+      }
+      
+	      .spinner {
+	        display: inline-block;
+	        width: 14px;
+	        height: 14px;
+	        border: 2px solid currentColor;
+        border-right-color: transparent;
+        border-radius: 50%;
+        animation: spin 0.75s linear infinite;
+      }
+      
+	      @keyframes spin {
+	        100% { transform: rotate(360deg); }
+	      }
+
+	      .progress-log {
+	        margin-top: 24px;
+	        padding: 18px;
+	        background: rgba(0, 0, 0, 0.35);
+	        border: 1px solid var(--border);
+	        border-radius: var(--radius-md);
+	        max-height: 260px;
+	        overflow-y: auto;
+	        animation: fadeIn 0.3s ease;
+	      }
+
+	      .progress-log-title {
+	        margin-bottom: 14px;
+	        font-size: 13px;
+	        font-weight: 700;
+	        color: var(--ink);
+	      }
+
+	      .progress-list {
+	        list-style: none;
+	        margin: 0;
+	        padding: 0;
+	        display: flex;
+	        flex-direction: column;
+	        gap: 12px;
+	      }
+
+	      .progress-item {
+	        display: grid;
+	        grid-template-columns: 18px minmax(0, 1fr);
+	        gap: 10px;
+	        align-items: start;
+	        color: var(--ink-muted);
+	        font-size: 13px;
+	      }
+
+	      .progress-dot {
+	        width: 9px;
+	        height: 9px;
+	        border-radius: 50%;
+	        margin-top: 5px;
+	        background: var(--ink-muted);
+	      }
+
+	      .progress-item.ok .progress-dot {
+	        background: var(--ok);
+	        box-shadow: 0 0 8px rgba(16, 185, 129, 0.55);
+	      }
+
+	      .progress-item.queued .progress-dot,
+	      .progress-item.running .progress-dot,
+	      .progress-item.warn .progress-dot {
+	        background: var(--warning);
+	        box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
+	      }
+
+	      .progress-item.info .progress-dot {
+	        background: var(--accent);
+	        box-shadow: 0 0 8px rgba(59, 130, 246, 0.45);
+	      }
+
+	      .progress-item.running .progress-dot {
+	        animation: pulse 1s ease-in-out infinite;
+	      }
+
+	      .progress-item.error .progress-dot {
+	        background: var(--bad);
+	        box-shadow: 0 0 8px rgba(239, 68, 68, 0.5);
+	      }
+
+	      @keyframes pulse {
+	        0%, 100% { opacity: 0.45; transform: scale(0.85); }
+	        50% { opacity: 1; transform: scale(1); }
+	      }
+
+	      .progress-name {
+	        color: var(--ink);
+	        font-weight: 600;
+	        line-height: 1.4;
+	      }
+
+	      .progress-detail {
+	        margin-top: 3px;
+	        color: var(--ink-muted);
+	        font-family: var(--font-mono);
+	        font-size: 12px;
+	        line-height: 1.5;
+	        word-break: break-all;
+	      }
+
+	      #result {
+	        margin-top: 32px;
+	        padding: 24px;
+        background: rgba(16, 185, 129, 0.05);
+        border: 1px solid rgba(16, 185, 129, 0.2);
+        border-radius: var(--radius-md);
+        display: none;
+	        animation: slideUp 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+	        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+	        position: relative;
+	        overflow: visible;
+	        min-height: fit-content;
+	      }
+      
+      #result::before {
+        content: "";
+        position: absolute;
+        top: 0; left: 0; width: 4px; height: 100%;
+        background: var(--ok);
+        box-shadow: 0 0 10px var(--ok);
+      }
+
+      @keyframes slideUp {
+        from { opacity: 0; transform: translateY(10px); }
+        to { opacity: 1; transform: translateY(0); }
+      }
+
+      #result.visible {
+        display: block;
+      }
+
+	      .result-url {
+	        font-family: var(--font-mono);
+	        font-size: 14px;
+	        color: #34d399;
+	        text-decoration: none;
+	        word-break: break-all;
+	        overflow-wrap: anywhere;
+	        line-height: 1.6;
+	        display: block;
+	        font-weight: 500;
+	        padding-bottom: 2px;
+	      }
+      
+      .result-url:hover {
+        text-decoration: underline;
+        text-shadow: 0 0 8px rgba(52, 211, 153, 0.5);
+      }
+
+      .hidden {
+        display: none !important;
+      }
+
+      main.layout.auth-only {
+        grid-template-columns: minmax(320px, 440px);
+        max-width: 440px;
+        min-height: 400px;
+        margin: 0 auto;
+      }
+
+      main.layout.auth-only .sidebar {
+        border-right: none;
+        padding: 48px 40px;
+      }
+
+      main.layout.auth-only .account-section,
+      main.layout.auth-only .cdk-section,
+      main.layout.auth-only .main-content {
+        display: none;
+      }
+      
+      #login {
+        display: flex;
+        justify-content: center;
+        gap: 12px;
+        font-size: 15px;
+        padding: 14px 24px;
+      }
+      
+      #login svg {
+        width: 20px;
+        height: 20px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="layout" id="app-shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <h1>iDEAL</h1>
+        </div>
+        <p class="meta-text">粘贴 accessToken 后即可生成链接。</p>
+      </aside>
+
+      <section class="main-content">
+        <form id="extract-form" class="extract-form">
+          <div class="mode-group" role="tablist" aria-label="link type">
+            <button class="mode-button active" type="button" data-link-type="ideal" role="tab" aria-selected="true">iDEAL</button>
+            <button class="mode-button" type="button" data-link-type="paypal" role="tab" aria-selected="false">PayPal</button>
+          </div>
+          <div class="input-group">
+            <label for="access-token">accessToken</label>
+            <textarea id="access-token" autocomplete="off" spellcheck="false" placeholder="在这里粘贴 AT" disabled></textarea>
+          </div>
+          <div class="actions-row">
+            <button id="generate" type="submit" class="btn btn-primary" disabled>
+              <svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+              <span id="generate-label">生成 iDEAL 链接</span>
+            </button>
+            <button id="clear" type="button" class="btn btn-secondary" disabled>清空</button>
+            <button id="cancel" type="button" class="btn btn-danger hidden" disabled>中断提链</button>
+            <span id="status" class="status-msg" role="status" aria-live="polite"></span>
+          </div>
+	        </form>
+
+	        <div id="progress-log" class="progress-log hidden" aria-live="polite">
+	          <div class="progress-log-title">提取进度</div>
+	          <ol id="progress-list" class="progress-list"></ol>
+	        </div>
+
+	        <div id="result" aria-live="polite">
+	          <a id="long-url" class="result-url" href="#" target="_blank" rel="noreferrer" aria-label="生成的链接"></a>
+	        </div>
+      </section>
+    </main>
+
+    <script>
+      const form = document.getElementById("extract-form");
+      const token = document.getElementById("access-token");
+      const statusEl = document.getElementById("status");
+      const generate = document.getElementById("generate");
+      const generateLabel = document.getElementById("generate-label");
+      const clear = document.getElementById("clear");
+      const cancel = document.getElementById("cancel");
+      const modeButtons = Array.from(document.querySelectorAll(".mode-button"));
+	      const result = document.getElementById("result");
+	      const longUrl = document.getElementById("long-url");
+	      const progressLog = document.getElementById("progress-log");
+	      const progressList = document.getElementById("progress-list");
+	      let pollTimer = null;
+	      let activeJobId = null;
+	      let currentLinkType = "ideal";
+	      let latestProgressSteps = [];
+	      let transientPollErrors = 0;
+
+      const setStatus = (message, type = "") => {
+        statusEl.textContent = message;
+        statusEl.className = `status-msg ${type}`.trim();
+      };
+
+      const updateRunControls = () => {
+        const active = Boolean(activeJobId);
+        token.disabled = active;
+        clear.disabled = active;
+        generate.disabled = active;
+        cancel.classList.toggle("hidden", !active);
+        cancel.disabled = !active;
+        for (const button of modeButtons) {
+          button.disabled = active;
+        }
+      };
+
+      const transientStatusCodes = new Set([502, 503, 504, 520, 521, 522, 523, 524]);
+
+      const apiError = (message, response) => {
+        const error = new Error(message);
+        error.status = response?.status || 0;
+        error.transient = transientStatusCodes.has(error.status);
+        return error;
+      };
+
+      const parseApiJson = async (response) => {
+        const contentType = (response.headers.get("content-type") || "").toLowerCase();
+        const text = await response.text();
+	        const trimmed = text.trim();
+	        const looksJson = trimmed.startsWith("{") || trimmed.startsWith("[");
+	        if (!trimmed) {
+	          throw apiError(`服务暂时没有返回内容（HTTP ${response.status}）。`, response);
+	        }
+	        if (!contentType.includes("application/json") && !looksJson) {
+	          const message = transientStatusCodes.has(response.status)
+	            ? "服务网关暂时不可用，正在重试状态查询。"
+	            : `服务返回了非 JSON 响应（HTTP ${response.status}）。`;
+	          throw apiError(message, response);
+	        }
+	        try {
+	          return JSON.parse(trimmed);
+	        } catch (error) {
+	          throw apiError(`服务返回的 JSON 无法解析（HTTP ${response.status}）。`, response);
+	        }
+	      };
+
+	      const fetchApiJson = async (url, options) => {
+	        const response = await fetch(url, options);
+	        const payload = await parseApiJson(response);
+	        return { response, payload };
+	      };
+
+		      const stepNames = {
+		        queued: "排队",
+		        running: "开始执行",
+		        "locked config": "固定配置",
+		        checkout: "NL 创建 checkout",
+		        "stripe init": "NL 初始化 Stripe",
+		        "VN promotion update": "VN 应用优惠",
+		        "VN promotion Stripe init": "VN 优惠后初始化 Stripe",
+		        "iDEAL ChatGPT taxes": "同步 iDEAL 税费",
+		        "iDEAL Stripe tax region": "同步 Stripe 税区",
+		        "iDEAL tax Stripe init": "税费后初始化 Stripe",
+		        "payment method": "创建支付方式",
+		        "paypal tax region": "设置 PayPal 税区",
+		        "stripe confirm": "确认 Stripe",
+			        "approve retry policy": "审批重试策略",
+			        approve: "ChatGPT 审批",
+			        "approve retry": "审批重试",
+			        "approved proxy cache": "已审批代理缓存",
+			        "proxy chain": "代理链",
+			        "rebuild checkout": "重建 checkout",
+			        "rebuild retry": "重试重建",
+		        "provider fallback": "回退 hosted 链接",
+		        "stripe redirect retry": "Stripe 跳转轮询",
+		        "provider redirect": "提取最终链接",
+		        canceled: "已中断",
+		        error: "失败",
+		      };
+
+	      const renderProgress = (steps = []) => {
+	        const visibleSteps = Array.isArray(steps) ? steps : [];
+	        latestProgressSteps = visibleSteps;
+	        progressList.replaceChildren();
+	        if (visibleSteps.length === 0) {
+	          progressLog.classList.add("hidden");
+	          return;
+	        }
+	        progressLog.classList.remove("hidden");
+	        for (const step of visibleSteps) {
+	          const status = String(step.status || "").toLowerCase();
+	          const item = document.createElement("li");
+	          item.className = `progress-item ${status || "ok"}`;
+
+	          const marker = document.createElement("span");
+	          marker.className = "progress-dot";
+	          item.appendChild(marker);
+
+	          const body = document.createElement("div");
+	          const name = document.createElement("div");
+	          name.className = "progress-name";
+	          name.textContent = stepNames[step.name] || step.name || "处理步骤";
+	          body.appendChild(name);
+
+	          if (step.detail) {
+	            const detail = document.createElement("div");
+	            detail.className = "progress-detail";
+	            detail.textContent = step.detail;
+	            body.appendChild(detail);
+	          }
+
+	          item.appendChild(body);
+	          progressList.appendChild(item);
+	        }
+	        progressLog.scrollTop = progressLog.scrollHeight;
+	      };
+
+	      const renderJobProgress = (job, output) => {
+	        const jobSteps = Array.isArray(job?.steps) ? job.steps : [];
+	        const outputSteps = Array.isArray(output?.steps) ? output.steps : [];
+	        renderProgress(jobSteps.length > 0 ? jobSteps : outputSteps);
+	      };
+
+	      const appendProgressError = (message) => {
+	        if (latestProgressSteps.length === 0) return;
+	        if (latestProgressSteps.some((step) => String(step.status || "").toLowerCase() === "error")) return;
+	        renderProgress([
+	          ...latestProgressSteps,
+	          { name: "error", status: "error", detail: message },
+	        ]);
+	      };
+
+	      const hideResult = () => {
+	        result.classList.remove("visible");
+	        longUrl.textContent = "";
+	        longUrl.removeAttribute("href");
+	        renderProgress([]);
+	      };
+
+      const linkTypeLabels = {
+        ideal: "iDEAL",
+        paypal: "PayPal",
+      };
+
+      const setLinkType = (linkType) => {
+        currentLinkType = linkType === "paypal" ? "paypal" : "ideal";
+        for (const button of modeButtons) {
+          const active = button.dataset.linkType === currentLinkType;
+          button.classList.toggle("active", active);
+          button.setAttribute("aria-selected", active ? "true" : "false");
+        }
+        generateLabel.textContent = `生成 ${linkTypeLabels[currentLinkType]} 链接`;
+      };
+
+      for (const button of modeButtons) {
+        button.addEventListener("click", () => {
+          if (button.disabled) return;
+          setLinkType(button.dataset.linkType);
+          hideResult();
+          setStatus("");
+        });
+      }
+
+      const stopPolling = () => {
+	        if (pollTimer) {
+	          clearTimeout(pollTimer);
+	          pollTimer = null;
+	        }
+	        activeJobId = null;
+	        transientPollErrors = 0;
+	        updateRunControls();
+	      };
+
+      const statusText = (job) => {
+        if (!job) return "任务已提交，正在排队…";
+        if (job.status === "queued") {
+          return job.position > 1
+            ? `排队中，前面还有 ${job.position - 1} 个任务。`
+            : "排队中，即将开始。";
+        }
+        if (job.status === "running") return "正在提取链接，请稍候…";
+        if (job.status === "canceled") return "任务已中断。";
+        return "任务已提交，正在排队…";
+      };
+
+	      const showOutput = (output) => {
+	        longUrl.textContent = output.long_url;
+	        longUrl.href = output.long_url;
+	        result.classList.add("visible");
+	        setStatus("链接已生成。", "ok");
+	      };
+
+	      const schedulePoll = (jobId, delay = 1500) => {
+	        pollTimer = setTimeout(() => {
+	          pollJob(jobId).catch((error) => {
+	            if (error.transient && activeJobId === jobId && transientPollErrors < 20) {
+	              transientPollErrors += 1;
+	              setStatus(`${error.message}（第 ${transientPollErrors} 次）`, "queued");
+	              schedulePoll(jobId, Math.min(5000, 1500 + transientPollErrors * 300));
+	              return;
+	            }
+	            stopPolling();
+	            const message = error.message || String(error);
+	            appendProgressError(message);
+	            setStatus(message, "error");
+	          });
+	        }, delay);
+	      };
+
+	      const pollJob = async (jobId) => {
+	        const { response, payload } = await fetchApiJson(`/api/extract/${encodeURIComponent(jobId)}`);
+	        transientPollErrors = 0;
+	        const job = payload.job;
+	        renderJobProgress(job, payload.output || job?.output);
+	        if (job?.status === "completed") {
+	          showOutput(payload.output || job.output);
+	          stopPolling();
+	          return;
+	        }
+	        if (job?.status === "canceled") {
+	          stopPolling();
+	          setStatus(payload.error || job.error || "任务已中断。", "queued");
+	          return;
+	        }
+	        if (job?.status === "failed") {
+	          throw new Error(payload.error || job.error || "提取失败。");
+	        }
+	        if (!response.ok || !payload.ok) {
+	          throw new Error(payload.error || `请求失败：HTTP ${response.status}`);
+	        }
+	        setStatus(statusText(job), job?.status === "running" ? "running" : "queued");
+	        schedulePoll(jobId);
+      };
+
+      cancel.addEventListener("click", async () => {
+        if (!activeJobId) return;
+        const jobId = activeJobId;
+        cancel.disabled = true;
+        setStatus("正在中断任务…", "queued");
+        try {
+          const { response, payload } = await fetchApiJson(`/api/extract/${encodeURIComponent(jobId)}/cancel`, {
+            method: "POST",
+          });
+          if (!response.ok || !payload.ok) {
+            throw new Error(payload.error || `请求失败：HTTP ${response.status}`);
+          }
+          renderJobProgress(payload.job, payload.output || payload.job?.output);
+          stopPolling();
+          setStatus(payload.error || payload.job?.error || "任务已中断。", "queued");
+        } catch (error) {
+          const message = error.message || String(error);
+          setStatus(message, "error");
+          cancel.disabled = false;
+        }
+      });
+
+      clear.addEventListener("click", () => {
+        stopPolling();
+        form.reset();
+        hideResult();
+        setStatus("");
+        updateRunControls();
+      });
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        stopPolling();
+        hideResult();
+	        if (!token.value.trim()) {
+	          setStatus("请先粘贴 accessToken。", "error");
+	          return;
+	        }
+	        setStatus("正在提交任务…");
+	        renderProgress([{ name: "queued", status: "queued", detail: "正在提交任务。" }]);
+	        generate.disabled = true;
+	        try {
+	          const { response, payload } = await fetchApiJson("/api/extract", {
+	            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+	              access_token: token.value,
+	              link_type: currentLinkType,
+	            }),
+	          });
+	          if (!response.ok || !payload.ok) {
+	            throw new Error(payload.error || `请求失败：HTTP ${response.status}`);
+	          }
+	          if (payload.output) {
+	            renderJobProgress(null, payload.output);
+	            showOutput(payload.output);
+	            generate.disabled = false;
+	            return;
+	          }
+	          const job = payload.job;
+	          if (!job?.job_id) throw new Error("服务没有返回任务编号。");
+	          activeJobId = job.job_id;
+	          updateRunControls();
+	          renderJobProgress(job);
+	          setStatus(statusText(job), job.status === "running" ? "running" : "queued");
+	          await pollJob(activeJobId);
+	        } catch (error) {
+	          stopPolling();
+	          const message = error.message || String(error);
+	          appendProgressError(message);
+	          setStatus(message, "error");
+	        }
+      });
+
+      setLinkType("ideal");
+      updateRunControls();
+    </script>
+  </body>
+</html>

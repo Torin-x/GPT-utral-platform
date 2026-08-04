@@ -203,7 +203,7 @@ function Sidebar({
           const Icon =
             workbench.key === "register"
               ? UserRoundPlus
-              : workbench.key === "upi" || workbench.key === "kakao"
+              : workbench.key === "upi" || workbench.key === "kakao" || workbench.key === "ideal"
                 ? WalletCards
                 : Link2;
           const fallbackTitle =
@@ -213,6 +213,8 @@ function Sidebar({
                 ? language === "zh-CN" ? "UPI 提链" : "UPI links"
                 : workbench.key === "kakao"
                   ? language === "zh-CN" ? "韩国提链" : "Kakao links"
+                : workbench.key === "ideal"
+                  ? language === "zh-CN" ? "iDEAL 提链" : "iDEAL links"
                 : language === "zh-CN" ? "PIX 提链" : "PIX links";
           const label = workbench.title || fallbackTitle;
           return (
@@ -592,6 +594,10 @@ function Shell({
             <Route
               path="/workbench/kakao"
               element={<Workbench key="kakao" moduleKey="kakao" />}
+            />
+            <Route
+              path="/workbench/ideal"
+              element={<Workbench key="ideal" moduleKey="ideal" />}
             />
             <Route path="/ctf-gpt-plus" element={<CtfGptPlus />} />
             <Route path="/gopay-gpt-plus" element={<GoPayGptPlus />} />

@@ -32,7 +32,7 @@ UPI_WORKFLOW_LABELS = {
     "not_run": "未运行",
     "queued": "排队中",
     "registering": "注册中",
-    "free_preflight": "Free 预检",
+    "free_preflight": "账号准备",
     "extracting_link": "提链中",
     "link_ready": "链接已生成",
     "waiting_payment": "等待支付",

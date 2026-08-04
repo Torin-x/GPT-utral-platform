@@ -41,6 +41,7 @@ def preflight_kakao_proxy_pool(
     outer_proxy: str = "",
     concurrency: int = 32,
     sample_size: int | None = None,
+    expected_country: str = "",
     kakao_extract=None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -80,7 +81,9 @@ def preflight_kakao_proxy_pool(
             selected = [all_items[index] for index in indexes]
 
     workers = max(1, min(int(concurrency or 1), 20, len(selected)))
-    expected_country = "KR" if normalized_role == "checkout" else "VN"
+    normalized_expected_country = str(expected_country or "").strip().upper()
+    if not re.fullmatch(r"[A-Z]{2}", normalized_expected_country):
+        normalized_expected_country = "KR" if normalized_role == "checkout" else "VN"
     started_at = time.monotonic()
     token_lock = threading.Lock()
     invalid_token_indexes: set[int] = set()
@@ -137,7 +140,7 @@ def preflight_kakao_proxy_pool(
             "index": source_index + 1,
             "host": module.proxy_label(normalized),
             "ok": bool(ok),
-            "country": expected_country if ok or geo_verified else "",
+            "country": normalized_expected_country if ok or geo_verified else "",
             "status_code": int(status_match.group(1)) if status_match else None,
             "latency_ms": int((time.monotonic() - started) * 1000),
             "error": "" if ok else rendered[:500],
@@ -239,7 +242,7 @@ def preflight_kakao_proxy_pool(
     return {
         "ok": success_count == len(selected),
         "role": normalized_role,
-        "expected_country": expected_country,
+        "expected_country": normalized_expected_country,
         "total_pool": len(all_items),
         "total": len(selected),
         "success_count": success_count,
