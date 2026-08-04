@@ -42,9 +42,20 @@ OAI_UPDATE = "https://chatgpt.com/backend-api/payments/checkout/update"
 OAI_APPROVE = "https://chatgpt.com/backend-api/payments/checkout/approve"
 STRIPE_API = "https://api.stripe.com/v1"
 STRIPE_VERSION = "2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1"
-STRIPE_RUNTIME_VERSION = "6f8494a281"
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"
+# Stripe rotates this build salt independently of the API version. A stale
+# value can make a valid confirm look like an old scripted client.
+STRIPE_RUNTIME_VERSION = "7ba29b2959"
+STRIPE_JS_URL = "https://js.stripe.com/v3/"
+CHROME_MAJOR_VERSION = "150"
+UA = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{CHROME_MAJOR_VERSION}.0.0.0 Safari/537.36"
 DEFAULT_APPROVE_WORKERS = 2
+
+_STRIPE_RUNTIME_RE = re.compile(
+    r"STRIPE_JS_BUILD_SALT\s+[0-9a-f]{10}\s*\*/\s*[\"']([0-9a-f]{10})[\"']",
+    re.I,
+)
+_stripe_runtime_cache = ""
+_stripe_runtime_lock = threading.Lock()
 
 INDIAN_FIRST_NAMES = (
     "Aarav", "Aditya", "Arjun", "Karan", "Rahul", "Rohan", "Vijay", "Ananya",
@@ -93,6 +104,59 @@ def generate_indian_profile(seed: int | None = None) -> dict[str, str]:
         "postal_code": postal_code,
         "state": state,
     }
+
+
+def extract_stripe_runtime_version(bundle: str) -> str:
+    """Extract the payment_user_agent build salt from Stripe.js v3."""
+    match = _STRIPE_RUNTIME_RE.search(str(bundle or ""))
+    return match.group(1).lower() if match else ""
+
+
+def resolve_stripe_runtime_version(
+    session: requests.Session | None = None,
+    proxy: str = "",
+) -> str:
+    """Return the current Stripe.js build salt with a verified fallback.
+
+    The checkout proxy is sometimes intentionally restricted to the payment
+    hosts and closes requests to ``js.stripe.com``.  A failed proxied lookup
+    must not silently pin the client to an obsolete Stripe.js salt when the
+    local runtime can reach the bundle directly.
+    """
+    override = str(os.environ.get("PP_STRIPE_RUNTIME_VERSION") or "").strip().lower()
+    if re.fullmatch(r"[0-9a-f]{10}", override):
+        return override
+
+    global _stripe_runtime_cache
+    if _stripe_runtime_cache:
+        return _stripe_runtime_cache
+
+    with _stripe_runtime_lock:
+        if _stripe_runtime_cache:
+            return _stripe_runtime_cache
+        client = session or requests.Session()
+        request_options = {
+            "headers": {"User-Agent": UA, "Accept": "text/javascript,*/*;q=0.8"},
+            "timeout": 10,
+        }
+        # Prefer the same route as the checkout, then retry without it.  The
+        # second request is intentionally explicit so a Session-level proxy
+        # cannot leak into the direct fallback.
+        for proxies in (proxy_dict(proxy), {}):
+            try:
+                response = client.get(
+                    STRIPE_JS_URL,
+                    proxies=proxies,
+                    **request_options,
+                )
+                response.raise_for_status()
+                current = extract_stripe_runtime_version(response.text)
+                if current:
+                    _stripe_runtime_cache = current
+                    return current
+            except requests.RequestException:
+                continue
+        return STRIPE_RUNTIME_VERSION
 
 
 def read_text(path: Path) -> str:
@@ -426,7 +490,7 @@ def oai_headers(
         "Referer": "https://chatgpt.com/",
         "Oai-Language": "en-US",
         "User-Agent": UA,
-        "sec-ch-ua": '"Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147"',
+        "sec-ch-ua": f'"Google Chrome";v="{CHROME_MAJOR_VERSION}", "Not.A/Brand";v="8", "Chromium";v="{CHROME_MAJOR_VERSION}"',
         "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": '"Windows"',
         "sec-fetch-dest": "empty",
@@ -568,12 +632,38 @@ def post_form_fallback(
 
 
 def extract_upi_result(details: dict) -> dict:
+    """Normalize Stripe's post-approval checkout payload.
+
+    Stripe has emitted the UPI instruction URL both as a nested
+    ``next_action.upi_handle_redirect_or_display_qr_code`` field and as a
+    serialized URL elsewhere in the checkout payload.  Prefer the typed
+    action field, then retain the recursive scan as a compatibility fallback.
+    """
     blob = json.dumps(details, ensure_ascii=False)
-    urls = sorted(set(re.findall(r"https://(?:payments|qr|checkout)\.stripe\.com/[^\"]+", blob)))
+    urls = set(re.findall(r"https://(?:payments|qr|checkout)\.stripe\.com/[^\"\\]+", blob))
     redirect_url = None
     setup_error = ""
     setup_error_code = ""
     setup_status = ""
+    hosted_instruction_url = ""
+
+    def _walk(value: Any) -> None:
+        nonlocal hosted_instruction_url, redirect_url
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                if isinstance(nested, str) and nested.startswith("https://"):
+                    normalized = nested.replace("\\/", "/")
+                    if "/upi/instructions/" in normalized:
+                        hosted_instruction_url = hosted_instruction_url or normalized
+                        urls.add(normalized)
+                    elif key in {"redirect_url", "url"}:
+                        redirect_url = redirect_url or normalized
+                _walk(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                _walk(nested)
+
+    _walk(details)
     if isinstance(details.get("setup_intent"), dict):
         si = details["setup_intent"]
         setup_status = str(si.get("status") or "")
@@ -583,13 +673,21 @@ def extract_upi_result(details: dict) -> dict:
         setup_error_code = str(last_err.get("code") or last_err.get("decline_code") or "")
     if not redirect_url and isinstance(details.get("payment_intent"), dict):
         redirect_url = (((details["payment_intent"].get("next_action") or {}).get("redirect_to_url") or {}).get("url"))
-    final = next((u for u in urls if "/upi/instructions/" in u), "") or (redirect_url or "")
+    redirect_url = str(redirect_url or "").replace("\\/", "/") or None
+    final = hosted_instruction_url or next((u for u in sorted(urls) if "/upi/instructions/" in u), "") or (redirect_url or "")
+    submission = details.get("submission_attempt")
+    submission_error = submission.get("error") if isinstance(submission, dict) else None
     return {
         "setup_intent_id": find_string(details, "setup_intent") or (details.get("setup_intent") or {}).get("id") if isinstance(details.get("setup_intent"), dict) else details.get("setup_intent"),
         "payment_intent_id": find_string(details, "payment_intent"),
         "setup_intent_status": setup_status,
         "provider_error": setup_error,
         "provider_error_code": setup_error_code,
+        "enforcement_mode": str(details.get("enforcement_mode") or ""),
+        "submission_attempt_state": (
+            str(submission.get("state") or "") if isinstance(submission, dict) else ""
+        ),
+        "submission_attempt_error": submission_error or {},
         "stripe_urls": urls,
         "redirect_url": redirect_url,
         "final_upi_link": final if "/upi/instructions/" in final else "",
@@ -618,6 +716,81 @@ def stripe_details(session: requests.Session, cs_id: str, pk: str, elements_sess
         proxies=proxy_dict(proxy),
         timeout=30,
     )
+
+
+def build_upi_inline_confirm_form(
+    *,
+    billing: dict[str, str],
+    cs_id: str,
+    processor: str,
+    hosted_url: str,
+    pk: str,
+    stripe_runtime: str,
+    elements_session_id: str,
+    stripe_js_id: str,
+    config_id: str,
+    init_checksum: str,
+    amount: str = "0",
+) -> dict[str, str]:
+    """Build Stripe's current inline UPI confirm shape for a free SetupIntent.
+
+    Detached ``pm_*`` confirmation was accepted by older Stripe.js builds but
+    can leave a free SetupIntent in ``setup_attempt_failed`` after OpenAI
+    approval.  The hosted checkout now submits ``payment_method_data`` inline,
+    binding billing and Elements metadata to the same confirm request.
+    """
+    form: dict[str, str] = {
+        "guid": str(uuid.uuid4()),
+        "muid": str(uuid.uuid4()),
+        "sid": str(uuid.uuid4()),
+        "init_checksum": init_checksum,
+        "version": stripe_runtime,
+        "expected_amount": amount,
+        "expected_payment_method_type": "upi",
+        "return_url": openai_return_url(cs_id, processor, hosted_url),
+        "elements_session_client[client_betas][0]": "custom_checkout_server_updates_1",
+        "elements_session_client[client_betas][1]": "custom_checkout_manual_approval_1",
+        "elements_session_client[elements_init_source]": "custom_checkout",
+        "elements_session_client[referrer_host]": "chatgpt.com",
+        "elements_session_client[session_id]": elements_session_id,
+        "elements_session_client[stripe_js_id]": stripe_js_id,
+        "elements_session_client[locale]": "en-IN",
+        "elements_session_client[is_aggregation_expected]": "false",
+        "client_attribution_metadata[client_session_id]": stripe_js_id,
+        "client_attribution_metadata[checkout_session_id]": cs_id,
+        "client_attribution_metadata[merchant_integration_source]": "checkout",
+        "client_attribution_metadata[merchant_integration_version]": "custom",
+        "client_attribution_metadata[merchant_integration_subtype]": "payment-element",
+        "client_attribution_metadata[payment_method_selection_flow]": "automatic",
+        "client_attribution_metadata[elements_session_id]": elements_session_id,
+        "client_attribution_metadata[elements_session_config_id]": config_id,
+        "client_attribution_metadata[checkout_config_id]": config_id,
+        "elements_options_client[saved_payment_method][enable_save]": "never",
+        "elements_options_client[saved_payment_method][enable_redisplay]": "never",
+        "consent[terms_of_service]": "accepted",
+        "payment_method_data[type]": "upi",
+        "payment_method_data[payment_user_agent]": (
+            f"stripe.js/{stripe_runtime}; stripe-js-v3/{stripe_runtime}; "
+            "payment-element; deferred-intent"
+        ),
+        "payment_method_data[referrer]": "https://chatgpt.com",
+        "payment_method_data[time_on_page]": "31000",
+        "payment_method_data[client_attribution_metadata][client_session_id]": stripe_js_id,
+        "payment_method_data[client_attribution_metadata][checkout_session_id]": cs_id,
+        "payment_method_data[client_attribution_metadata][merchant_integration_source]": "checkout",
+        "payment_method_data[client_attribution_metadata][merchant_integration_subtype]": "payment-element",
+        "payment_method_data[client_attribution_metadata][merchant_integration_version]": "custom",
+        "payment_method_data[client_attribution_metadata][payment_method_selection_flow]": "automatic",
+        "payment_method_data[client_attribution_metadata][elements_session_id]": elements_session_id,
+        "payment_method_data[client_attribution_metadata][elements_session_config_id]": config_id,
+        "payment_method_data[client_attribution_metadata][checkout_config_id]": config_id,
+        "key": pk,
+        "_stripe_version": STRIPE_VERSION,
+    }
+    for key, value in billing.items():
+        if key.startswith("billing_details["):
+            form["payment_method_data[" + key.replace("billing_details[", "billing_details][", 1)] = value
+    return form
 
 
 def approve_once(
@@ -857,7 +1030,7 @@ def replay_once(
             "oai_device_id": attempt_device_id,
             "oai_did_cookie": attempt_device_id,
             "user_agent": UA,
-            "sec_ch_ua": '"Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147"',
+            "sec_ch_ua": f'"Google Chrome";v="{CHROME_MAJOR_VERSION}", "Not.A/Brand";v="8", "Chromium";v="{CHROME_MAJOR_VERSION}"',
             "sec_ch_ua_platform": "Windows",
             "billing_profile": profile,
             "stripe_guid_muid_sid": "random UUID per payment_method/confirm (not browser real)",
@@ -888,6 +1061,7 @@ def replay_once(
         in_proxy_pool = [pin_channel_proxy(p) for p in in_proxy_pool]
     if br_proxy_pool:
         br_proxy_pool = [pin_promo_proxy(p, promo_geo) for p in br_proxy_pool]
+    stripe_runtime = resolve_stripe_runtime_version(session, in_proxy)
     channel_geo = "IN"
     print(
         f"[mode5] proxy pin: channel {raw_in_region}->IN (UPI channel IN-only) ; "
@@ -896,7 +1070,8 @@ def replay_once(
     )
     print(
         f"[mode5] client markers: oai-did={attempt_device_id[:8]}… "
-        f"UA=Chrome/147 synthetic (not real browser FP); "
+        f"UA=Chrome/{CHROME_MAJOR_VERSION} synthetic (not real browser FP); "
+        f"Stripe.js={stripe_runtime}; "
         f"billing={profile.get('name')}/{profile.get('city')}",
         flush=True,
     )
@@ -1171,7 +1346,7 @@ def replay_once(
     pm_form = {
         **billing,
         "type": "upi",
-        "payment_user_agent": f"stripe.js/{STRIPE_RUNTIME_VERSION}; stripe-js-v3/{STRIPE_RUNTIME_VERSION}; payment-element; deferred-intent",
+        "payment_user_agent": f"stripe.js/{stripe_runtime}; stripe-js-v3/{stripe_runtime}; payment-element; deferred-intent",
         "referrer": "https://chatgpt.com",
         "time_on_page": "31000",
         "client_attribution_metadata[client_session_id]": client_session_id,
@@ -1202,7 +1377,7 @@ def replay_once(
         "sid": str(uuid.uuid4()),
         "payment_method": pm_id,
         "init_checksum": find_string(page, "init_checksum") or find_string(init, "init_checksum") or "",
-        "version": STRIPE_RUNTIME_VERSION,
+        "version": stripe_runtime,
         "expected_amount": amount,
         "expected_payment_method_type": "upi",
         "return_url": openai_return_url(cs_id, processor, find_string(page, "stripe_hosted_url") or hosted_url),
@@ -1406,6 +1581,108 @@ def replay_once(
             flush=True,
         )
         _poll_for_link("post_approve", 12, 0.5)
+
+    # Stripe can approve the Checkout submission while the detached pm_* is
+    # left in setup_attempt_failed.  One same-CS recovery mirrors the hosted
+    # checkout: refresh init, submit UPI payment_method_data inline, reapprove,
+    # and poll the same payment_pages endpoint.  The outer attempt still owns
+    # any later rebuild, so this remains bounded to one recovery wave.
+    if (
+        not final.get("final_upi_link")
+        and approved
+        and str(final.get("provider_error_code") or "").lower()
+        in {"setup_attempt_failed", "generic_decline"}
+    ):
+        print(
+            f"[mode5] +{elapsed()} inline UPI recovery after "
+            f"{final.get('provider_error_code')}",
+            flush=True,
+        )
+        recovery_js_id = str(uuid.uuid4())
+        try:
+            recovery_init_form = dict(init_form)
+            recovery_init_form["elements_session_client[stripe_js_id]"] = recovery_js_id
+            recovery_response = post_form_fallback(
+                session,
+                f"{STRIPE_API}/payment_pages/{cs_id}/init",
+                recovery_init_form,
+                stripe_candidates,
+                out_dir,
+                "09_stripe_init_inline_recovery",
+            )
+            require_ok(recovery_response, "stripe_inline_recovery_init")
+            recovery_page = recovery_response.json()
+            recovery_amount = expected_amount(recovery_page)
+            if recovery_amount != "0":
+                raise RuntimeError(
+                    f"inline recovery lost zero amount: {recovery_amount}"
+                )
+            recovery_elements_id = (
+                find_string(recovery_page, "elements_session_id") or elements_session_id
+            )
+            recovery_config_id = find_string(recovery_page, "config_id") or config_id
+            recovery_hosted_url = (
+                find_string(recovery_page, "stripe_hosted_url") or hosted_url
+            )
+            inline_form = build_upi_inline_confirm_form(
+                billing=billing,
+                cs_id=cs_id,
+                processor=processor,
+                hosted_url=recovery_hosted_url,
+                pk=pk,
+                stripe_runtime=stripe_runtime,
+                elements_session_id=recovery_elements_id,
+                stripe_js_id=recovery_js_id,
+                config_id=recovery_config_id,
+                init_checksum=(
+                    find_string(recovery_page, "init_checksum")
+                    or find_string(page, "init_checksum")
+                    or find_string(init, "init_checksum")
+                    or ""
+                ),
+                amount=recovery_amount,
+            )
+            confirm_response = post_form_fallback(
+                session,
+                f"{STRIPE_API}/payment_pages/{cs_id}/confirm",
+                inline_form,
+                stripe_candidates,
+                out_dir,
+                "10_stripe_confirm_inline_recovery",
+            )
+            require_ok(confirm_response, "stripe_inline_recovery_confirm")
+            recovery_details = confirm_response.json()
+            recovery_final = extract_upi_result(recovery_details)
+            if recovery_final.get("final_upi_link"):
+                final = recovery_final
+                link_found.set()
+            else:
+                # Use a fresh approve SID; the original approved shot is tied
+                # to the detached payment method attempt.
+                recovery_seed = seed_in or in_proxy
+                recovery_item = approve_once_with_optional_bridge(
+                    token,
+                    processor,
+                    cs_id,
+                    recovery_seed,
+                    "IN",
+                    out_dir,
+                    "inline-recovery",
+                    fresh_sid=True,
+                    use_bridge=use_bridge_for_approve and not is_local_bridge_proxy(recovery_seed),
+                    device_id=attempt_device_id,
+                )
+                with approve_lock:
+                    approve_results.append(recovery_item)
+                elements_session_id = recovery_elements_id
+                client_session_id = recovery_js_id
+                config_id = recovery_config_id
+                _poll_for_link("inline_recovery", 12, 0.5)
+        except Exception as exc:
+            print(
+                f"[mode5] +{elapsed()} inline UPI recovery failed: {exc}",
+                flush=True,
+            )
 
     # Wave-2 parallel recovery: fire far IN lines together (not sequential 95s path).
     # Skip entirely when main wave already produced a link.
