@@ -3335,7 +3335,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     result=final_result,
                 )
             )
-            retry_blocked = unauthorized or blocked or trial_unavailable
+            retry_blocked = unauthorized or trial_unavailable
             if trial_unavailable:
                 error_code = "kakao_trial_unavailable"
                 final_result["kakao_trial_unavailable"] = {
@@ -3361,18 +3361,12 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 )
             elif blocked:
                 error_code = "account_blocked"
-                error_text = "Account returned states=blocked; excluded from future link runs"
+                error_text = "Account returned states=blocked; returned to the Kakao account pool"
                 final_result["account_blocked"] = {
                     "blocked": True,
                     "reason": error_text,
                     "blocked_at": _utcnow().isoformat().replace("+00:00", "Z"),
                 }
-                _mark_account_link_blocked(
-                    account_id,
-                    module_key=module_key,
-                    reason=error_text,
-                    error_code=error_code,
-                )
             if status == "failed" and module_key in {"upi", "kakao"}:
                 _mark_account_link_workbench_failed(
                     account_id,

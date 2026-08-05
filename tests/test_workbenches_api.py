@@ -2141,27 +2141,78 @@ def test_retry_single_kakao_item_rejects_generated_link():
         WorkbenchesService().retry_kakao_item(item_id)
 
 
-@pytest.mark.parametrize(
-    ("error_message", "reason"),
-    [
-        ("ChatGPT /me failed 401: token_invalidated", "account_banned_401"),
-        ("approve failed: states=blocked,blocked", "account_blocked"),
-    ],
-)
-def test_retry_single_kakao_item_rejects_permanently_blocked_account(
-    error_message,
-    reason,
-):
-    account = _save_chatgpt_account(f"retry-{reason}@example.com")
+def test_retry_single_kakao_item_rejects_banned_account():
+    account = _save_chatgpt_account("retry-account-banned-401@example.com")
     item_id = _record_workbench_attempt(
         account,
         module_key="kakao",
-        suffix=f"retry-{reason}",
-        error_message=error_message,
+        suffix="retry-account-banned-401",
+        error_message="ChatGPT /me failed 401: token_invalidated",
     )
 
-    with pytest.raises(ValueError, match=reason):
+    with pytest.raises(ValueError, match="account_banned_401"):
         WorkbenchesService().retry_kakao_item(item_id)
+
+
+def test_kakao_account_blocked_returns_to_inventory():
+    account = _save_chatgpt_account("retry-account-blocked@example.com")
+    _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix="retry-account-blocked",
+        error_message="approve failed: states=blocked,blocked",
+    )
+
+    repository = WorkbenchesRepository()
+    pool_state = repository.get_kakao_account_pool_state(account["id"])
+    candidates = repository.list_never_run_workbench_accounts(
+        "kakao",
+        scan_limit=200,
+        limit=100,
+    )
+
+    assert pool_state["status"] == "available"
+    assert pool_state["selectable"] is True
+    assert account["id"] in {item["account_id"] for item in candidates}
+
+
+def test_legacy_kakao_account_blocked_marker_returns_to_inventory():
+    from core.account_graph import patch_account_graph
+
+    account = _save_chatgpt_account("legacy-account-blocked@example.com")
+    _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix="legacy-account-blocked",
+        error_message="approve failed: states=blocked,blocked",
+    )
+    with Session(engine) as session:
+        model = session.get(AccountModel, account["id"])
+        patch_account_graph(
+            session,
+            model,
+            lifecycle_status="invalid",
+            summary_updates={
+                "valid": False,
+                "kakao_blocked": True,
+                "kakao_eligible": False,
+                "link_workbench_retry_blocked": True,
+                "link_workbench_block_code": "account_blocked",
+            },
+        )
+        session.commit()
+
+    repository = WorkbenchesRepository()
+    pool_state = repository.get_kakao_account_pool_state(account["id"])
+    candidates = repository.list_never_run_workbench_accounts(
+        "kakao",
+        scan_limit=200,
+        limit=100,
+    )
+
+    assert pool_state["status"] == "available"
+    assert pool_state["selectable"] is True
+    assert account["id"] in {item["account_id"] for item in candidates}
 
 
 def test_reconcile_upi_item_refreshes_foarge_and_confirms_plus(monkeypatch):
