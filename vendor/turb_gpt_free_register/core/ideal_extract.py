@@ -20,6 +20,12 @@ RUST_ROOT = VENDOR_ROOT / "ideal_link_extractor_rust"
 RUN_ROOT = VENDOR_ROOT / ".run" / "ideal"
 NO_DISCOUNT_MARKER = "amount policy failed after vn promotion update"
 NO_IDEAL_MARKER = "does not offer ideal"
+INVALID_PROMOTION_MARKER = "invalid_promotion"
+MATERIALIZATION_FAILURE_MARKERS = (
+    "setup_intent.last_setup_error",
+    "setup_attempt_failed",
+    "generic_decline",
+)
 NON_RETRYABLE_MARKERS = (
     "access token",
     "token_invalidated",
@@ -379,6 +385,23 @@ def run_ideal_extract(
                     "amount": result.get("amount") or "",
                     "attempt": attempt,
                 },
+            )
+        if any(marker in lowered for marker in MATERIALIZATION_FAILURE_MARKERS):
+            raise IdealExtractError(
+                "ideal_payment_materialization_failed",
+                error,
+                details={
+                    "attempt": attempt,
+                    "amount": result.get("amount") or "",
+                    "cs_id": result.get("cs_id") or "",
+                    "payment_method_id": result.get("payment_method_id") or "",
+                },
+            )
+        if INVALID_PROMOTION_MARKER in lowered:
+            raise IdealExtractError(
+                "ideal_invalid_promotion",
+                error,
+                details={"attempt": attempt},
             )
         if NO_IDEAL_MARKER in lowered:
             ideal_method_misses += 1

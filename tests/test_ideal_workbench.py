@@ -143,3 +143,72 @@ def test_no_discount_stops_account_without_trying_another_full_chain(monkeypatch
     assert calls[0]["approve_workers"] == 9
     assert calls[0]["approve_attempts"] == 11
     assert calls[0]["poll_seconds"] == 55
+
+
+def test_post_approve_materialization_failure_stops_full_chain_retry(monkeypatch):
+    from vendor.turb_gpt_free_register.core import ideal_extract
+
+    calls = []
+
+    def fake_run_once(**kwargs):
+        calls.append(kwargs)
+        return {
+            "ok": False,
+            "link": "",
+            "error": (
+                "stripe payment_pages poll: setup_intent.last_setup_error: "
+                "code=setup_attempt_failed; decline_code=generic_decline"
+            ),
+            "amount": "0",
+            "cs_id": "cs_test_materialization",
+            "payment_method_id": "pm_test_ideal",
+            "exit_code": 1,
+        }
+
+    monkeypatch.setattr(ideal_extract, "_run_once", fake_run_once)
+
+    with pytest.raises(ideal_extract.IdealExtractError) as raised:
+        ideal_extract.run_ideal_extract(
+            token="test-access-token",
+            nl_proxy_pool="\n".join(_proxy("nl", index) for index in range(3)),
+            vn_proxy_pool="\n".join(_proxy("vn", index) for index in range(3)),
+            max_attempts=3,
+        )
+
+    assert raised.value.error_code == "ideal_payment_materialization_failed"
+    assert raised.value.details == {
+        "attempt": 1,
+        "amount": "0",
+        "cs_id": "cs_test_materialization",
+        "payment_method_id": "pm_test_ideal",
+    }
+    assert len(calls) == 1
+
+
+def test_invalid_promotion_stops_full_chain_retry(monkeypatch):
+    from vendor.turb_gpt_free_register.core import ideal_extract
+
+    calls = []
+
+    def fake_run_once(**kwargs):
+        calls.append(kwargs)
+        return {
+            "ok": False,
+            "link": "",
+            "error": 'chatgpt approve unexpected result: {"result":"invalid_promotion"}',
+            "exit_code": 1,
+        }
+
+    monkeypatch.setattr(ideal_extract, "_run_once", fake_run_once)
+
+    with pytest.raises(ideal_extract.IdealExtractError) as raised:
+        ideal_extract.run_ideal_extract(
+            token="test-access-token",
+            nl_proxy_pool="\n".join(_proxy("nl", index) for index in range(3)),
+            vn_proxy_pool="\n".join(_proxy("vn", index) for index in range(3)),
+            max_attempts=3,
+        )
+
+    assert raised.value.error_code == "ideal_invalid_promotion"
+    assert raised.value.details == {"attempt": 1}
+    assert len(calls) == 1
