@@ -31,6 +31,19 @@ def test_zero_krw_checkout_shape_failure_remains_retryable() -> None:
     assert is_kakao_trial_unavailable_failure(error_message=message) is False
 
 
+def test_kakao_blocked_is_distinct_from_account_banned() -> None:
+    assert classify_kakao_workflow_status(
+        item_status="failed",
+        item_stage="completed",
+        error_message="approve failed: states=blocked,blocked",
+    ) == "blocked"
+    assert classify_kakao_workflow_status(
+        item_status="failed",
+        item_stage="completed",
+        error_message="ChatGPT /me failed with HTTP 401",
+    ) == "banned"
+
+
 def test_ready_link_plus_confirmation_does_not_wait_for_cancellation():
     assert classify_kakao_workflow_status(
         item_status="running",

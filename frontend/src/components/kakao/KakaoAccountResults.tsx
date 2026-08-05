@@ -142,6 +142,7 @@ const KAKAO_STATUS_LABELS: Record<KakaoWorkflowStatus, [string, string]> = {
   cancelling_renewal: ['取消续订中', 'Cancelling renewal'],
   cancellation_failed: ['取消续订失败', 'Renewal cancellation failed'],
   banned: ['账号已封禁', 'Account banned'],
+  blocked: ['提链被阻止', 'Link blocked'],
   not_eligible: ['账号不符合条件', 'Account not eligible'],
   uncertain: ['状态待确认', 'Status uncertain'],
   completed: ['全流程完成', 'Workflow completed'],
@@ -338,7 +339,7 @@ function toneVariant(tone: StateTone): 'default' | 'success' | 'warning' | 'dang
 
 function workflowTone(status: KakaoWorkflowStatus): StateTone {
   if (['completed', 'link_ready'].includes(status)) return 'success'
-  if (['payment_failed', 'plus_recheck_failed', 'cancellation_failed', 'banned', 'link_failed'].includes(status)) return 'error'
+  if (['payment_failed', 'plus_recheck_failed', 'cancellation_failed', 'banned', 'blocked', 'link_failed'].includes(status)) return 'error'
   if (['uncertain', 'not_eligible', 'cancelled'].includes(status)) return 'warning'
   if (!['not_run', 'queued'].includes(status)) return 'active'
   return 'neutral'
@@ -547,7 +548,7 @@ function buildAccountMeta(
   const postPending = Boolean(url) && !fullComplete
   const needsAttention = mainFailed
     || paymentIssue
-    || ['plus_recheck_failed', 'cancellation_failed', 'banned', 'uncertain'].includes(workflowStatus)
+    || ['plus_recheck_failed', 'cancellation_failed', 'banned', 'blocked', 'uncertain'].includes(workflowStatus)
     || codexFailed
     || codexStatus === 'cancelled'
   const finishedAt = item?.finished_at || (TERMINAL_STATUSES.has(rawStatus) ? item?.updated_at : null)

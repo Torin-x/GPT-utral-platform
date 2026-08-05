@@ -28,6 +28,7 @@ export type KakaoWorkflowStatus =
   | 'cancelling_renewal'
   | 'cancellation_failed'
   | 'banned'
+  | 'blocked'
   | 'not_eligible'
   | 'uncertain'
   | 'completed'
@@ -65,6 +66,7 @@ const PROGRESS_BY_STATUS: Record<KakaoWorkflowStatus, number> = {
   cancelling_renewal: 87,
   cancellation_failed: 87,
   banned: 22,
+  blocked: 38,
   not_eligible: 22,
   uncertain: 62,
   completed: 100,
@@ -183,6 +185,7 @@ function currentStageIndex(status: KakaoWorkflowStatus, item: any, result: any) 
     cancelling_renewal: 5,
     cancellation_failed: 5,
     banned: 1,
+    blocked: 2,
     not_eligible: 1,
     uncertain: 3,
     completed: 7,
@@ -218,7 +221,7 @@ export function buildKakaoProgress(
   const linkOnlyComplete = status === 'link_ready' && !paymentEnabled
   const primaryCurrentIndex = linkOnlyComplete ? 7 : currentStageIndex(status, item, result)
   const itemStatus = normalized(item?.status)
-  const attention = ['payment_failed', 'plus_recheck_failed', 'cancellation_failed', 'banned', 'not_eligible', 'uncertain', 'cancelled', 'link_failed'].includes(status)
+  const attention = ['payment_failed', 'plus_recheck_failed', 'cancellation_failed', 'banned', 'blocked', 'not_eligible', 'uncertain', 'cancelled', 'link_failed'].includes(status)
   const warning = ['uncertain', 'cancelled', 'not_eligible'].includes(status)
   const terminalAttention = attention && ['failed', 'cancelled', 'interrupted'].includes(itemStatus)
   const stageStates = {} as Record<KakaoProgressStage, KakaoStageState>

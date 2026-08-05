@@ -100,7 +100,7 @@ def classify_kakao_account_pool_state(
         result=payload,
     ):
         return _pool_result(
-            KAKAO_POOL_BLOCKED,
+            KAKAO_POOL_AVAILABLE,
             workflow_status=workflow_status,
             reason="account_blocked",
         )

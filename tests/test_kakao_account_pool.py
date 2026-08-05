@@ -192,7 +192,7 @@ def test_kakao_plus_and_unauthorized_are_never_selectable() -> None:
     assert banned["status"] == "blocked"
 
 
-def test_kakao_single_401_or_explicit_block_is_never_selectable() -> None:
+def test_kakao_401_is_blocked_but_explicit_block_returns_to_inventory() -> None:
     unauthorized = _classify(
         error_message="ChatGPT /me failed 401: token_invalidated",
     )
@@ -203,9 +203,11 @@ def test_kakao_single_401_or_explicit_block_is_never_selectable() -> None:
 
     assert unauthorized["status"] == "blocked"
     assert unauthorized["reason"] == "account_banned_401"
-    assert blocked["status"] == "blocked"
+    assert blocked["status"] == "available"
+    assert blocked["selectable"] is True
     assert blocked["reason"] == "account_blocked"
-    assert short_block["status"] == "blocked"
+    assert short_block["status"] == "available"
+    assert short_block["selectable"] is True
     assert short_block["reason"] == "account_blocked"
 
 

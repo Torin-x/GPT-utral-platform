@@ -19,6 +19,7 @@ KAKAO_WORKFLOW_STATUSES = frozenset(
         "cancelling_renewal",
         "cancellation_failed",
         "banned",
+        "blocked",
         "not_eligible",
         "uncertain",
         "completed",
@@ -215,7 +216,7 @@ def classify_kakao_workflow_status(
         error_message=error_message,
         result=payload,
     ):
-        return "banned"
+        return "blocked"
     if is_kakao_trial_unavailable_failure(
         error_code=error_code,
         error_message=error_message,

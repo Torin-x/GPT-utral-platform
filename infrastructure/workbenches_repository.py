@@ -307,13 +307,13 @@ def _is_claimable_upi_overview(
     lifecycle = str(overview.lifecycle_status or "").strip().lower()
     plan_state = str(overview.plan_state or "").strip().lower()
     plan_name = str(overview.plan_name or "").strip().lower()
+    retryable_kakao_block = False
     if validity == "invalid":
         # A stale validity check must not hide every known-Free account. The
-        # actual workbench pool classifier still rejects historical 401,
-        # blocked, and not-eligible attempts; overview-level hard blocks are
-        # kept here for accounts without a run history yet.
-        if plan_state != "free":
-            return False
+        # actual workbench pool classifier still rejects historical 401 and
+        # not-eligible attempts; overview-level hard blocks are kept here for
+        # accounts without a run history yet. Legacy Kakao states=blocked
+        # markers are retryable and are handled below.
         failure = _link_workbench_failure(overview, normalized_module)
         subscription_check = summary.get("subscription_check")
         subscription_check = (
@@ -335,21 +335,32 @@ def _is_claimable_upi_overview(
             ban_status_code = int(summary.get("ban_status_code") or 0)
         except (TypeError, ValueError):
             ban_status_code = 0
+        retryable_kakao_block = bool(
+            normalized_module == "kakao"
+            and error_code == "account_blocked"
+            and not summary.get("kakao_banned")
+            and ban_status_code != 401
+        )
+        if plan_state != "free" and not retryable_kakao_block:
+            return False
         hard_blocked = bool(
-            summary.get("link_workbench_retry_blocked")
-            or summary.get(f"{normalized_module}_banned")
-            or ban_status_code == 401
-            or error_code in {"account_banned_401", "unauthorized", "http_401", "account_blocked"}
-            or "401" in error_code
-            or "unauthorized" in error_code
-            or "account banned" in error_text
-            or "account blocked" in error_text
-            or "unauthorized" in error_text
-            or "http 401" in error_text
+            not retryable_kakao_block
+            and (
+                summary.get("link_workbench_retry_blocked")
+                or summary.get(f"{normalized_module}_banned")
+                or ban_status_code == 401
+                or error_code in {"account_banned_401", "unauthorized", "http_401", "account_blocked"}
+                or "401" in error_code
+                or "unauthorized" in error_code
+                or "account banned" in error_text
+                or "account blocked" in error_text
+                or "unauthorized" in error_text
+                or "http 401" in error_text
+            )
         )
         if hard_blocked:
             return False
-    if lifecycle in {"invalid", "expired", "subscribed", "trial"}:
+    if lifecycle in {"invalid", "expired", "subscribed", "trial"} and not retryable_kakao_block:
         return False
     if plan_state in {"expired", "subscribed", "trial", "plus", "team"}:
         return False
