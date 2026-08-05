@@ -272,6 +272,7 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     kakao_max_attempts: 5,
     kakao_preflight_workers: 3,
     kakao_approve_workers: 6,
+    kakao_approve_mode: 'classic',
     kakao_timeout: 30,
     kakao_poll_timeout: 45,
     smart_account_refill: true,
@@ -4205,6 +4206,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 <div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="100" value={config.kakao_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('kakao_max_attempts', Number(event.target.value))} className="control-surface" /></div>
                 <div><FieldLabel>{text(language, '候选预检并发', 'Preflight workers')}</FieldLabel><input type="number" min="1" max="8" value={config.kakao_preflight_workers || 3} disabled={runActive} onChange={(event) => updateConfig('kakao_preflight_workers', Number(event.target.value))} className="control-surface" /></div>
                 <div><FieldLabel>{text(language, 'Approve 并发出口', 'Approve workers')}</FieldLabel><input type="number" min="1" max="12" value={config.kakao_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('kakao_approve_workers', Number(event.target.value))} className="control-surface" /></div>
+                <div><FieldLabel>{text(language, 'Approve 模式', 'Approve mode')}</FieldLabel><div className="grid h-10 grid-cols-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] p-1">{(['classic', 'rage'] as const).map((value) => <button key={value} type="button" disabled={runActive} onClick={() => updateConfig('kakao_approve_mode', value)} className={cn('rounded-md px-2 text-xs font-medium transition-colors disabled:opacity-60', String(config.kakao_approve_mode || 'classic') === value ? 'bg-[var(--accent)] text-white' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{value === 'classic' ? text(language, '经典', 'Classic') : text(language, '狂暴', 'Rage')}</button>)}</div></div>
                 <div><FieldLabel>{text(language, 'Nicepay 轮询秒数', 'Nicepay poll seconds')}</FieldLabel><input type="number" min="15" max="300" value={config.kakao_poll_timeout || 45} disabled={runActive} onChange={(event) => updateConfig('kakao_poll_timeout', Number(event.target.value))} className="control-surface" /></div>
               </> : <>
                 <div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="10" value={config.ideal_max_attempts || 3} disabled={runActive} onChange={(event) => updateConfig('ideal_max_attempts', Number(event.target.value))} className="control-surface" /></div>

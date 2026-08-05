@@ -57,6 +57,7 @@ def test_kakao_config_and_allocator_preserve_http_proxy_scheme():
             "kakao_kr_proxy_pool": "\n".join(_proxy("kr", index) for index in range(14)),
             "kakao_vn_proxy_pool": "\n".join(_proxy("vn", index) for index in range(4)),
             "kakao_approve_workers": 4,
+            "kakao_approve_mode": "rage",
             "api_payment": {
                 "enabled": True,
                 "code": "AAAA-BBBB-CCCC-DDDD",
@@ -73,6 +74,7 @@ def test_kakao_config_and_allocator_preserve_http_proxy_scheme():
     )
 
     assert repository.module_key == "kakao"
+    assert config["kakao_approve_mode"] == "rage"
     assert len(assignments) == 2
     assert assignments[0]["kakao_kr_proxy_pool"].splitlines()[0] == _proxy("kr", 0)
     assert assignments[1]["kakao_kr_proxy_pool"].splitlines()[0] == _proxy("kr", 5)
@@ -83,6 +85,7 @@ def test_kakao_config_and_allocator_preserve_http_proxy_scheme():
     assert "api_key" not in config["api_payment"]
     assert config["api_payment"]["base_url"] == "https://customer.i7wap.xyz"
     assert config["api_payment"]["poll_interval"] == 15
+    assert canonical_kakao_config({"kakao_approve_mode": "unknown"})["kakao_approve_mode"] == "classic"
 
 
 def test_registration_proxy_pool_wraps_to_first_after_one_thousand_accounts():

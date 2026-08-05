@@ -84,6 +84,11 @@ def canonical_kakao_config(config: dict[str, Any]) -> dict[str, Any]:
     data["kakao_approve_workers"] = _bounded_int(
         data.get("kakao_approve_workers"), 6, 1, 12
     )
+    data["kakao_approve_mode"] = (
+        "rage"
+        if str(data.get("kakao_approve_mode") or "classic").strip().lower() == "rage"
+        else "classic"
+    )
     data["kakao_timeout"] = _bounded_int(data.get("kakao_timeout"), 30, 5, 120)
     data["kakao_poll_timeout"] = _bounded_int(
         data.get("kakao_poll_timeout"), 45, 15, 300

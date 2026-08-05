@@ -441,6 +441,124 @@ def test_kakao_approve_reuses_supplied_session_and_reports_edge_details(monkeypa
     assert "body=<html>request denied</html>" in result["error"]
 
 
+def test_kakao_approve_modes_preserve_classic_and_rage_behavior(monkeypatch):
+    approve_labels = []
+    approved = threading.Event()
+    approve_barrier = threading.Barrier(2)
+
+    class Response:
+        def __init__(self, payload):
+            self.status_code = 200
+            self.headers = {"Content-Type": "application/json"}
+            self.text = ""
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class Session:
+        def get(self, url, **_kwargs):
+            if "api.stripe.com/v1/payment_pages/" in url and approved.is_set():
+                return Response(
+                    {
+                        "next_action": {
+                            "type": "redirect_to_url",
+                            "redirect_to_url": {"url": "https://pay.nicepay.co.kr/test"},
+                        }
+                    }
+                )
+            return Response({})
+
+        def post(self, url, **_kwargs):
+            if url.endswith("/pre_confirm"):
+                return Response({})
+            if url.endswith("/v1/payment_methods"):
+                return Response({"id": "pm_test"})
+            if url.endswith("/confirm"):
+                return Response({"submission_attempt": {"state": "requires_approval"}})
+            return Response({})
+
+    sessions = {}
+
+    def fake_new_session(proxy):
+        return sessions.setdefault(proxy, Session())
+
+    def fake_approve(*_args, label, **_kwargs):
+        approve_labels.append(label)
+        approve_barrier.wait(timeout=1)
+        if label == "p2":
+            approved.set()
+        return {"label": label, "state": "approved", "error": ""}
+
+    monkeypatch.setenv("KAKAO_APPROVE_WORKERS", "2")
+    monkeypatch.setenv("KAKAO_APPROVE_MODE", "rage")
+    monkeypatch.setattr(kakao_extract, "POLL_TIMEOUT", 1)
+    monkeypatch.setattr(kakao_extract, "new_session", fake_new_session)
+    monkeypatch.setattr(
+        kakao_extract,
+        "create_checkout",
+        lambda *_args, **_kwargs: (
+            "cs_test",
+            "pk_test",
+            {"processor_entity": "openai_llc", "requires_manual_approval": True},
+        ),
+    )
+    monkeypatch.setattr(kakao_extract, "activate_stripe_checkout", lambda *_args: "https://checkout.stripe.com/test")
+    monkeypatch.setattr(kakao_extract, "stripe_init", lambda *_args: ({"init_checksum": "sum"}, "sjs_test"))
+    monkeypatch.setattr(kakao_extract, "inspect_kakao_init", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr(kakao_extract, "update_checkout_promotion", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(kakao_extract, "update_kakao_checkout_taxes", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(kakao_extract, "stripe_update_kakao_tax_region", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        kakao_extract,
+        "random_kakao_billing",
+        lambda *_args: {
+            "name": "Test User",
+            "email": "test@example.com",
+            "country": "KR",
+            "line1": "1 Test-ro",
+            "line2": "",
+            "city": "Seoul",
+            "postal_code": "04524",
+            "state": "Seoul",
+        },
+    )
+    monkeypatch.setattr(kakao_extract, "approve_checkout_once", fake_approve)
+
+    result = kakao_extract.kakao_link(
+        "access-token",
+        "kr-main",
+        "vn-main",
+        "kr-main",
+        approve_proxies=["kr-fallback-1", "kr-fallback-2"],
+        token_prechecked=True,
+    )
+
+    assert sorted(approve_labels) == ["p1", "p2"]
+    assert result["provider_redirect_url"] == "https://pay.nicepay.co.kr/test"
+
+    classic_labels = []
+
+    def fake_classic_approve(*_args, label, **_kwargs):
+        classic_labels.append(label)
+        return {"label": label, "state": "approved", "error": ""}
+
+    monkeypatch.setenv("KAKAO_APPROVE_MODE", "classic")
+    monkeypatch.setattr(kakao_extract, "approve_checkout_once", fake_classic_approve)
+
+    classic_result = kakao_extract.kakao_link(
+        "access-token",
+        "kr-main",
+        "vn-main",
+        "kr-main",
+        approve_proxies=["kr-fallback-1", "kr-fallback-2"],
+        token_prechecked=True,
+    )
+
+    assert classic_labels == ["primary"]
+    assert classic_result["provider_redirect_url"] == "https://pay.nicepay.co.kr/test"
+
+
 def test_kakao_split_mode_passes_preflight_device_id_to_link(monkeypatch):
     captured = {}
 

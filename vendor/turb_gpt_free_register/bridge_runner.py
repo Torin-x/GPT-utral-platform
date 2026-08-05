@@ -1400,6 +1400,11 @@ def run_kakao(request: dict[str, Any]) -> dict[str, Any]:
     os.environ["KAKAO_APPROVE_WORKERS"] = str(
         max(1, min(12, int(config.get("kakao_approve_workers") or 6)))
     )
+    os.environ["KAKAO_APPROVE_MODE"] = (
+        "rage"
+        if str(config.get("kakao_approve_mode") or "classic").strip().lower() == "rage"
+        else "classic"
+    )
     os.environ["KAKAO_PAY_TIMEOUT"] = str(
         max(5, min(120, int(config.get("kakao_timeout") or 30)))
     )

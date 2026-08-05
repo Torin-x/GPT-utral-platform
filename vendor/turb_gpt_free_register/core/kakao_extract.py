@@ -44,6 +44,7 @@ RESULT_DIR = SCRIPT_DIR / "data"
 
 TIMEOUT = max(5, min(120, int(os.environ.get("KAKAO_PAY_TIMEOUT", "30") or "30")))
 POLL_TIMEOUT = max(15, min(300, int(os.environ.get("KAKAO_POLL_TIMEOUT", "45") or "45")))
+APPROVE_LINK_WAIT_SECONDS = 10.0
 APPROVE_RETRY_MAX = max(1, min(10, int(os.environ.get("KAKAO_APPROVE_RETRY_MAX", "1") or "1")))
 STRIPE_VERSION = "2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1"
 STRIPE_RUNTIME = "c00af4ce81"
@@ -1830,8 +1831,10 @@ def kakao_link(
     approve_done = Event()
     approve_finished = Event()
     redirect_found = Event()
+    approve_mode = str(os.environ.get("KAKAO_APPROVE_MODE", "classic") or "classic").strip().lower()
+    poll_params = {"key": publishable_key, **elements_params(stripe_js_id, elements_session_id)}
 
-    if requires_approval:
+    if requires_approval and approve_mode != "rage":
         log(f"{PROVIDER_COUNTRY} OpenAI approve：先复用主 Checkout Session")
         primary_item = approve_checkout_once(
             token,
@@ -1930,8 +1933,165 @@ def kakao_link(
                     if index < len(candidates) and not approve_done.is_set():
                         time.sleep(0.05)
 
+    elif requires_approval:
+        approve_limit = env_int("KAKAO_APPROVE_WORKERS", 6, minimum=1, maximum=12)
+        candidates: list[str] = []
+        seen_candidates: set[str] = set()
+        for proxy in approve_proxies or []:
+            key = normalize_proxy_url(proxy)
+            if not key or key in seen_candidates:
+                continue
+            seen_candidates.add(key)
+            candidates.append(proxy)
+            if len(candidates) >= approve_limit:
+                break
+        if not candidates:
+            candidates = [provider_proxy]
+
+        remaining = [len(candidates)]
+        ready = [0]
+        launch_approve = Event()
+        parent_tag = str(getattr(_log_context, "tag", "") or "")
+        log(
+            f"{PROVIDER_COUNTRY} OpenAI approve 狂暴模式并发出口={len(candidates)}；"
+            f"各出口 approved 后独立等待链接 {APPROVE_LINK_WAIT_SECONDS:g}s，首个出链即停止"
+        )
+
+        def rage_worker(index: int, candidate_proxy: str) -> None:
+            nonlocal redirect, provider_redirect, last_redirect
+            label = f"p{index}"
+            _log_context.tag = f"{parent_tag}[{label}] "
+            bridge_server = None
+            candidate_session = None
+            item: dict[str, Any] | None = None
+            marked_ready = False
+
+            def mark_ready() -> None:
+                nonlocal marked_ready
+                if marked_ready:
+                    return
+                with approve_lock:
+                    ready[0] += 1
+                    marked_ready = True
+                    if ready[0] >= len(candidates):
+                        launch_approve.set()
+
+            try:
+                runtime_proxy = candidate_proxy
+                if approve_outer_proxy:
+                    bridge_server, runtime_proxy = start_chained_proxy_bridge(
+                        candidate_proxy,
+                        approve_outer_proxy,
+                    )
+                candidate_session = new_session(runtime_proxy)
+                me_response = candidate_session.get(
+                    "https://chatgpt.com/backend-api/me",
+                    headers=checkout_api_headers(
+                        token,
+                        "https://chatgpt.com/",
+                        "/backend-api/me",
+                        device_id=device_id,
+                    ),
+                    timeout=min(TIMEOUT, max(5, PREFLIGHT_TIMEOUT)),
+                )
+                if me_response.status_code != 200:
+                    item = {
+                        "label": label,
+                        "state": f"preflight_http_{me_response.status_code}",
+                        "error": response_diagnostic(me_response),
+                    }
+                mark_ready()
+                launch_approve.wait(timeout=max(TIMEOUT, PREFLIGHT_TIMEOUT) + 5)
+                if item is None and not redirect_found.is_set():
+                    item = approve_checkout_once(
+                        token,
+                        checkout_id,
+                        processor_entity,
+                        candidate_proxy,
+                        outer_proxy="",
+                        stop_event=stop_event,
+                        label=label,
+                        device_id=device_id,
+                        session=candidate_session,
+                    )
+                    state = str(item.get("state") or "unknown")
+                    error = str(item.get("error") or "")
+                    log(
+                        f"approve result={state}"
+                        + (f" detail={error[:260]}" if error else "")
+                    )
+                    if state == "approved":
+                        approve_done.set()
+                        deadline = time.time() + APPROVE_LINK_WAIT_SECONDS
+                        while not redirect_found.is_set() and time.time() < deadline:
+                            ensure_running(stop_event)
+                            try:
+                                poll_response = candidate_session.get(
+                                    f"https://api.stripe.com/v1/payment_pages/{checkout_id}",
+                                    params=poll_params,
+                                    headers=stripe_headers(publishable_key, checkout_page),
+                                    timeout=min(8, max(1, int(APPROVE_LINK_WAIT_SECONDS))),
+                                )
+                            except Exception:
+                                time.sleep(0.35)
+                                continue
+                            if poll_response.status_code == 200:
+                                candidate = extract_redirect(poll_response.json() or {})
+                                if candidate:
+                                    try:
+                                        resolved = follow_redirect_chain(
+                                            candidate_session,
+                                            candidate,
+                                            stop_event=stop_event,
+                                        )
+                                    except Exception:
+                                        resolved = candidate
+                                    if is_kakao_provider_url(resolved):
+                                        with approve_lock:
+                                            if not redirect_found.is_set():
+                                                last_redirect = candidate
+                                                redirect = candidate
+                                                provider_redirect = resolved
+                                                redirect_found.set()
+                                        break
+                            time.sleep(0.35)
+                        if not redirect_found.is_set():
+                            item["state"] = "approved_no_redirect"
+                            item["error"] = (
+                                "approved but no provider link within "
+                                f"{APPROVE_LINK_WAIT_SECONDS:g}s"
+                            )
+            except TaskStopped:
+                item = {"label": label, "state": "stopped", "error": ""}
+            except Exception as exc:
+                item = {
+                    "label": label,
+                    "state": "error",
+                    "error": redact_log_text(str(exc))[:500],
+                }
+            finally:
+                mark_ready()
+                with approve_lock:
+                    approve_results.append(
+                        item or {"label": label, "state": "error", "error": "empty result"}
+                    )
+                    remaining[0] -= 1
+                    if remaining[0] <= 0:
+                        approve_finished.set()
+                close_proxy_bridge(bridge_server)
+                _log_context.tag = ""
+
+        for index, candidate_proxy in enumerate(candidates, start=1):
+            thread = threading.Thread(
+                target=rage_worker,
+                args=(index, candidate_proxy),
+                daemon=True,
+                name=f"kakao-approve-rage-{index}",
+            )
+            approve_threads.append(thread)
+            thread.start()
+
     log(f"{PROVIDER_COUNTRY} 轮询 Stripe redirect（最长 {POLL_TIMEOUT}s）")
-    poll_params = {"key": publishable_key, **elements_params(stripe_js_id, elements_session_id)}
 
     def poll_provider_redirect() -> bool:
         nonlocal redirect, provider_redirect, last_redirect
@@ -1968,16 +2128,18 @@ def kakao_link(
     deadline = time.time() + POLL_TIMEOUT
     while not redirect and time.time() < deadline:
         ensure_running(stop_event)
+        if approve_mode == "rage" and approve_finished.is_set():
+            break
         if requires_approval and approve_finished.is_set() and not approve_done.is_set():
             break
-        if poll_provider_redirect():
+        if approve_mode != "rage" and poll_provider_redirect():
             break
         time.sleep(0.35 if approve_done.is_set() else 0.6)
 
     for thread in approve_threads:
         thread.join(timeout=0.5 if redirect else 1.0)
 
-    if not redirect and approve_done.is_set():
+    if not redirect and approve_done.is_set() and approve_mode != "rage":
         log(f"{PROVIDER_COUNTRY} approve 已成功，继续等待 Nicepay 链接物化（最多 12 轮）")
         for _ in range(12):
             ensure_running(stop_event)
