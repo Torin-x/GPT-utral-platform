@@ -9029,7 +9029,16 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
     confirm_state = str(
         confirm_payload.get("result") or confirm_payload.get("status") or ""
     ).strip().lower()
-    if confirm.status_code >= 400 or confirm_state != "approved":
+    approval_states = {
+        "blocked", "requires_approval", "requires-approval", "pending_approval",
+    }
+    needs_approval = confirm.status_code == 409 or confirm_state in approval_states
+    if confirm.status_code >= 400 and not needs_approval:
+        raise RuntimeError(
+            f"菲律宾 GCash confirm failed: HTTP {confirm.status_code} "
+            f"{opll_short_error(str(confirm_payload), 700)}"
+        )
+    if needs_approval:
         # Match the PayPal/local-payment state machine: a preflight state or
         # confirm response is evidence, not a browser-only terminal state.
         try:
@@ -9050,11 +9059,10 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
         last_approve_status = 0
         approval_attempts = 12
         for attempt in range(1, approval_attempts + 1):
-            approve_headers = {
-                "Referer": checkout_page,
-                "x-openai-target-path": "/backend-api/payments/checkout/approve",
-                "x-openai-target-route": "/backend-api/payments/checkout/approve",
-            }
+            # Keep the checkout-page route context used by the PayPal/local
+            # payment implementation. The API-endpoint route can make the
+            # backend lose checkout context and return a generic HTTP 500.
+            approve_headers = dict(route_headers)
             # The current web client requests a fresh Sentinel token for the
             # checkout_session_approval flow before every approval attempt.
             approve_headers.update(opll_gcash_checkout_approval_headers(chatgpt))
@@ -9104,6 +9112,7 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
             raise RuntimeError(
                 "菲律宾 GCash checkout approve 未通过: "
                 f"confirm_http={confirm.status_code}, "
+                f"confirm_result={confirm_state or '-'}, "
                 f"approve_http={last_approve_status}, "
                 + opll_short_error(str(last_approve_payload or confirm_payload), 700)
             )
