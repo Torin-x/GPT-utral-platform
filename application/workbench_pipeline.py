@@ -2981,6 +2981,29 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 bridge_error: Exception | None = None
 
                 def handle_extraction_event(event: dict[str, Any]) -> None:
+                    if module_key == "gcash":
+                        gcash_stage = str(event.get("stage") or "").strip()
+                        if gcash_stage in {
+                            "preflight",
+                            "retrying",
+                            "gcash_checkout",
+                            "gcash_promo",
+                            "gcash_action",
+                            "gcash_done",
+                            "saving",
+                        }:
+                            detail = (
+                                dict(event.get("detail") or {})
+                                if isinstance(event.get("detail"), dict)
+                                else {}
+                            )
+                            final_result["last_stage"] = gcash_stage
+                            final_result["gcash_progress"] = {
+                                "stage": gcash_stage,
+                                "attempt": int(detail.get("attempt") or 0),
+                                "max_attempts": int(detail.get("max_attempts") or 0),
+                                "message": str(event.get("message") or "")[:500],
+                            }
                     _handle_bridge_event(
                         repository,
                         item_id,

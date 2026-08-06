@@ -50,6 +50,7 @@ import { KakaoAccountResults } from '@/components/kakao/KakaoAccountResults'
 import { UpiAccountResults } from '@/components/upi/UpiAccountResults'
 import { useI18n } from '@/lib/i18n-context'
 import { KAKAO_PROGRESS_STAGES, buildKakaoProgress } from '@/lib/kakao-progress'
+import { GCASH_PROGRESS_STAGES, buildGcashProgress } from '@/lib/gcash-progress'
 import { MAX_CODEX_OAUTH_CONCURRENCY } from '@/lib/task-limits'
 import { UPI_PROGRESS_STAGES, buildUpiProgress } from '@/lib/upi-progress'
 import { API_BASE, apiDownload, apiFetch, cn, getAuthToken, triggerBrowserDownload } from '@/lib/utils'
@@ -691,6 +692,9 @@ function getStages(moduleKey: WorkbenchKey, mode: WorkbenchEntryMode) {
   if (moduleKey === 'kakao') {
     return KAKAO_PROGRESS_STAGES.filter((stage) => stage !== 'kakao_subscription_cancel')
   }
+  if (moduleKey === 'gcash') {
+    return [...GCASH_PROGRESS_STAGES]
+  }
   if (mode === 'manual_token') {
     return moduleKey === 'register'
       ? ['parse_credentials', 'validate_credentials', 'save_account']
@@ -731,6 +735,13 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   kakao_subscription_cancel: ['取消续订', 'Cancel renewal'],
   kakao_codex_followup: ['Codex 补跑', 'Codex follow-up'],
   kakao_complete: ['完成', 'Complete'],
+  gcash_account_setup: ['账号准备', 'Account setup'],
+  gcash_preflight: ['代理与预检', 'Proxy and preflight'],
+  gcash_checkout: ['创建 PH Checkout', 'Create PH checkout'],
+  gcash_promotion: ['提交 Promotion', 'Submit promotion'],
+  gcash_action: ['GCash / Adyen', 'GCash / Adyen'],
+  gcash_saving: ['保存提链结果', 'Save link result'],
+  gcash_complete: ['完成', 'Complete'],
   api_payment: ['提交支付 API', 'Submit payment API'],
   promotion: ['VN 优惠验证', 'VN promotion check'],
   provider: ['NL iDEAL Provider', 'NL iDEAL provider'],
@@ -753,10 +764,6 @@ function normalizeStage(value: unknown) {
     checkout: 'extracting',
     promotion: 'extracting',
     provider: 'extracting',
-    gcash_checkout: 'extracting',
-    gcash_promo: 'extracting',
-    gcash_action: 'extracting',
-    gcash_done: 'saving',
     retrying: 'extracting',
     extract: 'extracting',
     result: 'saving',
@@ -766,6 +773,30 @@ function normalizeStage(value: unknown) {
 }
 
 function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
+  const raw = String(value || '').trim().toLowerCase()
+  if (moduleKey === 'gcash') {
+    const aliases: Record<string, string> = {
+      pending: 'gcash_account_setup',
+      queued: 'gcash_account_setup',
+      claimed: 'gcash_account_setup',
+      preparing: 'gcash_account_setup',
+      registering: 'gcash_account_setup',
+      credential_ready: 'gcash_account_setup',
+      parse_credentials: 'gcash_account_setup',
+      select_accounts: 'gcash_account_setup',
+      preflight: 'gcash_preflight',
+      retrying: 'gcash_preflight',
+      gcash_checkout: 'gcash_checkout',
+      gcash_promo: 'gcash_promotion',
+      gcash_promotion: 'gcash_promotion',
+      extracting: 'gcash_action',
+      gcash_action: 'gcash_action',
+      gcash_done: 'gcash_saving',
+      saving: 'gcash_saving',
+      completed: 'gcash_complete',
+    }
+    return aliases[raw] || raw
+  }
   const stage = normalizeStage(value)
   if (moduleKey === 'kakao') {
     const aliases: Record<string, string> = {
@@ -840,6 +871,7 @@ function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
 }
 
 function resolveItemStage(item: any, moduleKey: WorkbenchKey, stages: string[]) {
+  if (moduleKey === 'gcash') return buildGcashProgress(item).currentStage
   const result = runItemResult(item)
   const status = String(item?.status || '')
   const persistedFailureStage = ['failed', 'cancelled', 'interrupted'].includes(status) ? result.failed_stage || result.last_stage : ''
@@ -858,6 +890,7 @@ function resolveItemStage(item: any, moduleKey: WorkbenchKey, stages: string[]) 
 }
 
 function itemProgressPercent(item: any, moduleKey: WorkbenchKey, stages: string[]) {
+  if (moduleKey === 'gcash') return buildGcashProgress(item).progress
   const status = String(item?.status || '')
   if (status === 'succeeded') return 100
   const stage = resolveItemStage(item, moduleKey, stages)
@@ -2509,7 +2542,8 @@ function StageProgress({ stages, currentStage, status, language, stageResults = 
   language: string
   stageResults?: Record<string, any>
 }) {
-  const normalized = normalizeStage(currentStage)
+  const rawStage = String(currentStage || '').trim().toLowerCase()
+  const normalized = stages.includes(rawStage) ? rawStage : normalizeStage(rawStage)
   const currentIndex = Math.max(0, stages.indexOf(normalized))
   const terminalSuccess = ['succeeded', 'partially_succeeded'].includes(status)
   const failed = status === 'failed'
@@ -4025,6 +4059,9 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
         codex: upiCodexByAccount[String(activeItem?.account_id || runItemResult(activeItem).account_id || '')],
       })
     : null
+  const activeGcashProgress = moduleKey === 'gcash' && activeItem
+    ? buildGcashProgress(activeItem)
+    : null
   const itemResult = activeItem?.result && typeof activeItem.result === 'object'
     ? activeItem.result
     : activeItem?.result_summary_json && typeof activeItem.result_summary_json === 'object'
@@ -4032,7 +4069,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       : {}
   const activeItemStatus = String(activeItem?.status || runStatus || '')
   const persistedFailureStage = ['failed', 'cancelled', 'interrupted'].includes(activeItemStatus) ? itemResult.failed_stage || itemResult.last_stage : ''
-  let currentStage = activeUpiProgress?.currentStage || activeKakaoProgress?.currentStage || normalizeWorkbenchStage(persistedFailureStage || activeItem?.stage || run?.current_stage || task?.stage || run?.stage || stages[0], moduleKey)
+  let currentStage = activeUpiProgress?.currentStage || activeKakaoProgress?.currentStage || activeGcashProgress?.currentStage || normalizeWorkbenchStage(persistedFailureStage || activeItem?.stage || run?.current_stage || task?.stage || run?.stage || stages[0], moduleKey)
   if (moduleKey === 'upi' && !stages.includes(currentStage)) {
     if (activeItemStatus === 'succeeded') currentStage = 'upi_complete'
     else if (itemResult.postflight_plan) currentStage = 'upi_plus_recheck'
@@ -4058,13 +4095,15 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     : Math.min(total || success + failed, success + failed)
   const progressPercent = total > 0 ? Math.round((completed / total) * 100) : runStatus === 'succeeded' ? 100 : 0
   const selectedProgressPercent = activeItem
-    ? activeUpiProgress?.progress ?? activeKakaoProgress?.progress ?? itemProgressPercent(activeItem, moduleKey, stages)
+    ? activeUpiProgress?.progress ?? activeKakaoProgress?.progress ?? activeGcashProgress?.progress ?? itemProgressPercent(activeItem, moduleKey, stages)
     : progressPercent
   const codexProgressVisible = currentStage === 'upi_codex_followup' || currentStage === 'kakao_codex_followup'
   const activeCodexStatus = activeUpiProgress?.codexStatus || activeKakaoProgress?.codexStatus || 'not_run'
   const codexProgressRunning = codexProgressVisible && ['queued', 'running'].includes(activeCodexStatus)
   const codexProgressFailed = codexProgressVisible && ['failed', 'deactivated'].includes(activeCodexStatus)
-  const progressHeadline = codexProgressVisible
+  const progressHeadline = activeGcashProgress
+    ? text(language, activeGcashProgress.labelZh, activeGcashProgress.labelEn)
+    : codexProgressVisible
     ? codexProgressLabel(activeCodexStatus, language)
     : statusLabel(activeItemStatus || runStatus, language)
   const progressAccountItem = moduleKey === 'register' ? selectedProgressItem : activeItem
@@ -4660,7 +4699,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             ) : (
               <div className="mt-4 rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">{run ? text(language, '当前没有正在执行的账号；可在下方结果表查看每个账号的进度与结果。', 'No account is active; review per-account progress and results in the table below.') : text(language, '任务启动后，这里会按并发账号分别显示进度。', 'Per-account progress will appear here after the run starts.')}</div>
             ) : (
-              <div className="mt-4"><StageProgress stages={stages} currentStage={currentStage} status={activeItemStatus || runStatus} language={language} /></div>
+              <div className="mt-4"><StageProgress stages={stages} currentStage={currentStage} status={activeItemStatus || runStatus} language={language} stageResults={activeGcashProgress?.stageResults} /></div>
             )}
           </Card>
         </div>

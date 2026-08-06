@@ -29,6 +29,7 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import { GCASH_PROGRESS_STAGES, GCASH_STAGE_META, buildGcashProgress } from '@/lib/gcash-progress'
 import { buildKakaoProgress, type KakaoProgressModel, type KakaoStageState, type KakaoWorkflowStatus } from '@/lib/kakao-progress'
 import { apiFetch, cn } from '@/lib/utils'
 
@@ -438,6 +439,7 @@ function buildAccountMeta(
     codexEnabled,
     codex,
   })
+  const gcashProgress = linkOnly ? buildGcashProgress(item) : null
   const codexStatus = progressModel.codexStatus
   const workflowStatus = progressModel.status
   const accountPool = item?.account_pool && typeof item.account_pool === 'object' ? item.account_pool : {}
@@ -527,12 +529,37 @@ function buildAccountMeta(
     { key: 'plus_recheck', zh: 'Plus 复检', en: 'Plus verification', valueZh: plusState.valueZh, valueEn: plusState.valueEn, tone: stageTone(progressModel.stageStates.kakao_plus_recheck), elapsed: stageElapsed(result, ['plus_recheck'], now, plusActive), timingKeys: ['plus_recheck'], active: plusActive },
     { key: 'codex_followup', zh: 'Codex 补跑', en: 'Codex follow-up', valueZh: codexState.valueZh, valueEn: codexState.valueEn, tone: stageTone(progressModel.stageStates.kakao_codex_followup), elapsed: codexDuration !== '—' ? codexDuration : stageElapsed(result, ['codex_followup'], now, codexActive), timingKeys: ['codex_followup'], active: codexActive },
   ]
+  const gcashStages: StageState[] = gcashProgress
+    ? GCASH_PROGRESS_STAGES.filter((stage) => stage !== 'gcash_complete').map((stage) => {
+        const state = gcashProgress.stageStates[stage]
+        const meta = GCASH_STAGE_META[stage]
+        const activeStage = state === 'active'
+        return {
+          key: stage,
+          zh: meta.zh,
+          en: meta.en,
+          valueZh: state === 'success' ? '完成' : state === 'active' ? '处理中' : state === 'error' ? '失败' : state === 'warning' ? '已停止' : '未执行',
+          valueEn: state === 'success' ? 'Completed' : state === 'active' ? 'In progress' : state === 'error' ? 'Failed' : state === 'warning' ? 'Stopped' : 'Not run',
+          tone: stageTone(state),
+          elapsed: stageElapsed(result, meta.timingKeys, now, activeStage),
+          timingKeys: meta.timingKeys,
+          active: activeStage,
+        }
+      })
+    : []
 
   const post = linkOnly ? [] : [paymentState, plusState, codexState]
-  const fullComplete = linkOnly ? Boolean(url) : progressModel.stageStates.kakao_complete === 'success'
+  const fullComplete = linkOnly ? gcashProgress?.tone === 'success' : progressModel.stageStates.kakao_complete === 'success'
   const primaryComplete = progressModel.linkOnlyComplete || workflowStatus === 'completed'
   const workflowLabel = KAKAO_STATUS_LABELS[workflowStatus]
-  const mainLabel = primaryComplete
+  const mainLabel = gcashProgress
+    ? {
+        zh: gcashProgress.labelZh,
+        en: gcashProgress.labelEn,
+        tone: gcashProgress.tone as StateTone,
+        progress: gcashProgress.progress,
+      }
+    : primaryComplete
     ? {
         zh: fullComplete ? '全流程完成' : '主流程完成',
         en: fullComplete ? 'Full workflow complete' : 'Main flow complete',
@@ -574,7 +601,7 @@ function buildAccountMeta(
     elapsed: formatDuration(item?.started_at, finishedAt, now, active),
     activity: formatActivity(item?.updated_at || item?.finished_at || item?.started_at, language, now),
     post,
-    stages: linkOnly ? stages.slice(0, 3) : stages,
+    stages: linkOnly ? gcashStages : stages,
     fullComplete,
     needsAttention,
     paymentIssue,

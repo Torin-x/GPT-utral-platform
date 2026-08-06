@@ -124,10 +124,26 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
     repository, run, stored = _seed_run("gcash", "manual_token", 1)
     operations = []
 
-    def fake_bridge(operation, *, config, **_kwargs):
+    def fake_bridge(operation, *, config, on_event=None, **_kwargs):
         operations.append(operation)
         assert config["gcash_checkout_proxy_pool"] == "http://ph.example:8080"
         assert config["gcash_promotion_proxy_pool"] == "http://promo.example:8080"
+        assert on_event is not None
+        for stage, attempt in (
+            ("preflight", 1),
+            ("gcash_checkout", 1),
+            ("gcash_promo", 1),
+            ("gcash_action", 1),
+            ("gcash_done", 1),
+        ):
+            on_event(
+                {
+                    "type": "progress",
+                    "stage": stage,
+                    "message": stage,
+                    "detail": {"attempt": attempt, "max_attempts": 3},
+                }
+            )
         return {
             "ok": True,
             "link": "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect?redirectData=test",
@@ -184,6 +200,13 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
     assert logger.finished == "succeeded"
     saved = repository.list_items(run.id, include_secret=True)[0]
     assert saved["result"]["checkout_id"] == "oaics_test"
+    assert saved["result"]["last_stage"] == "gcash_done"
+    assert saved["result"]["gcash_progress"] == {
+        "stage": "gcash_done",
+        "attempt": 1,
+        "max_attempts": 3,
+        "message": "gcash_done",
+    }
     assert saved["result"]["link"].startswith(
         "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect"
     )
