@@ -80,10 +80,16 @@ def test_codex_and_link_payment_use_independent_runtime_lanes(monkeypatch):
         {"module_key": "ideal", "items": [{"account_id": 103}]},
         "chatgpt",
     )
+    paypal = task_runtime_lane(
+        TASK_TYPE_WORKBENCH_PIPELINE,
+        {"module_key": "paypal", "items": [{"account_id": 104}]},
+        "chatgpt",
+    )
 
     assert codex == {"lane": "codex_oauth", "capacity": 3, "weight": 1}
     assert link == {"lane": "link_payment", "capacity": 1, "weight": 1}
     assert ideal == link
+    assert paypal == link
 
 
 def test_explicit_codex_queue_concurrency_overrides_saved_capacity(monkeypatch):

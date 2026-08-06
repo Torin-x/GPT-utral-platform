@@ -40,6 +40,62 @@ def normalize_proxy_lines(value: str) -> list[str]:
     return result
 
 
+def normalize_paypal_proxy_lines(value: str) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    text = str(value or "").replace("\\r\\n", "\n").replace("\\n", "\n")
+    for raw in text.splitlines():
+        line = raw.strip().strip('"\'`').rstrip(",;")
+        if not line or line.startswith("#"):
+            continue
+
+        scheme = ""
+        authority = line
+        if "://" in line:
+            scheme, authority = line.split("://", 1)
+            scheme = f"{scheme.lower()}://"
+
+        if "@" not in authority:
+            parts = authority.split(":")
+            if len(parts) >= 4 and parts[1].isdigit():
+                host, port, username = parts[0], parts[1], parts[2]
+                password = ":".join(parts[3:])
+                authority = f"{username}:{password}@{host}:{port}"
+            elif len(parts) >= 4 and parts[-1].isdigit():
+                username = parts[0]
+                password = ":".join(parts[1:-2])
+                host, port = parts[-2], parts[-1]
+                authority = f"{username}:{password}@{host}:{port}"
+
+        normalized = f"{scheme}{authority}"
+        parsed = urlsplit(normalized if scheme else f"socks5h://{normalized}")
+        if not parsed.hostname:
+            raise ValueError("proxy is missing a host")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("proxy has an invalid port") from exc
+        if port is None:
+            if ":" in normalized:
+                raise ValueError("proxy is missing a port")
+            if normalized.lower() in seen:
+                continue
+            result.append(normalized)
+            seen.add(normalized.lower())
+            continue
+
+        key = normalized.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(normalized)
+    return result
+
+
+def normalized_paypal_proxy_pool(value: str) -> str:
+    return "\n".join(normalize_paypal_proxy_lines(value))
+
+
 def normalize_upi_proxy_lines(value: str) -> list[str]:
     """Runtime form matching the frozen UPI adapter exactly."""
 

@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { apiFetch } from '@/lib/utils'
 
-export type WorkbenchKey = 'register' | 'pix' | 'upi' | 'kakao' | 'ideal'
+export type WorkbenchKey = 'register' | 'pix' | 'upi' | 'kakao' | 'ideal' | 'paypal'
 export type WorkbenchEntryMode = 'auto_register' | 'existing_accounts' | 'manual_token'
 
 export type LocalWorkbenchManifest = {
@@ -91,11 +91,19 @@ export const FALLBACK_WORKBENCHES: WorkbenchManifest[] = [
     order: 50,
     entry_modes: ['existing_accounts', 'manual_token'],
   },
+  {
+    key: 'paypal',
+    title: 'PayPal 提链',
+    route: '/workbench/paypal',
+    description: '21 国账单轮转，主代理贯穿完整链路、跨区代理仅用于 Promotion，输出 PayPal BA 或 Stripe PM redirect',
+    order: 60,
+    entry_modes: ['existing_accounts', 'manual_token'],
+  },
 ]
 
 function normalizeManifest(item: any): WorkbenchManifest | null {
   const key = String(item?.key || item?.module_key || '') as WorkbenchKey
-  if (!['register', 'pix', 'upi', 'kakao', 'ideal'].includes(key)) return null
+  if (!['register', 'pix', 'upi', 'kakao', 'ideal', 'paypal'].includes(key)) return null
   const fallback = FALLBACK_WORKBENCHES.find((entry) => entry.key === key)!
   return {
     ...fallback,

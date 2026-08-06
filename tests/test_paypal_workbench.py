@@ -1,0 +1,513 @@
+from __future__ import annotations
+
+from contextlib import ExitStack
+import hashlib
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from application.workbenches import WorkbenchesService
+from infrastructure.workbench_proxy_cursors import ProxyPoolReservation
+from vendor.turb_gpt_free_register.core import paypal_extract
+from workbenches.paypal_711proxy import build_711proxy_url, regional_711_username
+from workbenches.paypal_config import (
+    PAYPAL_GLOBAL_BILLING_COUNTRIES,
+    PAYPAL_GLOBAL_FLOW_BUILD,
+    PAYPAL_GLOBAL_PAYMENT_LOCALES,
+    canonical_paypal_config,
+)
+from workbenches.paypal_proxy_allocator import reserve_paypal_proxy_assignments
+from workbenches.registry import list_workbenches
+
+
+SOURCE_ROOT = (
+    Path(__file__).resolve().parent.parent
+    / "vendor"
+    / "turb_gpt_free_register"
+    / "paypal_global_rotation_source"
+)
+
+
+class FakeCursorRepository:
+    def __init__(self) -> None:
+        self.module_key = ""
+        self.roles: list[str] = []
+
+    def reserve_many(self, _profile_id, requests, *, module_key="upi"):
+        self.module_key = module_key
+        self.roles = [request.role for request in requests]
+        return {
+            request.role: ProxyPoolReservation(
+                role=request.role,
+                fingerprint=f"fp-{request.role}",
+                pool_size=len(str(request.pool).splitlines()),
+                reserved=request.reserve_count,
+                start=0,
+                end=request.reserve_count,
+                next_index=request.reserve_count,
+            )
+            for request in requests
+        }
+
+
+def _proxy(country: str, index: int) -> str:
+    return f"http://user:pass@{country.lower()}{index}.example:10000"
+
+
+def test_vendored_paypal_source_manifest_matches_every_file():
+    manifest = SOURCE_ROOT / "SOURCE_MANIFEST.sha256"
+    assert manifest.is_file()
+
+    checked = 0
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        expected, relative = line.split(maxsplit=1)
+        source_file = SOURCE_ROOT / relative.strip()
+        assert source_file.is_file(), relative
+        assert hashlib.sha256(source_file.read_bytes()).hexdigest() == expected
+        checked += 1
+
+    assert checked >= 10
+
+
+def test_paypal_source_contract_matches_workbench_constants():
+    core = paypal_extract.load_paypal_global_source_core()
+
+    assert tuple(sorted(core.PAYPAL_GLOBAL_BILLING_COUNTRIES)) == tuple(
+        sorted(PAYPAL_GLOBAL_BILLING_COUNTRIES)
+    )
+    assert tuple(sorted(core.PAYPAL_GLOBAL_PAYMENT_LOCALES)) == tuple(
+        sorted(PAYPAL_GLOBAL_PAYMENT_LOCALES)
+    )
+    assert len(core.PAYPAL_GLOBAL_BILLING_COUNTRIES) == 21
+    assert len(core.PAYPAL_GLOBAL_PAYMENT_LOCALES) == 11
+    assert core.PAYPAL_GLOBAL_FLOW_BUILD == PAYPAL_GLOBAL_FLOW_BUILD
+    assert PAYPAL_GLOBAL_FLOW_BUILD == (
+        "explicit_pm_fallback_v7_ba_or_pm_compact403_21country_ba_bh_20260728"
+    )
+
+
+def test_paypal_manifest_and_legacy_profile_migrate_to_global_rotation():
+    manifest = next(item for item in list_workbenches() if item["key"] == "paypal")
+    config = canonical_paypal_config(
+        {
+            "paypal_gb_proxy_pool": "gb-a\ngb-b",
+            "paypal_jp_proxy_pool": "jp-a\njp-b",
+            "paypal_checkout_country": "UK",
+            "paypal_max_attempts": 999,
+            "paypal_timeout": 1,
+            "paypal_outer_proxy": "auto",
+        }
+    )
+
+    assert manifest["route"] == "/workbench/paypal"
+    assert manifest["entry_modes"] == ["existing_accounts", "manual_token"]
+    assert config["paypal_main_proxy_pool"] == "gb-a\ngb-b"
+    assert config["paypal_promotion_proxy_pool"] == "jp-a\njp-b"
+    assert config["paypal_billing_country"] == "GB"
+    assert config["paypal_main_country"] == "GB"
+    assert "paypal_promotion_country" not in config
+    assert config["paypal_max_attempts"] == 500
+    assert config["paypal_result_mode"] == "ba_or_pm"
+    assert config["paypal_flow_build"] == PAYPAL_GLOBAL_FLOW_BUILD
+    for obsolete in (
+        "paypal_gb_proxy_pool",
+        "paypal_jp_proxy_pool",
+        "paypal_checkout_country",
+        "paypal_timeout",
+        "paypal_outer_proxy",
+    ):
+        assert obsolete not in config
+
+
+def test_paypal_config_accepts_all_source_controls_and_defaults_to_jp():
+    config = canonical_paypal_config(
+        {
+            "paypal_billing_country": "BH",
+            "paypal_payment_locale": "pt-BR",
+            "paypal_billing_email": " billing@example.com ",
+            "paypal_chatgpt_cookie": " session=example ",
+            "paypal_max_attempts": 0,
+        }
+    )
+    defaulted = canonical_paypal_config({})
+
+    assert config["paypal_billing_country"] == "BH"
+    assert config["paypal_payment_locale"] == "pt-BR"
+    assert config["paypal_billing_email"] == "billing@example.com"
+    assert config["paypal_chatgpt_cookie"] == "session=example"
+    assert config["paypal_max_attempts"] == 1
+    assert defaulted["paypal_billing_country"] == "JP"
+    assert defaulted["paypal_payment_locale"] == "en"
+    assert defaulted["paypal_max_attempts"] == 100
+
+
+def test_paypal_config_accepts_common_proxy_export_formats():
+    config = canonical_paypal_config(
+        {
+            "paypal_main_proxy_pool": "\n".join(
+                [
+                    "user:pass:gateway.example:10000",
+                    "gateway.example:10001:user:pass",
+                    "user:pass@gateway.example:10002",
+                    "http://user:pass@gateway.example:10003",
+                ]
+            ),
+            "paypal_promotion_proxy_pool": "user:pass:promo.example:10000",
+        }
+    )
+
+    assert config["paypal_main_proxy_pool"].splitlines() == [
+        "user:pass@gateway.example:10000",
+        "user:pass@gateway.example:10001",
+        "user:pass@gateway.example:10002",
+        "http://user:pass@gateway.example:10003",
+    ]
+    assert config["paypal_promotion_proxy_pool"] == (
+        "user:pass@promo.example:10000"
+    )
+
+
+def test_paypal_profile_api_migrates_legacy_keys(client):
+    saved = client.put(
+        "/api/workbenches/paypal/profile",
+        json={
+            "config": {
+                "paypal_gb_proxy_pool": "http://gb.example:10000",
+                "paypal_jp_proxy_pool": "http://jp.example:10000",
+                "paypal_checkout_country": "GB",
+                "paypal_timeout": 240,
+            },
+            "expected_revision": 0,
+        },
+    )
+
+    assert saved.status_code == 200
+    config = saved.json()["profile"]["config"]
+    assert config["paypal_main_proxy_pool"] == "http://gb.example:10000"
+    assert config["paypal_promotion_proxy_pool"] == "http://jp.example:10000"
+    assert config["paypal_billing_country"] == "GB"
+    assert config["paypal_max_attempts"] == 100
+    assert "paypal_gb_proxy_pool" not in config
+    assert "paypal_jp_proxy_pool" not in config
+    assert "paypal_timeout" not in config
+
+    loaded = client.get("/api/workbenches/paypal/profile")
+    assert loaded.status_code == 200
+    assert loaded.json()["profile"]["config"] == config
+
+
+def test_paypal_promotion_proxy_test_accepts_cross_region_preflight(monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_preflight(proxy_pool, **kwargs):
+        captured["proxy_pool"] = proxy_pool
+        captured.update(kwargs)
+        return {
+            "ok": True,
+            "total": 1,
+            "success_count": 1,
+            "failure_count": 0,
+            "results": [],
+        }
+
+    monkeypatch.setattr(
+        "workbenches.kakao_proxy_preflight.preflight_kakao_proxy_pool",
+        fake_preflight,
+    )
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "",
+    )
+    service = WorkbenchesService()
+    service.repository = SimpleNamespace(get_profile=lambda _module_key: None)
+
+    result = service.test_proxy_pool(
+        {
+            "proxy_pool": "http://user:pass@jp.example:10000",
+            "kind": "paypal_promotion",
+            "sample_size": 1,
+        }
+    )
+
+    assert result["ok"] is True
+    assert captured["role"] == "promotion"
+    assert captured["expected_country"] == ""
+    assert captured["allow_any_country"] is True
+    assert captured["outer_proxy"] == ""
+
+
+def test_paypal_proxy_test_normalizes_four_field_export(monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_preflight(proxy_pool, **kwargs):
+        captured["proxy_pool"] = proxy_pool
+        captured.update(kwargs)
+        return {"ok": True, "total": 1, "success_count": 1, "failure_count": 0, "results": []}
+
+    monkeypatch.setattr(
+        "workbenches.kakao_proxy_preflight.preflight_kakao_proxy_pool",
+        fake_preflight,
+    )
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "",
+    )
+    service = WorkbenchesService()
+    service.repository = SimpleNamespace(get_profile=lambda _module_key: None)
+
+    result = service.test_proxy_pool(
+        {
+            "proxy_pool": "user:pass:jp.example:10000",
+            "kind": "paypal_promotion",
+            "sample_size": 1,
+        }
+    )
+
+    assert result["ok"] is True
+    assert captured["proxy_pool"] == "user:pass@jp.example:10000"
+
+
+def test_paypal_allocator_reserves_separate_main_and_promotion_windows():
+    repository = FakeCursorRepository()
+    assignments, usage = reserve_paypal_proxy_assignments(
+        17,
+        {
+            "paypal_main_proxy_pool": "\n".join(
+                _proxy("GB", index) for index in range(6)
+            ),
+            "paypal_promotion_proxy_pool": "\n".join(
+                _proxy("JP", index) for index in range(6)
+            ),
+            "paypal_max_attempts": 3,
+        },
+        2,
+        repository=repository,
+    )
+
+    assert repository.module_key == "paypal"
+    assert repository.roles == ["channel", "promotion"]
+    assert assignments[0]["paypal_main_proxy_pool"].splitlines()[0] == _proxy(
+        "GB", 0
+    )
+    assert assignments[1]["paypal_main_proxy_pool"].splitlines()[0] == _proxy(
+        "GB", 3
+    )
+    assert assignments[0]["paypal_promotion_proxy_pool"].splitlines()[0] == _proxy(
+        "JP", 0
+    )
+    assert assignments[1]["paypal_promotion_proxy_pool"].splitlines()[0] == _proxy(
+        "JP", 3
+    )
+    assert usage["main"]["nodes_per_account"] == 3
+    assert usage["promotion"]["nodes_per_account"] == 3
+
+
+def test_711proxy_builder_rewrites_region_and_sticky_session_without_exposing_defaults():
+    base = "USER-demo-zone-custom-session-old-sessTime-5-sessAuto-1"
+    username = regional_711_username(
+        base,
+        "GB",
+        session_id="gb-session",
+        session_minutes=180,
+    )
+    proxy = build_711proxy_url(
+        host="gateway.example",
+        port=10000,
+        username=base,
+        password="secret",
+        country="JP",
+        session_id="jp-session",
+    )
+
+    assert "-region-GB-session-gb-session-sessTime-180-sessAuto-1" in username
+    assert "-region-JP-session-jp-session-sessTime-180-sessAuto-1" in proxy
+    assert proxy.startswith("http://")
+
+
+@pytest.mark.parametrize(
+    ("result_kind", "link"),
+    [
+        ("ba", "https://www.paypal.com/agreements/approve?ba_token=BA-TEST"),
+        ("pm_redirect", "https://pm-redirects.stripe.com/redirect/test"),
+    ],
+)
+def test_paypal_adapter_invokes_exact_source_flow_and_accepts_ba_or_pm(
+    monkeypatch, result_kind, link
+):
+    captured: dict[str, object] = {}
+    progress: list[tuple[str, str]] = []
+
+    def generate(access_token, mode, country_proxy, **kwargs):
+        captured.update(
+            {
+                "access_token": access_token,
+                "mode": mode,
+                "country_proxy": country_proxy,
+                "promo_proxy": kwargs.get("provider_proxy_url"),
+                **kwargs,
+            }
+        )
+        kwargs["progress_callback"](
+            {
+                "stage_key": "paypal_global_checkout",
+                "stage_label": "checkout created",
+            }
+        )
+        return {
+            "long_url": link,
+            "paypal_result_kind": result_kind,
+            "billing_country": "GB",
+            "payment_locale": "en",
+        }
+
+    fake_core = SimpleNamespace(
+        PAYPAL_GLOBAL_FLOW_BUILD=PAYPAL_GLOBAL_FLOW_BUILD,
+        normalize_paypal_global_billing_country=lambda value: str(value).upper(),
+        normalize_paypal_global_payment_locale=lambda value: str(value),
+        normalize_proxy_url=lambda value, default_scheme="socks5h": value,
+        randomize_proxy_sid=lambda value: value,
+        mask_proxy_url=lambda value: value.replace("user:pass", "***:***"),
+        generate_payment_link=generate,
+    )
+    monkeypatch.setattr(
+        paypal_extract,
+        "load_paypal_global_source_core",
+        lambda: fake_core,
+    )
+
+    result = paypal_extract.run_paypal_extract(
+        token="AT-TEST",
+        main_proxy_pool="http://user:pass@gb.example:10000",
+        promotion_proxy_pool="http://user:pass@jp.example:10000",
+        max_attempts=7,
+        billing_country="GB",
+        payment_locale="en",
+        billing_email="billing@example.com",
+        chatgpt_cookie="session=example",
+        run_item_id=42,
+        progress=lambda stage, message: progress.append((stage, message)),
+    )
+
+    assert captured["access_token"] == "AT-TEST"
+    assert captured["mode"] == "PAYPAL全球轮转"
+    assert captured["country_proxy"] == "http://user:pass@gb.example:10000"
+    assert captured["promo_proxy"] == "http://user:pass@jp.example:10000"
+    assert captured["paypal_billing_country"] == "GB"
+    assert captured["paypal_payment_locale"] == "en"
+    assert captured["paypal_billing_email"] == "billing@example.com"
+    assert captured["chatgpt_cookie"] == "session=example"
+    assert result["link"] == link
+    assert result["extraction"]["paypal_result_kind"] == result_kind
+    assert result["extraction"]["source_flow_build"] == PAYPAL_GLOBAL_FLOW_BUILD
+    assert result["extraction"]["route"] == "main -> promotion -> main"
+    assert result["extraction"]["run_item_id"] == 42
+    assert ("paypal_global_checkout", "checkout created") in progress
+
+
+def test_exact_source_routes_gb_main_proxy_through_checkout_and_resolution_with_jp_promotion():
+    core = paypal_extract.load_paypal_global_source_core()
+    main_proxy = "http://user-region-GB-session-main:pass@proxy.example:10000"
+    promotion_proxy = "http://user-region-JP-session-promo:pass@proxy.example:10000"
+    stripe_session = object()
+    pm_redirect = "https://pm-redirects.stripe.com/redirect/test-route"
+    paypal_link = "https://www.paypal.com/agreements/approve?ba_token=BA-ROUTE"
+    billing = {
+        "name": "Test Buyer",
+        "email": "buyer@example.net",
+        "phone": "+441234567890",
+        "country": "GB",
+        "line1": "1 Test Street",
+        "city": "London",
+        "state": "England",
+        "postal_code": "SW1A 1AA",
+    }
+    checkout = {
+        "cs_id": "cs_test_route",
+        "checkout_id": "cs_test_route",
+        "processor_entity": "openai_ie",
+        "stripe_publishable_key": "pk_test",
+        "billing_country": "GB",
+        "currency": "GBP",
+    }
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch.object(core, "opll_generate_paypal_global_profile", return_value=billing)
+        )
+        create = stack.enter_context(
+            patch.object(core, "opll_create_checkout", return_value=checkout)
+        )
+        promotion = stack.enter_context(
+            patch.object(
+                core,
+                "opll_chatgpt_checkout_update_promotion",
+                return_value={"success": True},
+            )
+        )
+        build_stripe = stack.enter_context(
+            patch.object(core, "opll_build_stripe_session", return_value=stripe_session)
+        )
+        stripe_init = stack.enter_context(
+            patch.object(
+                core,
+                "opll_stripe_init",
+                return_value={
+                    "stripe_hosted_url": "https://checkout.stripe.test/c/pay/cs_test_route",
+                    "payment_method_types": ["paypal"],
+                },
+            )
+        )
+        stack.enter_context(
+            patch.object(core, "opll_stripe_amount_info", return_value=("0", "test"))
+        )
+        stack.enter_context(
+            patch.object(core, "opll_collect_payment_method_types", return_value=["paypal"])
+        )
+        stack.enter_context(
+            patch.object(
+                core,
+                "opll_stripe_context",
+                return_value={"currency": "gbp", "checkout_amount": "0"},
+            )
+        )
+        tax = stack.enter_context(
+            patch.object(
+                core,
+                "opll_stripe_update_tax_region",
+                return_value={"payment_method_types": ["paypal"]},
+            )
+        )
+        confirm = stack.enter_context(
+            patch.object(core, "opll_stripe_confirm_paypal_inline", return_value={})
+        )
+        stack.enter_context(patch.object(core, "opll_find_submission_attempt", return_value={}))
+        approve = stack.enter_context(
+            patch.object(core, "opll_redirect_url_after_confirm", return_value=pm_redirect)
+        )
+        resolve = stack.enter_context(
+            patch.object(core, "opll_resolve_external_redirect", return_value=paypal_link)
+        )
+
+        result = core.generate_opll_paypal_global_rotation_link(
+            "TOKEN",
+            main_proxy,
+            promotion_proxy,
+            billing_country="GB",
+            payment_locale="en",
+        )
+
+    assert create.call_args.args[3] == main_proxy
+    assert promotion.call_args.args[2] == promotion_proxy
+    build_stripe.assert_called_once_with(main_proxy)
+    assert stripe_init.call_args.args[3] == main_proxy
+    assert tax.call_args.args[0] is stripe_session
+    assert confirm.call_args.args[0] is stripe_session
+    assert approve.call_args.args[1] is stripe_session
+    assert approve.call_args.args[7] == main_proxy
+    resolve.assert_called_once_with(stripe_session, pm_redirect)
+    assert result["long_url"] == paypal_link
+    assert result["paypal_result_kind"] == "ba"

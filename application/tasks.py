@@ -260,7 +260,7 @@ def task_runtime_lane(
         }
     if task_type == TASK_TYPE_WORKBENCH_PIPELINE and str(
         payload.get("module_key") or ""
-    ).strip().lower() in {"pix", "upi", "kakao", "ideal"}:
+    ).strip().lower() in {"pix", "upi", "kakao", "ideal", "paypal"}:
         return {"lane": "link_payment", "capacity": 1, "weight": 1}
     normalized_platform = str(platform or payload.get("platform") or "default").strip()
     return {
@@ -1072,12 +1072,30 @@ def _execute_workbench_pipeline_task(payload: dict[str, Any], logger: TaskLogger
             try:
                 from infrastructure.workbenches_repository import WorkbenchesRepository
 
-                WorkbenchesRepository().update_run(
+                repository = WorkbenchesRepository()
+                finished_at = _utcnow()
+                for item in repository.list_items(run_id, include_secret=False):
+                    if str(item.get("status") or "").strip().lower() not in {
+                        "queued",
+                        "pending",
+                        "running",
+                        "cancel_requested",
+                    }:
+                        continue
+                    repository.update_item(
+                        int(item["id"]),
+                        status="failed",
+                        stage="completed",
+                        error_code="task_failed",
+                        error_message=error,
+                        finished_at=finished_at,
+                    )
+                repository.update_run(
                     run_id,
                     status="failed",
                     stage="completed",
                     error_count=max(1, len(payload.get("items") or [])),
-                    finished_at=_utcnow(),
+                    finished_at=finished_at,
                 )
             except Exception:
                 pass

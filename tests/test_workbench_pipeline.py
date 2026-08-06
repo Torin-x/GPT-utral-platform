@@ -238,6 +238,85 @@ def test_ideal_pipeline_dispatches_extract_and_saves_link(monkeypatch):
     assert saved["result"]["link"] == "https://pay.ideal.nl/transactions/test-ideal"
 
 
+def test_paypal_pipeline_dispatches_extract_and_saves_ba_link(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from services import workbench_backup
+    from workbenches import paypal_proxy_allocator
+
+    repository, run, stored = _seed_run("paypal", "manual_token", 1)
+    operations = []
+
+    def fake_bridge(operation, *, config, **_kwargs):
+        operations.append(operation)
+        assert config["paypal_main_proxy_pool"] == "http://gb.example:10000"
+        assert config["paypal_promotion_proxy_pool"] == "http://jp.example:10000"
+        assert config["paypal_billing_country"] == "GB"
+        assert config["paypal_payment_locale"] == "en"
+        assert "paypal_gb_proxy_pool" not in config
+        assert "paypal_jp_proxy_pool" not in config
+        return {
+            "ok": True,
+            "link": "https://www.paypal.com/agreements/approve?ba_token=BA-TEST",
+            "extraction": {"payment_method": "paypal"},
+        }
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(
+        paypal_proxy_allocator,
+        "reserve_paypal_proxy_assignments",
+        lambda *_args, **_kwargs: (
+            [
+                {
+                    "paypal_main_proxy_pool": "http://gb.example:10000",
+                    "paypal_promotion_proxy_pool": "http://jp.example:10000",
+                    "paypal_billing_country": "GB",
+                    "paypal_payment_locale": "en",
+                }
+            ],
+            {"main": {}, "promotion": {}},
+        ),
+    )
+    monkeypatch.setattr(
+        workbench_backup.workbench_backup,
+        "request_snapshot",
+        lambda *_args, **_kwargs: None,
+    )
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "paypal",
+            "entry_mode": "manual_token",
+            "concurrency": 1,
+            "profile_id": 1,
+            "config_snapshot": {
+                "paypal_gb_proxy_pool": "http://gb.example:10000",
+                "paypal_jp_proxy_pool": "http://jp.example:10000",
+                "paypal_checkout_country": "GB",
+            },
+            "items": [
+                {
+                    "run_item_id": stored[0]["id"],
+                    "sequence": stored[0]["sequence"],
+                    "email": stored[0]["email"],
+                    "access_token": stored[0]["credential"]["access_token"],
+                }
+            ],
+        },
+        logger,
+    )
+
+    assert operations == ["paypal.extract"]
+    assert logger.success == 1
+    assert logger.finished == "succeeded"
+    saved = repository.list_items(run.id, include_secret=True)[0]
+    assert saved["result"]["link"] == (
+        "https://www.paypal.com/agreements/approve?ba_token=BA-TEST"
+    )
+
+
 def test_kakao_stop_request_drains_running_item_and_cancels_unstarted(monkeypatch):
     from application.workbench_pipeline import execute_workbench_pipeline
     from services import legacy_engine_bridge as bridge_module

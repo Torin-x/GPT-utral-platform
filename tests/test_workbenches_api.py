@@ -25,6 +25,7 @@ from core.db import (
 )
 from infrastructure.workbenches_repository import WorkbenchesRepository
 from sqlmodel import Session, select
+from workbenches.paypal_config import PAYPAL_GLOBAL_FLOW_BUILD
 
 
 def _b64(data: dict) -> str:
@@ -1701,6 +1702,7 @@ def test_manifest_profile_and_credential_parse_api(client):
         "upi",
         "kakao",
         "ideal",
+        "paypal",
     ]
 
     saved = client.put(
@@ -1960,6 +1962,40 @@ def test_cancel_run_reconciles_an_already_failed_task():
     assert detail["items"][0]["error_code"] == "task_failed"
 
 
+def test_get_run_reconciles_queued_items_after_run_was_already_marked_failed():
+    service = WorkbenchesService()
+    created = service.create_run(
+        "kakao",
+        {
+            "entry_mode": "manual_token",
+            "credential_text": _token("failed-before-detail@example.com"),
+        },
+    )
+    run_id = created["run"]["id"]
+    task_id = created["task"]["id"]
+    service.repository.update_run(
+        run_id,
+        status="failed",
+        stage="completed",
+        error_count=1,
+        finished_at=datetime.now(timezone.utc),
+    )
+    with Session(engine) as session:
+        task = session.get(TaskModel, task_id)
+        task.status = "failed"
+        task.error = "startup validation failed"
+        session.add(task)
+        session.commit()
+
+    detail = service.get_run(run_id)
+
+    assert detail is not None
+    assert detail["run"]["status"] == "failed"
+    assert detail["items"][0]["status"] == "failed"
+    assert detail["items"][0]["error_code"] == "task_failed"
+    assert detail["items"][0]["error_message"] == "startup validation failed"
+
+
 def test_cancel_running_kakao_run_only_stops_future_items():
     service = WorkbenchesService()
     created = service.create_run(
@@ -2065,6 +2101,91 @@ def test_retry_failed_creates_a_new_run():
     public_retry_run = WorkbenchesRepository().get_run(retried["run"]["id"])
     assert "upi_inout_proxy_pool" not in public_retry_run["config_snapshot"]
     assert "foarge_credential" not in public_retry_run["config_snapshot"]
+
+
+def test_retry_failed_paypal_run_uses_current_profile_instead_of_old_country():
+    service = WorkbenchesService()
+    saved = service.save_profile(
+        "paypal",
+        {
+            "paypal_main_proxy_pool": "http://us-current.example:10000",
+            "paypal_promotion_proxy_pool": "http://tr-current.example:10000",
+            "paypal_billing_country": "US",
+            "paypal_payment_locale": "en",
+            "paypal_max_attempts": 3,
+        },
+        expected_revision=0,
+    )
+    source_run_id = "run_paypal_legacy_retry"
+    with Session(engine) as session:
+        source_run = WorkbenchRunModel(
+            id=source_run_id,
+            task_id=source_run_id,
+            module_key="paypal",
+            entry_mode="manual_token",
+            profile_id=saved["profile"]["id"],
+            status="failed",
+            stage="completed",
+            total=1,
+            error_count=1,
+        )
+        source_run.set_config_snapshot(
+            {
+                "paypal_main_proxy_pool": "http://gb-old.example:10000",
+                "paypal_promotion_proxy_pool": "http://jp-old.example:10000",
+                "paypal_billing_country": "GB",
+                "paypal_flow_build": PAYPAL_GLOBAL_FLOW_BUILD,
+            }
+        )
+        source_item = WorkbenchRunItemModel(
+            run_id=source_run_id,
+            sequence=1,
+            email="legacy-paypal@example.com",
+            status="failed",
+            stage="extracting",
+            error_code="paypal_extract_failed",
+            error_message="Proxy CONNECT aborted",
+        )
+        source_item.set_credential(
+            {"access_token": _token("legacy-paypal@example.com")}
+        )
+        session.add(source_run)
+        session.flush()
+        session.add(source_item)
+        session.commit()
+        session.refresh(source_item)
+        source_item_id = int(source_item.id or 0)
+
+    retried = service.retry_failed(source_run_id)
+
+    assert retried is not None
+    assert retried["source_run_id"] == source_run_id
+    retry_run = service.repository.get_run(
+        retried["run"]["id"], include_secret=True
+    )
+    assert retry_run is not None
+    assert retry_run["profile_id"] == saved["profile"]["id"]
+    assert retry_run["config_snapshot"]["paypal_main_proxy_pool"] == (
+        "http://us-current.example:10000"
+    )
+    assert retry_run["config_snapshot"]["paypal_promotion_proxy_pool"] == (
+        "http://tr-current.example:10000"
+    )
+    assert retry_run["config_snapshot"]["paypal_billing_country"] == "US"
+    assert "paypal_promotion_country" not in retry_run["config_snapshot"]
+    assert retry_run["config_snapshot"]["paypal_max_attempts"] == 3
+    assert retry_run["config_snapshot"]["paypal_flow_build"] == PAYPAL_GLOBAL_FLOW_BUILD
+    retry_items = service.repository.list_items(
+        retried["run"]["id"], include_secret=True
+    )
+    assert retry_items[0]["credential"]["access_token"] == _token(
+        "legacy-paypal@example.com"
+    )
+    assert retry_items[0]["attempt_no"] == 2
+    assert retry_items[0]["retry_of_item_id"] == source_item_id
+    source_run = service.repository.get_run(source_run_id, include_secret=True)
+    assert source_run is not None
+    assert source_run["config_snapshot"]["paypal_billing_country"] == "GB"
 
 
 def test_retry_single_upi_item_creates_a_new_run():

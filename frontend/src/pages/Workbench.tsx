@@ -184,6 +184,14 @@ const MODULE_META: Record<WorkbenchKey, {
     actionZh: '开始 iDEAL 提链',
     actionEn: 'Extract iDEAL links',
   },
+  paypal: {
+    titleZh: 'PayPal 提链工作台',
+    titleEn: 'PayPal link workbench',
+    descriptionZh: '按新源码执行 PayPal 全球轮转：所选账单国家主代理贯穿 Checkout、Stripe、Confirm、Approve 与解析，跨区代理仅负责 Promotion，输出 BA 或 PM redirect 真链',
+    descriptionEn: 'Runs the new PayPal global rotation source: the selected-country main proxy is reused through checkout, Stripe, confirm, approve, and resolution; the cross-region proxy is promotion-only; results are BA or PM redirect links',
+    actionZh: '开始 PayPal 提链',
+    actionEn: 'Extract PayPal links',
+  },
 }
 
 const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
@@ -324,10 +332,56 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
       credential: '',
     },
   },
+  paypal: {
+    count: 1,
+    concurrency: 1,
+    paypal_main_proxy_pool: '',
+    paypal_promotion_proxy_pool: '',
+    paypal_max_attempts: 100,
+    paypal_billing_country: 'JP',
+    paypal_payment_locale: 'en',
+    paypal_billing_email: '',
+    paypal_chatgpt_cookie: '',
+    paypal_main_country: 'JP',
+    paypal_result_mode: 'ba_or_pm',
+  },
+}
+
+const PAYPAL_BILLING_COUNTRIES = [
+  ['JP', '日本', 'Japan'], ['BR', '巴西', 'Brazil'], ['US', '美国', 'United States'], ['GB', '英国', 'United Kingdom'],
+  ['IN', '印度', 'India'], ['ID', '印尼', 'Indonesia'], ['TH', '泰国', 'Thailand'], ['KR', '韩国', 'South Korea'],
+  ['CH', '瑞士', 'Switzerland'], ['SG', '新加坡', 'Singapore'], ['PL', '波兰', 'Poland'], ['MY', '马来西亚', 'Malaysia'],
+  ['NL', '荷兰', 'Netherlands'], ['AE', '阿联酋', 'United Arab Emirates'], ['AT', '奥地利', 'Austria'], ['DE', '德国', 'Germany'],
+  ['UA', '乌克兰', 'Ukraine'], ['VN', '越南', 'Vietnam'], ['PH', '菲律宾', 'Philippines'], ['BA', '波黑', 'Bosnia and Herzegovina'],
+  ['BH', '巴林', 'Bahrain'],
+] as const
+
+const PAYPAL_PAYMENT_LOCALES = [
+  ['en', 'English'], ['zh-CN', '简体中文'], ['zh-TW', '繁體中文'], ['ja', '日本語'], ['ko', '한국어'],
+  ['nl', 'Nederlands'], ['de', 'Deutsch'], ['fr', 'Français'], ['es', 'Español'], ['id', 'Bahasa Indonesia'],
+  ['pt-BR', 'Português (BR)'],
+] as const
+
+const PAYPAL_COUNTRY_CURRENCIES: Record<string, string> = {
+  JP: 'JPY', BR: 'BRL', US: 'USD', GB: 'GBP', IN: 'INR', ID: 'IDR', TH: 'THB', KR: 'KRW', CH: 'CHF',
+  SG: 'SGD', PL: 'PLN', MY: 'MYR', NL: 'EUR', AE: 'AED', AT: 'EUR', DE: 'EUR', UA: 'USD', VN: 'VND',
+  PH: 'PHP', BA: 'USD', BH: 'USD',
 }
 
 function text(language: string, zh: string, en: string) {
   return language === 'zh-CN' ? zh : en
+}
+
+function activityWorkbenchName(moduleKey: WorkbenchKey | undefined, language: string) {
+  const names: Partial<Record<WorkbenchKey, [string, string]>> = {
+    pix: ['PIX 提链', 'PIX runs'],
+    upi: ['UPI 提链', 'UPI runs'],
+    kakao: ['韩国提链', 'Kakao runs'],
+    ideal: ['iDEAL 提链', 'iDEAL runs'],
+    paypal: ['PayPal 提链', 'PayPal runs'],
+  }
+  const label = moduleKey ? names[moduleKey] : undefined
+  return label ? text(language, label[0], label[1]) : text(language, '活动', 'activity')
 }
 
 function shortId(value: unknown) {
@@ -955,7 +1009,7 @@ function ModeSwitch({ mode, modes, onChange, disabled, language, moduleKey, upiL
   moduleKey?: WorkbenchKey
   upiLibraryMode?: WorkbenchEntryMode
 }) {
-  if (moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'ideal') {
+  if (moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'ideal' || moduleKey === 'paypal') {
     const accountLibraryActive = mode !== 'manual_token'
     return (
       <div className="grid gap-1 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-1 sm:grid-cols-2">
@@ -1095,7 +1149,7 @@ export function CompactProxyPoolRow({
   const draftStats = proxyLineStats(draft)
   const configured = stats.unique > 0
   const needsAttention = stats.invalid > 0
-  const supportsBulkPreflight = ['kakao_kr', 'kakao_vn', 'ideal_nl', 'ideal_vn', 'direct_card_us', 'direct_card_ph'].includes(testKind)
+  const supportsBulkPreflight = ['kakao_kr', 'kakao_vn', 'ideal_nl', 'ideal_vn', 'paypal_main', 'paypal_promotion', 'paypal_gb', 'paypal_jp', 'direct_card_us', 'direct_card_ph'].includes(testKind)
 
   const handleOpenChange = (next: boolean) => {
     if (saving || testing || cleaning) return
@@ -3411,14 +3465,14 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const manifest = FALLBACK_WORKBENCHES.find((item) => item.key === moduleKey)!
   const availableModes: WorkbenchEntryMode[] = moduleKey === 'register'
     ? ['auto_register', 'manual_token']
-    : moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'ideal'
+    : moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'ideal' || moduleKey === 'paypal'
       ? ['existing_accounts', 'manual_token']
       : ['auto_register', 'existing_accounts', 'manual_token']
   const [mode, setMode] = useState<WorkbenchEntryMode>(() => {
     const stored = sessionStorage.getItem(`workbench:${moduleKey}:mode`)
     return availableModes.includes(stored as WorkbenchEntryMode)
       ? stored as WorkbenchEntryMode
-      : moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'ideal' ? 'existing_accounts' : 'auto_register'
+      : moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'ideal' || moduleKey === 'paypal' ? 'existing_accounts' : 'auto_register'
   })
   const [profile, setProfile] = useState<any>(null)
   const [config, setConfig] = useState<Record<string, any>>(DEFAULT_CONFIG[moduleKey])
@@ -3529,10 +3583,29 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     }
     return { ready: errors.length === 0, errors }
   }, [config.ideal_nl_proxy_pool, config.ideal_vn_proxy_pool, language, mode, moduleKey, selectedAccounts.size, selectedCredentials.size])
+  const paypalReadiness = useMemo(() => {
+    const errors: string[] = []
+    if (moduleKey !== 'paypal') return { ready: true, errors }
+
+    if (!String(config.paypal_main_proxy_pool || '').trim()) {
+      errors.push(text(language, 'PayPal 主代理池未配置', 'PayPal main proxy pool is not configured'))
+    }
+    if (!String(config.paypal_promotion_proxy_pool || '').trim()) {
+      errors.push(text(language, 'Promotion 跨区代理池未配置', 'Cross-region promotion proxy pool is not configured'))
+    }
+    if (mode === 'manual_token' && selectedCredentials.size === 0) {
+      errors.push(text(language, '尚未选择有效的手动凭证', 'No valid manual credential is selected'))
+    }
+    if (mode === 'existing_accounts' && selectedAccounts.size === 0) {
+      errors.push(text(language, '请至少选择一个已有账号', 'Select at least one account'))
+    }
+    return { ready: errors.length === 0, errors }
+  }, [config.paypal_main_proxy_pool, config.paypal_promotion_proxy_pool, language, mode, moduleKey, selectedAccounts.size, selectedCredentials.size])
   const startDisabled = starting
     || saveState === 'loading'
     || (moduleKey === 'upi' && !upiReadiness.ready)
     || (moduleKey === 'ideal' && !idealReadiness.ready)
+    || (moduleKey === 'paypal' && !paypalReadiness.ready)
 
   const loadEmailInventory = useCallback(async () => {
     if (isInventoryWorkbench) {
@@ -3673,6 +3746,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
           kakao_vn_proxy_pool: String(nextProfile.updated_at),
           ideal_nl_proxy_pool: String(nextProfile.updated_at),
           ideal_vn_proxy_pool: String(nextProfile.updated_at),
+          paypal_main_proxy_pool: String(nextProfile.updated_at),
+          paypal_promotion_proxy_pool: String(nextProfile.updated_at),
         })
       }
       lastSavedRef.current = JSON.stringify(merged)
@@ -3784,6 +3859,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       setPageError(idealReadiness.errors.join('；'))
       return
     }
+    if (moduleKey === 'paypal' && !paypalReadiness.ready) {
+      setPageError(paypalReadiness.errors.join('；'))
+      return
+    }
     const requestedRegistrationCount = selectedMailboxes.size || Number(config.count || 1)
     if (moduleKey === 'register' && mode === 'auto_register' && registrationDriver === 'roxy') {
       if (!String(config.roxy_api_base || '').trim()) {
@@ -3876,9 +3955,17 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     if (!runId) return
     setRunActionLoading(true)
     try {
+      if (moduleKey === 'paypal') await saveProfile(true, config)
       const response = await apiFetch(`/workbenches/runs/${encodeURIComponent(runId)}/retry-failed`, { method: 'POST' })
-      setRun(normalizeRun(response))
+      const nextRun = normalizeRun(response)
+      setRun(nextRun)
       if (response?.task) setTask(response.task)
+      setRunItems([])
+      setSelectedProgressItemId('')
+      setSelectedExternalProgressItem(null)
+      setLogAccountScope('all')
+      const nextId = String(nextRun?.id || nextRun?.run_id || '')
+      if (nextId) loadRun(nextId).catch(() => {})
     } finally {
       setRunActionLoading(false)
     }
@@ -3911,6 +3998,9 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       ? runCodexConfig.enabled
       : config.codex_followup?.enabled,
   )
+  const paypalLegacyRun = moduleKey === 'paypal'
+    && Boolean(run)
+    && !String(run?.config_snapshot?.paypal_flow_build || '').trim()
   const currentRunItems = runId
     ? runItems.filter((item) => String(item?.run_id || '') === runId)
     : runItems
@@ -3978,7 +4068,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   }
   if (moduleKey !== 'upi' && !stages.includes(currentStage)) {
     if (activeItemStatus === 'succeeded' || activeItemStatus === 'partially_succeeded') currentStage = stages[stages.length - 1]
-    else if (activeItemStatus === 'failed') currentStage = ['pix', 'ideal'].includes(moduleKey) ? 'extracting' : mode === 'manual_token' ? 'parse_credentials' : 'registering'
+    else if (activeItemStatus === 'failed') currentStage = ['pix', 'ideal', 'paypal'].includes(moduleKey) ? 'extracting' : mode === 'manual_token' ? 'parse_credentials' : 'registering'
     else currentStage = stages[0]
   }
   const total = Number(run?.total || task?.total || progressItems.length || 0)
@@ -4065,6 +4155,11 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     }
   }
 
+  const paypalCountry = String(config.paypal_billing_country || 'JP').toUpperCase()
+  const paypalCountryOption = PAYPAL_BILLING_COUNTRIES.find(([code]) => code === paypalCountry) || PAYPAL_BILLING_COUNTRIES.find(([code]) => code === 'JP')!
+  const paypalCountryName = language === 'zh-CN' ? paypalCountryOption[1] : paypalCountryOption[2]
+  const paypalCurrency = PAYPAL_COUNTRY_CURRENCIES[paypalCountry] || 'USD'
+
   return (
     <div className="workbench-page space-y-5 text-[15px]">
       <div className="sticky top-0 z-30 -mx-3 border-b border-[var(--border)] bg-[var(--bg-base)]/95 px-3 pb-3 pt-1 backdrop-blur-xl">
@@ -4078,6 +4173,14 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               {moduleKey === 'upi' ? <Badge variant={Number(workbenchInventory?.accounts?.banned_total || 0) > 0 ? 'danger' : 'secondary'}>{text(language, `已封禁 ${Number(workbenchInventory?.accounts?.banned_total || 0)}`, `${Number(workbenchInventory?.accounts?.banned_total || 0)} banned`)}</Badge> : null}
               {isInventoryWorkbench ? <Badge variant={Number(workbenchInventory?.mailboxes?.available || 0) > 0 ? 'success' : 'danger'}><Mail className="mr-1 h-3 w-3" />{text(language, `补号邮箱 ${Number(workbenchInventory?.mailboxes?.available || 0)}`, `${Number(workbenchInventory?.mailboxes?.available || 0)} refill mailboxes`)}</Badge> : null}
               {run ? <Badge variant={statusVariant(runStatus)}>{statusLabel(runStatus, language)}</Badge> : null}
+              {paypalLegacyRun ? (
+                <Badge
+                  variant="warning"
+                  title={text(language, '该记录由旧版流程生成；重试时会使用当前 PayPal 配置。', 'Created by the legacy flow; retry uses the current PayPal profile.')}
+                >
+                  {text(language, '旧版历史', 'Legacy history')}
+                </Badge>
+              ) : null}
             </div>
             <p className="mt-1.5 text-sm leading-6 text-[var(--text-muted)]">{text(language, meta.descriptionZh, meta.descriptionEn)}</p>
           </div>
@@ -4127,7 +4230,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] pb-3">
               <div className="min-w-0 flex-1">
                 <h2 className="text-base font-semibold text-[var(--text-primary)]">{mode === 'manual_token' ? text(language, '手动多 AT 输入', 'Manual token input') : text(language, '账号调度与运行配置', 'Account scheduling and run configuration')}</h2>
-                <p className="mt-0.5 text-xs text-[var(--text-muted)]">{mode === 'manual_token' ? text(language, `解析并选择凭证后直接进入${moduleKey === 'upi' ? ' UPI' : '韩国提链'}流程。`, `Parse and select credentials before starting the ${moduleKey === 'upi' ? 'UPI' : 'Kakao'} flow.`) : text(language, '只检查最新账号范围，从新到旧挑选 Free；Plus/失效账号跳过，范围内不足时动态补号。', 'Inspect only the newest account window, select Free accounts newest-first, skip Plus/invalid accounts, and refill shortages dynamically.')}</p>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)]">{mode === 'manual_token' ? text(language, `解析并选择凭证后直接进入${activityWorkbenchName(moduleKey, language)}流程。`, `Parse and select credentials before starting the ${activityWorkbenchName(moduleKey, language)} flow.`) : text(language, '只检查最新账号范围，从新到旧挑选 Free；Plus/失效账号跳过，范围内不足时动态补号。', 'Inspect only the newest account window, select Free accounts newest-first, skip Plus/invalid accounts, and refill shortages dynamically.')}</p>
               </div>
               {runActive ? <Badge variant="warning">{text(language, '当前使用配置快照', 'Using run snapshot')}</Badge> : null}
             </div>
@@ -4409,6 +4512,46 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     />
                     <IdealPaymentApiRow value={config.api_payment || {}} savedAt={proxySavedAt.api_payment || profile?.updated_at} language={language} />
                   </>
+                ) : moduleKey === 'paypal' ? (
+                  <>
+                    <CompactProxyPoolRow
+                      label={text(language, `${paypalCountryName} ${paypalCountry} 主代理池`, `${paypalCountryName} ${paypalCountry} main proxy pool`)}
+                      description={text(language, '同一次尝试内固定复用，贯穿 Checkout、Stripe init/tax、PayPal confirm、OpenAI approve 与最终解析', 'Held sticky within an attempt and reused for checkout, Stripe init/tax, PayPal confirm, OpenAI approve, and final resolution')}
+                      routeLabel={`${paypalCountry} Checkout / Stripe / Confirm / Approve / Resolve`}
+                      value={String(config.paypal_main_proxy_pool || '')}
+                      savedAt={proxySavedAt.paypal_main_proxy_pool || profile?.updated_at}
+                      disabled={runActive}
+                      placeholder={`http://user-region-${paypalCountry}-session-id:pass@host:10000`}
+                      language={language}
+                      testKind="paypal_main"
+                      onSave={(value) => saveProxyPool('paypal_main_proxy_pool', value)}
+                    />
+                    <CompactProxyPoolRow
+                      label={text(language, '优惠代理池', 'Promotion proxy pool')}
+                      description={text(language, '仅用于 checkout/update Promotion 到 0；源码内依次尝试 standard、page-route、full-profile、custom-ui 四种回退', 'Used only for checkout/update promotion to zero, with standard, page-route, full-profile, and custom-ui fallbacks from the source')}
+                      routeLabel="Promotion"
+                      value={String(config.paypal_promotion_proxy_pool || '')}
+                      savedAt={proxySavedAt.paypal_promotion_proxy_pool || profile?.updated_at}
+                      disabled={runActive}
+                      placeholder="http://user-region-TR-session-id:pass@host:10000"
+                      language={language}
+                      testKind="paypal_promotion"
+                      onSave={(value) => saveProxyPool('paypal_promotion_proxy_pool', value)}
+                    />
+                    <div className="border-t border-[var(--border)] px-3 py-2.5 text-xs text-[var(--text-secondary)]">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Route className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        <span className="font-semibold text-[var(--text-primary)]">{text(language, '轮转路由', 'Rotation route')}</span>
+                        <Badge variant="secondary">{paypalCountry} Checkout</Badge>
+                        <span>→</span>
+                        <Badge variant="secondary">Promotion</Badge>
+                        <span>→</span>
+                        <Badge variant="secondary">{paypalCountry} Stripe / Approve</Badge>
+                        <Badge variant="success">{paypalCurrency}</Badge>
+                        <Badge variant="default">BA / PM</Badge>
+                      </div>
+                    </div>
+                  </>
                 ) : (
                   <CompactProxyPoolRow
                     label={text(language, 'PIX 巴西代理池', 'PIX Brazil proxy pool')}
@@ -4437,7 +4580,15 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               <div className="grid gap-3 border-t border-[var(--border)] px-4 py-4 sm:grid-cols-2">
                 {moduleKey === 'register' ? <div><FieldLabel>{text(language, '最大重试次数', 'Max retries')}</FieldLabel><input type="number" min="0" max="10" value={config.max_retries || 0} disabled={runActive} onChange={(event) => updateConfig('max_retries', Number(event.target.value))} className="control-surface" /></div> : null}
                 {moduleKey === 'pix' ? <div><FieldLabel>{text(language, '单账号代理尝试次数', 'Proxy attempts per account')}</FieldLabel><input type="number" min="1" max="10" value={config.pix_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('pix_max_attempts', Number(event.target.value))} className="control-surface" /></div> : null}
-                {moduleKey === 'kakao' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="100" value={config.kakao_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('kakao_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '候选预检并发', 'Preflight workers')}</FieldLabel><input type="number" min="1" max="8" value={config.kakao_preflight_workers || 3} disabled={runActive} onChange={(event) => updateConfig('kakao_preflight_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 并发出口', 'Approve workers')}</FieldLabel><input type="number" min="1" max="12" value={config.kakao_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('kakao_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Nicepay 轮询秒数', 'Nicepay poll seconds')}</FieldLabel><input type="number" min="15" max="300" value={config.kakao_poll_timeout || 45} disabled={runActive} onChange={(event) => updateConfig('kakao_poll_timeout', Number(event.target.value))} className="control-surface" /></div></> : moduleKey === 'ideal' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="10" value={config.ideal_max_attempts || 3} disabled={runActive} onChange={(event) => updateConfig('ideal_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '单次提链超时（秒）', 'Extract timeout (s)')}</FieldLabel><input type="number" min="60" max="900" value={config.ideal_timeout || 240} disabled={runActive} onChange={(event) => updateConfig('ideal_timeout', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 出口数量', 'Approve exits')}</FieldLabel><input type="number" min="1" max="16" value={config.ideal_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('ideal_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 尝试数量', 'Approve attempts')}</FieldLabel><input type="number" min="1" max="32" value={config.ideal_approve_attempts || 8} disabled={runActive} onChange={(event) => updateConfig('ideal_approve_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Stripe 物化轮询秒数', 'Stripe materialization poll seconds')}</FieldLabel><input type="number" min="1" max="300" value={config.ideal_poll_seconds || 40} disabled={runActive} onChange={(event) => updateConfig('ideal_poll_seconds', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '外层出口代理', 'Outer proxy')}</FieldLabel><input type="text" value={config.ideal_outer_proxy || 'auto'} disabled={runActive} onChange={(event) => updateConfig('ideal_outer_proxy', event.target.value)} placeholder="auto / direct / http://127.0.0.1:7890" className="control-surface" /></div><div><FieldLabel>{text(language, 'VN 无优惠尝试', 'VN no-discount attempts')}</FieldLabel><input type="number" value={2} readOnly className="control-surface opacity-75" /></div></> : null}
+                {moduleKey === 'kakao' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="100" value={config.kakao_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('kakao_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '候选预检并发', 'Preflight workers')}</FieldLabel><input type="number" min="1" max="8" value={config.kakao_preflight_workers || 3} disabled={runActive} onChange={(event) => updateConfig('kakao_preflight_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 并发出口', 'Approve workers')}</FieldLabel><input type="number" min="1" max="12" value={config.kakao_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('kakao_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Nicepay 轮询秒数', 'Nicepay poll seconds')}</FieldLabel><input type="number" min="15" max="300" value={config.kakao_poll_timeout || 45} disabled={runActive} onChange={(event) => updateConfig('kakao_poll_timeout', Number(event.target.value))} className="control-surface" /></div></> : moduleKey === 'ideal' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="10" value={config.ideal_max_attempts || 3} disabled={runActive} onChange={(event) => updateConfig('ideal_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '单次提链超时（秒）', 'Extract timeout (s)')}</FieldLabel><input type="number" min="60" max="900" value={config.ideal_timeout || 240} disabled={runActive} onChange={(event) => updateConfig('ideal_timeout', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 出口数量', 'Approve exits')}</FieldLabel><input type="number" min="1" max="16" value={config.ideal_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('ideal_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 尝试数量', 'Approve attempts')}</FieldLabel><input type="number" min="1" max="32" value={config.ideal_approve_attempts || 8} disabled={runActive} onChange={(event) => updateConfig('ideal_approve_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Stripe 物化轮询秒数', 'Stripe materialization poll seconds')}</FieldLabel><input type="number" min="1" max="300" value={config.ideal_poll_seconds || 40} disabled={runActive} onChange={(event) => updateConfig('ideal_poll_seconds', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '外层出口代理', 'Outer proxy')}</FieldLabel><input type="text" value={config.ideal_outer_proxy || 'auto'} disabled={runActive} onChange={(event) => updateConfig('ideal_outer_proxy', event.target.value)} placeholder="auto / direct / http://127.0.0.1:7890" className="control-surface" /></div><div><FieldLabel>{text(language, 'VN 无优惠尝试', 'VN no-discount attempts')}</FieldLabel><input type="number" value={2} readOnly className="control-surface opacity-75" /></div></> : moduleKey === 'paypal' ? <>
+                  <div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="500" value={config.paypal_max_attempts || 100} disabled={runActive} onChange={(event) => updateConfig('paypal_max_attempts', Number(event.target.value))} className="control-surface" /></div>
+                  <div><FieldLabel>{text(language, '账单国家', 'Billing country')}</FieldLabel><select value={paypalCountry} disabled={runActive} onChange={(event) => updateConfig('paypal_billing_country', event.target.value)} className="control-surface">{PAYPAL_BILLING_COUNTRIES.map(([code, zh, en]) => <option key={code} value={code}>{code} · {text(language, zh, en)}</option>)}</select></div>
+                  <div><FieldLabel>{text(language, '支付页语言', 'Payment locale')}</FieldLabel><select value={String(config.paypal_payment_locale || 'en')} disabled={runActive} onChange={(event) => updateConfig('paypal_payment_locale', event.target.value)} className="control-surface">{PAYPAL_PAYMENT_LOCALES.map(([value, label]) => <option key={value} value={value}>{label} · {value}</option>)}</select></div>
+                  <div><FieldLabel>{text(language, '账单币种', 'Billing currency')}</FieldLabel><input type="text" value={paypalCurrency} readOnly className="control-surface opacity-75" /></div>
+                  <div><FieldLabel>{text(language, '付款邮箱（可选）', 'Billing email (optional)')}</FieldLabel><input type="email" value={String(config.paypal_billing_email || '')} disabled={runActive} onChange={(event) => updateConfig('paypal_billing_email', event.target.value)} placeholder={text(language, '留空则每次随机生成', 'Randomly generated when empty')} className="control-surface" /></div>
+                  <div><FieldLabel>{text(language, 'ChatGPT Cookie（可选）', 'ChatGPT cookie (optional)')}</FieldLabel><input type="password" value={String(config.paypal_chatgpt_cookie || '')} disabled={runActive} onChange={(event) => updateConfig('paypal_chatgpt_cookie', event.target.value)} placeholder={text(language, 'Access Token approve 受限时使用', 'Used when access-token approve is restricted')} className="control-surface" /></div>
+                  <div className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-[11px] leading-5 text-[var(--text-muted)]">{text(language, `账单国家由此处直接指定，不读取代理地区。每次尝试从 ${paypalCountry} 资料池随机生成完整账单并全程复用；GB 保留源码的 PayPal 早期可用性门控，其他国家使用显式 PayPal PaymentMethod 回退。`, `Billing country is selected here rather than inferred from the proxy. Each attempt generates one ${paypalCountry} billing profile and reuses it throughout. GB keeps the source's early PayPal availability gate; other countries use the explicit PayPal PaymentMethod fallback.`)}</div>
+                </> : null}
                 <div className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
                   {text(language, '任务开始后使用不可变配置快照；页面中的配置变化只影响下一次运行。', 'Every run uses an immutable profile snapshot; later profile changes apply to the next run.')}
                 </div>
@@ -4579,9 +4730,9 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]"><Users className="h-4 w-4" /></span>
             <div className="min-w-0 flex-1">
               <h2 className="text-base font-semibold text-[var(--text-primary)]">{text(language, '账号目录', 'Account directory')}</h2>
-              <p className="mt-0.5 text-xs text-[var(--text-muted)]">{moduleKey === 'pix' || moduleKey === 'ideal' ? text(language, '在这里筛选并勾选账号；切换到“已有账号”模式后按选择顺序运行。', 'Filter and select accounts here; existing-account mode runs the selection.') : text(language, '查看注册账号的套餐、有效性和凭证状态。', 'Review registered-account plan, validity, and credential status.')}</p>
+              <p className="mt-0.5 text-xs text-[var(--text-muted)]">{moduleKey === 'pix' || moduleKey === 'ideal' || moduleKey === 'paypal' ? text(language, '在这里筛选并勾选账号；切换到“已有账号”模式后按选择顺序运行。', 'Filter and select accounts here; existing-account mode runs the selection.') : text(language, '查看注册账号的套餐、有效性和凭证状态。', 'Review registered-account plan, validity, and credential status.')}</p>
             </div>
-            {moduleKey === 'pix' || moduleKey === 'ideal' ? <Badge variant="secondary">{text(language, `已选 ${selectedAccounts.size}`, `${selectedAccounts.size} selected`)}</Badge> : <Badge variant="secondary">{text(language, '只读', 'Read only')}</Badge>}
+            {moduleKey === 'pix' || moduleKey === 'ideal' || moduleKey === 'paypal' ? <Badge variant="secondary">{text(language, `已选 ${selectedAccounts.size}`, `${selectedAccounts.size} selected`)}</Badge> : <Badge variant="secondary">{text(language, '只读', 'Read only')}</Badge>}
           </div>
           <div className="p-4">
             <AccountSelector
@@ -4590,7 +4741,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               disabled={runActive}
               language={language}
               enhanced
-              selectable={moduleKey === 'pix' || moduleKey === 'ideal'}
+              selectable={moduleKey === 'pix' || moduleKey === 'ideal' || moduleKey === 'paypal'}
             />
           </div>
         </Card>

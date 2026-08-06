@@ -62,6 +62,14 @@ _MANIFESTS = (
         order=50,
         entry_modes=("existing_accounts", "manual_token"),
     ),
+    WorkbenchManifest(
+        key="paypal",
+        title="PayPal 提链",
+        route="/workbench/paypal",
+        description="21 国账单轮转，主代理贯穿完整链路、跨区代理仅用于 Promotion，输出 PayPal BA 或 Stripe PM redirect",
+        order=60,
+        entry_modes=("existing_accounts", "manual_token"),
+    ),
 )
 
 

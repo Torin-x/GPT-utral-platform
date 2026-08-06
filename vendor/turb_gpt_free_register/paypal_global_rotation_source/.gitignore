@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.log
+*.db
+*.sqlite
+*.sqlite3
+.env
+runtime/
+exports/
+services/
+secrets/
+webui/
+proxies.txt
+stats.json
+debug_trace.jsonl
