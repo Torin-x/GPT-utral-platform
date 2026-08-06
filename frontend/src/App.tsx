@@ -206,7 +206,7 @@ function Sidebar({
           const Icon =
             workbench.key === "register"
               ? UserRoundPlus
-              : workbench.key === "upi" || workbench.key === "kakao" || workbench.key === "ideal"
+              : workbench.key === "upi" || workbench.key === "kakao" || workbench.key === "ideal" || workbench.key === "gcash"
                 ? WalletCards
                 : Link2;
           const fallbackTitle =
@@ -624,6 +624,10 @@ function Shell({
             <Route
               path="/workbench/ideal"
               element={<Workbench key="ideal" moduleKey="ideal" />}
+            />
+            <Route
+              path="/workbench/gcash"
+              element={<Workbench key="gcash" moduleKey="gcash" />}
             />
             <Route path="/ctf-gpt-plus" element={<CtfGptPlus />} />
             <Route path="/gopay-gpt-plus" element={<GoPayGptPlus />} />

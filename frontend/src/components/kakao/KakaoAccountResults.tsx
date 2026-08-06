@@ -33,6 +33,7 @@ import { buildKakaoProgress, type KakaoProgressModel, type KakaoStageState, type
 import { apiFetch, cn } from '@/lib/utils'
 
 type KakaoAccountResultsProps = {
+  moduleKey?: 'kakao' | 'gcash'
   items: any[]
   loading: boolean
   language: string
@@ -384,7 +385,9 @@ function buildAccountMeta(
   language: string,
   paymentEnabled: boolean,
   codexEnabled: boolean,
+  moduleKey: 'kakao' | 'gcash',
 ): AccountMeta {
+  const linkOnly = moduleKey === 'gcash'
   const now = Date.now()
   const result = runItemResult(item)
   const id = String(item?.id || item?.run_item_id || `${item?.run_id || 'item'}-${item?.sequence || 0}`)
@@ -525,8 +528,8 @@ function buildAccountMeta(
     { key: 'codex_followup', zh: 'Codex 补跑', en: 'Codex follow-up', valueZh: codexState.valueZh, valueEn: codexState.valueEn, tone: stageTone(progressModel.stageStates.kakao_codex_followup), elapsed: codexDuration !== '—' ? codexDuration : stageElapsed(result, ['codex_followup'], now, codexActive), timingKeys: ['codex_followup'], active: codexActive },
   ]
 
-  const post = [paymentState, plusState, codexState]
-  const fullComplete = progressModel.stageStates.kakao_complete === 'success'
+  const post = linkOnly ? [] : [paymentState, plusState, codexState]
+  const fullComplete = linkOnly ? Boolean(url) : progressModel.stageStates.kakao_complete === 'success'
   const primaryComplete = progressModel.linkOnlyComplete || workflowStatus === 'completed'
   const workflowLabel = KAKAO_STATUS_LABELS[workflowStatus]
   const mainLabel = primaryComplete
@@ -537,15 +540,15 @@ function buildAccountMeta(
         progress: 100,
       }
     : {
-        zh: workflowLabel[0],
-        en: workflowLabel[1],
+        zh: linkOnly && workflowStatus === 'extracting_link' ? 'GCash 提链中' : linkOnly && workflowStatus === 'link_failed' ? 'GCash 提链失败' : workflowLabel[0],
+        en: linkOnly && workflowStatus === 'extracting_link' ? 'Extracting GCash link' : linkOnly && workflowStatus === 'link_failed' ? 'GCash link failed' : workflowLabel[1],
         tone: workflowTone(workflowStatus),
         progress: progressModel.progress,
       }
   const paymentIssue = paymentState.tone === 'error'
   const plusPending = plusState.pending
   const codexPending = codexActive
-  const postPending = Boolean(url) && !fullComplete
+  const postPending = !linkOnly && Boolean(url) && !fullComplete
   const needsAttention = mainFailed
     || paymentIssue
     || ['plus_recheck_failed', 'cancellation_failed', 'banned', 'blocked', 'uncertain'].includes(workflowStatus)
@@ -571,7 +574,7 @@ function buildAccountMeta(
     elapsed: formatDuration(item?.started_at, finishedAt, now, active),
     activity: formatActivity(item?.updated_at || item?.finished_at || item?.started_at, language, now),
     post,
-    stages,
+    stages: linkOnly ? stages.slice(0, 3) : stages,
     fullComplete,
     needsAttention,
     paymentIssue,
@@ -687,6 +690,7 @@ function dedupeHistoryByEmail(items: any[]) {
 }
 
 export function KakaoAccountResults({
+  moduleKey = 'kakao',
   items,
   loading,
   language,
@@ -702,6 +706,7 @@ export function KakaoAccountResults({
   onSelectedAccountIdsChange,
   selectionDisabled = false,
 }: KakaoAccountResultsProps) {
+  const linkOnly = moduleKey === 'gcash'
   const [view, setView] = useState<ViewMode>('current')
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState<FilterValue>('all')
@@ -732,7 +737,7 @@ export function KakaoAccountResults({
     setHistoryError('')
     setHistoryItems([])
     try {
-      const response = await apiFetch(`/workbenches/kakao/results?page=${historyPage}&page_size=${historyPageSize}`, { signal })
+      const response = await apiFetch(`/workbenches/${moduleKey}/results?page=${historyPage}&page_size=${historyPageSize}`, { signal })
       if (requestId !== historyRequestIdRef.current) return
       const nextItems = Array.isArray(response?.items) ? response.items : Array.isArray(response) ? response : []
       const nextTotal = Number(response?.total ?? nextItems.length)
@@ -744,7 +749,7 @@ export function KakaoAccountResults({
     } finally {
       if (requestId === historyRequestIdRef.current) setHistoryLoading(false)
     }
-  }, [historyPage, historyPageSize])
+  }, [historyPage, historyPageSize, moduleKey])
 
   useEffect(() => {
     if (view !== 'history') return undefined
@@ -770,6 +775,7 @@ export function KakaoAccountResults({
   const accountIdsKey = accountIds.join(',')
 
   const loadCodexStatuses = useCallback(async () => {
+    if (linkOnly) return
     const ids = accountIdsKey.split(',').map(Number).filter((id) => Number.isFinite(id) && id > 0)
     if (ids.length === 0) return
     try {
@@ -796,7 +802,7 @@ export function KakaoAccountResults({
     } catch {
       // Preserve the last visible state and retry on the next refresh/poll.
     }
-  }, [accountIdsKey, onCodexStatusesChange])
+  }, [accountIdsKey, linkOnly, onCodexStatusesChange])
 
   const queuedFollowupKey = useMemo(
     () => viewSourceItems
@@ -839,8 +845,8 @@ export function KakaoAccountResults({
   }, [hasActiveCodex, loadCodexStatuses])
 
   const viewMetas = useMemo(
-    () => viewSourceItems.map((item) => buildAccountMeta(item, codexByAccount, verifiedPlans, cancelledAccounts, language, paymentEnabled, codexEnabled)),
-    [cancelledAccounts, codexByAccount, codexEnabled, language, paymentEnabled, verifiedPlans, viewSourceItems],
+    () => viewSourceItems.map((item) => buildAccountMeta(item, codexByAccount, verifiedPlans, cancelledAccounts, language, paymentEnabled, codexEnabled, moduleKey)),
+    [cancelledAccounts, codexByAccount, codexEnabled, language, moduleKey, paymentEnabled, verifiedPlans, viewSourceItems],
   )
   const normalizedSearch = search.trim().toLowerCase()
   const historyFiltersActive = Boolean(normalizedSearch) || filter !== 'all'
@@ -861,6 +867,9 @@ export function KakaoAccountResults({
   const linkedCount = viewMetas.filter((meta) => Boolean(meta.url)).length
   const attentionCount = viewMetas.filter((meta) => meta.needsAttention).length
   const loadingForView = view === 'current' ? loading : historyLoading
+  const filterGroups = linkOnly
+    ? FILTER_GROUPS.filter((group) => group.labelEn !== 'Post-processing')
+    : FILTER_GROUPS
 
   useEffect(() => {
     if (historyPage !== effectiveHistoryPage) setHistoryPage(effectiveHistoryPage)
@@ -919,7 +928,7 @@ export function KakaoAccountResults({
     setClearingFailed(true)
     setMessage('')
     try {
-      const response = await apiFetch('/workbenches/kakao/results/clear-failed', { method: 'POST' })
+      const response = await apiFetch(`/workbenches/${moduleKey}/results/clear-failed`, { method: 'POST' })
       setMessage(t(language, `已清空 ${Number(response?.deleted_items || 0)} 条失败记录。`, `${Number(response?.deleted_items || 0)} failed records cleared.`))
       await reloadVisibleResults()
     } catch (caught) {
@@ -1142,7 +1151,7 @@ export function KakaoAccountResults({
           {view === 'history' ? t(language, '筛选当前页状态', 'Filter current page') : t(language, '状态筛选', 'Status filter')}
           <select value={filter} onChange={(event) => setFilter(event.target.value as FilterValue)} className="control-surface control-surface-compact mt-1 w-full" aria-label={t(language, '状态筛选', 'Status filter')}>
             <option value="all">{t(language, '全部状态', 'All statuses')}</option>
-            {FILTER_GROUPS.map((group) => (
+            {filterGroups.map((group) => (
               <optgroup key={group.labelEn} label={t(language, group.labelZh, group.labelEn)}>
                 {group.options.map((option) => <option key={option.value} value={option.value}>{t(language, option.zh, option.en)}</option>)}
               </optgroup>
@@ -1161,21 +1170,21 @@ export function KakaoAccountResults({
       {message ? <div className="border-b border-[var(--border)] px-4 py-2 text-xs text-[var(--text-secondary)]">{message}</div> : null}
 
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[1120px] text-xs">
+        <table className={cn('w-full text-xs', linkOnly ? 'min-w-[900px]' : 'min-w-[1120px]')}>
           <thead>
             <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]">
               {view === 'history' ? <th className="w-12 px-4 py-2.5 text-left font-medium text-[var(--text-muted)]"><input type="checkbox" checked={allVisibleSelected} disabled={selectionDisabled || selectableVisibleMetas.length === 0} onChange={toggleVisibleHistoryAccounts} className="checkbox-accent" aria-label={allVisibleSelected ? t(language, '取消选择当前页账号', 'Clear current page accounts') : t(language, '选择当前页账号', 'Select current page accounts')} /></th> : null}
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '账号', 'Account')}</th>
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '套餐', 'Plan')}</th>
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '主流程', 'Main flow')}</th>
-              <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '后处理', 'Post-processing')}</th>
+              {!linkOnly ? <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '后处理', 'Post-processing')}</th> : null}
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{t(language, '最近活动', 'Last activity')}</th>
               <th className="sticky right-0 bg-[var(--bg-pane)] px-4 py-2.5 text-right font-medium text-[var(--text-muted)]">{t(language, '结果与操作', 'Result and actions')}</th>
             </tr>
           </thead>
           <tbody>
             {visibleMetas.length === 0 ? (
-              <tr><td colSpan={view === 'history' ? 7 : 6} className="px-4 py-14 text-center text-sm text-[var(--text-muted)]">{loadingForView
+              <tr><td colSpan={view === 'history' ? (linkOnly ? 6 : 7) : (linkOnly ? 5 : 6)} className="px-4 py-14 text-center text-sm text-[var(--text-muted)]">{loadingForView
                 ? t(language, '载入结果…', 'Loading results…')
                 : view === 'history' && historyError
                   ? t(language, `账号历史加载失败：${historyError}`, `Failed to load account history: ${historyError}`)
@@ -1183,7 +1192,7 @@ export function KakaoAccountResults({
             ) : displayedMetas.map((meta) => {
               const expanded = expandedId === meta.id
               const rowSelected = selectedItemId === meta.id || expanded
-              const canRetry = ['failed', 'interrupted', 'cancelled'].includes(meta.rawStatus)
+              const canRetry = !linkOnly && ['failed', 'interrupted', 'cancelled'].includes(meta.rawStatus)
               const accountActionBusy = Boolean(meta.accountId)
                 && (refreshingSessionAccountIds.has(meta.accountId) || [verifyingAccountId, codexAccountId, cancellingAccountId].includes(meta.accountId))
               const cancellationActive = Boolean(meta.accountId)
@@ -1209,11 +1218,11 @@ export function KakaoAccountResults({
                       <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[var(--bg-input)]"><div className={cn('h-full rounded-full transition-all', meta.mainTone === 'error' ? 'bg-red-500' : meta.mainTone === 'success' ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${meta.progress}%` }} /></div>
                       <div className="mt-1 text-[10px] text-[var(--text-muted)]"><LiveElapsed startedAt={meta.item?.started_at} finishedAt={meta.item?.finished_at || (TERMINAL_STATUSES.has(meta.rawStatus) ? meta.item?.updated_at : null)} active={meta.active} /></div>
                     </td>
-                    <td className="px-4 py-3">
+                    {!linkOnly ? <td className="px-4 py-3">
                       <div className="flex max-w-[360px] flex-wrap gap-1.5">
                         {meta.post.map((state) => <Badge key={state.key} variant={toneVariant(state.tone)}><StateIcon tone={state.tone} className="mr-1 h-3 w-3" />{t(language, state.zh, state.en)} · {t(language, state.valueZh, state.valueEn)}</Badge>)}
                       </div>
-                    </td>
+                    </td> : null}
                     <td className="whitespace-nowrap px-4 py-3 text-[var(--text-muted)]">{meta.activity}</td>
                     <td onClick={(event) => event.stopPropagation()} className={cn('sticky right-0 px-4 py-3', rowSelected ? 'bg-[var(--accent-soft)]' : 'bg-[var(--bg-card)]')}>
                       <div className="flex items-center justify-end gap-1.5">
@@ -1226,12 +1235,14 @@ export function KakaoAccountResults({
                           </DropdownMenu.Trigger>
                           <DropdownMenu.Portal>
                             <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
-                              <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{t(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
+                              <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{linkOnly ? t(language, '账号操作', 'Account actions') : t(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
                               {canRetry ? <ActionMenuItem icon={retryingItemId === meta.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />} title={t(language, '补跑该账号', 'Retry this account')} description={t(language, '仅在没有生成链接或支付副作用时允许补跑', 'Retry only when no link or payment side effect exists')} tone="amber" disabled={Boolean(retryingItemId)} onSelect={() => { void retryAccount(meta) }} /> : null}
                               <ActionMenuItem icon={refreshingSessionAccountIds.has(meta.accountId) ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} title={t(language, '重新获取 AT', 'Refresh access token')} description={t(language, '省流无头登录并更新 AT、Session 与 Cookie', 'Low-traffic headless sign-in updates the token, session, and cookies')} tone="emerald" disabled={!meta.accountId || refreshingSessionAccountIds.has(meta.accountId)} onSelect={() => { void refreshAccountSession(meta) }} />
                               <ActionMenuItem icon={<ShieldCheck className="h-4 w-4" />} title={t(language, '验证订阅', 'Verify subscription')} description={t(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!meta.accountId || Boolean(verifyingAccountId)} onSelect={() => { void verifySubscription(meta) }} />
-                              <ActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? t(language, 'Codex 补跑中', 'Codex follow-up running') : t(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? t(language, '状态会自动刷新', 'Status refreshes automatically') : t(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!meta.accountId || Boolean(codexAccountId) || codexActive} onSelect={() => { void rerunCodex(meta) }} />
-                              <ActionMenuItem icon={cancellationActive ? <Loader2 className="h-4 w-4 animate-spin" /> : meta.subscriptionCancelled ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={meta.subscriptionCancelled ? t(language, '已取消续订', 'Renewal cancelled') : t(language, '取消订阅', 'Cancel subscription')} description={meta.subscriptionCancelled ? t(language, '取消结果已持久化', 'Cancellation is persisted') : t(language, '使用注册代理关闭自动续订', 'Disable auto-renewal through the registration proxy')} tone={meta.subscriptionCancelled ? 'emerald' : 'red'} disabled={!meta.accountId || Boolean(cancellingAccountId) || meta.subscriptionCancelled} onSelect={() => { void cancelSubscription(meta) }} />
+                              {!linkOnly ? <>
+                                <ActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? t(language, 'Codex 补跑中', 'Codex follow-up running') : t(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? t(language, '状态会自动刷新', 'Status refreshes automatically') : t(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!meta.accountId || Boolean(codexAccountId) || codexActive} onSelect={() => { void rerunCodex(meta) }} />
+                                <ActionMenuItem icon={cancellationActive ? <Loader2 className="h-4 w-4 animate-spin" /> : meta.subscriptionCancelled ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={meta.subscriptionCancelled ? t(language, '已取消续订', 'Renewal cancelled') : t(language, '取消订阅', 'Cancel subscription')} description={meta.subscriptionCancelled ? t(language, '取消结果已持久化', 'Cancellation is persisted') : t(language, '使用注册代理关闭自动续订', 'Disable auto-renewal through the registration proxy')} tone={meta.subscriptionCancelled ? 'emerald' : 'red'} disabled={!meta.accountId || Boolean(cancellingAccountId) || meta.subscriptionCancelled} onSelect={() => { void cancelSubscription(meta) }} />
+                              </> : null}
                               <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
                               <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{t(language, '复制账号资料', 'Copy account data')}</DropdownMenu.Label>
                               <ActionMenuItem icon={<Mail className="h-4 w-4" />} title={t(language, '复制邮箱', 'Copy email')} description={t(language, '复制账号邮箱地址', 'Copy the account email')} tone="neutral" onSelect={() => { void copyAccountMaterial(meta, 'email') }} />
@@ -1245,13 +1256,13 @@ export function KakaoAccountResults({
                   </tr>
                   {expanded ? (
                     <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]/35">
-                      <td colSpan={view === 'history' ? 7 : 6} className="px-4 py-3">
+                      <td colSpan={view === 'history' ? (linkOnly ? 6 : 7) : (linkOnly ? 5 : 6)} className="px-4 py-3">
                         <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] p-3">
                           <div className="flex flex-wrap items-start justify-between gap-3">
                             <div className="min-w-0"><div className="truncate text-sm font-semibold text-[var(--text-primary)]">{meta.email}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{t(language, '每个并发账号独立记录阶段；缺少历史计时的数据明确显示 —。', 'Each concurrent account has an independent timeline; unavailable legacy timings show —.')}</div></div>
                             <Badge variant={meta.fullComplete ? 'success' : meta.needsAttention ? 'warning' : meta.postPending ? 'default' : toneVariant(meta.mainTone)}>
                               {meta.fullComplete
-                                ? t(language, '全流程完成', 'Full workflow complete')
+                                ? linkOnly ? t(language, 'GCash 提链完成', 'GCash link extraction complete') : t(language, '全流程完成', 'Full workflow complete')
                                 : meta.needsAttention
                                   ? t(language, '需要处理', 'Needs attention')
                                   : meta.postPending
@@ -1261,7 +1272,7 @@ export function KakaoAccountResults({
                                     : t(language, meta.mainLabelZh, meta.mainLabelEn)}
                             </Badge>
                           </div>
-                          <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-7" aria-label={t(language, '账号处理阶段', 'Account processing stages')}>
+                          <div className={cn('mt-3 grid gap-2 sm:grid-cols-2', linkOnly ? 'lg:grid-cols-3' : 'lg:grid-cols-4 2xl:grid-cols-7')} aria-label={t(language, '账号处理阶段', 'Account processing stages')}>
                             {meta.stages.map((stage) => (
                               <div key={stage.key} className={cn('rounded-lg border px-3 py-2.5', stage.tone === 'error' ? 'border-red-500/25 bg-red-500/5' : stage.tone === 'success' ? 'border-emerald-500/20 bg-emerald-500/5' : stage.tone === 'active' ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)]/45')}>
                                 <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)]"><StateIcon tone={stage.tone} className={cn('h-3.5 w-3.5', stage.tone === 'success' && 'text-emerald-500', stage.tone === 'error' && 'text-red-500', stage.tone === 'warning' && 'text-amber-500', stage.tone === 'active' && 'text-[var(--accent)]')} />{t(language, stage.zh, stage.en)}</div>

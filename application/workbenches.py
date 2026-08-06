@@ -26,6 +26,7 @@ from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridg
 from workbenches.credential_parser import ParsedCredential, parse_credentials
 from workbenches.icloud_mailbox import build_icloud_pickup_url
 from workbenches.ideal_config import canonical_ideal_config
+from workbenches.gcash_config import canonical_gcash_config
 from workbenches.kakao_account_pool import classify_kakao_account_pool_state
 from workbenches.kakao_config import (
     KAKAO_PAYMENT_LINK_API,
@@ -248,7 +249,7 @@ def _project_terminal_task_to_run(
                 now=now,
             )
             item.set_result(result)
-        elif normalized_module == "kakao":
+        elif normalized_module in {"kakao", "gcash"}:
             result["workflow_status"] = classify_kakao_workflow_status(
                 item_status=item.status,
                 item_stage=item.stage,
@@ -626,7 +627,7 @@ class WorkbenchesService:
         scan_limit: int = 200,
     ) -> dict[str, Any]:
         key = _normalized_module(module_key)
-        if key not in {"upi", "kakao"}:
+        if key not in {"upi", "kakao", "gcash"}:
             raise ValueError("该工作台不支持账号库存调度")
         accounts = self.repository.get_workbench_inventory_summary(
             key,
@@ -638,7 +639,7 @@ class WorkbenchesService:
             "mailboxes": mailboxes,
             "selection_policy": (
                 "newest_available_after_skip_then_dynamic_refill"
-                if key in {"upi", "kakao"}
+                if key in {"upi", "kakao", "gcash"}
                 else "newest_never_run_after_skip_then_dynamic_refill"
             ),
             "dynamic_refill": True,
@@ -723,6 +724,8 @@ class WorkbenchesService:
             normalized_config = canonical_kakao_config(normalized_config)
         elif key == "ideal":
             normalized_config = canonical_ideal_config(normalized_config)
+        elif key == "gcash":
+            normalized_config = canonical_gcash_config(normalized_config)
         try:
             profile = self.repository.save_profile(
                 key,
@@ -2583,6 +2586,12 @@ class WorkbenchesService:
                 raise ValueError("iDEAL Netherlands NL proxy pool is required")
             if not str(config_snapshot.get("ideal_vn_proxy_pool") or "").strip():
                 raise ValueError("iDEAL Vietnam VN promotion proxy pool is required")
+        elif key == "gcash":
+            config_snapshot = canonical_gcash_config(config_snapshot)
+            if not str(config_snapshot.get("gcash_checkout_proxy_pool") or "").strip():
+                raise ValueError("GCash Philippines checkout proxy pool is required")
+            if not str(config_snapshot.get("gcash_promotion_proxy_pool") or "").strip():
+                raise ValueError("GCash promotion proxy pool is required")
 
         def prepare_and_create() -> dict:
             if client_request_id:
@@ -2642,7 +2651,7 @@ class WorkbenchesService:
                 client_request_id=client_request_id,
             )
 
-        if key in {"upi", "kakao"} and entry_mode == ENTRY_EXISTING_ACCOUNTS:
+        if key in {"upi", "kakao", "gcash"} and entry_mode == ENTRY_EXISTING_ACCOUNTS:
             with _WORKBENCH_INVENTORY_CREATE_LOCK:
                 return prepare_and_create()
         return prepare_and_create()
@@ -2686,17 +2695,18 @@ class WorkbenchesService:
             return None
         total, items = self.repository.list_results(run["id"], page=page, page_size=page_size)
         key = str(run.get("module_key") or "").strip().lower()
-        if key in {"upi", "kakao"}:
+        if key in {"upi", "kakao", "gcash"}:
             account_ids = [
                 int(item.get("account_id") or 0)
                 for item in items
                 if int(item.get("account_id") or 0) > 0
             ]
-            pool_states = (
-                self.repository.get_upi_account_pool_states(account_ids)
-                if key == "upi"
-                else self.repository.get_kakao_account_pool_states(account_ids)
-            )
+            if key == "upi":
+                pool_states = self.repository.get_upi_account_pool_states(account_ids)
+            elif key == "kakao":
+                pool_states = self.repository.get_kakao_account_pool_states(account_ids)
+            else:
+                pool_states = self.repository.get_gcash_account_pool_states(account_ids)
             for item in items:
                 account_id = int(item.get("account_id") or 0)
                 item["account_pool"] = dict(pool_states.get(account_id) or {})
@@ -2715,17 +2725,18 @@ class WorkbenchesService:
             page=page,
             page_size=page_size,
         )
-        if key in {"upi", "kakao"}:
+        if key in {"upi", "kakao", "gcash"}:
             account_ids = [
                 int(item.get("account_id") or 0)
                 for item in items
                 if int(item.get("account_id") or 0) > 0
             ]
-            pool_states = (
-                self.repository.get_upi_account_pool_states(account_ids)
-                if key == "upi"
-                else self.repository.get_kakao_account_pool_states(account_ids)
-            )
+            if key == "upi":
+                pool_states = self.repository.get_upi_account_pool_states(account_ids)
+            elif key == "kakao":
+                pool_states = self.repository.get_kakao_account_pool_states(account_ids)
+            else:
+                pool_states = self.repository.get_gcash_account_pool_states(account_ids)
             for item in items:
                 account_id = int(item.get("account_id") or 0)
                 item["account_pool"] = dict(pool_states.get(account_id) or {})
@@ -3294,7 +3305,7 @@ class WorkbenchesService:
                 if account_id > 0 and account_id not in seen:
                     seen.add(account_id)
                     account_ids.append(account_id)
-            if module_key in {"upi", "kakao"}:
+            if module_key in {"upi", "kakao", "gcash"}:
                 return self._prepare_inventory_inputs(module_key, account_ids, payload)
             if not account_ids:
                 raise ValueError("请选择至少一个已有账号")
@@ -3389,12 +3400,13 @@ class WorkbenchesService:
         prepared: list[dict] = []
         with Session(engine) as session:
             for account_id in selected_account_ids:
-                if module_key in {"upi", "kakao"}:
-                    pool_state = (
-                        self.repository.get_upi_account_pool_state(account_id)
-                        if module_key == "upi"
-                        else self.repository.get_kakao_account_pool_state(account_id)
-                    )
+                if module_key in {"upi", "kakao", "gcash"}:
+                    if module_key == "upi":
+                        pool_state = self.repository.get_upi_account_pool_state(account_id)
+                    elif module_key == "kakao":
+                        pool_state = self.repository.get_kakao_account_pool_state(account_id)
+                    else:
+                        pool_state = self.repository.get_gcash_account_pool_state(account_id)
                     if not pool_state.get("selectable"):
                         reason = str(
                             pool_state.get("reason")

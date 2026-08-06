@@ -1519,6 +1519,124 @@ def run_ideal(request: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _gcash_proxy_lines(raw_pool: str, gcash_core) -> list[str]:
+    proxies: list[str] = []
+    seen: set[str] = set()
+    for raw in str(raw_pool or "").splitlines():
+        proxy = gcash_core.normalize_proxy_url(raw, default_scheme="socks5h")
+        if proxy and proxy not in seen:
+            seen.add(proxy)
+            proxies.append(proxy)
+    return proxies
+
+
+def run_gcash(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    token = str(data.get("access_token") or "").strip()
+    if not token:
+        raise ValueError("GCash extraction requires an access token")
+
+    from core.gcash_source import core as gcash_core
+
+    checkout_proxies = _gcash_proxy_lines(
+        str(config.get("gcash_checkout_proxy_pool") or ""),
+        gcash_core,
+    )
+    promotion_proxies = _gcash_proxy_lines(
+        str(config.get("gcash_promotion_proxy_pool") or ""),
+        gcash_core,
+    )
+    if not checkout_proxies:
+        raise ValueError("GCash PH checkout proxy pool is empty")
+    if not promotion_proxies:
+        raise ValueError("GCash promotion proxy pool is empty")
+
+    max_attempts = max(1, min(10, int(config.get("gcash_max_attempts") or 3)))
+    chatgpt_cookie = str(data.get("chatgpt_cookie") or "").strip()
+    failures: list[str] = []
+
+    for attempt in range(1, max_attempts + 1):
+        if _CANCEL_REQUESTED.is_set():
+            raise BridgeProtocolError(
+                "GCash extraction cancelled",
+                error_code="gcash_cancelled",
+            )
+        checkout_proxy = gcash_core.random.choice(checkout_proxies)
+        promotion_proxy = gcash_core.random.choice(promotion_proxies)
+        emit(
+            "progress",
+            stage="preflight",
+            message=f"GCash attempt {attempt}/{max_attempts}: proxy pair selected",
+            detail={"attempt": attempt, "max_attempts": max_attempts},
+        )
+
+        def progress(event: dict[str, Any]) -> None:
+            stage = str(event.get("stage_key") or "extracting")
+            emit(
+                "progress",
+                stage=stage,
+                message=safe_message(event.get("stage_label") or stage),
+                detail={
+                    **dict(event),
+                    "attempt": attempt,
+                    "max_attempts": max_attempts,
+                },
+            )
+
+        try:
+            result = gcash_core.generate_opll_ph_gcash_link(
+                token,
+                checkout_proxy,
+                promotion_proxy,
+                progress_callback=progress,
+                chatgpt_cookie=chatgpt_cookie,
+            )
+            link = str(result.get("long_url") or "").strip()
+            if not link:
+                raise RuntimeError("GCash extraction returned no redirect URL")
+            emit(
+                "progress",
+                stage="saving",
+                message="GCash redirect link extracted",
+                detail={"attempt": attempt, "max_attempts": max_attempts},
+            )
+            return {
+                "ok": True,
+                "link": link,
+                "attempt": attempt,
+                "max_attempts": max_attempts,
+                "checkout_id": str(result.get("checkout_id") or ""),
+                "verification_url": str(result.get("verification_url") or ""),
+                "gcash_redirect_url": str(result.get("gcash_redirect_url") or link),
+                "promotion_zero_verified": bool(result.get("promotion_zero_verified")),
+                "gcash_requires_browser_confirm": bool(
+                    result.get("gcash_requires_browser_confirm")
+                ),
+                "extraction": result,
+            }
+        except Exception as exc:
+            message = safe_message(exc)
+            failures.append(message)
+            del failures[:-10]
+            emit(
+                "progress",
+                stage="retrying" if attempt < max_attempts else "failed",
+                message=f"GCash attempt {attempt}/{max_attempts} failed: {message}",
+                detail={
+                    "attempt": attempt,
+                    "max_attempts": max_attempts,
+                    "error": message,
+                },
+            )
+
+    raise BridgeProtocolError(
+        failures[-1] if failures else "GCash extraction failed",
+        error_code="gcash_link_failed",
+        task={"attempts": max_attempts, "errors": failures},
+    )
+
+
 def run_kakao_subscription_cancel(request: dict[str, Any]) -> dict[str, Any]:
     data = dict(request.get("input") or {})
     config = dict(request.get("config") or {})
@@ -3117,6 +3235,7 @@ OPERATIONS = {
     "pix.extract": run_pix,
     "kakao.extract": run_kakao,
     "ideal.extract": run_ideal,
+    "gcash.extract": run_gcash,
     "kakao.subscription_cancel": run_kakao_subscription_cancel,
     "register.headless": run_register,
     "register.roxy": run_register,

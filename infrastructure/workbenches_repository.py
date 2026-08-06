@@ -425,7 +425,12 @@ def _upi_pool_states_for_accounts(
 def _kakao_pool_states_for_accounts(
     session: Session,
     account_ids: list[int],
+    *,
+    module_key: str = "kakao",
 ) -> dict[int, dict]:
+    normalized_module = str(module_key or "").strip().lower()
+    if normalized_module not in {"kakao", "gcash"}:
+        raise ValueError(f"unsupported Kakao-style pool workbench: {normalized_module}")
     normalized_ids = sorted({int(value) for value in account_ids if int(value or 0) > 0})
     if not normalized_ids:
         return {}
@@ -436,7 +441,7 @@ def _kakao_pool_states_for_accounts(
             session.exec(
                 select(WorkbenchRunItemModel, WorkbenchRunModel.status)
                 .join(WorkbenchRunModel, WorkbenchRunItemModel.run_id == WorkbenchRunModel.id)
-                .where(WorkbenchRunModel.module_key == "kakao")
+                .where(WorkbenchRunModel.module_key == normalized_module)
                 .where(WorkbenchRunItemModel.account_id.in_(chunk))
                 .order_by(
                     WorkbenchRunItemModel.updated_at.desc(),
@@ -530,7 +535,7 @@ def _persist_cleared_link_failure(
     item: WorkbenchRunItemModel,
 ) -> None:
     account_id = int(item.account_id or 0)
-    if account_id <= 0 or module_key not in {"upi", "kakao"}:
+    if account_id <= 0 or module_key not in {"upi", "kakao", "gcash"}:
         return
     overview = session.get(AccountOverviewModel, account_id)
     if overview is None:
@@ -694,7 +699,7 @@ def _item_dict(
             error_message=item.error_message,
         )
         result = {**result, "workflow_status": workflow_status}
-    elif normalized_module == "kakao":
+    elif normalized_module in {"kakao", "gcash"}:
         workflow_status = classify_kakao_workflow_status(
             item_status=item.status,
             item_stage=item.stage,
@@ -1185,7 +1190,7 @@ class WorkbenchesRepository:
                         error_message=item.error_message,
                     )
                     item.set_result(result)
-                elif normalized_module == "kakao":
+                elif normalized_module in {"kakao", "gcash"}:
                     result = item.get_result()
                     result["workflow_status"] = classify_kakao_workflow_status(
                         item_status=item.status,
@@ -1401,7 +1406,7 @@ class WorkbenchesRepository:
                     now=now,
                 )
                 merged_result = upi_result
-            elif normalized_module == "kakao":
+            elif normalized_module in {"kakao", "gcash"}:
                 kakao_result = dict(merged_result) if isinstance(merged_result, dict) else item.get_result()
                 kakao_result["workflow_status"] = classify_kakao_workflow_status(
                     item_status=item.status,
@@ -1712,7 +1717,7 @@ class WorkbenchesRepository:
                 )
             ]
             retained_items = 0
-            if normalized_module in {"upi", "kakao"}:
+            if normalized_module in {"upi", "kakao", "gcash"}:
                 failed_item_ids = [
                     int(item.id or 0) for item, _run in failed_rows if int(item.id or 0) > 0
                 ]
@@ -1726,7 +1731,7 @@ class WorkbenchesRepository:
                         ).all()
                         if int(value or 0) > 0
                     }
-                    if normalized_module == "kakao" and failed_item_ids
+                    if normalized_module in {"kakao", "gcash"} and failed_item_ids
                     else set()
                 )
                 deletable_rows: list[tuple[WorkbenchRunItemModel, WorkbenchRunModel]] = []
@@ -1752,7 +1757,7 @@ class WorkbenchesRepository:
                     link_present = int(item.id or 0) in linked_item_ids or any(
                         item_result.get(key) for key in ("link", "url", "long_link")
                     )
-                    if normalized_module == "kakao" and link_present:
+                    if normalized_module in {"kakao", "gcash"} and link_present:
                         # Returning the account to automatic inventory must not
                         # make a successfully extracted link eligible for the
                         # destructive "clear failed results" action.
@@ -1783,7 +1788,7 @@ class WorkbenchesRepository:
             affected_run_ids = {str(item.run_id) for item in failed_items}
             if not failed_ids:
                 result = {"deleted_items": 0, "deleted_runs": 0}
-                if normalized_module in {"upi", "kakao"}:
+                if normalized_module in {"upi", "kakao", "gcash"}:
                     result["retained_items"] = retained_items
                 return result
 
@@ -1858,7 +1863,7 @@ class WorkbenchesRepository:
                 "deleted_items": len(failed_ids),
                 "deleted_runs": deleted_runs,
             }
-            if normalized_module in {"upi", "kakao"}:
+            if normalized_module in {"upi", "kakao", "gcash"}:
                 result["retained_items"] = retained_items
             return result
 
@@ -1883,7 +1888,7 @@ class WorkbenchesRepository:
         if normalized_sort not in {"created_at", "recent_activity", "recent_plus"}:
             raise ValueError(f"unsupported account sort: {normalized_sort}")
         normalized_activity_module = str(activity_module or "").strip().lower()
-        if normalized_activity_module not in {"", "register", "pix", "upi", "kakao", "ideal"}:
+        if normalized_activity_module not in {"", "register", "pix", "upi", "kakao", "ideal", "gcash"}:
             raise ValueError(f"unsupported activity module: {normalized_activity_module}")
         with Session(engine) as session:
             query = select(AccountModel).join(
@@ -2375,7 +2380,7 @@ class WorkbenchesRepository:
         """
 
         normalized_module = str(module_key or "").strip().lower()
-        if normalized_module not in {"upi", "kakao"}:
+        if normalized_module not in {"upi", "kakao", "gcash"}:
             raise ValueError(f"unsupported inventory workbench: {normalized_module}")
 
         excluded = sorted(
@@ -2430,7 +2435,11 @@ class WorkbenchesRepository:
             pool_states = (
                 _upi_pool_states_for_accounts(session, account_ids_in_window)
                 if normalized_module == "upi"
-                else _kakao_pool_states_for_accounts(session, account_ids_in_window)
+                else _kakao_pool_states_for_accounts(
+                    session,
+                    account_ids_in_window,
+                    module_key=normalized_module,
+                )
             )
             available_status = (
                 UPI_POOL_AVAILABLE if normalized_module == "upi" else KAKAO_POOL_AVAILABLE
@@ -2645,6 +2654,19 @@ class WorkbenchesRepository:
         )
 
     def get_kakao_account_pool_states(self, account_ids: list[int]) -> dict[int, dict]:
+        return self._get_kakao_style_account_pool_states("kakao", account_ids)
+
+    def get_gcash_account_pool_states(self, account_ids: list[int]) -> dict[int, dict]:
+        return self._get_kakao_style_account_pool_states("gcash", account_ids)
+
+    def _get_kakao_style_account_pool_states(
+        self,
+        module_key: str,
+        account_ids: list[int],
+    ) -> dict[int, dict]:
+        normalized_module = str(module_key or "").strip().lower()
+        if normalized_module not in {"kakao", "gcash"}:
+            raise ValueError(f"unsupported Kakao-style pool workbench: {normalized_module}")
         normalized_ids = sorted(
             {int(value) for value in account_ids if int(value or 0) > 0}
         )
@@ -2683,7 +2705,11 @@ class WorkbenchesRepository:
             token_account_ids = {
                 int(value) for value in session.exec(token_exists).all() if int(value or 0) > 0
             }
-            states = _kakao_pool_states_for_accounts(session, normalized_ids)
+            states = _kakao_pool_states_for_accounts(
+                session,
+                normalized_ids,
+                module_key=normalized_module,
+            )
 
         for account_id in normalized_ids:
             account_row = accounts.get(account_id)
@@ -2715,7 +2741,7 @@ class WorkbenchesRepository:
                     "payment_risk": "none",
                 }
                 continue
-            if not _is_claimable_upi_overview(overview, "kakao"):
+            if not _is_claimable_upi_overview(overview, normalized_module):
                 plan = str(getattr(overview, "plan_state", "") or "").strip().lower()
                 plan_name = str(getattr(overview, "plan_name", "") or "").strip().lower()
                 completed = plan in {"subscribed", "trial", "plus", "team"} or plan_name in {
@@ -2741,6 +2767,19 @@ class WorkbenchesRepository:
     def get_kakao_account_pool_state(self, account_id: int) -> dict:
         normalized = int(account_id or 0)
         return self.get_kakao_account_pool_states([normalized]).get(
+            normalized,
+            {
+                "status": KAKAO_POOL_BLOCKED,
+                "selectable": False,
+                "workflow_status": "not_run",
+                "reason": "account_missing",
+                "payment_risk": "none",
+            },
+        )
+
+    def get_gcash_account_pool_state(self, account_id: int) -> dict:
+        normalized = int(account_id or 0)
+        return self.get_gcash_account_pool_states([normalized]).get(
             normalized,
             {
                 "status": KAKAO_POOL_BLOCKED,
@@ -2820,7 +2859,7 @@ class WorkbenchesRepository:
     def is_workbench_account_failed(self, module_key: str, account_id: int) -> bool:
         normalized_module = str(module_key or "").strip().lower()
         normalized_account_id = int(account_id or 0)
-        if normalized_module not in {"upi", "kakao"} or normalized_account_id <= 0:
+        if normalized_module not in {"upi", "kakao", "gcash"} or normalized_account_id <= 0:
             return False
         with Session(engine) as session:
             overview = session.get(AccountOverviewModel, normalized_account_id)
@@ -2838,7 +2877,7 @@ class WorkbenchesRepository:
         """Summarize a module's newest bounded account inventory window."""
 
         normalized_module = str(module_key or "").strip().lower()
-        if normalized_module not in {"upi", "kakao"}:
+        if normalized_module not in {"upi", "kakao", "gcash"}:
             raise ValueError(f"unsupported inventory workbench: {normalized_module}")
 
         normalized_scan_limit = max(1, min(int(scan_limit or 200), 1_000_000))
@@ -2953,7 +2992,11 @@ class WorkbenchesRepository:
                     attempted_eligible_ids,
                 )
                 if normalized_module == "upi"
-                else _kakao_pool_states_for_accounts(session, attempted_eligible_ids)
+                else _kakao_pool_states_for_accounts(
+                    session,
+                    attempted_eligible_ids,
+                    module_key=normalized_module,
+                )
             )
         available_status = UPI_POOL_AVAILABLE if normalized_module == "upi" else KAKAO_POOL_AVAILABLE
         completed_status = UPI_POOL_COMPLETED if normalized_module == "upi" else KAKAO_POOL_COMPLETED

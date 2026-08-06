@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { apiFetch } from '@/lib/utils'
 
-export type WorkbenchKey = 'register' | 'pix' | 'upi' | 'kakao' | 'ideal'
+export type WorkbenchKey = 'register' | 'pix' | 'upi' | 'kakao' | 'ideal' | 'gcash'
 export type WorkbenchEntryMode = 'auto_register' | 'existing_accounts' | 'manual_token'
 
 export type LocalWorkbenchManifest = {
@@ -91,11 +91,19 @@ export const FALLBACK_WORKBENCHES: WorkbenchManifest[] = [
     order: 50,
     entry_modes: ['existing_accounts', 'manual_token'],
   },
+  {
+    key: 'gcash',
+    title: '菲律宾 GCash 提链',
+    route: '/workbench/gcash',
+    description: '菲律宾 PH/PHP Checkout、Promotion 与 GCash/Adyen 跳转链提取',
+    order: 60,
+    entry_modes: ['existing_accounts', 'manual_token'],
+  },
 ]
 
 function normalizeManifest(item: any): WorkbenchManifest | null {
   const key = String(item?.key || item?.module_key || '') as WorkbenchKey
-  if (!['register', 'pix', 'upi', 'kakao', 'ideal'].includes(key)) return null
+  if (!['register', 'pix', 'upi', 'kakao', 'ideal', 'gcash'].includes(key)) return null
   const fallback = FALLBACK_WORKBENCHES.find((entry) => entry.key === key)!
   return {
     ...fallback,

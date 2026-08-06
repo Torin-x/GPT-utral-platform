@@ -62,6 +62,14 @@ _MANIFESTS = (
         order=50,
         entry_modes=("existing_accounts", "manual_token"),
     ),
+    WorkbenchManifest(
+        key="gcash",
+        title="菲律宾 GCash 提链",
+        route="/workbench/gcash",
+        description="菲律宾 PH/PHP Checkout + Promotion + GCash/Adyen 批量提链",
+        order=60,
+        entry_modes=("existing_accounts", "manual_token"),
+    ),
 )
 
 

@@ -184,6 +184,14 @@ const MODULE_META: Record<WorkbenchKey, {
     actionZh: '开始 iDEAL 提链',
     actionEn: 'Extract iDEAL links',
   },
+  gcash: {
+    titleZh: '菲律宾 GCash 提链工作台',
+    titleEn: 'GCash link workbench',
+    descriptionZh: 'PH/PHP Checkout 创建、Promotion 优惠更新、GCash 选择与 Adyen 跳转链提取',
+    descriptionEn: 'PH/PHP checkout, promotion update, GCash selection, and Adyen redirect extraction',
+    actionZh: '开始 GCash 提链',
+    actionEn: 'Extract GCash links',
+  },
 }
 
 const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
@@ -323,6 +331,22 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
       base_url: '',
       credential: '',
     },
+  },
+  gcash: {
+    count: 1,
+    concurrency: 1,
+    low_traffic: true,
+    static_cache: true,
+    headless: true,
+    registration_proxy_pool: '',
+    gcash_checkout_proxy_pool: '',
+    gcash_promotion_proxy_pool: '',
+    gcash_max_attempts: 3,
+    smart_account_refill: true,
+    account_batch_target: 10,
+    account_scan_limit: 200,
+    account_inventory_target: 1,
+    account_dispatch_order: ['newest_within_limit', 'dynamic_register'],
   },
 }
 
@@ -729,6 +753,11 @@ function normalizeStage(value: unknown) {
     checkout: 'extracting',
     promotion: 'extracting',
     provider: 'extracting',
+    gcash_checkout: 'extracting',
+    gcash_promo: 'extracting',
+    gcash_action: 'extracting',
+    gcash_done: 'saving',
+    retrying: 'extracting',
     extract: 'extracting',
     result: 'saving',
     persisted: 'saving',
@@ -955,7 +984,7 @@ function ModeSwitch({ mode, modes, onChange, disabled, language, moduleKey, upiL
   moduleKey?: WorkbenchKey
   upiLibraryMode?: WorkbenchEntryMode
 }) {
-  if (moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'ideal') {
+  if (moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'ideal' || moduleKey === 'gcash') {
     const accountLibraryActive = mode !== 'manual_token'
     return (
       <div className="grid gap-1 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-1 sm:grid-cols-2">
@@ -2869,8 +2898,8 @@ function ResultActionMenuItem({ icon, title, description, tone, disabled = false
 type ResultsTableProps = { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; currentRunId?: string; selectedItemId?: string; paymentEnabled?: boolean; codexEnabled?: boolean; onSelectItem?: (item: any | null, itemId?: string) => void; onCodexStatusesChange?: (statuses: Record<string, any>) => void; onHistoryChanged?: () => void | Promise<void>; onRunCreated?: (response: any) => void; selectedAccountIds?: ReadonlySet<string>; onSelectedAccountIdsChange?: (selected: Set<string>) => void; selectionDisabled?: boolean }
 
 function ResultsTable(props: ResultsTableProps) {
-  if (props.moduleKey === 'kakao') {
-    return <KakaoAccountResults items={props.items} loading={props.loading} language={props.language} currentRunId={props.currentRunId} selectedItemId={props.selectedItemId} paymentEnabled={props.paymentEnabled} codexEnabled={props.codexEnabled} onSelectItem={props.onSelectItem} onCodexStatusesChange={props.onCodexStatusesChange} onHistoryChanged={props.onHistoryChanged} onRunCreated={props.onRunCreated} selectedAccountIds={props.selectedAccountIds} onSelectedAccountIdsChange={props.onSelectedAccountIdsChange} selectionDisabled={props.selectionDisabled} />
+  if (props.moduleKey === 'kakao' || props.moduleKey === 'gcash') {
+    return <KakaoAccountResults moduleKey={props.moduleKey} items={props.items} loading={props.loading} language={props.language} currentRunId={props.currentRunId} selectedItemId={props.selectedItemId} paymentEnabled={props.paymentEnabled} codexEnabled={props.codexEnabled} onSelectItem={props.onSelectItem} onCodexStatusesChange={props.onCodexStatusesChange} onHistoryChanged={props.onHistoryChanged} onRunCreated={props.onRunCreated} selectedAccountIds={props.selectedAccountIds} onSelectedAccountIdsChange={props.onSelectedAccountIdsChange} selectionDisabled={props.selectionDisabled} />
   }
   if (props.moduleKey === 'upi') {
     return <UpiAccountResults items={props.items} loading={props.loading} language={props.language} currentRunId={props.currentRunId} selectedItemId={props.selectedItemId} paymentEnabled={props.paymentEnabled} codexEnabled={props.codexEnabled} onSelectItem={props.onSelectItem} onCodexStatusesChange={props.onCodexStatusesChange} onHistoryChanged={props.onHistoryChanged} onRunCreated={props.onRunCreated} />
@@ -2936,7 +2965,22 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
     }, 2500)
     return () => window.clearInterval(timer)
   }, [hasActiveCodex, hasPendingFollowup, loadCodexStatuses, moduleKey])
-  const resultUrl = (item: any) => String(item.url || item.link || item.long_link || item.checkout_url || item.result_url || item.result?.url || '')
+  const resultUrl = (item: any) => {
+    const result = runItemResult(item)
+    return String(
+      item.url
+      || item.link
+      || item.long_link
+      || item.checkout_url
+      || item.result_url
+      || result.url
+      || result.link
+      || result.long_link
+      || result.checkout_url
+      || result.result_url
+      || '',
+    )
+  }
   const filtered = items.filter((item) => {
     if (filter === 'all') return true
     const status = String(item.status || item.result_status || '')
@@ -3411,14 +3455,14 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const manifest = FALLBACK_WORKBENCHES.find((item) => item.key === moduleKey)!
   const availableModes: WorkbenchEntryMode[] = moduleKey === 'register'
     ? ['auto_register', 'manual_token']
-    : moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'ideal'
+    : moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'ideal' || moduleKey === 'gcash'
       ? ['existing_accounts', 'manual_token']
       : ['auto_register', 'existing_accounts', 'manual_token']
   const [mode, setMode] = useState<WorkbenchEntryMode>(() => {
     const stored = sessionStorage.getItem(`workbench:${moduleKey}:mode`)
     return availableModes.includes(stored as WorkbenchEntryMode)
       ? stored as WorkbenchEntryMode
-      : moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'ideal' ? 'existing_accounts' : 'auto_register'
+      : moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'ideal' || moduleKey === 'gcash' ? 'existing_accounts' : 'auto_register'
   })
   const [profile, setProfile] = useState<any>(null)
   const [config, setConfig] = useState<Record<string, any>>(DEFAULT_CONFIG[moduleKey])
@@ -3455,7 +3499,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const runTerminal = Boolean(task?.terminal || (runStatus && TERMINAL_RUN_STATUSES.has(runStatus)))
   const runId = String(run?.id || run?.run_id || '')
   const taskId = String(task?.id || task?.task_id || run?.task_id || '')
-  const isInventoryWorkbench = ['upi', 'kakao'].includes(moduleKey)
+  const isInventoryWorkbench = ['upi', 'kakao', 'gcash'].includes(moduleKey)
   const registrationDriver = String(config.registration_driver || 'headless').trim().toLowerCase()
   const fingerprintRegistration = ['roxy', 'cloak'].includes(registrationDriver)
   const cloakFreeMode = registrationDriver === 'cloak' && !String(config.cloak_license_key || '').trim()
@@ -3529,10 +3573,25 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     }
     return { ready: errors.length === 0, errors }
   }, [config.ideal_nl_proxy_pool, config.ideal_vn_proxy_pool, language, mode, moduleKey, selectedAccounts.size, selectedCredentials.size])
+  const gcashReadiness = useMemo(() => {
+    const errors: string[] = []
+    if (moduleKey !== 'gcash') return { ready: true, errors }
+    if (!String(config.gcash_checkout_proxy_pool || '').trim()) {
+      errors.push(text(language, '菲律宾 Checkout 代理池未配置', 'Philippines checkout proxy pool is not configured'))
+    }
+    if (!String(config.gcash_promotion_proxy_pool || '').trim()) {
+      errors.push(text(language, 'Promotion 优惠代理池未配置', 'Promotion proxy pool is not configured'))
+    }
+    if (mode === 'manual_token' && selectedCredentials.size === 0) {
+      errors.push(text(language, '尚未选择有效的手动凭证', 'No valid manual credential is selected'))
+    }
+    return { ready: errors.length === 0, errors }
+  }, [config.gcash_checkout_proxy_pool, config.gcash_promotion_proxy_pool, language, mode, moduleKey, selectedCredentials.size])
   const startDisabled = starting
     || saveState === 'loading'
     || (moduleKey === 'upi' && !upiReadiness.ready)
     || (moduleKey === 'ideal' && !idealReadiness.ready)
+    || (moduleKey === 'gcash' && !gcashReadiness.ready)
 
   const loadEmailInventory = useCallback(async () => {
     if (isInventoryWorkbench) {
@@ -3673,6 +3732,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
           kakao_vn_proxy_pool: String(nextProfile.updated_at),
           ideal_nl_proxy_pool: String(nextProfile.updated_at),
           ideal_vn_proxy_pool: String(nextProfile.updated_at),
+          gcash_checkout_proxy_pool: String(nextProfile.updated_at),
+          gcash_promotion_proxy_pool: String(nextProfile.updated_at),
         })
       }
       lastSavedRef.current = JSON.stringify(merged)
@@ -3782,6 +3843,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     }
     if (moduleKey === 'ideal' && !idealReadiness.ready) {
       setPageError(idealReadiness.errors.join('；'))
+      return
+    }
+    if (moduleKey === 'gcash' && !gcashReadiness.ready) {
+      setPageError(gcashReadiness.errors.join('；'))
       return
     }
     const requestedRegistrationCount = selectedMailboxes.size || Number(config.count || 1)
@@ -3933,7 +3998,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const selectedProgressItem = progressItems.find(
     (item) => String(item?.id || item?.run_item_id || '') === selectedProgressItemId,
   ) || (
-    ['upi', 'kakao'].includes(moduleKey) && selectedProgressItemId
+    ['upi', 'kakao', 'gcash'].includes(moduleKey) && selectedProgressItemId
       ? selectedExternalProgressItem
       : null
   )
@@ -4042,7 +4107,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       return
     }
     if (selectedProgressItem) return
-    if (moduleKey === 'register' || moduleKey === 'kakao' || moduleKey === 'upi') {
+    if (moduleKey === 'register' || moduleKey === 'kakao' || moduleKey === 'upi' || moduleKey === 'gcash') {
       if (selectedProgressItemId) setSelectedProgressItemId('')
       return
     }
@@ -4056,7 +4121,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     const nextId = String(itemId || item?.id || item?.run_item_id || '')
     if (nextId) {
       setSelectedProgressItemId(nextId)
-      if (['upi', 'kakao'].includes(moduleKey)) setSelectedExternalProgressItem(item)
+      if (['upi', 'kakao', 'gcash'].includes(moduleKey)) setSelectedExternalProgressItem(item)
       setLogAccountScope('selected')
       window.requestAnimationFrame(() => logPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
     } else if (moduleKey !== 'upi') {
@@ -4127,7 +4192,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] pb-3">
               <div className="min-w-0 flex-1">
                 <h2 className="text-base font-semibold text-[var(--text-primary)]">{mode === 'manual_token' ? text(language, '手动多 AT 输入', 'Manual token input') : text(language, '账号调度与运行配置', 'Account scheduling and run configuration')}</h2>
-                <p className="mt-0.5 text-xs text-[var(--text-muted)]">{mode === 'manual_token' ? text(language, `解析并选择凭证后直接进入${moduleKey === 'upi' ? ' UPI' : '韩国提链'}流程。`, `Parse and select credentials before starting the ${moduleKey === 'upi' ? 'UPI' : 'Kakao'} flow.`) : text(language, '只检查最新账号范围，从新到旧挑选 Free；Plus/失效账号跳过，范围内不足时动态补号。', 'Inspect only the newest account window, select Free accounts newest-first, skip Plus/invalid accounts, and refill shortages dynamically.')}</p>
+                <p className="mt-0.5 text-xs text-[var(--text-muted)]">{mode === 'manual_token' ? text(language, `解析并选择凭证后直接进入${moduleKey === 'upi' ? ' UPI' : moduleKey === 'gcash' ? ' GCash 提链' : '韩国提链'}流程。`, `Parse and select credentials before starting the ${moduleKey === 'upi' ? 'UPI' : moduleKey === 'gcash' ? 'GCash' : 'Kakao'} flow.`) : text(language, '只检查最新账号范围，从新到旧挑选 Free；Plus/失效账号跳过，范围内不足时动态补号。', 'Inspect only the newest account window, select Free accounts newest-first, skip Plus/invalid accounts, and refill shortages dynamically.')}</p>
               </div>
               {runActive ? <Badge variant="warning">{text(language, '当前使用配置快照', 'Using run snapshot')}</Badge> : null}
             </div>
@@ -4141,7 +4206,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               <>
                 <div className="mt-4 grid items-end gap-3 lg:grid-cols-[minmax(260px,1.4fr)_110px_130px_150px_minmax(190px,1fr)_auto]">
                   <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5">
-                    <div className="flex flex-wrap items-center gap-1.5"><Badge variant="success">{text(language, '最新优先', 'Newest first')}</Badge>{moduleKey === 'kakao' && selectedAccounts.size > 0 ? <Badge variant="default">{text(language, `历史优先 ${selectedAccounts.size}`, `${selectedAccounts.size} history first`)}</Badge> : null}<Badge variant="secondary">{text(language, `最多检查 ${accountScanLimit}`, `Scan at most ${accountScanLimit}`)}</Badge><Badge variant={eligibleAccountTotal > 0 ? 'default' : 'warning'}>{text(language, `范围内候选 ${eligibleAccountTotal}`, `${eligibleAccountTotal} in window`)}</Badge><Badge variant={smartAccountRefill ? 'default' : 'secondary'}>{smartAccountRefill ? text(language, '不足时动态补号', 'Refill shortages') : text(language, '不补号', 'No refill')}</Badge></div>
+                    <div className="flex flex-wrap items-center gap-1.5"><Badge variant="success">{text(language, '最新优先', 'Newest first')}</Badge>{['kakao', 'gcash'].includes(moduleKey) && selectedAccounts.size > 0 ? <Badge variant="default">{text(language, `历史优先 ${selectedAccounts.size}`, `${selectedAccounts.size} history first`)}</Badge> : null}<Badge variant="secondary">{text(language, `最多检查 ${accountScanLimit}`, `Scan at most ${accountScanLimit}`)}</Badge><Badge variant={eligibleAccountTotal > 0 ? 'default' : 'warning'}>{text(language, `范围内候选 ${eligibleAccountTotal}`, `${eligibleAccountTotal} in window`)}</Badge><Badge variant={smartAccountRefill ? 'default' : 'secondary'}>{smartAccountRefill ? text(language, '不足时动态补号', 'Refill shortages') : text(language, '不补号', 'No refill')}</Badge></div>
                     <div className="mt-1 text-[11px] text-[var(--text-muted)]">{text(language, `已查看最新 ${scannedAccountTotal} 个：可用 ${eligibleAccountTotal}；失效标记 ${Number(workbenchInventory?.accounts?.invalid_in_window || 0)}（其中 Free ${Number(workbenchInventory?.accounts?.invalid_free_in_window || 0)}）；Plus/订阅标记 ${Number(workbenchInventory?.accounts?.subscribed_in_window || 0)}`, `Newest ${scannedAccountTotal}: ${eligibleAccountTotal} eligible; ${Number(workbenchInventory?.accounts?.invalid_in_window || 0)} marked invalid (${Number(workbenchInventory?.accounts?.invalid_free_in_window || 0)} Free); ${Number(workbenchInventory?.accounts?.subscribed_in_window || 0)} marked Plus/subscribed`)}</div>
                   </div>
                   <div><FieldLabel>{text(language, '并发', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={config.concurrency || 1} disabled={runActive} onChange={(event) => updateInventoryConcurrency(Number(event.target.value))} className="control-surface" /></div>
@@ -4159,7 +4224,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             )}
 
             <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
-              <CompactProxyPoolRow compact label={text(language, '补号代理', 'Refill proxy')} description={text(language, '动态注册使用', 'Dynamic registration')} routeLabel={text(language, '动态注册 → UPI 提链', 'Dynamic registration → UPI link')} value={String(config.registration_proxy_pool || '')} savedAt={proxySavedAt.registration_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@host:port" language={language} testKind="registration" onSave={(value) => saveProxyPool('registration_proxy_pool', value)} />
+              <CompactProxyPoolRow compact label={text(language, '补号代理', 'Refill proxy')} description={text(language, '动态注册使用', 'Dynamic registration')} routeLabel={text(language, `动态注册 → ${moduleKey === 'gcash' ? 'GCash' : moduleKey === 'kakao' ? '韩国' : 'UPI'} 提链`, `Dynamic registration → ${moduleKey === 'gcash' ? 'GCash' : moduleKey === 'kakao' ? 'Kakao' : 'UPI'} link`)} value={String(config.registration_proxy_pool || '')} savedAt={proxySavedAt.registration_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@host:port" language={language} testKind="registration" onSave={(value) => saveProxyPool('registration_proxy_pool', value)} />
               {moduleKey === 'upi' ? <>
                 <CompactProxyPoolRow compact label={text(language, '印度代理池', 'India proxy pool')} description={text(language, '入口与出口共用', 'Shared ingress and egress')} routeLabel={text(language, '印度入口 + 印度出口', 'India ingress + India egress')} value={String(config.upi_inout_proxy_pool || '')} savedAt={proxySavedAt.upi_inout_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="socks5h://user:pass@india-host:port" language={language} testKind="inout" onSave={(value) => saveProxyPool('upi_inout_proxy_pool', value)} />
                 <CompactProxyPoolRow compact label={text(language, '中间段代理池', 'Middle proxy pool')} description="Promotion / Middle" routeLabel="Promotion / Middle" value={String(config.upi_promotion_proxy_pool || '')} savedAt={proxySavedAt.upi_promotion_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="socks5h://user:pass@other-host:port" language={language} testKind="promotion" onSave={(value) => saveProxyPool('upi_promotion_proxy_pool', value)} />
@@ -4170,6 +4235,9 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 <CompactProxyPoolRow compact label={text(language, '越南 VN 代理池', 'Vietnam VN proxy pool')} description={text(language, 'Promotion 中间段使用', 'Used for the promotion stage')} routeLabel="VN Promotion 出口" value={String(config.kakao_vn_proxy_pool || '')} savedAt={proxySavedAt.kakao_vn_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@vn-host:port" language={language} testKind="kakao_vn" onSave={(value) => saveProxyPool('kakao_vn_proxy_pool', value)} />
                 <UpiServiceDialogRow compact kind="kakao" value={config.api_payment || {}} savedAt={proxySavedAt.api_payment || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('api_payment', value)} />
                 <UpiServiceDialogRow compact kind="codex" value={config.codex_followup || {}} savedAt={proxySavedAt.codex_followup || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('codex_followup', value)} />
+              </> : moduleKey === 'gcash' ? <>
+                <CompactProxyPoolRow compact label={text(language, '菲律宾 Checkout 代理池', 'Philippines checkout proxy pool')} description={text(language, 'PH/PHP Checkout 与 GCash/Adyen 阶段复用', 'Shared by PH/PHP checkout and GCash/Adyen stages')} routeLabel="PH Checkout + GCash + Adyen" value={String(config.gcash_checkout_proxy_pool || '')} savedAt={proxySavedAt.gcash_checkout_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@ph-host:port" language={language} testKind="direct_card_ph" onSave={(value) => saveProxyPool('gcash_checkout_proxy_pool', value)} />
+                <CompactProxyPoolRow compact label={text(language, 'Promotion 代理池', 'Promotion proxy pool')} description={text(language, '优惠更新阶段使用', 'Used for the promotion update stage')} routeLabel="Promotion" value={String(config.gcash_promotion_proxy_pool || '')} savedAt={proxySavedAt.gcash_promotion_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@host:port" language={language} testKind="promotion" onSave={(value) => saveProxyPool('gcash_promotion_proxy_pool', value)} />
               </> : <>
                 <CompactProxyPoolRow compact label={text(language, '荷兰 NL 代理池', 'Netherlands NL proxy pool')} description={text(language, 'Checkout、Provider、Approve 共用', 'Shared by checkout, provider, and approve')} routeLabel="NL Checkout / Provider / Approve" value={String(config.ideal_nl_proxy_pool || '')} savedAt={proxySavedAt.ideal_nl_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user-region-NL-session-id:pass@host:port" language={language} testKind="ideal_nl" onSave={(value) => saveProxyPool('ideal_nl_proxy_pool', value)} />
                 <CompactProxyPoolRow compact label={text(language, '越南 VN 优惠代理池', 'Vietnam VN promotion pool')} description={text(language, '只用于 Promotion 优惠阶段', 'Used only for the promotion discount stage')} routeLabel="VN Promotion" value={String(config.ideal_vn_proxy_pool || '')} savedAt={proxySavedAt.ideal_vn_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user-region-VN-session-id:pass@host:port" language={language} testKind="ideal_vn" onSave={(value) => saveProxyPool('ideal_vn_proxy_pool', value)} />
@@ -4409,6 +4477,33 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     />
                     <IdealPaymentApiRow value={config.api_payment || {}} savedAt={proxySavedAt.api_payment || profile?.updated_at} language={language} />
                   </>
+                ) : moduleKey === 'gcash' ? (
+                  <>
+                    <CompactProxyPoolRow
+                      label={text(language, '菲律宾 Checkout 代理池', 'Philippines checkout proxy pool')}
+                      description={text(language, '创建 PH/PHP Checkout，并在 GCash/Adyen 阶段复用；每账号使用独立游标窗口', 'Creates the PH/PHP checkout and is reused for GCash/Adyen with a per-account cursor window')}
+                      routeLabel="PH Checkout / GCash / Adyen"
+                      value={String(config.gcash_checkout_proxy_pool || '')}
+                      savedAt={proxySavedAt.gcash_checkout_proxy_pool || profile?.updated_at}
+                      disabled={runActive}
+                      placeholder="socks5h://user:pass@ph-host:port"
+                      language={language}
+                      testKind="direct_card_ph"
+                      onSave={(value) => saveProxyPool('gcash_checkout_proxy_pool', value)}
+                    />
+                    <CompactProxyPoolRow
+                      label={text(language, 'Promotion 优惠代理池', 'Promotion proxy pool')}
+                      description={text(language, '仅用于复用同一 Checkout ID 提交 checkout/update 优惠', 'Used only to submit the checkout/update promotion for the same checkout ID')}
+                      routeLabel="Promotion checkout/update"
+                      value={String(config.gcash_promotion_proxy_pool || '')}
+                      savedAt={proxySavedAt.gcash_promotion_proxy_pool || profile?.updated_at}
+                      disabled={runActive}
+                      placeholder="socks5h://user:pass@promotion-host:port"
+                      language={language}
+                      testKind="promotion"
+                      onSave={(value) => saveProxyPool('gcash_promotion_proxy_pool', value)}
+                    />
+                  </>
                 ) : (
                   <CompactProxyPoolRow
                     label={text(language, 'PIX 巴西代理池', 'PIX Brazil proxy pool')}
@@ -4437,7 +4532,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               <div className="grid gap-3 border-t border-[var(--border)] px-4 py-4 sm:grid-cols-2">
                 {moduleKey === 'register' ? <div><FieldLabel>{text(language, '最大重试次数', 'Max retries')}</FieldLabel><input type="number" min="0" max="10" value={config.max_retries || 0} disabled={runActive} onChange={(event) => updateConfig('max_retries', Number(event.target.value))} className="control-surface" /></div> : null}
                 {moduleKey === 'pix' ? <div><FieldLabel>{text(language, '单账号代理尝试次数', 'Proxy attempts per account')}</FieldLabel><input type="number" min="1" max="10" value={config.pix_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('pix_max_attempts', Number(event.target.value))} className="control-surface" /></div> : null}
-                {moduleKey === 'kakao' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="100" value={config.kakao_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('kakao_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '候选预检并发', 'Preflight workers')}</FieldLabel><input type="number" min="1" max="8" value={config.kakao_preflight_workers || 3} disabled={runActive} onChange={(event) => updateConfig('kakao_preflight_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 并发出口', 'Approve workers')}</FieldLabel><input type="number" min="1" max="12" value={config.kakao_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('kakao_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Nicepay 轮询秒数', 'Nicepay poll seconds')}</FieldLabel><input type="number" min="15" max="300" value={config.kakao_poll_timeout || 45} disabled={runActive} onChange={(event) => updateConfig('kakao_poll_timeout', Number(event.target.value))} className="control-surface" /></div></> : moduleKey === 'ideal' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="10" value={config.ideal_max_attempts || 3} disabled={runActive} onChange={(event) => updateConfig('ideal_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '单次提链超时（秒）', 'Extract timeout (s)')}</FieldLabel><input type="number" min="60" max="900" value={config.ideal_timeout || 240} disabled={runActive} onChange={(event) => updateConfig('ideal_timeout', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 出口数量', 'Approve exits')}</FieldLabel><input type="number" min="1" max="16" value={config.ideal_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('ideal_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 尝试数量', 'Approve attempts')}</FieldLabel><input type="number" min="1" max="32" value={config.ideal_approve_attempts || 8} disabled={runActive} onChange={(event) => updateConfig('ideal_approve_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Stripe 物化轮询秒数', 'Stripe materialization poll seconds')}</FieldLabel><input type="number" min="1" max="300" value={config.ideal_poll_seconds || 40} disabled={runActive} onChange={(event) => updateConfig('ideal_poll_seconds', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '外层出口代理', 'Outer proxy')}</FieldLabel><input type="text" value={config.ideal_outer_proxy || 'auto'} disabled={runActive} onChange={(event) => updateConfig('ideal_outer_proxy', event.target.value)} placeholder="auto / direct / http://127.0.0.1:7890" className="control-surface" /></div><div><FieldLabel>{text(language, 'VN 无优惠尝试', 'VN no-discount attempts')}</FieldLabel><input type="number" value={2} readOnly className="control-surface opacity-75" /></div></> : null}
+                {moduleKey === 'kakao' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="100" value={config.kakao_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('kakao_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '候选预检并发', 'Preflight workers')}</FieldLabel><input type="number" min="1" max="8" value={config.kakao_preflight_workers || 3} disabled={runActive} onChange={(event) => updateConfig('kakao_preflight_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 并发出口', 'Approve workers')}</FieldLabel><input type="number" min="1" max="12" value={config.kakao_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('kakao_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Nicepay 轮询秒数', 'Nicepay poll seconds')}</FieldLabel><input type="number" min="15" max="300" value={config.kakao_poll_timeout || 45} disabled={runActive} onChange={(event) => updateConfig('kakao_poll_timeout', Number(event.target.value))} className="control-surface" /></div></> : moduleKey === 'ideal' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="10" value={config.ideal_max_attempts || 3} disabled={runActive} onChange={(event) => updateConfig('ideal_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '单次提链超时（秒）', 'Extract timeout (s)')}</FieldLabel><input type="number" min="60" max="900" value={config.ideal_timeout || 240} disabled={runActive} onChange={(event) => updateConfig('ideal_timeout', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 出口数量', 'Approve exits')}</FieldLabel><input type="number" min="1" max="16" value={config.ideal_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('ideal_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 尝试数量', 'Approve attempts')}</FieldLabel><input type="number" min="1" max="32" value={config.ideal_approve_attempts || 8} disabled={runActive} onChange={(event) => updateConfig('ideal_approve_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Stripe 物化轮询秒数', 'Stripe materialization poll seconds')}</FieldLabel><input type="number" min="1" max="300" value={config.ideal_poll_seconds || 40} disabled={runActive} onChange={(event) => updateConfig('ideal_poll_seconds', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '外层出口代理', 'Outer proxy')}</FieldLabel><input type="text" value={config.ideal_outer_proxy || 'auto'} disabled={runActive} onChange={(event) => updateConfig('ideal_outer_proxy', event.target.value)} placeholder="auto / direct / http://127.0.0.1:7890" className="control-surface" /></div><div><FieldLabel>{text(language, 'VN 无优惠尝试', 'VN no-discount attempts')}</FieldLabel><input type="number" value={2} readOnly className="control-surface opacity-75" /></div></> : moduleKey === 'gcash' ? <div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="10" value={config.gcash_max_attempts || 3} disabled={runActive} onChange={(event) => updateConfig('gcash_max_attempts', Number(event.target.value))} className="control-surface" /></div> : null}
                 <div className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
                   {text(language, '任务开始后使用不可变配置快照；页面中的配置变化只影响下一次运行。', 'Every run uses an immutable profile snapshot; later profile changes apply to the next run.')}
                 </div>
@@ -4571,17 +4666,17 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
       {moduleKey === 'register'
         ? <RegistrationBatchAccounts items={progressItems} loading={resultsLoading} language={language} runId={runId} stages={stages} selectedItemId={selectedProgressItemId} onSelectItem={selectProgressItem} />
-        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={selectProgressItem} onCodexStatusesChange={['upi', 'kakao'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={['upi', 'kakao'].includes(moduleKey) && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={moduleKey === 'kakao' ? selectedAccounts : undefined} onSelectedAccountIdsChange={moduleKey === 'kakao' ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={selectProgressItem} onCodexStatusesChange={['upi', 'kakao'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={['upi', 'kakao', 'gcash'].includes(moduleKey) && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={['kakao', 'gcash'].includes(moduleKey) ? selectedAccounts : undefined} onSelectedAccountIdsChange={['kakao', 'gcash'].includes(moduleKey) ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
 
-      {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' ? null : (
+      {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'gcash' ? null : (
         <Card className="overflow-hidden p-0">
           <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] px-4 py-3">
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]"><Users className="h-4 w-4" /></span>
             <div className="min-w-0 flex-1">
               <h2 className="text-base font-semibold text-[var(--text-primary)]">{text(language, '账号目录', 'Account directory')}</h2>
-              <p className="mt-0.5 text-xs text-[var(--text-muted)]">{moduleKey === 'pix' || moduleKey === 'ideal' ? text(language, '在这里筛选并勾选账号；切换到“已有账号”模式后按选择顺序运行。', 'Filter and select accounts here; existing-account mode runs the selection.') : text(language, '查看注册账号的套餐、有效性和凭证状态。', 'Review registered-account plan, validity, and credential status.')}</p>
+              <p className="mt-0.5 text-xs text-[var(--text-muted)]">{moduleKey === 'pix' || moduleKey === 'ideal' || moduleKey === 'gcash' ? text(language, '在这里筛选并勾选账号；切换到“已有账号”模式后按选择顺序运行。', 'Filter and select accounts here; existing-account mode runs the selection.') : text(language, '查看注册账号的套餐、有效性和凭证状态。', 'Review registered-account plan, validity, and credential status.')}</p>
             </div>
-            {moduleKey === 'pix' || moduleKey === 'ideal' ? <Badge variant="secondary">{text(language, `已选 ${selectedAccounts.size}`, `${selectedAccounts.size} selected`)}</Badge> : <Badge variant="secondary">{text(language, '只读', 'Read only')}</Badge>}
+            {moduleKey === 'pix' || moduleKey === 'ideal' || moduleKey === 'gcash' ? <Badge variant="secondary">{text(language, `已选 ${selectedAccounts.size}`, `${selectedAccounts.size} selected`)}</Badge> : <Badge variant="secondary">{text(language, '只读', 'Read only')}</Badge>}
           </div>
           <div className="p-4">
             <AccountSelector
@@ -4590,7 +4685,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               disabled={runActive}
               language={language}
               enhanced
-              selectable={moduleKey === 'pix' || moduleKey === 'ideal'}
+              selectable={moduleKey === 'pix' || moduleKey === 'ideal' || moduleKey === 'gcash'}
             />
           </div>
         </Card>

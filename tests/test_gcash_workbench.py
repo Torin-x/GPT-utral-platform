@@ -1,0 +1,349 @@
+from __future__ import annotations
+
+from unittest.mock import MagicMock, patch
+
+from infrastructure.workbench_proxy_cursors import ProxyPoolReservation
+from vendor.turb_gpt_free_register.core.gcash_source import core as gcash_core
+from workbenches.gcash_config import canonical_gcash_config
+from workbenches.gcash_proxy_allocator import reserve_gcash_proxy_assignments
+from workbenches.registry import get_workbench, list_workbenches
+
+
+class FakeCursorRepository:
+    def __init__(self) -> None:
+        self.module_key = ""
+        self.requests = []
+
+    def reserve_many(self, profile_id, requests, *, module_key="upi"):
+        assert profile_id > 0
+        self.module_key = module_key
+        self.requests = list(requests)
+        return {
+            request.role: ProxyPoolReservation(
+                role=request.role,
+                fingerprint=f"fp-{request.role}",
+                pool_size=len(str(request.pool).splitlines()),
+                reserved=request.reserve_count,
+                start=0,
+                end=request.reserve_count,
+                next_index=request.reserve_count,
+            )
+            for request in self.requests
+        }
+
+
+class FakeResponse:
+    def __init__(self, status_code=200, payload=None, text=""):
+        self.status_code = status_code
+        self._payload = payload if payload is not None else {}
+        self.text = text
+        self.headers = {}
+
+    def json(self):
+        return self._payload
+
+
+def _proxy(role: str, index: int) -> str:
+    return f"http://user:pass@{role}{index}.example:8080"
+
+
+def test_gcash_manifest_is_registered_for_existing_accounts_and_manual_tokens():
+    manifest = get_workbench("gcash")
+
+    assert manifest.route == "/workbench/gcash"
+    assert manifest.entry_modes == ("existing_accounts", "manual_token")
+    assert [item["key"] for item in list_workbenches()][-1] == "gcash"
+
+
+def test_gcash_profile_api_canonicalizes_both_proxy_pools(client):
+    response = client.put(
+        "/api/workbenches/gcash/profile",
+        json={
+            "config": {
+                "gcash_checkout_proxy_pool": "\n".join(
+                    [_proxy("ph", 0), _proxy("ph", 0), _proxy("ph", 1)]
+                ),
+                "gcash_promotion_proxy_pool": _proxy("promo", 0),
+                "gcash_max_attempts": 0,
+            }
+        },
+    )
+
+    assert response.status_code == 200
+    profile = response.json()["profile"]
+    assert profile["module_key"] == "gcash"
+    assert profile["config"]["gcash_checkout_proxy_pool"].splitlines() == [
+        _proxy("ph", 0),
+        _proxy("ph", 1),
+    ]
+    assert profile["config"]["gcash_promotion_proxy_pool"] == _proxy("promo", 0)
+    assert profile["config"]["gcash_max_attempts"] == 1
+
+
+def test_gcash_config_and_allocator_rotate_separate_proxy_pools():
+    repository = FakeCursorRepository()
+    config = canonical_gcash_config(
+        {
+            "gcash_checkout_proxy_pool": "\n".join(
+                _proxy("ph", index) for index in range(4)
+            ),
+            "gcash_promotion_proxy_pool": "\n".join(
+                _proxy("promo", index) for index in range(4)
+            ),
+            "gcash_max_attempts": 99,
+        }
+    )
+
+    assignments, usage = reserve_gcash_proxy_assignments(
+        23,
+        config,
+        2,
+        repository=repository,
+    )
+
+    assert repository.module_key == "gcash"
+    assert [request.role for request in repository.requests] == ["channel", "promotion"]
+    assert config["gcash_max_attempts"] == 10
+    assert assignments[0]["gcash_checkout_proxy_pool"].splitlines()[0] == _proxy("ph", 0)
+    assert assignments[1]["gcash_checkout_proxy_pool"].splitlines()[0] == _proxy("ph", 1)
+    assert assignments[0]["gcash_promotion_proxy_pool"].splitlines()[0] == _proxy("promo", 0)
+    assert assignments[1]["gcash_promotion_proxy_pool"].splitlines()[0] == _proxy("promo", 1)
+    assert usage["channel"]["nodes_per_account"] == 1
+    assert usage["promotion"]["nodes_per_account"] == 1
+
+
+def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from services import workbench_backup
+    from tests.test_workbench_pipeline import FakeLogger, _seed_run
+    from workbenches import gcash_proxy_allocator
+
+    repository, run, stored = _seed_run("gcash", "manual_token", 1)
+    operations = []
+
+    def fake_bridge(operation, *, config, **_kwargs):
+        operations.append(operation)
+        assert config["gcash_checkout_proxy_pool"] == "http://ph.example:8080"
+        assert config["gcash_promotion_proxy_pool"] == "http://promo.example:8080"
+        return {
+            "ok": True,
+            "link": "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect?redirectData=test",
+            "checkout_id": "oaics_test",
+            "extraction": {"local_payment": "gcash"},
+        }
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(
+        gcash_proxy_allocator,
+        "reserve_gcash_proxy_assignments",
+        lambda *_args, **_kwargs: (
+            [
+                {
+                    "gcash_checkout_proxy_pool": "http://ph.example:8080",
+                    "gcash_promotion_proxy_pool": "http://promo.example:8080",
+                }
+            ],
+            {"channel": {}, "promotion": {}},
+        ),
+    )
+    monkeypatch.setattr(
+        workbench_backup.workbench_backup,
+        "request_snapshot",
+        lambda *_args, **_kwargs: None,
+    )
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "gcash",
+            "entry_mode": "manual_token",
+            "concurrency": 1,
+            "profile_id": 1,
+            "config_snapshot": {
+                "gcash_checkout_proxy_pool": "http://ph.example:8080",
+                "gcash_promotion_proxy_pool": "http://promo.example:8080",
+            },
+            "items": [
+                {
+                    "run_item_id": stored[0]["id"],
+                    "sequence": stored[0]["sequence"],
+                    "email": stored[0]["email"],
+                    "access_token": stored[0]["credential"]["access_token"],
+                }
+            ],
+        },
+        logger,
+    )
+
+    assert operations == ["gcash.extract"]
+    assert logger.success == 1
+    assert logger.finished == "succeeded"
+    saved = repository.list_items(run.id, include_secret=True)[0]
+    assert saved["result"]["checkout_id"] == "oaics_test"
+    assert saved["result"]["link"].startswith(
+        "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect"
+    )
+
+
+def test_gcash_custom_method_finder_uses_gcash_sibling_metadata():
+    payload = {
+        "custom_payment_method_types": [
+            {"id": "cpmt_other123", "display_name": "Other Wallet"},
+            {
+                "custom_payment_method_type_id": "cpmt_gcash456",
+                "display_name": "GCash",
+                "provider": "Adyen",
+            },
+        ]
+    }
+
+    assert gcash_core.opll_find_gcash_custom_payment_method_id(payload) == "cpmt_gcash456"
+    assert gcash_core.opll_find_gcash_custom_payment_method_id(
+        {"state": '{"wallet":{"name":"GCash","value":"cpmt_json789"}}'}
+    ) == "cpmt_json789"
+
+
+def test_gcash_missing_api_method_preserves_browser_checkout_handoff():
+    session = MagicMock()
+
+    def get(url, **_kwargs):
+        if "/backend-api/payments/checkout/" in url:
+            return FakeResponse(
+                payload={
+                    "checkout_state": {"canConfirm": True},
+                    "available_wallet": "GCash",
+                }
+            )
+        return FakeResponse(text="<html>checkout</html>")
+
+    session.get.side_effect = get
+    checkout = {
+        "checkout_id": "oaics_test",
+        "cs_id": "oaics_test",
+        "processor_entity": "openai_llc",
+        "raw_checkout": {},
+        "_gcash_promotion_response": {},
+    }
+    with (
+        patch.object(gcash_core, "opll_access_token_with_cookie", return_value="token"),
+        patch.object(gcash_core, "opll_build_chatgpt_session", return_value=session),
+        patch.object(gcash_core, "opll_build_stripe_session", return_value=MagicMock()),
+        patch.object(
+            gcash_core,
+            "opll_stripe_init",
+            return_value={"payment_method_types": ["card", "link"]},
+        ),
+    ):
+        result = gcash_core.opll_submit_gcash_action("token", checkout)
+
+    assert result["requires_browser_confirm"] is True
+    assert result["verification_url"] == (
+        "https://chatgpt.com/checkout/openai_llc/oaics_test"
+    )
+    assert result["confirm_payload"]["reason"] == "gcash_method_id_not_exposed_to_api"
+    assert result["trace"][0]["stripe_payment_methods"] == ["card", "link"]
+
+
+def test_gcash_account_pool_is_isolated_from_kakao_history():
+    from infrastructure.workbenches_repository import WorkbenchesRepository
+    from tests.test_workbenches_api import _record_workbench_attempt, _save_chatgpt_account
+
+    account = _save_chatgpt_account("gcash-isolated@example.com")
+    _record_workbench_attempt(
+        account,
+        module_key="kakao",
+        suffix="gcash-isolation",
+        result={"payment": {"plus_confirmed": True, "status": "succeeded"}},
+    )
+
+    repository = WorkbenchesRepository()
+    assert repository.get_kakao_account_pool_state(account["id"])["status"] == "completed"
+    gcash_state = repository.get_gcash_account_pool_state(account["id"])
+    assert gcash_state["status"] == "available"
+    assert gcash_state["reason"] == "not_run"
+
+
+def test_gcash_inventory_uses_kakao_dispatch_and_refill_rules(client):
+    from application.workbenches import WorkbenchesService
+    from core.base_platform import AccountStatus
+    from tests.test_workbenches_api import _record_workbench_attempt, _save_chatgpt_account
+
+    service = WorkbenchesService()
+    selected = _save_chatgpt_account("gcash-selected@example.com")
+    _record_workbench_attempt(selected, module_key="gcash", suffix="selected")
+    returned = _save_chatgpt_account("gcash-returned@example.com")
+    _record_workbench_attempt(returned, module_key="gcash", suffix="returned")
+    unused = _save_chatgpt_account("gcash-unused@example.com")
+    _save_chatgpt_account("gcash-invalid@example.com", status=AccountStatus.INVALID)
+    _save_chatgpt_account("gcash-plus@example.com", status=AccountStatus.SUBSCRIBED)
+
+    prepared = service._prepare_inputs(
+        "gcash",
+        "existing_accounts",
+        {
+            "account_ids": [selected["id"]],
+            "options": {
+                "account_batch_target": 4,
+                "account_scan_limit": 200,
+                "smart_account_refill": True,
+            },
+        },
+    )
+
+    assert [item["account_id"] for item in prepared] == [
+        selected["id"],
+        unused["id"],
+        returned["id"],
+        None,
+    ]
+    assert [item["credential"]["inventory_source"] for item in prepared] == [
+        "selected",
+        "not_run",
+        "returned",
+        "registration",
+    ]
+    without_refill = service._prepare_inputs(
+        "gcash",
+        "existing_accounts",
+        {
+            "account_ids": [selected["id"]],
+            "options": {
+                "account_batch_target": 4,
+                "account_scan_limit": 200,
+                "smart_account_refill": False,
+            },
+        },
+    )
+    assert [item["account_id"] for item in without_refill] == [
+        selected["id"],
+        unused["id"],
+        returned["id"],
+    ]
+
+    response = client.get("/api/workbenches/gcash/inventory?scan_limit=200")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["accounts"]["selection_order"] == "created_at_desc"
+    assert body["selection_policy"] == "newest_available_after_skip_then_dynamic_refill"
+    assert body["dynamic_refill"] is True
+
+
+def test_gcash_results_include_module_specific_pool_state():
+    from application.workbenches import WorkbenchesService
+    from tests.test_workbenches_api import _record_workbench_attempt, _save_chatgpt_account
+
+    account = _save_chatgpt_account("gcash-result-pool@example.com")
+    _record_workbench_attempt(
+        account,
+        module_key="gcash",
+        suffix="result-pool",
+        result={"link": "https://pay.example/gcash-result-pool"},
+    )
+
+    history = WorkbenchesService().list_module_results("gcash", page=1, page_size=100)
+    item = next(entry for entry in history["items"] if entry["account_id"] == account["id"])
+    assert item["account_pool"]["status"] == "available"
+    assert item["account_pool"]["selectable"] is True
+    assert item["account_pool"]["reason"] == "link_generated_without_payment_success"
