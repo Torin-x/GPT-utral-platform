@@ -1,0 +1,4 @@
+flask>=3.0.0,<4
+requests[socks]>=2.31.0,<3
+PySocks>=1.7.1,<2
+curl_cffi>=0.7.0,<1

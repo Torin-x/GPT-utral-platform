@@ -1888,7 +1888,9 @@ class WorkbenchesRepository:
         if normalized_sort not in {"created_at", "recent_activity", "recent_plus"}:
             raise ValueError(f"unsupported account sort: {normalized_sort}")
         normalized_activity_module = str(activity_module or "").strip().lower()
-        if normalized_activity_module not in {"", "register", "pix", "upi", "kakao", "ideal", "gcash"}:
+        if normalized_activity_module not in {
+            "", "register", "pix", "upi", "kakao", "ideal", "gcash", "paypal"
+        }:
             raise ValueError(f"unsupported activity module: {normalized_activity_module}")
         with Session(engine) as session:
             query = select(AccountModel).join(

@@ -1651,6 +1651,35 @@ def run_gcash(request: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def run_paypal(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    token = str(data.get("access_token") or "").strip()
+    if not token:
+        raise ValueError("PayPal extraction requires an access token")
+
+    from core.paypal_extract import run_paypal_extract
+
+    return run_paypal_extract(
+        token=token,
+        main_proxy_pool=str(config.get("paypal_main_proxy_pool") or ""),
+        promotion_proxy_pool=str(config.get("paypal_promotion_proxy_pool") or ""),
+        max_attempts=max(1, min(500, int(config.get("paypal_max_attempts") or 100))),
+        billing_country=str(config.get("paypal_billing_country") or "JP"),
+        payment_locale=str(config.get("paypal_payment_locale") or "en"),
+        billing_email=str(config.get("paypal_billing_email") or ""),
+        chatgpt_cookie=str(config.get("paypal_chatgpt_cookie") or ""),
+        outer_proxy=str(
+            config.get("paypal_outer_proxy") or config.get("local_proxy") or ""
+        ).strip(),
+        run_item_id=int(request.get("run_item_id") or 0),
+        progress=lambda stage, message: emit(
+            "progress", stage=stage, message=safe_message(message)
+        ),
+        should_cancel=_CANCEL_REQUESTED.is_set,
+    )
+
+
 def run_kakao_subscription_cancel(request: dict[str, Any]) -> dict[str, Any]:
     data = dict(request.get("input") or {})
     config = dict(request.get("config") or {})
@@ -3250,6 +3279,7 @@ OPERATIONS = {
     "kakao.extract": run_kakao,
     "ideal.extract": run_ideal,
     "gcash.extract": run_gcash,
+    "paypal.extract": run_paypal,
     "kakao.subscription_cancel": run_kakao_subscription_cancel,
     "register.headless": run_register,
     "register.roxy": run_register,

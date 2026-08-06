@@ -206,7 +206,7 @@ function Sidebar({
           const Icon =
             workbench.key === "register"
               ? UserRoundPlus
-              : workbench.key === "upi" || workbench.key === "kakao" || workbench.key === "ideal" || workbench.key === "gcash"
+              : workbench.key === "upi" || workbench.key === "kakao" || workbench.key === "ideal" || workbench.key === "gcash" || workbench.key === "paypal"
                 ? WalletCards
                 : Link2;
           const fallbackTitle =
@@ -216,8 +216,12 @@ function Sidebar({
                 ? language === "zh-CN" ? "UPI 提链" : "UPI links"
                 : workbench.key === "kakao"
                   ? language === "zh-CN" ? "韩国提链" : "Kakao links"
-                : workbench.key === "ideal"
-                  ? language === "zh-CN" ? "iDEAL 提链" : "iDEAL links"
+                  : workbench.key === "ideal"
+                    ? language === "zh-CN" ? "iDEAL 提链" : "iDEAL links"
+                  : workbench.key === "gcash"
+                    ? language === "zh-CN" ? "GCash 提链" : "GCash links"
+                  : workbench.key === "paypal"
+                  ? language === "zh-CN" ? "PayPal 提链" : "PayPal links"
                 : language === "zh-CN" ? "PIX 提链" : "PIX links";
           const label = workbench.title || fallbackTitle;
           return (
@@ -628,6 +632,10 @@ function Shell({
             <Route
               path="/workbench/gcash"
               element={<Workbench key="gcash" moduleKey="gcash" />}
+            />
+            <Route
+              path="/workbench/paypal"
+              element={<Workbench key="paypal" moduleKey="paypal" />}
             />
             <Route path="/ctf-gpt-plus" element={<CtfGptPlus />} />
             <Route path="/gopay-gpt-plus" element={<GoPayGptPlus />} />

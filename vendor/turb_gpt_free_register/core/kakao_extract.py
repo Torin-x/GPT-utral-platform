@@ -880,8 +880,13 @@ def preflight_proxy(
     role: str,
     *,
     outer_proxy: str | None = None,
+    expected_country: str | None = None,
 ) -> tuple[bool, str]:
-    expected = role_country(role)
+    expected = (
+        role_country(role)
+        if expected_country is None
+        else str(expected_country or "").strip().upper()
+    )
     bridge_server = None
     try:
         runtime_proxy = proxy
@@ -893,7 +898,7 @@ def preflight_proxy(
         return False, str(exc)[:180]
     finally:
         close_proxy_bridge(bridge_server)
-    if country != expected:
+    if expected and country != expected:
         return False, f"出口国家 {country or 'UNKNOWN'}，要求 {expected}"
     return True, country
 
@@ -941,16 +946,22 @@ def preflight_checkout_access(
     *,
     outer_proxy: str,
     device_id: str = "",
+    expected_country: str | None = None,
 ) -> tuple[bool, str]:
-    """Verify KR geo and ChatGPT edge access without creating a Checkout Session."""
+    """Verify the requested geo and ChatGPT edge without creating a Checkout Session."""
     bridge_server = None
     try:
         runtime_proxy = proxy
         if outer_proxy:
             bridge_server, runtime_proxy = start_chained_proxy_bridge(proxy, outer_proxy)
         country = str(ip_info(runtime_proxy).get("country") or "").upper()
-        if country != CHECKOUT_COUNTRY:
-            return False, f"出口国家 {country or 'UNKNOWN'}，要求 {CHECKOUT_COUNTRY}"
+        expected = (
+            CHECKOUT_COUNTRY
+            if expected_country is None
+            else str(expected_country or "").strip().upper()
+        )
+        if expected and country != expected:
+            return False, f"出口国家 {country or 'UNKNOWN'}，要求 {expected}"
         session = new_session(runtime_proxy)
         response = session.get(
             "https://chatgpt.com/backend-api/me",

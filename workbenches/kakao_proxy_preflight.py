@@ -42,6 +42,7 @@ def preflight_kakao_proxy_pool(
     concurrency: int = 32,
     sample_size: int | None = None,
     expected_country: str = "",
+    allow_any_country: bool = False,
     kakao_extract=None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
@@ -82,7 +83,9 @@ def preflight_kakao_proxy_pool(
 
     workers = max(1, min(int(concurrency or 1), 20, len(selected)))
     normalized_expected_country = str(expected_country or "").strip().upper()
-    if not re.fullmatch(r"[A-Z]{2}", normalized_expected_country):
+    if allow_any_country:
+        normalized_expected_country = ""
+    elif not re.fullmatch(r"[A-Z]{2}", normalized_expected_country):
         normalized_expected_country = "KR" if normalized_role == "checkout" else "VN"
     started_at = time.monotonic()
     token_lock = threading.Lock()
@@ -109,11 +112,10 @@ def preflight_kakao_proxy_pool(
             for token_index in token_order:
                 token, account = token_candidates[token_index]
                 tokens_tried += 1
-                ok, detail = module.preflight_checkout_access(
-                    token,
-                    normalized,
-                    outer_proxy=str(outer_proxy or ""),
-                )
+                checkout_kwargs = {"outer_proxy": str(outer_proxy or "")}
+                if normalized_expected_country != "KR":
+                    checkout_kwargs["expected_country"] = normalized_expected_country
+                ok, detail = module.preflight_checkout_access(token, normalized, **checkout_kwargs)
                 rendered_attempt = str(detail or "").strip()
                 status_match = _STATUS_RE.search(rendered_attempt)
                 status_code = int(status_match.group(1)) if status_match else None
@@ -123,11 +125,10 @@ def preflight_kakao_proxy_pool(
                 with token_lock:
                     invalid_token_indexes.add(token_index)
         else:
-            ok, detail = module.preflight_proxy(
-                normalized,
-                "promotion",
-                outer_proxy=str(outer_proxy or ""),
-            )
+            promotion_kwargs = {"outer_proxy": str(outer_proxy or "")}
+            if normalized_expected_country != "VN":
+                promotion_kwargs["expected_country"] = normalized_expected_country
+            ok, detail = module.preflight_proxy(normalized, "promotion", **promotion_kwargs)
         rendered = str(detail or "").strip()
         status_match = _STATUS_RE.search(rendered)
         geo_verified = normalized_role == "checkout" and rendered.lower().startswith(
@@ -140,7 +141,11 @@ def preflight_kakao_proxy_pool(
             "index": source_index + 1,
             "host": module.proxy_label(normalized),
             "ok": bool(ok),
-            "country": normalized_expected_country if ok or geo_verified else "",
+            "country": (
+                rendered.upper()
+                if ok and re.fullmatch(r"[A-Za-z]{2}", rendered)
+                else normalized_expected_country if ok or geo_verified else ""
+            ),
             "status_code": int(status_match.group(1)) if status_match else None,
             "latency_ms": int((time.monotonic() - started) * 1000),
             "error": "" if ok else rendered[:500],

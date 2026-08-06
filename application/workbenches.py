@@ -27,6 +27,7 @@ from workbenches.credential_parser import ParsedCredential, parse_credentials
 from workbenches.icloud_mailbox import build_icloud_pickup_url
 from workbenches.ideal_config import canonical_ideal_config
 from workbenches.gcash_config import canonical_gcash_config
+from workbenches.paypal_config import canonical_paypal_config
 from workbenches.kakao_account_pool import classify_kakao_account_pool_state
 from workbenches.kakao_config import (
     KAKAO_PAYMENT_LINK_API,
@@ -34,7 +35,11 @@ from workbenches.kakao_config import (
     kakao_payment_provider,
 )
 from workbenches.kakao_workflow_status import classify_kakao_workflow_status
-from workbenches.proxy_config import canonical_upi_config, normalize_proxy_lines
+from workbenches.proxy_config import (
+    canonical_upi_config,
+    normalize_proxy_lines,
+    normalized_paypal_proxy_pool,
+)
 from workbenches.registry import get_workbench, list_workbenches
 from workbenches.upi_account_pool import classify_upi_account_pool_state
 from workbenches.upi_workflow_status import (
@@ -280,8 +285,20 @@ def reconcile_workbench_run(run_id: str) -> bool:
     """Project a terminal Task state into one still-active workbench run."""
     with Session(engine) as session:
         run = session.get(WorkbenchRunModel, str(run_id or ""))
-        if not run or str(run.status or "").strip().lower() not in _ACTIVE_WORKBENCH_STATUSES:
+        if not run:
             return False
+        if str(run.status or "").strip().lower() not in _ACTIVE_WORKBENCH_STATUSES:
+            unfinished_item = session.exec(
+                select(WorkbenchRunItemModel.id)
+                .where(WorkbenchRunItemModel.run_id == run.id)
+                .where(
+                    WorkbenchRunItemModel.status.in_(
+                        _ACTIVE_WORKBENCH_STATUSES | {"queued"}
+                    )
+                )
+            ).first()
+            if unfinished_item is None:
+                return False
         task = session.get(TaskModel, run.task_id)
         if not task or not _project_terminal_task_to_run(session, run, task, now=_utcnow()):
             return False
@@ -659,6 +676,10 @@ class WorkbenchesService:
             payment["credential_pool_count"] = int(pool.get("total") or 0)
             config["api_payment"] = payment
             profile["config"] = config
+        elif key == "paypal" and profile:
+            profile["config"] = canonical_paypal_config(
+                dict(profile.get("config") or {})
+            )
         return {"profile": profile}
 
     def list_profiles(self, module_key: str) -> dict:
@@ -678,6 +699,12 @@ class WorkbenchesService:
                 payment["credential_pool_count"] = int(pool.get("total") or 0)
                 config["api_payment"] = payment
                 profile["config"] = config
+        elif key == "paypal":
+            for profile in items:
+                if profile:
+                    profile["config"] = canonical_paypal_config(
+                        dict(profile.get("config") or {})
+                    )
         return {"items": items}
 
     def list_recent_successes(self, module_key: str, *, limit: int = 20) -> dict[str, Any]:
@@ -726,6 +753,8 @@ class WorkbenchesService:
             normalized_config = canonical_ideal_config(normalized_config)
         elif key == "gcash":
             normalized_config = canonical_gcash_config(normalized_config)
+        elif key == "paypal":
+            normalized_config = canonical_paypal_config(normalized_config)
         try:
             profile = self.repository.save_profile(
                 key,
@@ -1871,11 +1900,17 @@ class WorkbenchesService:
             "kakao_vn",
             "ideal_nl",
             "ideal_vn",
+            "paypal_main",
+            "paypal_promotion",
+            "paypal_gb",
+            "paypal_jp",
             "direct_card_us",
             "direct_card_ph",
         }:
             raise ValueError("代理测试类型无效")
         local_proxy = str(data.get("local_proxy") or "").strip()
+        if kind.startswith("paypal"):
+            proxy_pool = normalized_paypal_proxy_pool(proxy_pool)
         if not local_proxy:
             from application.workbench_pipeline import _resolve_local_proxy
 
@@ -1885,6 +1920,10 @@ class WorkbenchesService:
             "kakao_vn",
             "ideal_nl",
             "ideal_vn",
+            "paypal_main",
+            "paypal_promotion",
+            "paypal_gb",
+            "paypal_jp",
             "direct_card_us",
             "direct_card_ph",
         }:
@@ -1894,6 +1933,8 @@ class WorkbenchesService:
             module_key = (
                 "ideal"
                 if kind.startswith("ideal_")
+                else "paypal"
+                if kind.startswith("paypal_")
                 else "kakao"
                 if kind.startswith("kakao_")
                 else ""
@@ -1902,6 +1943,8 @@ class WorkbenchesService:
             config = (
                 canonical_ideal_config(dict(profile.get("config") or {}))
                 if module_key == "ideal"
+                else canonical_paypal_config(dict(profile.get("config") or {}))
+                if module_key == "paypal"
                 else canonical_kakao_config(dict(profile.get("config") or {}))
                 if module_key == "kakao"
                 else {}
@@ -1916,7 +1959,7 @@ class WorkbenchesService:
             access_token = ""
             token_account = ""
             access_tokens: list[tuple[str, str]] = []
-            if kind in {"kakao_kr", "ideal_nl"}:
+            if kind in {"kakao_kr", "ideal_nl", "paypal_main", "paypal_gb"}:
                 with Session(engine) as session:
                     credentials = session.exec(
                         select(AccountCredentialModel, AccountModel)
@@ -1947,8 +1990,13 @@ class WorkbenchesService:
                 if access_tokens:
                     access_token, token_account = access_tokens[0]
                 if not access_token:
+                    target_label = (
+                        "PayPal main proxy preflight"
+                        if kind in {"paypal_main", "paypal_gb"}
+                        else "checkout proxy preflight"
+                    )
                     raise ValueError(
-                        "KR /me 预检需要账号库中至少有一个 ChatGPT Access Token"
+                        f"{target_label} requires at least one ChatGPT Access Token"
                     )
             try:
                 requested_concurrency = int(data.get("concurrency") or 20)
@@ -1958,7 +2006,9 @@ class WorkbenchesService:
                 raise ValueError("代理预检并发数或抽样数必须是数字") from exc
             result = preflight_kakao_proxy_pool(
                 proxy_pool,
-                role="checkout" if kind in {"kakao_kr", "ideal_nl"} else "promotion",
+                role="checkout"
+                if kind in {"kakao_kr", "ideal_nl", "paypal_main", "paypal_gb"}
+                else "promotion",
                 access_token=access_token,
                 access_tokens=access_tokens,
                 outer_proxy=outer_proxy,
@@ -1969,6 +2019,10 @@ class WorkbenchesService:
                     if kind == "ideal_nl"
                     else "VN"
                     if kind == "ideal_vn"
+                    else str(config.get("paypal_billing_country") or "JP")
+                    if kind in {"paypal_main", "paypal_gb"}
+                    else ""
+                    if kind in {"paypal_promotion", "paypal_jp"}
                     else "KR"
                     if kind == "kakao_kr"
                     else "US"
@@ -1977,6 +2031,7 @@ class WorkbenchesService:
                     if kind == "direct_card_ph"
                     else "VN"
                 ),
+                allow_any_country=kind in {"paypal_promotion", "paypal_jp"},
                 on_progress=progress_callback,
             )
             result["token_account"] = str(result.get("token_account") or token_account)
@@ -2251,14 +2306,6 @@ class WorkbenchesService:
                     account_id = int(run_item.account_id or 0)
                     if confirmed_at and confirmed_at > plus_confirmation_by_id.get(account_id, ""):
                         plus_confirmation_by_id[account_id] = confirmed_at
-            activity_query = (
-                select(
-                    WorkbenchRunItemModel.account_id,
-                    func.max(WorkbenchRunItemModel.updated_at),
-                )
-                .where(WorkbenchRunItemModel.account_id.in_(page_account_ids))
-                .group_by(WorkbenchRunItemModel.account_id)
-            )
             normalized_activity_module = str(activity_module or "").strip().lower()
             if normalized_activity_module:
                 activity_query = activity_query.join(
@@ -2681,6 +2728,8 @@ class WorkbenchesService:
         run = self.repository.get_run(str(run_id or ""))
         if not run:
             return None
+        reconcile_workbench_run(run["id"])
+        run = self.repository.get_run(run["id"])
         result = {
             "run": run,
             "task": self._get_task(run["task_id"]),
@@ -3228,6 +3277,8 @@ class WorkbenchesService:
                 "account_id": item.get("account_id"),
                 "email": item.get("email") or "",
                 "credential": dict(item.get("credential") or {}),
+                "attempt_no": max(1, int(item.get("attempt_no") or 1)) + 1,
+                "retry_of_item_id": int(item.get("id") or 0) or None,
             }
             for item in failed
         ]
@@ -3236,11 +3287,31 @@ class WorkbenchesService:
             if source.get("profile_id")
             else None
         )
+        config_snapshot = dict(source.get("config_snapshot") or {})
+        if source_module == "paypal":
+            # The standalone source submits the country currently selected in
+            # the UI. A retry must therefore use the current PayPal profile,
+            # not the immutable country snapshot from the failed run.
+            if (
+                not profile
+                or str(profile.get("module_key") or "").strip().lower() != "paypal"
+            ):
+                profile = self.repository.get_profile("paypal")
+            if not profile:
+                raise ValueError(
+                    "Save the current PayPal profile before retrying."
+                )
+            config_snapshot = dict(profile.get("config") or {})
+            config_snapshot = canonical_paypal_config(config_snapshot)
+            if not str(config_snapshot.get("paypal_main_proxy_pool") or "").strip():
+                raise ValueError("PayPal main proxy pool is required before retrying")
+            if not str(config_snapshot.get("paypal_promotion_proxy_pool") or "").strip():
+                raise ValueError("PayPal promotion proxy pool is required before retrying")
         response = self._create_prepared_run(
             module_key=source["module_key"],
             entry_mode=source["entry_mode"],
             profile=profile,
-            config_snapshot=dict(source.get("config_snapshot") or {}),
+            config_snapshot=config_snapshot,
             prepared=prepared,
             concurrency=concurrency or source.get("concurrency") or 1,
             client_request_id=None,
@@ -3520,6 +3591,8 @@ class WorkbenchesService:
             model = WorkbenchRunItemModel(
                 run_id=run_id,
                 sequence=index,
+                attempt_no=max(1, int(item.get("attempt_no") or 1)),
+                retry_of_item_id=item.get("retry_of_item_id"),
                 account_id=item.get("account_id"),
                 email=str(item.get("email") or ""),
                 status="queued",

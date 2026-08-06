@@ -25,6 +25,7 @@ from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridg
 from workbenches.credential_parser import parse_credentials
 from workbenches.ideal_config import canonical_ideal_config
 from workbenches.gcash_config import canonical_gcash_config
+from workbenches.paypal_config import canonical_paypal_config
 from workbenches.kakao_config import (
     KAKAO_CUSTOMER_API,
     KAKAO_PAYMENT_LINK_API,
@@ -2478,7 +2479,9 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
     config = dict(payload.get("config_snapshot") or payload.get("profile") or {})
     config["local_proxy"] = _resolve_local_proxy(config)
     raw_items = [dict(item) for item in payload.get("items") or [] if isinstance(item, dict)]
-    if not run_id or module_key not in {"register", "pix", "upi", "kakao", "ideal", "gcash"}:
+    if not run_id or module_key not in {
+        "register", "pix", "upi", "kakao", "ideal", "gcash", "paypal"
+    }:
         logger.finish("failed", error="工作台任务参数不完整")
         return
     if not raw_items:
@@ -2641,6 +2644,26 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             assignment["local_proxy"] = config.get("local_proxy") or ""
         logger.log(
             "GCash PH checkout/promotion proxy cursors reserved",
+            detail={"run_id": run_id, "proxy_usage": proxy_usage},
+        )
+
+    elif module_key == "paypal":
+        from workbenches.paypal_proxy_allocator import reserve_paypal_proxy_assignments
+
+        canonical = canonical_paypal_config(config)
+        profile_id = int(payload.get("profile_id") or 1)
+        proxy_assignments, proxy_usage = reserve_paypal_proxy_assignments(
+            profile_id,
+            canonical,
+            len(raw_items),
+        )
+        for assignment in proxy_assignments:
+            assignment.update(
+                {key: value for key, value in canonical.items() if key not in assignment}
+            )
+            assignment["local_proxy"] = config.get("local_proxy") or ""
+        logger.log(
+            "PayPal main/promotion proxy cursors reserved",
             detail={"run_id": run_id, "proxy_usage": proxy_usage},
         )
 
@@ -2891,7 +2914,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         upi_evidence: UpiBridgeEvidence | None = None
         item_config = dict(
             proxy_assignments[index]
-            if module_key in {"upi", "kakao", "ideal", "gcash"}
+            if module_key in {"upi", "kakao", "ideal", "gcash", "paypal"}
             else config
         )
         if module_key == "upi":
@@ -2976,6 +2999,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     "kakao": "kakao.extract",
                     "ideal": "ideal.extract",
                     "gcash": "gcash.extract",
+                    "paypal": "paypal.extract",
                 }[module_key]
                 extraction_result: dict[str, Any] = {}
                 bridge_error: Exception | None = None
@@ -3034,7 +3058,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 except Exception as exc:
                     bridge_error = exc
 
-                if module_key in {"pix", "kakao", "ideal", "gcash"}:
+                if module_key in {"pix", "kakao", "ideal", "gcash", "paypal"}:
                     if bridge_error is not None:
                         raise bridge_error
                     final_result.update(extraction_result)
