@@ -188,8 +188,8 @@ const MODULE_META: Record<WorkbenchKey, {
   gcash: {
     titleZh: '菲律宾 GCash 提链工作台',
     titleEn: 'GCash link workbench',
-    descriptionZh: 'PH/PHP Checkout 创建、Promotion 优惠更新、GCash 选择与 Adyen 跳转链提取',
-    descriptionEn: 'PH/PHP checkout, promotion update, GCash selection, and Adyen redirect extraction',
+    descriptionZh: 'PH/PHP Checkout、菲律宾资料填写、GCash 提交与扫码链接提取',
+    descriptionEn: 'PH/PHP checkout, Philippines billing, GCash submission, and QR link extraction',
     actionZh: '开始 GCash 提链',
     actionEn: 'Extract GCash links',
   },
@@ -740,8 +740,10 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   gcash_checkout: ['创建 PH Checkout', 'Create PH checkout'],
   gcash_promo: ['提交 Promotion', 'Submit promotion'],
   gcash_promotion: ['提交 Promotion', 'Submit promotion'],
-  gcash_action: ['GCash / Adyen', 'GCash / Adyen'],
-  gcash_done: ['提链结果已生成', 'Link result generated'],
+  gcash_billing: ['填写菲律宾资料', 'Fill PH billing'],
+  gcash_action: ['提交 GCash', 'Submit GCash'],
+  gcash_qr: ['提取扫码链接', 'Extract QR link'],
+  gcash_done: ['扫码链接已生成', 'QR link generated'],
   gcash_saving: ['保存提链结果', 'Save link result'],
   gcash_complete: ['完成', 'Complete'],
   retrying: ['更换代理重试', 'Retry with new proxies'],
@@ -792,8 +794,10 @@ function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
       gcash_checkout: 'gcash_checkout',
       gcash_promo: 'gcash_promotion',
       gcash_promotion: 'gcash_promotion',
+      gcash_billing: 'gcash_billing',
       extracting: 'gcash_action',
       gcash_action: 'gcash_action',
+      gcash_qr: 'gcash_qr',
       gcash_done: 'gcash_saving',
       saving: 'gcash_saving',
       completed: 'gcash_complete',
@@ -4278,7 +4282,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 <UpiServiceDialogRow compact kind="kakao" value={config.api_payment || {}} savedAt={proxySavedAt.api_payment || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('api_payment', value)} />
                 <UpiServiceDialogRow compact kind="codex" value={config.codex_followup || {}} savedAt={proxySavedAt.codex_followup || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('codex_followup', value)} />
               </> : moduleKey === 'gcash' ? <>
-                <CompactProxyPoolRow compact label={text(language, '菲律宾 Checkout 代理池', 'Philippines checkout proxy pool')} description={text(language, 'PH/PHP Checkout 与 GCash/Adyen 阶段复用', 'Shared by PH/PHP checkout and GCash/Adyen stages')} routeLabel="PH Checkout + GCash + Adyen" value={String(config.gcash_checkout_proxy_pool || '')} savedAt={proxySavedAt.gcash_checkout_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@ph-host:port" language={language} testKind="direct_card_ph" onSave={(value) => saveProxyPool('gcash_checkout_proxy_pool', value)} />
+                <CompactProxyPoolRow compact label={text(language, '菲律宾 Checkout 代理池', 'Philippines checkout proxy pool')} description={text(language, 'Checkout、账单同步、GCash 提交与扫码解析全程复用', 'Reused for checkout, billing sync, GCash submission, and QR resolution')} routeLabel="PH Checkout + Billing + GCash QR" value={String(config.gcash_checkout_proxy_pool || '')} savedAt={proxySavedAt.gcash_checkout_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@ph-host:port" language={language} testKind="direct_card_ph" onSave={(value) => saveProxyPool('gcash_checkout_proxy_pool', value)} />
                 <CompactProxyPoolRow compact label={text(language, 'Promotion 代理池', 'Promotion proxy pool')} description={text(language, '优惠更新阶段使用', 'Used for the promotion update stage')} routeLabel="Promotion" value={String(config.gcash_promotion_proxy_pool || '')} savedAt={proxySavedAt.gcash_promotion_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@host:port" language={language} testKind="promotion" onSave={(value) => saveProxyPool('gcash_promotion_proxy_pool', value)} />
               </> : <>
                 <CompactProxyPoolRow compact label={text(language, '荷兰 NL 代理池', 'Netherlands NL proxy pool')} description={text(language, 'Checkout、Provider、Approve 共用', 'Shared by checkout, provider, and approve')} routeLabel="NL Checkout / Provider / Approve" value={String(config.ideal_nl_proxy_pool || '')} savedAt={proxySavedAt.ideal_nl_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user-region-NL-session-id:pass@host:port" language={language} testKind="ideal_nl" onSave={(value) => saveProxyPool('ideal_nl_proxy_pool', value)} />
@@ -4525,8 +4529,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                   <>
                     <CompactProxyPoolRow
                       label={text(language, '菲律宾 Checkout 代理池', 'Philippines checkout proxy pool')}
-                      description={text(language, '创建 PH/PHP Checkout，并在 GCash/Adyen 阶段复用；每账号使用独立游标窗口', 'Creates the PH/PHP checkout and is reused for GCash/Adyen with a per-account cursor window')}
-                      routeLabel="PH Checkout / GCash / Adyen"
+                      description={text(language, '创建 PH/PHP Checkout，并在账单同步、GCash 提交和扫码解析阶段复用；每账号使用独立游标窗口', 'Creates PH/PHP checkout and is reused for billing sync, GCash submission, and QR resolution with a per-account cursor window')}
+                      routeLabel="PH Checkout / Billing / GCash QR"
                       value={String(config.gcash_checkout_proxy_pool || '')}
                       savedAt={proxySavedAt.gcash_checkout_proxy_pool || profile?.updated_at}
                       disabled={runActive}

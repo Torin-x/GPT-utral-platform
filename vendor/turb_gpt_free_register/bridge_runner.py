@@ -1602,6 +1602,7 @@ def run_gcash(request: dict[str, Any]) -> dict[str, Any]:
                     promotion_effective,
                     progress_callback=progress,
                     chatgpt_cookie=chatgpt_cookie,
+                    billing_email=str(data.get("email") or "").strip(),
                 )
             link = str(result.get("long_url") or "").strip()
             if not link:
@@ -1620,6 +1621,8 @@ def run_gcash(request: dict[str, Any]) -> dict[str, Any]:
                 "checkout_id": str(result.get("checkout_id") or ""),
                 "verification_url": str(result.get("verification_url") or ""),
                 "gcash_redirect_url": str(result.get("gcash_redirect_url") or link),
+                "gcash_qr_link": str(result.get("gcash_qr_link") or link),
+                "gcash_qr_source": str(result.get("gcash_qr_source") or ""),
                 "promotion_zero_verified": bool(result.get("promotion_zero_verified")),
                 "gcash_requires_browser_confirm": bool(
                     result.get("gcash_requires_browser_confirm")

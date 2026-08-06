@@ -978,7 +978,7 @@ def opll_access_token_with_cookie(access_token: str, chatgpt_cookie: str = "", p
     token = parse_session_json(access_token) or str(access_token or "").strip()
     cookie = opll_normalize_chatgpt_cookie(chatgpt_cookie)
     if cookie:
-        session_data = opll_session_from_cookie(cookie, proxy_url="")
+        session_data = opll_session_from_cookie(cookie, proxy_url=proxy_url)
         cookie_token = str(session_data.get("accessToken") or session_data.get("access_token") or "").strip()
         if cookie_token:
             return cookie_token
@@ -8481,6 +8481,150 @@ def opll_find_gcash_adyen_redirect_url(payload) -> str:
     return visit(payload)
 
 
+def opll_find_gcash_qr_link(*payloads) -> dict:
+    """Extract the strongest GCash QR/deep-link candidate from provider payloads."""
+    candidates: list[tuple[int, str, str]] = []
+    seen_nodes: set[int] = set()
+    seen_values: set[str] = set()
+
+    def remember(value: str, source: str) -> None:
+        text = (
+            str(value or "").strip()
+            .replace("\\u0026", "&")
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+        )
+        if not text or len(text) > 12000:
+            return
+        values = [text]
+        values.extend(re.findall(
+            r"(?:https?://|gcash://|intent://)[^\s\"'<>]+",
+            text,
+            flags=re.IGNORECASE,
+        ))
+        for raw in values:
+            candidate = raw.rstrip(".,);]")
+            low = candidate.lower()
+            if candidate in seen_values:
+                continue
+            if not (
+                low.startswith(("http://", "https://", "gcash://", "intent://"))
+                or low.startswith("000201")
+            ):
+                continue
+            if re.search(r"\.(?:js|css|woff2?|png|jpe?g|gif|svg)(?:\?|$)", low):
+                continue
+            score = 0
+            source_low = source.lower()
+            if low.startswith(("gcash://", "intent://")):
+                score += 120
+            if low.startswith("000201"):
+                score += 110
+            if "gcash" in low:
+                score += 80
+            if "qr" in low or "qr" in source_low:
+                score += 70
+            if any(key in source_low for key in ("deep", "redirect", "action", "payment", "link")):
+                score += 35
+            if opll_is_gcash_adyen_redirect_url(candidate):
+                score += 30
+            if score <= 0:
+                continue
+            seen_values.add(candidate)
+            candidates.append((score, candidate, source))
+
+    def visit(value, source: str) -> None:
+        if isinstance(value, str):
+            remember(value, source)
+            if value.lstrip().startswith(("{", "[")):
+                try:
+                    visit(json.loads(value), source + ".json")
+                except Exception:
+                    pass
+            return
+        if not isinstance(value, (dict, list, tuple)):
+            return
+        marker = id(value)
+        if marker in seen_nodes:
+            return
+        seen_nodes.add(marker)
+        if isinstance(value, dict):
+            for key, child in value.items():
+                visit(child, f"{source}.{key}")
+        else:
+            for index, child in enumerate(value):
+                visit(child, f"{source}[{index}]")
+
+    for index, payload in enumerate(payloads):
+        visit(payload, f"payload[{index}]")
+    if not candidates:
+        return {"link": "", "source": "", "score": 0}
+    score, link, source = max(candidates, key=lambda row: row[0])
+    return {"link": link, "source": source, "score": score}
+
+
+def opll_resolve_gcash_qr_link(proxy_url: str, action_url: str, *payloads) -> dict:
+    """Follow the Adyen action once and extract its QR/deep-link target."""
+    action_url = str(action_url or "").strip()
+    evidence: list = list(payloads)
+    final_url = ""
+    status = 0
+    if action_url:
+        evidence.append({"adyen_redirect_url": action_url})
+        provider = opll_new_http_session(
+            force_requests=opll_is_local_proxy_url(proxy_url)
+        )
+        provider.headers.update({
+            "User-Agent": DEFAULT_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-PH,en;q=0.9",
+            "Referer": "https://chatgpt.com/",
+        })
+        if proxy_url:
+            if hasattr(provider, "trust_env"):
+                provider.trust_env = False
+            provider.proxies.update({"http": proxy_url, "https": proxy_url})
+        try:
+            current_url = action_url
+            for _attempt in range(8):
+                response = provider.get(
+                    current_url,
+                    headers={"Referer": "https://chatgpt.com/"},
+                    timeout=PAY_LONG_LINK_TIMEOUT,
+                    allow_redirects=False,
+                )
+                status = int(response.status_code)
+                final_url = str(getattr(response, "url", "") or current_url).strip()
+                try:
+                    evidence.append(response.json())
+                except Exception:
+                    evidence.append(str(getattr(response, "text", "") or "")[:500000])
+                location = str(getattr(response, "headers", {}).get("Location") or "").strip()
+                if not location:
+                    break
+                next_url = urljoin(final_url, location)
+                evidence.append({"redirect_url": final_url, "location": next_url})
+                if urlsplit(next_url).scheme not in {"http", "https"}:
+                    final_url = next_url
+                    break
+                current_url = next_url
+            evidence.append({"provider_final_url": final_url})
+        except Exception as exc:
+            evidence.append({"provider_error": opll_short_error(str(exc), 220)})
+        finally:
+            provider.close()
+    resolved = opll_find_gcash_qr_link(*evidence)
+    link = str(resolved.get("link") or action_url or final_url).strip()
+    source = str(resolved.get("source") or "adyen_redirect").strip()
+    return {
+        "link": link,
+        "source": source,
+        "score": int(resolved.get("score") or 0),
+        "provider_final_url": final_url,
+        "provider_http_status": status,
+    }
+
+
 def opll_find_checkout_verification_url(payload, checkout_id: str = "") -> str:
     """Extract the first-party verification hop used before the Adyen redirect."""
     expected_id = str(checkout_id or "").strip()
@@ -8940,9 +9084,20 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
             "菲律宾 GCash 响应未返回 Adyen action.url / verification_url: "
             + opll_short_error(str(last_payload), 800)
         )
+    qr = opll_resolve_gcash_qr_link(
+        proxy_url,
+        action_url,
+        start_payload,
+        confirm_payload,
+        state_payload,
+    )
     return {
         "action_url": action_url,
         "verification_url": verification_url,
+        "qr_link": str(qr.get("link") or ""),
+        "qr_source": str(qr.get("source") or ""),
+        "provider_final_url": str(qr.get("provider_final_url") or ""),
+        "provider_http_status": int(qr.get("provider_http_status") or 0),
         "custom_payment_method_type_id": gcash_method_id,
         "confirm_payload": confirm_payload,
         "last_payload": last_payload,
@@ -8953,16 +9108,18 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
 def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
                                 promotion_proxy_url: str, progress_callback=None,
                                 chatgpt_cookie: str = "",
-                                processor_entity: str = "openai_llc") -> dict:
-    """PH/PHP checkout -> promotion -> GCash -> Adyen redirect link."""
+                                processor_entity: str = "openai_llc",
+                                billing_email: str = "") -> dict:
+    """PH billing -> checkout -> promotion -> GCash -> QR/deep link."""
     checkout_proxy_url = str(checkout_proxy_url or "").strip()
     promotion_proxy_url = str(promotion_proxy_url or "").strip()
     if not checkout_proxy_url or not promotion_proxy_url:
         raise RuntimeError("菲律宾 GCash 提链必须填写 Checkout 代理和优惠代理")
-    total = 4
+    total = 6
+    billing = opll_generate_ph_profile(str(billing_email or "").strip())
 
     _emit_payment_stage(progress_callback, "gcash_checkout",
-                        "GCash：创建 PH/PHP custom checkout", 1, total)
+                        "GCash：生成菲律宾资料并创建 PH/PHP custom checkout", 1, total)
     checkout = opll_create_checkout(
         access_token,
         "PH",
@@ -8972,6 +9129,7 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
         require_stripe_session=False,
         preferred_processor_entity=processor_entity,
         promo_campaign_id=None,
+        billing_profile=billing,
     )
 
     _emit_payment_stage(progress_callback, "gcash_promo",
@@ -8982,7 +9140,8 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
         promotion_proxy_url,
         chatgpt_cookie=str(chatgpt_cookie or ""),
         normalize_vn=False,
-        include_full_profile=False,
+        billing_profile=billing,
+        include_full_profile=True,
         include_promo=True,
         checkout_ui_mode="custom",
     )
@@ -9011,8 +9170,33 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
         promotion_amount_observed and opll_amount_is_zero(promotion_amount)
     )
 
+    _emit_payment_stage(progress_callback, "gcash_billing",
+                        "GCash：使用 Checkout 代理同步菲律宾账单资料", 3, total)
+    billing_update = opll_chatgpt_checkout_sync_billing(
+        access_token,
+        checkout,
+        checkout_proxy_url,
+        billing_profile=billing,
+        chatgpt_cookie=str(chatgpt_cookie or ""),
+    )
+    checkout["_gcash_billing_response"] = billing_update
+    billing_amount, billing_amount_source = opll_stripe_amount_info(billing_update)
+    billing_amount_observed = billing_amount_source not in {
+        "missing_payload",
+        "fallback_zero",
+    }
+    if (
+        promotion_zero_verified
+        and billing_amount_observed
+        and not opll_amount_is_zero(billing_amount)
+    ):
+        raise RuntimeError(
+            "菲律宾 GCash 账单同步后优惠金额发生变化: "
+            f"amount={billing_amount}, source={billing_amount_source}"
+        )
+
     _emit_payment_stage(progress_callback, "gcash_action",
-                        "GCash：选择钱包并提取 Adyen 跳转链", 3, total)
+                        "GCash：选择并提交支付方式", 4, total)
     action = opll_submit_gcash_action(
         access_token,
         checkout,
@@ -9020,11 +9204,18 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
         chatgpt_cookie=str(chatgpt_cookie or ""),
         progress_callback=progress_callback,
     )
+    if action.get("requires_browser_confirm"):
+        raise RuntimeError(
+            "菲律宾账单已同步，但 GCash checkout 仍未进入可协议提交状态"
+        )
     action_url = str(action.get("action_url") or "").strip()
     verification_url = str(action.get("verification_url") or "").strip()
-    long_url = action_url or verification_url
+    qr_link = str(action.get("qr_link") or "").strip()
+    _emit_payment_stage(progress_callback, "gcash_qr",
+                        "GCash：解析 Adyen 响应并提取扫码链接", 5, total)
+    long_url = qr_link or action_url
     if not long_url:
-        raise RuntimeError("菲律宾 GCash 提链结果为空")
+        raise RuntimeError("菲律宾 GCash 扫码链接提取结果为空")
 
     expires_at, expires_raw = opll_checkout_expires_at(checkout, promotion)
     if not expires_at:
@@ -9032,7 +9223,7 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
         expires_raw = str(expires_at)
     checkout_url = opll_chatgpt_checkout_url(checkout_id, entity)
     _emit_payment_stage(progress_callback, "gcash_done",
-                        "GCash：菲律宾跳转链提取完成", 4, total)
+                        "GCash：菲律宾扫码链接提取完成", 6, total)
     return {
         **{k: v for k, v in checkout.items() if k != "raw_checkout" and not k.startswith("_")},
         "checkout_id": checkout_id,
@@ -9042,6 +9233,10 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
         "long_url": long_url,
         "provider_redirect_url": action_url,
         "gcash_redirect_url": action_url,
+        "gcash_qr_link": long_url,
+        "gcash_qr_source": str(action.get("qr_source") or "adyen_redirect"),
+        "gcash_provider_final_url": str(action.get("provider_final_url") or ""),
+        "gcash_provider_http_status": int(action.get("provider_http_status") or 0),
         "verification_url": verification_url,
         "billing_country": "PH",
         "currency": "PHP",
@@ -9051,6 +9246,11 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
             if promotion_amount_observed else "优惠已提交"
         ),
         "promotion_update": promotion,
+        "billing_update": billing_update,
+        "billing_amount": billing_amount if billing_amount_observed else "",
+        "billing_amount_source": billing_amount_source,
+        "billing_profile": billing,
+        "billing_email": str(billing.get("email") or ""),
         "promotion_applied": True,
         "promotion_amount": promotion_amount if promotion_amount_observed else "",
         "promotion_amount_source": promotion_amount_source,
@@ -9060,11 +9260,7 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
         "valid_seconds": max(0, expires_at - int(time.time())),
         "local_payment": "gcash",
         "local_payment_detected": True,
-        "local_payment_version": (
-            "checkout-handoff-v1"
-            if action.get("requires_browser_confirm")
-            else "adyen-redirect-v1"
-        ),
+        "local_payment_version": "gcash-qr-protocol-v2",
         "gcash_direct_redirect": bool(action_url),
         "gcash_requires_browser_confirm": bool(action.get("requires_browser_confirm")),
         "gcash_confirm_trace": action.get("trace") or [],

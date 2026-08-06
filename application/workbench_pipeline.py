@@ -2988,7 +2988,9 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                             "retrying",
                             "gcash_checkout",
                             "gcash_promo",
+                            "gcash_billing",
                             "gcash_action",
+                            "gcash_qr",
                             "gcash_done",
                             "saving",
                         }:
@@ -3022,6 +3024,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                             "account_id": account_id or 0,
                             "email": email,
                             "access_token": token,
+                            "chatgpt_cookie": session_credential,
                         },
                         config=item_config,
                         on_event=handle_extraction_event,

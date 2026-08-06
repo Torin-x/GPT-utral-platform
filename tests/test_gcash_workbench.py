@@ -124,16 +124,19 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
     repository, run, stored = _seed_run("gcash", "manual_token", 1)
     operations = []
 
-    def fake_bridge(operation, *, config, on_event=None, **_kwargs):
+    def fake_bridge(operation, *, config, input_data=None, on_event=None, **_kwargs):
         operations.append(operation)
         assert config["gcash_checkout_proxy_pool"] == "http://ph.example:8080"
         assert config["gcash_promotion_proxy_pool"] == "http://promo.example:8080"
+        assert "chatgpt_cookie" in dict(input_data or {})
         assert on_event is not None
         for stage, attempt in (
             ("preflight", 1),
             ("gcash_checkout", 1),
             ("gcash_promo", 1),
+            ("gcash_billing", 1),
             ("gcash_action", 1),
+            ("gcash_qr", 1),
             ("gcash_done", 1),
         ):
             on_event(
@@ -146,9 +149,13 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
             )
         return {
             "ok": True,
-            "link": "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect?redirectData=test",
+            "link": "https://payments.gcash.com/qr/test",
             "checkout_id": "oaics_test",
-            "extraction": {"local_payment": "gcash"},
+            "gcash_qr_link": "https://payments.gcash.com/qr/test",
+            "extraction": {
+                "local_payment": "gcash",
+                "billing_profile": {"country": "PH", "city": "Manila"},
+            },
         }
 
     monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
@@ -207,9 +214,8 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
         "max_attempts": 3,
         "message": "gcash_done",
     }
-    assert saved["result"]["link"].startswith(
-        "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect"
-    )
+    assert saved["result"]["link"] == "https://payments.gcash.com/qr/test"
+    assert saved["result"]["gcash_qr_link"] == "https://payments.gcash.com/qr/test"
 
 
 def test_gcash_bridge_chains_global_proxy_before_both_stage_proxies(monkeypatch):
@@ -293,6 +299,104 @@ def test_gcash_custom_method_finder_uses_gcash_sibling_metadata():
     assert gcash_core.opll_find_gcash_custom_payment_method_id(
         {"state": '{"wallet":{"name":"GCash","value":"cpmt_json789"}}'}
     ) == "cpmt_json789"
+
+
+def test_gcash_qr_finder_prefers_explicit_gcash_deep_link():
+    result = gcash_core.opll_find_gcash_qr_link(
+        {
+            "action": {
+                "url": "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect?redirectData=test",
+                "qrCode": {"deepLink": "gcash://pay/merchant/qr-token"},
+            }
+        }
+    )
+
+    assert result["link"] == "gcash://pay/merchant/qr-token"
+    assert result["score"] > 100
+
+
+def test_gcash_cookie_session_refresh_reuses_checkout_proxy():
+    with patch.object(
+        gcash_core,
+        "opll_session_from_cookie",
+        return_value={"accessToken": "fresh-token"},
+    ) as refresh:
+        token = gcash_core.opll_access_token_with_cookie(
+            "stale-token",
+            "__Secure-next-auth.session-token=session",
+            "http://ph.example:8080",
+        )
+
+    assert token == "fresh-token"
+    refresh.assert_called_once_with(
+        "__Secure-next-auth.session-token=session",
+        proxy_url="http://ph.example:8080",
+    )
+
+
+def test_gcash_source_reuses_generated_ph_billing_through_checkout_and_sync():
+    billing = {
+        "name": "Juan Santos",
+        "email": "gcash@example.com",
+        "phone": "+639171234567",
+        "country": "PH",
+        "line1": "10 Ayala Avenue",
+        "line2": "",
+        "city": "Makati",
+        "state": "Metro Manila",
+        "postal_code": "1200",
+    }
+    checkout = {
+        "checkout_id": "oaics_test",
+        "cs_id": "oaics_test",
+        "processor_entity": "openai_llc",
+        "billing_country": "PH",
+        "currency": "PHP",
+        "raw_checkout": {},
+    }
+    promotion = {"checkout_id": "oaics_test", "amount_total": 0}
+    action = {
+        "action_url": "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect?redirectData=test",
+        "verification_url": "",
+        "qr_link": "gcash://pay/merchant/qr-token",
+        "qr_source": "payload.action.qrCode.deepLink",
+        "requires_browser_confirm": False,
+        "trace": [],
+    }
+
+    with (
+        patch.object(gcash_core, "opll_generate_ph_profile", return_value=billing),
+        patch.object(gcash_core, "opll_create_checkout", return_value=dict(checkout)) as create,
+        patch.object(
+            gcash_core,
+            "opll_chatgpt_checkout_update_promotion",
+            return_value=promotion,
+        ) as promote,
+        patch.object(
+            gcash_core,
+            "opll_chatgpt_checkout_sync_billing",
+            return_value={"success": True},
+        ) as sync_billing,
+        patch.object(gcash_core, "opll_submit_gcash_action", return_value=action),
+        patch.object(gcash_core, "opll_checkout_expires_at", return_value=(0, "")),
+    ):
+        result = gcash_core.generate_opll_ph_gcash_link(
+            "token",
+            "http://ph.example:8080",
+            "http://promo.example:8080",
+            chatgpt_cookie="oai-sc=session",
+            billing_email="gcash@example.com",
+        )
+
+    assert create.call_args.kwargs["billing_profile"] is billing
+    assert promote.call_args.kwargs["billing_profile"] is billing
+    assert promote.call_args.kwargs["include_full_profile"] is True
+    assert sync_billing.call_args.kwargs["billing_profile"] is billing
+    assert sync_billing.call_args.args[2] == "http://ph.example:8080"
+    assert result["long_url"] == "gcash://pay/merchant/qr-token"
+    assert result["gcash_qr_link"] == "gcash://pay/merchant/qr-token"
+    assert result["billing_profile"] == billing
+    assert result["local_payment_version"] == "gcash-qr-protocol-v2"
 
 
 def test_gcash_missing_api_method_preserves_browser_checkout_handoff():

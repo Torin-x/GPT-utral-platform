@@ -567,8 +567,8 @@ function buildAccountMeta(
         progress: 100,
       }
     : {
-        zh: linkOnly && workflowStatus === 'extracting_link' ? 'GCash 提链中' : linkOnly && workflowStatus === 'link_failed' ? 'GCash 提链失败' : workflowLabel[0],
-        en: linkOnly && workflowStatus === 'extracting_link' ? 'Extracting GCash link' : linkOnly && workflowStatus === 'link_failed' ? 'GCash link failed' : workflowLabel[1],
+        zh: linkOnly && workflowStatus === 'extracting_link' ? 'GCash 扫码链接提取中' : linkOnly && workflowStatus === 'link_failed' ? 'GCash 扫码链接提取失败' : workflowLabel[0],
+        en: linkOnly && workflowStatus === 'extracting_link' ? 'Extracting GCash QR link' : linkOnly && workflowStatus === 'link_failed' ? 'GCash QR link failed' : workflowLabel[1],
         tone: workflowTone(workflowStatus),
         progress: progressModel.progress,
       }
@@ -1253,8 +1253,8 @@ export function KakaoAccountResults({
                     <td className="whitespace-nowrap px-4 py-3 text-[var(--text-muted)]">{meta.activity}</td>
                     <td onClick={(event) => event.stopPropagation()} className={cn('sticky right-0 px-4 py-3', rowSelected ? 'bg-[var(--accent-soft)]' : 'bg-[var(--bg-card)]')}>
                       <div className="flex items-center justify-end gap-1.5">
-                        {meta.url ? <button type="button" className="table-action-btn h-8 w-8" onClick={() => { void copyValue(meta.url, `${meta.id}-link`, t(language, `${meta.email} 的提链链接已复制。`, `${meta.email} link copied.`)) }} title={t(language, '复制提链链接', 'Copy payment link')}>{copied === `${meta.id}-link` ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}</button> : null}
-                        {meta.url ? <button type="button" className="table-action-btn h-8 w-8" onClick={() => window.open(meta.url, '_blank', 'noopener,noreferrer')} title={t(language, '打开提链链接', 'Open payment link')}><ExternalLink className="h-4 w-4" /></button> : null}
+                        {meta.url ? <button type="button" className="table-action-btn h-8 w-8" onClick={() => { void copyValue(meta.url, `${meta.id}-link`, t(language, `${meta.email} 的${linkOnly ? '扫码' : '提链'}链接已复制。`, `${meta.email} ${linkOnly ? 'QR' : 'payment'} link copied.`)) }} title={linkOnly ? t(language, '复制扫码链接', 'Copy QR link') : t(language, '复制提链链接', 'Copy payment link')}>{copied === `${meta.id}-link` ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}</button> : null}
+                        {meta.url ? <button type="button" className="table-action-btn h-8 w-8" onClick={() => window.open(meta.url, '_blank', 'noopener,noreferrer')} title={linkOnly ? t(language, '打开扫码链接', 'Open QR link') : t(language, '打开提链链接', 'Open payment link')}><ExternalLink className="h-4 w-4" /></button> : null}
                         <button type="button" className="table-action-btn h-8 px-2" onClick={() => toggleDetails(meta)}>{expanded ? t(language, '收起', 'Collapse') : t(language, '详情', 'Details')}<ChevronDown className={cn('ml-1 h-3.5 w-3.5 transition-transform', expanded && 'rotate-180')} /></button>
                         <DropdownMenu.Root>
                           <DropdownMenu.Trigger asChild>
@@ -1289,7 +1289,7 @@ export function KakaoAccountResults({
                             <div className="min-w-0"><div className="truncate text-sm font-semibold text-[var(--text-primary)]">{meta.email}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{t(language, '每个并发账号独立记录阶段；缺少历史计时的数据明确显示 —。', 'Each concurrent account has an independent timeline; unavailable legacy timings show —.')}</div></div>
                             <Badge variant={meta.fullComplete ? 'success' : meta.needsAttention ? 'warning' : meta.postPending ? 'default' : toneVariant(meta.mainTone)}>
                               {meta.fullComplete
-                                ? linkOnly ? t(language, 'GCash 提链完成', 'GCash link extraction complete') : t(language, '全流程完成', 'Full workflow complete')
+                                ? linkOnly ? t(language, 'GCash 扫码链接提取完成', 'GCash QR link complete') : t(language, '全流程完成', 'Full workflow complete')
                                 : meta.needsAttention
                                   ? t(language, '需要处理', 'Needs attention')
                                   : meta.postPending

@@ -5,7 +5,9 @@ export const GCASH_PROGRESS_STAGES = [
   'gcash_preflight',
   'gcash_checkout',
   'gcash_promotion',
+  'gcash_billing',
   'gcash_action',
+  'gcash_qr',
   'gcash_saving',
   'gcash_complete',
 ] as const
@@ -19,7 +21,9 @@ export const GCASH_STAGE_META: Record<GcashProgressStage, { zh: string; en: stri
   gcash_preflight: { zh: '代理与预检', en: 'Proxy and preflight', timingKeys: ['preflight', 'retrying'] },
   gcash_checkout: { zh: '创建 PH Checkout', en: 'Create PH checkout', timingKeys: ['gcash_checkout'] },
   gcash_promotion: { zh: '提交 Promotion', en: 'Submit promotion', timingKeys: ['gcash_promo'] },
-  gcash_action: { zh: 'GCash / Adyen', en: 'GCash / Adyen', timingKeys: ['gcash_action'] },
+  gcash_billing: { zh: '填写菲律宾资料', en: 'Fill PH billing', timingKeys: ['gcash_billing'] },
+  gcash_action: { zh: '提交 GCash', en: 'Submit GCash', timingKeys: ['gcash_action'] },
+  gcash_qr: { zh: '提取扫码链接', en: 'Extract QR link', timingKeys: ['gcash_qr'] },
   gcash_saving: { zh: '保存提链结果', en: 'Save link result', timingKeys: ['gcash_done', 'saving'] },
   gcash_complete: { zh: '完成', en: 'Complete', timingKeys: ['completed'] },
 }
@@ -41,9 +45,11 @@ const STAGE_PROGRESS: Record<GcashProgressStage, number> = {
   gcash_account_setup: 8,
   gcash_preflight: 18,
   gcash_checkout: 35,
-  gcash_promotion: 55,
-  gcash_action: 75,
-  gcash_saving: 92,
+  gcash_promotion: 48,
+  gcash_billing: 60,
+  gcash_action: 74,
+  gcash_qr: 88,
+  gcash_saving: 96,
   gcash_complete: 100,
 }
 
@@ -67,7 +73,9 @@ function normalizeGcashStage(value: unknown, terminal = false): GcashProgressSta
   if (['preflight', 'retrying'].includes(raw)) return 'gcash_preflight'
   if (raw === 'gcash_checkout') return 'gcash_checkout'
   if (['gcash_promo', 'gcash_promotion'].includes(raw)) return 'gcash_promotion'
+  if (raw === 'gcash_billing') return 'gcash_billing'
   if (raw === 'gcash_action' || (terminal && ['extracting', 'extract'].includes(raw))) return 'gcash_action'
+  if (raw === 'gcash_qr') return 'gcash_qr'
   if (['extracting', 'extract'].includes(raw)) return 'gcash_preflight'
   if (['gcash_done', 'saving', 'persisted'].includes(raw)) return 'gcash_saving'
   if (['completed', 'complete', 'done'].includes(raw)) return 'gcash_complete'
@@ -75,7 +83,7 @@ function normalizeGcashStage(value: unknown, terminal = false): GcashProgressSta
 }
 
 function labelFor(stage: GcashProgressStage, state: 'active' | 'failed' | 'cancelled' | 'complete', retrying: boolean) {
-  if (state === 'complete') return { zh: 'GCash 提链完成', en: 'GCash link complete' }
+  if (state === 'complete') return { zh: 'GCash 扫码链接提取完成', en: 'GCash QR link complete' }
   if (state === 'cancelled') return { zh: 'GCash 提链已停止', en: 'GCash link stopped' }
   if (retrying && state === 'active') return { zh: '更换代理重试完整链路', en: 'Retrying full flow with new proxies' }
   const labels: Record<GcashProgressStage, [string, string]> = {
@@ -83,9 +91,11 @@ function labelFor(stage: GcashProgressStage, state: 'active' | 'failed' | 'cance
     gcash_preflight: ['选择代理与运行预检', 'Selecting proxies and running preflight'],
     gcash_checkout: ['创建 PH/PHP Checkout', 'Creating PH/PHP checkout'],
     gcash_promotion: ['提交 Promotion 优惠', 'Submitting promotion'],
-    gcash_action: ['选择 GCash 并提取 Adyen 跳转链', 'Selecting GCash and extracting Adyen redirect'],
-    gcash_saving: ['保存 GCash 提链结果', 'Saving GCash link result'],
-    gcash_complete: ['GCash 提链完成', 'GCash link complete'],
+    gcash_billing: ['填写菲律宾账单资料', 'Filling Philippines billing details'],
+    gcash_action: ['选择并提交 GCash 支付方式', 'Selecting and submitting GCash'],
+    gcash_qr: ['提取 GCash 扫码链接', 'Extracting GCash QR link'],
+    gcash_saving: ['保存 GCash 扫码链接', 'Saving GCash QR link'],
+    gcash_complete: ['GCash 扫码链接提取完成', 'GCash QR link complete'],
   }
   const pair = labels[stage]
   return state === 'failed'

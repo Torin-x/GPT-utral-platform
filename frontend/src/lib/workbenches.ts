@@ -95,7 +95,7 @@ export const FALLBACK_WORKBENCHES: WorkbenchManifest[] = [
     key: 'gcash',
     title: '菲律宾 GCash 提链',
     route: '/workbench/gcash',
-    description: '菲律宾 PH/PHP Checkout、Promotion 与 GCash/Adyen 跳转链提取',
+    description: '菲律宾 PH/PHP Checkout、Promotion、账单填写与 GCash 扫码链接提取',
     order: 60,
     entry_modes: ['existing_accounts', 'manual_token'],
   },
