@@ -1552,6 +1552,7 @@ def run_gcash(request: dict[str, Any]) -> dict[str, Any]:
     if not promotion_proxies:
         raise ValueError("GCash promotion proxy pool is empty")
 
+    local_proxy = gcash_core.normalize_proxy_url(str(config.get("local_proxy") or ""))
     max_attempts = max(1, min(10, int(config.get("gcash_max_attempts") or 3)))
     chatgpt_cookie = str(data.get("chatgpt_cookie") or "").strip()
     failures: list[str] = []
@@ -1585,13 +1586,23 @@ def run_gcash(request: dict[str, Any]) -> dict[str, Any]:
             )
 
         try:
-            result = gcash_core.generate_opll_ph_gcash_link(
-                token,
-                checkout_proxy,
-                promotion_proxy,
-                progress_callback=progress,
-                chatgpt_cookie=chatgpt_cookie,
-            )
+            with ExitStack() as proxy_stack:
+                checkout_effective = checkout_proxy
+                promotion_effective = promotion_proxy
+                if local_proxy:
+                    checkout_effective = proxy_stack.enter_context(
+                        gcash_core.ProxyChainServer(local_proxy, checkout_proxy)
+                    ).url
+                    promotion_effective = proxy_stack.enter_context(
+                        gcash_core.ProxyChainServer(local_proxy, promotion_proxy)
+                    ).url
+                result = gcash_core.generate_opll_ph_gcash_link(
+                    token,
+                    checkout_effective,
+                    promotion_effective,
+                    progress_callback=progress,
+                    chatgpt_cookie=chatgpt_cookie,
+                )
             link = str(result.get("long_url") or "").strip()
             if not link:
                 raise RuntimeError("GCash extraction returned no redirect URL")

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from infrastructure.workbench_proxy_cursors import ProxyPoolReservation
@@ -185,6 +187,71 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
     assert saved["result"]["link"].startswith(
         "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect"
     )
+
+
+def test_gcash_bridge_chains_global_proxy_before_both_stage_proxies(monkeypatch):
+    from vendor.turb_gpt_free_register import bridge_runner
+
+    chains = []
+    calls = []
+
+    class FakeProxyChainServer:
+        def __init__(self, local_proxy, dynamic_proxy):
+            self.local_proxy = local_proxy
+            self.dynamic_proxy = dynamic_proxy
+            self.url = f"http://127.0.0.1:{41000 + len(chains)}"
+
+        def __enter__(self):
+            chains.append((self.local_proxy, self.dynamic_proxy, self.url))
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    def normalize_proxy_url(value, default_scheme="http"):
+        value = str(value or "").strip()
+        return value if "://" in value else f"{default_scheme}://{value}"
+
+    def generate_link(_token, checkout_proxy, promotion_proxy, **_kwargs):
+        calls.append((checkout_proxy, promotion_proxy))
+        return {"long_url": "https://pay.example/gcash", "checkout_id": "oaics_test"}
+
+    fake_core = SimpleNamespace(
+        normalize_proxy_url=normalize_proxy_url,
+        random=SimpleNamespace(choice=lambda values: values[0]),
+        ProxyChainServer=FakeProxyChainServer,
+        generate_opll_ph_gcash_link=generate_link,
+    )
+    fake_package = SimpleNamespace(core=fake_core)
+    monkeypatch.setitem(sys.modules, "core.gcash_source", fake_package)
+    monkeypatch.setitem(sys.modules, "core.gcash_source.core", fake_core)
+
+    result = bridge_runner.run_gcash(
+        {
+            "input": {"access_token": "token"},
+            "config": {
+                "local_proxy": "http://127.0.0.1:7897",
+                "gcash_checkout_proxy_pool": "ph.example:1080",
+                "gcash_promotion_proxy_pool": "promo.example:1080",
+                "gcash_max_attempts": 1,
+            },
+        }
+    )
+
+    assert result["link"] == "https://pay.example/gcash"
+    assert chains == [
+        (
+            "http://127.0.0.1:7897",
+            "socks5h://ph.example:1080",
+            "http://127.0.0.1:41000",
+        ),
+        (
+            "http://127.0.0.1:7897",
+            "socks5h://promo.example:1080",
+            "http://127.0.0.1:41001",
+        ),
+    ]
+    assert calls == [("http://127.0.0.1:41000", "http://127.0.0.1:41001")]
 
 
 def test_gcash_custom_method_finder_uses_gcash_sibling_metadata():
