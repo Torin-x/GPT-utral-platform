@@ -8428,6 +8428,19 @@ def opll_is_gcash_adyen_redirect_url(value: str) -> bool:
     )
 
 
+def opll_is_gcash_merchant_auth_url(value: str) -> bool:
+    """Return True for the final signed GCash merchant authorization URL."""
+    try:
+        parsed = urlsplit(str(value or "").strip())
+    except Exception:
+        return False
+    return bool(
+        parsed.scheme in {"http", "https"}
+        and str(parsed.hostname or "").lower() == "m.gcash.com"
+        and "/gcash-merchants-auth/" in str(parsed.path or "").lower()
+    )
+
+
 def opll_find_gcash_adyen_redirect_url(payload) -> str:
     """Recursively extract the GCash Adyen action URL without decoding redirectData."""
     seen: set[int] = set()
@@ -8527,7 +8540,7 @@ def opll_find_gcash_qr_link(*payloads) -> dict:
             except Exception:
                 host = ""
                 path = ""
-            if host == "m.gcash.com" and "/gcash-merchants-auth/" in path:
+            if opll_is_gcash_merchant_auth_url(candidate):
                 score += 320
             elif host == "m.gcash.com" or host.endswith(".gcash.com"):
                 score += 180
@@ -8575,11 +8588,12 @@ def opll_find_gcash_qr_link(*payloads) -> dict:
 
 
 def opll_resolve_gcash_qr_link(proxy_url: str, action_url: str, *payloads) -> dict:
-    """Follow the Adyen action once and extract its QR/deep-link target."""
+    """Follow the Adyen action and extract its signed GCash merchant URL."""
     action_url = str(action_url or "").strip()
     evidence: list = list(payloads)
     final_url = ""
     status = 0
+    provider_error = ""
     if action_url:
         evidence.append({"adyen_redirect_url": action_url})
         provider = opll_new_http_session(
@@ -8598,13 +8612,32 @@ def opll_resolve_gcash_qr_link(proxy_url: str, action_url: str, *payloads) -> di
         try:
             current_url = action_url
             for _attempt in range(8):
-                response = provider.get(
-                    current_url,
-                    headers={"Referer": "https://chatgpt.com/"},
-                    timeout=PAY_LONG_LINK_TIMEOUT,
-                    allow_redirects=False,
-                )
+                response = None
+                for request_attempt in range(1, 5):
+                    try:
+                        response = provider.get(
+                            current_url,
+                            headers={"Referer": "https://chatgpt.com/"},
+                            timeout=PAY_LONG_LINK_TIMEOUT,
+                            allow_redirects=False,
+                        )
+                        break
+                    except Exception as exc:
+                        provider_error = opll_short_error(str(exc), 220)
+                        retryable = isinstance(
+                            exc,
+                            requests.exceptions.RequestException,
+                        ) or type(exc).__name__ in {
+                            "ProxyError", "ConnectionError", "ConnectTimeout",
+                            "ReadTimeout", "Timeout", "SSLError",
+                        }
+                        if not retryable or request_attempt >= 4:
+                            raise
+                        time.sleep(0.35 * request_attempt)
+                if response is None:
+                    break
                 status = int(response.status_code)
+                provider_error = ""
                 final_url = str(getattr(response, "url", "") or current_url).strip()
                 try:
                     evidence.append(response.json())
@@ -8615,17 +8648,23 @@ def opll_resolve_gcash_qr_link(proxy_url: str, action_url: str, *payloads) -> di
                     break
                 next_url = urljoin(final_url, location)
                 evidence.append({"redirect_url": final_url, "location": next_url})
+                if opll_is_gcash_merchant_auth_url(next_url):
+                    final_url = next_url
+                    break
                 if urlsplit(next_url).scheme not in {"http", "https"}:
                     final_url = next_url
                     break
                 current_url = next_url
             evidence.append({"provider_final_url": final_url})
         except Exception as exc:
-            evidence.append({"provider_error": opll_short_error(str(exc), 220)})
+            provider_error = opll_short_error(str(exc), 220)
+            evidence.append({"provider_error": provider_error})
         finally:
             provider.close()
     resolved = opll_find_gcash_qr_link(*evidence)
-    link = str(resolved.get("link") or action_url or final_url).strip()
+    link = str(resolved.get("link") or "").strip()
+    if not opll_is_gcash_merchant_auth_url(link):
+        link = ""
     source = str(resolved.get("source") or "adyen_redirect").strip()
     return {
         "link": link,
@@ -8633,6 +8672,7 @@ def opll_resolve_gcash_qr_link(proxy_url: str, action_url: str, *payloads) -> di
         "score": int(resolved.get("score") or 0),
         "provider_final_url": final_url,
         "provider_http_status": status,
+        "provider_error": provider_error,
     }
 
 
@@ -9182,6 +9222,7 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
         "qr_source": str(qr.get("source") or ""),
         "provider_final_url": str(qr.get("provider_final_url") or ""),
         "provider_http_status": int(qr.get("provider_http_status") or 0),
+        "provider_error": str(qr.get("provider_error") or ""),
         "custom_payment_method_type_id": gcash_method_id,
         "confirm_payload": confirm_payload,
         "last_payload": last_payload,
@@ -9303,9 +9344,13 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
     qr_link = str(action.get("qr_link") or "").strip()
     _emit_payment_stage(progress_callback, "gcash_qr",
                         "GCash：解析 Adyen 响应并提取扫码链接", 5, total)
-    long_url = qr_link or action_url
-    if not long_url:
-        raise RuntimeError("菲律宾 GCash 扫码链接提取结果为空")
+    if not opll_is_gcash_merchant_auth_url(qr_link):
+        raise RuntimeError(
+            "菲律宾 GCash Adyen 跳转未解析出商户授权扫码链接: "
+            f"provider_http={int(action.get('provider_http_status') or 0)}, "
+            f"provider_error={str(action.get('provider_error') or '-')[:220]}"
+        )
+    long_url = qr_link
 
     expires_at, expires_raw = opll_checkout_expires_at(checkout, promotion)
     if not expires_at:

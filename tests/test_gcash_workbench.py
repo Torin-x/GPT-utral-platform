@@ -342,22 +342,65 @@ def test_gcash_qr_resolver_follows_adyen_location_to_merchant_auth():
     provider = MagicMock()
     provider.headers = {}
     provider.proxies = {}
-    provider.get.side_effect = [
-        FakeResponse(
-            status_code=302,
-            headers={"Location": merchant_auth},
-            url=action_url,
-        ),
-        FakeResponse(status_code=200, url=merchant_auth),
-    ]
+    provider.get.return_value = FakeResponse(
+        status_code=302,
+        headers={"Location": merchant_auth},
+        url=action_url,
+    )
 
     with patch.object(gcash_core, "opll_new_http_session", return_value=provider):
         result = gcash_core.opll_resolve_gcash_qr_link("", action_url)
 
     assert result["link"] == merchant_auth
     assert result["provider_final_url"] == merchant_auth
-    assert provider.get.call_count == 2
+    assert provider.get.call_count == 1
     assert all(call.kwargs["allow_redirects"] is False for call in provider.get.call_args_list)
+
+
+def test_gcash_qr_resolver_retries_adyen_proxy_failure_on_same_route():
+    action_url = "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect?redirectData=test"
+    merchant_auth = (
+        "https://m.gcash.com/gcashapp/gcash-merchants-auth/index.html"
+        "?state=test&signature=signed%2Bvalue%3D"
+    )
+    provider = MagicMock()
+    provider.headers = {}
+    provider.proxies = {}
+    provider.get.side_effect = [
+        requests.exceptions.ProxyError("Unable to connect to proxy"),
+        FakeResponse(
+            status_code=302,
+            headers={"Location": merchant_auth},
+            url=action_url,
+        ),
+    ]
+
+    with (
+        patch.object(gcash_core, "opll_new_http_session", return_value=provider),
+        patch.object(gcash_core.time, "sleep"),
+    ):
+        result = gcash_core.opll_resolve_gcash_qr_link(
+            "http://127.0.0.1:41000", action_url
+        )
+
+    assert result["link"] == merchant_auth
+    assert result["provider_final_url"] == merchant_auth
+    assert result["provider_error"] == ""
+    assert provider.get.call_count == 2
+
+
+def test_gcash_qr_resolver_does_not_accept_adyen_intermediate_as_final_link():
+    action_url = "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect?redirectData=test"
+    provider = MagicMock()
+    provider.headers = {}
+    provider.proxies = {}
+    provider.get.return_value = FakeResponse(status_code=200, url=action_url)
+
+    with patch.object(gcash_core, "opll_new_http_session", return_value=provider):
+        result = gcash_core.opll_resolve_gcash_qr_link("", action_url)
+
+    assert result["link"] == ""
+    assert result["provider_http_status"] == 200
 
 
 def test_gcash_can_confirm_false_continues_confirm_approve_and_provider_start():
@@ -546,11 +589,15 @@ def test_gcash_source_reuses_generated_ph_billing_through_checkout_and_sync():
         "raw_checkout": {},
     }
     promotion = {"checkout_id": "oaics_test", "amount_total": 0}
+    merchant_auth = (
+        "https://m.gcash.com/gcashapp/gcash-merchants-auth/index.html"
+        "?state=test&signature=signed%2Bvalue%3D"
+    )
     action = {
         "action_url": "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect?redirectData=test",
         "verification_url": "",
-        "qr_link": "gcash://pay/merchant/qr-token",
-        "qr_source": "payload.action.qrCode.deepLink",
+        "qr_link": merchant_auth,
+        "qr_source": "provider.location",
         "requires_browser_confirm": False,
         "trace": [],
     }
@@ -584,8 +631,8 @@ def test_gcash_source_reuses_generated_ph_billing_through_checkout_and_sync():
     assert promote.call_args.kwargs["include_full_profile"] is True
     assert sync_billing.call_args.kwargs["billing_profile"] is billing
     assert sync_billing.call_args.args[2] == "http://ph.example:8080"
-    assert result["long_url"] == "gcash://pay/merchant/qr-token"
-    assert result["gcash_qr_link"] == "gcash://pay/merchant/qr-token"
+    assert result["long_url"] == merchant_auth
+    assert result["gcash_qr_link"] == merchant_auth
     assert result["billing_profile"] == billing
     assert result["local_payment_version"] == "gcash-qr-protocol-v2"
 
