@@ -3759,7 +3759,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   }, [loadRun, moduleKey])
 
   useEffect(() => {
-    if (!['register', 'upi', 'kakao'].includes(moduleKey)) return
+    if (!['register', 'upi', 'kakao', 'gcash'].includes(moduleKey)) return
     const refreshVisibleInventory = () => {
       if (!document.hidden) void loadEmailInventory()
     }
