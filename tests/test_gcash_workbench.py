@@ -35,11 +35,12 @@ class FakeCursorRepository:
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, payload=None, text=""):
+    def __init__(self, status_code=200, payload=None, text="", headers=None, url=""):
         self.status_code = status_code
         self._payload = payload if payload is not None else {}
         self.text = text
-        self.headers = {}
+        self.headers = dict(headers or {})
+        self.url = url
 
     def json(self):
         return self._payload
@@ -313,6 +314,113 @@ def test_gcash_qr_finder_prefers_explicit_gcash_deep_link():
 
     assert result["link"] == "gcash://pay/merchant/qr-token"
     assert result["score"] > 100
+
+
+def test_gcash_qr_finder_prefers_merchant_auth_scan_url_and_preserves_query():
+    merchant_auth = (
+        "https://m.gcash.com/gcashapp/gcash-merchants-auth/index.html"
+        "?merchantName=Adyen%20N.V.&sellerName=OpenAI%20OpCo%2C%20LLC"
+        "&state=KMPZBHNWW3WWL9G3&signature=abc%2Bdef%2Fghi%3D%3D"
+    )
+    result = gcash_core.opll_find_gcash_qr_link(
+        {"deepLink": "gcash://pay/merchant/qr-token"},
+        {"redirect": merchant_auth},
+    )
+
+    assert result["link"] == merchant_auth
+    assert "signature=abc%2Bdef%2Fghi%3D%3D" in result["link"]
+
+
+def test_gcash_qr_resolver_follows_adyen_location_to_merchant_auth():
+    action_url = "https://checkoutshopper-live.adyen.com/checkoutPaymentRedirect?redirectData=test"
+    merchant_auth = (
+        "https://m.gcash.com/gcashapp/gcash-merchants-auth/index.html"
+        "?merchantName=Adyen%20N.V.&state=test&signature=signed%2Bvalue%3D"
+    )
+    provider = MagicMock()
+    provider.headers = {}
+    provider.proxies = {}
+    provider.get.side_effect = [
+        FakeResponse(
+            status_code=302,
+            headers={"Location": merchant_auth},
+            url=action_url,
+        ),
+        FakeResponse(status_code=200, url=merchant_auth),
+    ]
+
+    with patch.object(gcash_core, "opll_new_http_session", return_value=provider):
+        result = gcash_core.opll_resolve_gcash_qr_link("", action_url)
+
+    assert result["link"] == merchant_auth
+    assert result["provider_final_url"] == merchant_auth
+    assert provider.get.call_count == 2
+    assert all(call.kwargs["allow_redirects"] is False for call in provider.get.call_args_list)
+
+
+def test_gcash_can_confirm_false_continues_confirm_approve_and_provider_start():
+    session = MagicMock()
+    merchant_auth = (
+        "https://m.gcash.com/gcashapp/gcash-merchants-auth/index.html"
+        "?merchantName=Adyen%20N.V.&state=test&signature=signed%2Bvalue%3D"
+    )
+
+    def get(url, **_kwargs):
+        if "/backend-api/payments/checkout/" in url:
+            return FakeResponse(payload={"checkout_state": {"canConfirm": False}})
+        return FakeResponse(text="<html>checkout</html>")
+
+    def post(url, **_kwargs):
+        if url.endswith("/checkout/confirm"):
+            return FakeResponse(status_code=409, payload={"result": "blocked"})
+        if url.endswith("/sentinel/ping"):
+            return FakeResponse(payload={"ok": True})
+        if url.endswith("/checkout/approve"):
+            return FakeResponse(payload={"result": "approved"})
+        if url.endswith("/custom_payment_method/start"):
+            return FakeResponse(payload={"action": {"url": "https://adyen.example/redirect"}})
+        raise AssertionError(url)
+
+    session.get.side_effect = get
+    session.post.side_effect = post
+    checkout = {
+        "checkout_id": "oaics_test",
+        "cs_id": "oaics_test",
+        "processor_entity": "openai_llc",
+        "raw_checkout": {
+            "custom_payment_methods": [{
+                "id": "cpmt_gcash_test",
+                "display_name": "GCash",
+            }],
+        },
+    }
+    with (
+        patch.object(gcash_core, "opll_access_token_with_cookie", return_value="token"),
+        patch.object(gcash_core, "opll_build_chatgpt_session", return_value=session),
+        patch.object(gcash_core, "opll_build_stripe_session", return_value=MagicMock()),
+        patch.object(gcash_core, "opll_stripe_init", return_value={}),
+        patch.object(gcash_core, "opll_gcash_checkout_approval_headers", return_value={}),
+        patch.object(
+            gcash_core,
+            "opll_resolve_gcash_qr_link",
+            return_value={
+                "link": merchant_auth,
+                "source": "provider.location",
+                "provider_final_url": merchant_auth,
+                "provider_http_status": 302,
+            },
+        ),
+    ):
+        result = gcash_core.opll_submit_gcash_action("token", checkout)
+
+    assert result["qr_link"] == merchant_auth
+    assert [item["name"] for item in result["trace"]] == [
+        "checkout_preflight",
+        "confirm",
+        "approve",
+        "custom_payment_method_start",
+    ]
+    assert result.get("requires_browser_confirm") is not True
 
 
 def test_gcash_cookie_session_refresh_reuses_checkout_proxy():

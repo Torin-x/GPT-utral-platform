@@ -8520,6 +8520,17 @@ def opll_find_gcash_qr_link(*payloads) -> dict:
                 score += 120
             if low.startswith("000201"):
                 score += 110
+            try:
+                parsed = urlsplit(candidate)
+                host = (parsed.netloc or "").lower()
+                path = (parsed.path or "").lower()
+            except Exception:
+                host = ""
+                path = ""
+            if host == "m.gcash.com" and "/gcash-merchants-auth/" in path:
+                score += 320
+            elif host == "m.gcash.com" or host.endswith(".gcash.com"):
+                score += 180
             if "gcash" in low:
                 score += 80
             if "qr" in low or "qr" in source_low:
@@ -8884,6 +8895,7 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
     gcash_method_id = opll_find_gcash_custom_payment_method_id(
         (checkout or {}).get("raw_checkout"),
         (checkout or {}).get("_gcash_promotion_response"),
+        (checkout or {}).get("_gcash_billing_response"),
         state_payload,
         stripe_init_payload,
         page_text,
@@ -8892,6 +8904,7 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
         evidence_payloads = (
             (checkout or {}).get("raw_checkout"),
             (checkout or {}).get("_gcash_promotion_response"),
+            (checkout or {}).get("_gcash_billing_response"),
             state_payload,
             stripe_init_payload,
         )
@@ -8932,31 +8945,18 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
             f"stripe_init={stripe_init_error or 'ok'}"
         )
 
-    # A checkout may expose the GCash tile while its browser-side checkout
-    # state still says canConfirm=false (for example, billing/snapshot state is
-    # completed only inside the signed-in checkout page).  Calling the custom
-    # method start endpoint in that state deterministically returns HTTP 409.
-    # Preserve the useful GCash-enabled checkout handoff instead of burning the
-    # retry pool on a state that only the checkout page can complete.
     checkout_state = (
         state_payload.get("checkout_state")
         if isinstance(state_payload, dict) else None
     )
+    trace: list[dict] = []
     if isinstance(checkout_state, dict) and checkout_state.get("canConfirm") is False:
-        return {
-            "action_url": "",
-            "verification_url": checkout_page,
-            "custom_payment_method_type_id": gcash_method_id,
-            "confirm_payload": {"status": "requires_browser_confirmation"},
-            "last_payload": state_payload,
-            "requires_browser_confirm": True,
-            "trace": [{
-                "name": "checkout_preflight",
-                "status": int(state_response.status_code),
-                "result": "requires_browser_confirmation",
-                "payment_method_type": gcash_method_id,
-            }],
-        }
+        trace.append({
+            "name": "checkout_preflight",
+            "status": int(state_response.status_code),
+            "result": "can_confirm_false_continue_protocol",
+            "payment_method_type": gcash_method_id,
+        })
 
     confirm_headers = dict(route_headers)
     confirm_headers.update(opll_gcash_checkout_approval_headers(chatgpt))
@@ -8970,24 +8970,18 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
         timeout=PAY_LONG_LINK_TIMEOUT,
     )
     confirm_payload = decode(confirm)
-    if confirm.status_code >= 400:
-        raise RuntimeError(
-            f"菲律宾 GCash confirm failed: HTTP {confirm.status_code} "
-            f"{opll_short_error(str(confirm_payload), 700)}"
-        )
-
-    trace = [{
+    trace.append({
         "name": "confirm",
         "status": int(confirm.status_code),
         "result": str(confirm_payload.get("result") or confirm_payload.get("status") or ""),
         "payment_method_type": gcash_method_id,
-    }]
+    })
     confirm_state = str(
         confirm_payload.get("result") or confirm_payload.get("status") or ""
     ).strip().lower()
-    if confirm_state == "blocked":
-        # Custom checkouts commonly require the existing OpenAI manual-approval
-        # hop before the Adyen custom-payment flow can be started.
+    if confirm.status_code >= 400 or confirm_state != "approved":
+        # Match the PayPal/local-payment state machine: a preflight state or
+        # confirm response is evidence, not a browser-only terminal state.
         try:
             chatgpt.post(
                 "https://chatgpt.com/backend-api/sentinel/ping",
@@ -9003,7 +8997,9 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
             pass
         approved = False
         last_approve_payload: dict = {}
-        for attempt in range(1, 9):
+        last_approve_status = 0
+        approval_attempts = 12
+        for attempt in range(1, approval_attempts + 1):
             approve_headers = {
                 "Referer": checkout_page,
                 "x-openai-target-path": "/backend-api/payments/checkout/approve",
@@ -9022,6 +9018,7 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
                 timeout=PAY_LONG_LINK_TIMEOUT,
             )
             last_approve_payload = decode(approve)
+            last_approve_status = int(approve.status_code)
             approve_result = str(
                 last_approve_payload.get("result")
                 or last_approve_payload.get("status")
@@ -9030,36 +9027,58 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
             trace.append({
                 "name": "approve",
                 "attempt": attempt,
-                "status": int(approve.status_code),
+                "status": last_approve_status,
                 "result": approve_result,
             })
+            _emit_payment_stage(
+                progress_callback,
+                "gcash_action",
+                f"GCash：协议审批 {attempt}/{approval_attempts}: "
+                f"{approve_result or last_approve_status}",
+                4,
+                6,
+                approval_attempt=attempt,
+                approval_attempts=approval_attempts,
+                approval_result=approve_result,
+            )
             if approve.status_code < 400 and approve_result == "approved":
                 approved = True
                 break
-            if approve.status_code >= 400:
+            if approve.status_code in {401, 403}:
                 break
             time.sleep(0.25)
         if not approved:
             raise RuntimeError(
                 "菲律宾 GCash checkout approve 未通过: "
-                + opll_short_error(str(last_approve_payload), 700)
+                f"confirm_http={confirm.status_code}, "
+                f"approve_http={last_approve_status}, "
+                + opll_short_error(str(last_approve_payload or confirm_payload), 700)
             )
 
-    start = chatgpt.post(
-        "https://chatgpt.com/backend-api/payments/checkout/custom_payment_method/start",
-        json={
-            "checkout_session_id": checkout_id,
-            "custom_payment_method_type_id": gcash_method_id,
-        },
-        headers=route_headers,
-        timeout=PAY_LONG_LINK_TIMEOUT,
-    )
-    start_payload = decode(start)
-    trace.append({
-        "name": "custom_payment_method_start",
-        "status": int(start.status_code),
-        "result": str(start_payload.get("status") or start_payload.get("result") or ""),
-    })
+    start = None
+    start_payload: dict = {}
+    for start_attempt in range(1, 4):
+        start = chatgpt.post(
+            "https://chatgpt.com/backend-api/payments/checkout/custom_payment_method/start",
+            json={
+                "checkout_session_id": checkout_id,
+                "custom_payment_method_type_id": gcash_method_id,
+            },
+            headers=route_headers,
+            timeout=PAY_LONG_LINK_TIMEOUT,
+        )
+        start_payload = decode(start)
+        trace.append({
+            "name": "custom_payment_method_start",
+            "attempt": start_attempt,
+            "status": int(start.status_code),
+            "result": str(start_payload.get("status") or start_payload.get("result") or ""),
+        })
+        if start.status_code != 409:
+            break
+        time.sleep(0.25)
+    if start is None:
+        raise RuntimeError("菲律宾 GCash custom payment method start 未执行")
     if start.status_code >= 400:
         raise RuntimeError(
             f"菲律宾 GCash custom payment method start failed: HTTP {start.status_code} "
@@ -9205,8 +9224,14 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
         progress_callback=progress_callback,
     )
     if action.get("requires_browser_confirm"):
+        reason = str(
+            (action.get("confirm_payload") or {}).get("reason")
+            if isinstance(action.get("confirm_payload"), dict)
+            else ""
+        ).strip()
         raise RuntimeError(
-            "菲律宾账单已同步，但 GCash checkout 仍未进入可协议提交状态"
+            "菲律宾账单已同步，但 GCash 方法未出现在协议响应中"
+            + (f": {reason}" if reason else "")
         )
     action_url = str(action.get("action_url") or "").strip()
     verification_url = str(action.get("verification_url") or "").strip()
