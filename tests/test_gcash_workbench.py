@@ -4,6 +4,8 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import requests
+
 from infrastructure.workbench_proxy_cursors import ProxyPoolReservation
 from vendor.turb_gpt_free_register.core.gcash_source import core as gcash_core
 from workbenches.gcash_config import canonical_gcash_config
@@ -370,8 +372,16 @@ def test_gcash_can_confirm_false_continues_confirm_approve_and_provider_start():
             return FakeResponse(payload={"checkout_state": {"canConfirm": False}})
         return FakeResponse(text="<html>checkout</html>")
 
+    confirm_calls = 0
+
     def post(url, **_kwargs):
+        nonlocal confirm_calls
         if url.endswith("/checkout/confirm"):
+            confirm_calls += 1
+            if confirm_calls == 1:
+                raise requests.exceptions.ProxyError(
+                    "Unable to connect to proxy: tunnel connection closed"
+                )
             return FakeResponse(status_code=409, payload={"result": "blocked"})
         if url.endswith("/sentinel/ping"):
             return FakeResponse(payload={"ok": True})
@@ -400,6 +410,7 @@ def test_gcash_can_confirm_false_continues_confirm_approve_and_provider_start():
         patch.object(gcash_core, "opll_build_stripe_session", return_value=MagicMock()),
         patch.object(gcash_core, "opll_stripe_init", return_value={}),
         patch.object(gcash_core, "opll_gcash_checkout_approval_headers", return_value={}),
+        patch.object(gcash_core.time, "sleep"),
         patch.object(
             gcash_core,
             "opll_resolve_gcash_qr_link",
@@ -414,6 +425,7 @@ def test_gcash_can_confirm_false_continues_confirm_approve_and_provider_start():
         result = gcash_core.opll_submit_gcash_action("token", checkout)
 
     assert result["qr_link"] == merchant_auth
+    assert confirm_calls == 2
     assert [item["name"] for item in result["trace"]] == [
         "checkout_preflight",
         "confirm",

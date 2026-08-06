@@ -8821,6 +8821,53 @@ def opll_gcash_checkout_approval_headers(chatgpt) -> dict:
         sentinel_session.close()
 
 
+def opll_gcash_post_with_proxy_retry(chatgpt, url: str, *, operation: str,
+                                      progress_callback=None, attempts: int = 3,
+                                      **kwargs):
+    """Retry failures that occur while opening the proxy tunnel.
+
+    A dropped CONNECT has not delivered the HTTP request to ChatGPT. Retrying
+    it on the same sticky route preserves the checkout and proxy assignment.
+    HTTP responses and post-send read failures are left to the protocol state
+    machine because replaying those can duplicate a state transition.
+    """
+    attempts = max(1, min(int(attempts or 1), 5))
+    last_error: Exception | None = None
+    for network_attempt in range(1, attempts + 1):
+        try:
+            return chatgpt.post(url, **kwargs)
+        except Exception as exc:
+            message = str(exc or "")
+            lowered = message.lower()
+            retryable = isinstance(
+                exc,
+                (requests.exceptions.ProxyError, requests.exceptions.ConnectTimeout),
+            ) or (
+                "proxyerror" in lowered
+                or "unable to connect to proxy" in lowered
+                or "tunnel connection failed" in lowered
+            )
+            if not retryable or network_attempt >= attempts:
+                raise
+            last_error = exc
+            _emit_payment_stage(
+                progress_callback,
+                "gcash_action",
+                f"GCash：{operation} 代理连接重试 "
+                f"{network_attempt + 1}/{attempts}",
+                4,
+                6,
+                protocol_operation=operation,
+                network_attempt=network_attempt + 1,
+                network_attempts=attempts,
+                network_error=opll_short_error(message, 180),
+            )
+            time.sleep(0.35 * network_attempt)
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError(f"GCash {operation} request was not executed")
+
+
 def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str = "",
                               chatgpt_cookie: str = "", progress_callback=None) -> dict:
     """Select GCash on the oaics checkout and return its signed redirect action."""
@@ -8960,8 +9007,11 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
 
     confirm_headers = dict(route_headers)
     confirm_headers.update(opll_gcash_checkout_approval_headers(chatgpt))
-    confirm = chatgpt.post(
+    confirm = opll_gcash_post_with_proxy_retry(
+        chatgpt,
         "https://chatgpt.com/backend-api/payments/checkout/confirm",
+        operation="confirm",
+        progress_callback=progress_callback,
         json={
             "checkout_session_id": checkout_id,
             "selected_payment_method_type": gcash_method_id,
@@ -9008,8 +9058,11 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
             # The current web client requests a fresh Sentinel token for the
             # checkout_session_approval flow before every approval attempt.
             approve_headers.update(opll_gcash_checkout_approval_headers(chatgpt))
-            approve = chatgpt.post(
+            approve = opll_gcash_post_with_proxy_retry(
+                chatgpt,
                 "https://chatgpt.com/backend-api/payments/checkout/approve",
+                operation=f"approve {attempt}/{approval_attempts}",
+                progress_callback=progress_callback,
                 json={
                     "checkout_session_id": checkout_id,
                     "processor_entity": entity,
@@ -9058,8 +9111,11 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
     start = None
     start_payload: dict = {}
     for start_attempt in range(1, 4):
-        start = chatgpt.post(
+        start = opll_gcash_post_with_proxy_retry(
+            chatgpt,
             "https://chatgpt.com/backend-api/payments/checkout/custom_payment_method/start",
+            operation=f"provider start {start_attempt}/3",
+            progress_callback=progress_callback,
             json={
                 "checkout_session_id": checkout_id,
                 "custom_payment_method_type_id": gcash_method_id,
