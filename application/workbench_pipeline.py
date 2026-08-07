@@ -433,6 +433,7 @@ def _refresh_chatgpt_session_headless(
     ).strip()
     previous_token = ""
     overview_summary: dict[str, Any] = {}
+    platform_credentials: dict[str, str] = {}
 
     if normalized_account_id > 0:
         from core.account_graph import load_account_graphs
@@ -448,14 +449,14 @@ def _refresh_chatgpt_session_headless(
                 {},
             )
             overview_summary = dict(graph.get("overview") or {})
-            credentials = {
+            platform_credentials = {
                 str(item.get("key") or ""): str(item.get("value") or "")
                 for item in graph.get("credentials") or []
                 if str(item.get("scope") or "") == "platform"
             }
             previous_token = str(
-                credentials.get("access_token")
-                or credentials.get("legacy_token")
+                platform_credentials.get("access_token")
+                or platform_credentials.get("legacy_token")
                 or ""
             )
             legacy_extra = dict(overview_summary.get("legacy_extra") or {})
@@ -473,18 +474,12 @@ def _refresh_chatgpt_session_headless(
 
     if not email:
         raise RuntimeError("重新获取 AT 缺少账号邮箱")
-    mailbox = (
-        _ensure_account_mailbox_material(normalized_account_id, email)
-        if normalized_account_id > 0
-        else {}
-    )
     proxy_candidates = normalize_proxy_lines(account_proxy)
     for candidate in normalize_proxy_lines(str(config.get("registration_proxy_pool") or "")):
         if candidate not in proxy_candidates:
             proxy_candidates.append(candidate)
     if not proxy_candidates:
         raise RuntimeError("省流无头重新登录需要注册代理池，禁止使用本地 IP 直连")
-    selected_proxy = proxy_candidates[0]
     refresh_config = dict(config)
     refresh_config["headless"] = True
     refresh_config["low_traffic"] = True
@@ -495,41 +490,136 @@ def _refresh_chatgpt_session_headless(
     refresh_config["registration_proxy_pool"] = "\n".join(proxy_candidates)
     refresh_config["local_proxy"] = _resolve_local_proxy(refresh_config)
 
-    logger.log(
-        "正在通过省流无头浏览器重新登录并获取新的 AT/Session",
-        event_type="state",
-        detail={
-            "stage": "session_refresh",
-            "run_item_id": run_item_id,
-            "account_id": normalized_account_id,
-            "proxy": _masked_proxy(selected_proxy),
-        },
-    )
-    result = legacy_engine_bridge.run(
-        "chatgpt.session.refresh_headless",
-        run_item_id=run_item_id,
-        input_data={
-            "account_id": normalized_account_id,
-            "email": email,
-            "password": password,
-            "proxy": selected_proxy,
-            "mailbox": mailbox,
-        },
-        config=refresh_config,
-        on_event=lambda event: _handle_bridge_event(
-            WorkbenchesRepository(),
-            run_item_id,
-            logger,
-            event,
-        ) if run_item_id > 0 else None,
-        should_cancel=should_cancel,
-        timeout=_bridge_timeout(refresh_config),
-    )
-    refreshed = (
-        dict(result.get("session_refresh") or {})
-        if isinstance(result.get("session_refresh"), dict)
-        else {}
-    )
+    selected_proxy = proxy_candidates[0]
+    session_token = str(
+        platform_credentials.get("session_token")
+        or platform_credentials.get("sessionToken")
+        or registration.get("session_token")
+        or dict(registration.get("extra") or {}).get("session_token")
+        or ""
+    ).strip()
+    cookies = str(
+        platform_credentials.get("cookies")
+        or registration.get("cookies")
+        or dict(registration.get("extra") or {}).get("cookies")
+        or ""
+    ).strip()
+    previous_session = str(
+        platform_credentials.get("session")
+        or platform_credentials.get("session_json")
+        or registration.get("session")
+        or ""
+    ).strip()
+    expected_account_id = ""
+    parsed_previous = parse_credentials(previous_token)
+    if parsed_previous:
+        expected_account_id = str(parsed_previous[0].account_id or "")
+
+    refreshed: dict[str, Any] = {}
+    token_refresh_errors: list[str] = []
+    if session_token or cookies:
+        logger.log(
+            "检测到旧 Session Token/Cookie，优先通过浏览器续签新的 AT",
+            event_type="state",
+            detail={
+                "stage": "session_refresh",
+                "run_item_id": run_item_id,
+                "account_id": normalized_account_id,
+                "strategy": "session_token_browser",
+            },
+        )
+        for candidate in proxy_candidates:
+            try:
+                result = legacy_engine_bridge.run(
+                    "chatgpt.session.refresh_from_token",
+                    run_item_id=run_item_id,
+                    input_data={
+                        "account_id": normalized_account_id,
+                        "expected_email": email,
+                        "expected_account_id": expected_account_id,
+                        "session": previous_session,
+                        "session_token": session_token,
+                        "cookies": cookies,
+                        "proxy": candidate,
+                    },
+                    config=refresh_config,
+                    on_event=lambda event: _handle_bridge_event(
+                        WorkbenchesRepository(),
+                        run_item_id,
+                        logger,
+                        event,
+                    ) if run_item_id > 0 else None,
+                    should_cancel=should_cancel,
+                    timeout=_bridge_timeout(refresh_config),
+                )
+                candidate_refresh = (
+                    dict(result.get("session_refresh") or {})
+                    if isinstance(result.get("session_refresh"), dict)
+                    else {}
+                )
+                if str(candidate_refresh.get("access_token") or "").strip():
+                    refreshed = candidate_refresh
+                    selected_proxy = candidate
+                    break
+            except Exception as exc:
+                token_refresh_errors.append(f"{type(exc).__name__}: {exc}"[:500])
+                if should_cancel and should_cancel():
+                    raise
+
+    if not refreshed:
+        if token_refresh_errors:
+            logger.log(
+                "旧 Session Token/Cookie 续签未成功，继续回退省流无头登录",
+                level="warning",
+                event_type="state",
+                detail={
+                    "stage": "session_refresh_fallback",
+                    "run_item_id": run_item_id,
+                    "account_id": normalized_account_id,
+                    "attempts": len(token_refresh_errors),
+                },
+            )
+        mailbox = (
+            _ensure_account_mailbox_material(normalized_account_id, email)
+            if normalized_account_id > 0
+            else {}
+        )
+        logger.log(
+            "正在通过省流无头浏览器重新登录并获取新的 AT/Session",
+            event_type="state",
+            detail={
+                "stage": "session_refresh",
+                "run_item_id": run_item_id,
+                "account_id": normalized_account_id,
+                "proxy": _masked_proxy(selected_proxy),
+                "strategy": "headless_login",
+            },
+        )
+        result = legacy_engine_bridge.run(
+            "chatgpt.session.refresh_headless",
+            run_item_id=run_item_id,
+            input_data={
+                "account_id": normalized_account_id,
+                "email": email,
+                "password": password,
+                "proxy": selected_proxy,
+                "mailbox": mailbox,
+            },
+            config=refresh_config,
+            on_event=lambda event: _handle_bridge_event(
+                WorkbenchesRepository(),
+                run_item_id,
+                logger,
+                event,
+            ) if run_item_id > 0 else None,
+            should_cancel=should_cancel,
+            timeout=_bridge_timeout(refresh_config),
+        )
+        refreshed = (
+            dict(result.get("session_refresh") or {})
+            if isinstance(result.get("session_refresh"), dict)
+            else {}
+        )
     token = str(refreshed.get("access_token") or "").strip()
     if not token:
         raise RuntimeError("省流无头重新登录完成，但没有取得新的 Access Token")
@@ -559,7 +649,15 @@ def _refresh_chatgpt_session_headless(
             {
                 "proxy_used": selected_proxy,
                 "session_refreshed_at": refreshed_at,
-                "session_refresh_driver": "headless_low_traffic",
+                "session_refresh_driver": str(
+                    refreshed.get("driver")
+                    or (
+                        "session_token_browser"
+                        if dict(refreshed.get("extra") or {}).get("registration_driver")
+                        == "session_token_browser"
+                        else "headless_low_traffic"
+                    )
+                ),
             }
         )
         parsed = parse_credentials(token)
@@ -605,7 +703,15 @@ def _refresh_chatgpt_session_headless(
         "proxy_used": selected_proxy,
         "refreshed_at": refreshed_at,
         "token_changed": bool(previous_token and previous_token != token),
-        "driver": "headless_low_traffic",
+        "driver": str(
+            refreshed.get("driver")
+            or (
+                "session_token_browser"
+                if dict(refreshed.get("extra") or {}).get("registration_driver")
+                == "session_token_browser"
+                else "headless_low_traffic"
+            )
+        ),
     }
 
 

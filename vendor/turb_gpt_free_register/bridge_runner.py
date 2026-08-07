@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -314,8 +315,19 @@ def _registration_session_material(
     captured: dict[str, Any],
 ) -> dict[str, Any]:
     payload = dict(session_payload or {})
+    extra = dict(captured.get("extra") or {})
     if not payload:
-        extra = dict(captured.get("extra") or {})
+        captured_session = captured.get("session")
+        if isinstance(captured_session, dict):
+            payload = dict(captured_session)
+        elif isinstance(captured_session, str) and captured_session.strip():
+            try:
+                decoded = json.loads(captured_session)
+                if isinstance(decoded, dict):
+                    payload = decoded
+            except (TypeError, ValueError):
+                pass
+    if not payload:
         payload = {
             key: value
             for key, value in {
@@ -327,13 +339,24 @@ def _registration_session_material(
             if value not in (None, "", {}, [])
         }
     session_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    storage_state = dict((captured.get("extra") or {}).get("storage_state") or {})
+    storage_state = dict(
+        captured.get("storage_state")
+        or extra.get("storage_state")
+        or {}
+    )
     cookies = [
         dict(item)
         for item in storage_state.get("cookies") or []
         if isinstance(item, dict) and str(item.get("name") or "").strip()
     ]
-    session_token = next(
+    session_token = str(
+        captured.get("session_token")
+        or captured.get("sessionToken")
+        or extra.get("session_token")
+        or extra.get("sessionToken")
+        or payload.get("sessionToken")
+        or ""
+    ).strip() or next(
         (
             str(item.get("value") or "").strip()
             for item in cookies
@@ -341,16 +364,139 @@ def _registration_session_material(
         ),
         "",
     )
-    cookie_header = "; ".join(
+    cookie_header = str(
+        captured.get("cookies")
+        or extra.get("cookies")
+        or ""
+    ).strip() or "; ".join(
         f"{str(item.get('name') or '').strip()}={str(item.get('value') or '').strip()}"
         for item in cookies
         if str(item.get("value") or "").strip()
     )
+    if not session_token and cookie_header:
+        cookie_pairs = {}
+        for part in cookie_header.split(";"):
+            name, separator, value = part.strip().partition("=")
+            if separator and name:
+                cookie_pairs[name] = value
+        session_token = str(
+            cookie_pairs.get("__Secure-next-auth.session-token")
+            or cookie_pairs.get("__Secure-authjs.session-token")
+            or ""
+        ).strip()
+        if not session_token:
+            for prefix in (
+                "__Secure-next-auth.session-token.",
+                "__Secure-authjs.session-token.",
+            ):
+                chunks = sorted(
+                    (
+                        (int(name[len(prefix):]), value)
+                        for name, value in cookie_pairs.items()
+                        if name.startswith(prefix) and name[len(prefix):].isdigit()
+                    ),
+                    key=lambda item: item[0],
+                )
+                if chunks:
+                    session_token = "".join(value for _, value in chunks)
+                    break
     return {
         "session": session_json,
         "session_token": session_token,
         "cookies": cookie_header,
     }
+
+
+def _decode_access_token_identity(access_token: str) -> dict[str, str]:
+    try:
+        segment = str(access_token or "").split(".")[1]
+        segment += "=" * ((4 - len(segment) % 4) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(segment).decode("utf-8"))
+    except Exception:
+        return {"email": "", "account_id": ""}
+    profile = claims.get("https://api.openai.com/profile")
+    auth = claims.get("https://api.openai.com/auth")
+    profile = profile if isinstance(profile, dict) else {}
+    auth = auth if isinstance(auth, dict) else {}
+    return {
+        "email": str(profile.get("email") or "").strip(),
+        "account_id": str(auth.get("chatgpt_account_id") or "").strip(),
+    }
+
+
+def _session_refresh_browser_cookies(data: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_cookie_header = str(data.get("cookies") or "").strip()
+    cookies: list[dict[str, Any]] = []
+    if raw_cookie_header[:1] in {"{", "["}:
+        try:
+            decoded = json.loads(raw_cookie_header)
+            if isinstance(decoded, dict):
+                decoded = decoded.get("cookies") or []
+            if isinstance(decoded, list):
+                cookies = [dict(item) for item in decoded if isinstance(item, dict)]
+        except (TypeError, ValueError):
+            cookies = []
+    if not cookies and raw_cookie_header:
+        for part in raw_cookie_header.split(";"):
+            name, separator, value = part.strip().partition("=")
+            if separator and name and value:
+                cookies.append(
+                    {
+                        "name": name,
+                        "value": value,
+                        "url": "https://chatgpt.com/",
+                        "secure": True,
+                    }
+                )
+
+    session_token = str(
+        data.get("session_token") or data.get("sessionToken") or ""
+    ).strip()
+    known_names = {str(item.get("name") or "") for item in cookies}
+    if session_token and not any(
+        name in known_names
+        for name in (
+            "__Secure-next-auth.session-token",
+            "__Secure-authjs.session-token",
+        )
+    ):
+        cookies.append(
+            {
+                "name": "__Secure-next-auth.session-token",
+                "value": session_token,
+                "url": "https://chatgpt.com/",
+                "httpOnly": True,
+                "secure": True,
+                "sameSite": "Lax",
+            }
+        )
+
+    normalized = []
+    for raw in cookies:
+        name = str(raw.get("name") or "").strip()
+        value = str(raw.get("value") or "")
+        if not name or not value:
+            continue
+        item: dict[str, Any] = {"name": name, "value": value}
+        domain = str(raw.get("domain") or "").strip()
+        if domain:
+            item.update({"domain": domain, "path": str(raw.get("path") or "/")})
+        else:
+            item["url"] = str(raw.get("url") or "https://chatgpt.com/")
+        for key in ("httpOnly", "secure"):
+            if key in raw:
+                item[key] = bool(raw.get(key))
+        same_site = str(raw.get("sameSite") or "").strip().title()
+        if same_site in {"Strict", "Lax", "None"}:
+            item["sameSite"] = same_site
+        expires = raw.get("expires", raw.get("expiry"))
+        if expires not in (None, "", -1):
+            try:
+                item["expires"] = float(expires)
+            except (TypeError, ValueError):
+                pass
+        normalized.append(item)
+    return normalized
 
 
 def log(message: str, *, stage: str = "engine", level: str = "info") -> None:
@@ -2779,6 +2925,157 @@ def run_headless_session_refresh(request: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "session_refresh": refreshed}
 
 
+def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    cookies = _session_refresh_browser_cookies(data)
+    if not cookies:
+        raise ValueError("旧 Session Token/Cookie 为空")
+    proxy = str(data.get("proxy") or "").strip()
+    if not proxy:
+        raise ValueError("Session Token 浏览器续签需要账号代理")
+
+    emit(
+        "progress",
+        stage="session_token_refresh_preparing",
+        message="正在通过旧 Session Token/Cookie 获取新的 AT",
+    )
+    configure_legacy_runtime(config)
+    from core.proxy_chain import BrowserProxyChain
+    from playwright.sync_api import sync_playwright
+
+    local_proxy = str(config.get("local_proxy") or "").strip()
+    timeout_seconds = max(
+        30,
+        min(300, int(config.get("session_token_refresh_timeout") or 120)),
+    )
+    proxy_chain = BrowserProxyChain(proxy, local_proxy)
+    browser_proxy = proxy_chain.start()
+    browser = None
+    playwright = None
+    try:
+        playwright = sync_playwright().start()
+        launch_options: dict[str, Any] = {
+            "headless": True,
+            "proxy": {"server": browser_proxy},
+            "args": [
+                "--disable-blink-features=AutomationControlled",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--no-first-run",
+            ],
+        }
+        channel = str(config.get("headless_browser_channel") or "chrome").strip()
+        if channel:
+            launch_options["channel"] = channel
+        try:
+            browser = playwright.chromium.launch(**launch_options)
+        except Exception:
+            launch_options.pop("channel", None)
+            browser = playwright.chromium.launch(**launch_options)
+        context = browser.new_context(service_workers="block")
+        context.route(
+            re.compile(r"\.(?:png|jpe?g|gif|webp|svg|woff2?|ttf|mp4)(?:\?|$)", re.I),
+            lambda route: route.abort(),
+        )
+        context.add_cookies(cookies)
+        page = context.new_page()
+        timeout_ms = timeout_seconds * 1000
+        page.set_default_timeout(timeout_ms)
+        page.set_default_navigation_timeout(timeout_ms)
+        emit(
+            "progress",
+            stage="session_token_refresh_browser",
+            message="旧登录态已注入浏览器，正在读取 ChatGPT Session",
+        )
+        page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=timeout_ms)
+
+        deadline = time.monotonic() + timeout_seconds
+        session_info: dict[str, Any] = {}
+        last_status = 0
+        while time.monotonic() < deadline:
+            if _CANCEL_REQUESTED.is_set():
+                raise RuntimeError("Session Token 浏览器续签已取消")
+            response = page.evaluate(
+                """async () => {
+                    try {
+                      const response = await fetch('/api/auth/session', {credentials: 'include'});
+                      const text = await response.text();
+                      return {status: response.status, text};
+                    } catch (error) {
+                      return {status: 0, text: String(error)};
+                    }
+                }"""
+            )
+            last_status = int((response or {}).get("status") or 0)
+            try:
+                payload = json.loads(str((response or {}).get("text") or "{}"))
+            except (TypeError, ValueError):
+                payload = {}
+            if isinstance(payload, dict) and str(payload.get("accessToken") or "").strip():
+                session_info = payload
+                break
+            time.sleep(2)
+        if not session_info:
+            raise RuntimeError(
+                f"旧 Session Token/Cookie 未返回新的 AT，session_status={last_status or 'unknown'}"
+            )
+
+        access_token = str(session_info.get("accessToken") or "").strip()
+        identity = _decode_access_token_identity(access_token)
+        session_user = session_info.get("user")
+        session_user = session_user if isinstance(session_user, dict) else {}
+        actual_email = str(session_user.get("email") or identity.get("email") or "").strip()
+        actual_account_id = str(identity.get("account_id") or "").strip()
+        expected_email = str(data.get("expected_email") or data.get("email") or "").strip()
+        expected_account_id = str(data.get("expected_account_id") or "").strip()
+        if expected_email and expected_email.lower() != actual_email.lower():
+            raise RuntimeError("旧 Session Token/Cookie 返回了不同邮箱的账号")
+        if expected_account_id and expected_account_id != actual_account_id:
+            raise RuntimeError("旧 Session Token/Cookie 返回了不同的 ChatGPT account_id")
+
+        storage_state = context.storage_state()
+        refreshed = _registration_session_material(
+            session_info,
+            {"extra": {"storage_state": storage_state}},
+        )
+        emit(
+            "progress",
+            stage="session_token_refresh_ready",
+            message="旧 Session Token/Cookie 续签完成，已取得新的 AT",
+        )
+        return {
+            "ok": True,
+            "session_refresh": {
+                "success": True,
+                "email": actual_email or expected_email,
+                "access_token": access_token,
+                **refreshed,
+                "extra": {
+                    "user": session_info.get("user"),
+                    "account": session_info.get("account"),
+                    "expires": session_info.get("expires"),
+                    "storage_state": storage_state,
+                    "registration_driver": "session_token_browser",
+                },
+                "proxy_used": proxy,
+                "driver": "session_token_browser",
+            },
+        }
+    finally:
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+        if playwright is not None:
+            try:
+                playwright.stop()
+            except Exception:
+                pass
+        proxy_chain.close()
+
+
 def run_bridge_ping(_request: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "protocol_version": PROTOCOL_VERSION}
 
@@ -3467,6 +3764,7 @@ OPERATIONS = {
     "register.headless": run_register,
     "register.roxy": run_register,
     "register.cloak": run_register,
+    "chatgpt.session.refresh_from_token": run_session_refresh_from_token,
     "chatgpt.session.refresh_headless": run_headless_session_refresh,
 }
 

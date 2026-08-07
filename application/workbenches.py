@@ -1420,6 +1420,7 @@ class WorkbenchesService:
         plan = "unknown"
         terminal_error: Exception | None = None
         terminal_error_code = "subscription_verify_failed"
+        automatic_refresh_attempted = False
 
         for attempt_index, candidate in enumerate(proxy_candidates, start=1):
             attempt_config = dict(config)
@@ -1466,6 +1467,79 @@ class WorkbenchesService:
                         "error_code": error_code,
                     }
                 )
+                if error_code == "unauthorized" and not automatic_refresh_attempted:
+                    automatic_refresh_attempted = True
+
+                    class RefreshLogger:
+                        @staticmethod
+                        def log(*_args, **_kwargs):
+                            return None
+
+                    try:
+                        from application.workbench_pipeline import (
+                            _refresh_chatgpt_session_headless,
+                        )
+
+                        refreshed = _refresh_chatgpt_session_headless(
+                            account_id=normalized_account_id,
+                            email=email,
+                            config=config,
+                            run_item_id=0,
+                            logger=RefreshLogger(),
+                        )
+                        token = str(refreshed.get("access_token") or "").strip()
+                        if not token:
+                            raise RuntimeError("自动续签完成但未返回新的 Access Token")
+                        attempts.append(
+                            {
+                                "attempt": attempt_index,
+                                "status": "token_refreshed",
+                                "driver": str(refreshed.get("driver") or ""),
+                            }
+                        )
+                        result = legacy_engine_bridge.run(
+                            "upi.subscription",
+                            run_item_id=0,
+                            input_data={"access_token": token},
+                            config=attempt_config,
+                            timeout=max(
+                                35.0,
+                                float(
+                                    attempt_config.get("subscription_check_timeout")
+                                    or 25.0
+                                )
+                                + 10.0,
+                            ),
+                        )
+                        subscription = (
+                            dict(result.get("subscription") or {})
+                            if isinstance(result.get("subscription"), dict)
+                            else {}
+                        )
+                        plan = str(
+                            subscription.get("status") or "unknown"
+                        ).strip().lower()
+                        if plan not in {"free", "plus", "team"}:
+                            raise SubscriptionVerificationError(
+                                "AT 自动续签后的订阅验证未返回明确状态",
+                                error_code="unknown_plan",
+                                attempts=attempt_index,
+                            )
+                        successful_proxy = candidate
+                        attempts.append(
+                            {"attempt": attempt_index, "status": "retry_succeeded"}
+                        )
+                        break
+                    except Exception as refresh_exc:
+                        attempts.append(
+                            {
+                                "attempt": attempt_index,
+                                "status": "token_refresh_failed",
+                                "error_code": _subscription_verification_error_code(
+                                    refresh_exc
+                                ),
+                            }
+                        )
                 if error_code in {
                     "unauthorized",
                     "missing_access_token",
@@ -1545,6 +1619,7 @@ class WorkbenchesService:
             "source": checked["source"],
             "route": checked["route"],
             "attempt_count": len(attempts),
+            "attempts": attempts,
             "proxy_source": "account" if proxy_used and successful_proxy == proxy_used else "pool",
         }
 
