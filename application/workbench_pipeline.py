@@ -613,6 +613,7 @@ def _gcash_browser_account_material(
     account_id: int | None,
     email: str,
     config: dict[str, Any],
+    preferred_proxy: str = "",
 ) -> dict[str, Any]:
     normalized_account_id = int(account_id or 0)
     if normalized_account_id <= 0:
@@ -673,8 +674,13 @@ def _gcash_browser_account_material(
         or register_config.get("registration_proxy_pool")
         or ""
     )
-    proxy_candidates = normalize_proxy_lines(configured_pool)
+    # The checkout proxy that produced the QR link must remain first so the
+    # Roxy login and payment completion keep the same provider session/exit.
+    proxy_candidates = normalize_proxy_lines(preferred_proxy)
     for candidate in normalize_proxy_lines(account_proxy):
+        if candidate not in proxy_candidates:
+            proxy_candidates.append(candidate)
+    for candidate in normalize_proxy_lines(configured_pool):
         if candidate not in proxy_candidates:
             proxy_candidates.append(candidate)
     if not proxy_candidates:
@@ -3299,10 +3305,24 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         details=extraction_result,
                     )
                     if module_key == "gcash":
+                        checkout_proxies = normalize_proxy_lines(
+                            str(item_config.get("gcash_checkout_proxy_pool") or "")
+                        )
+                        checkout_proxy_index = int(
+                            extraction_result.get("checkout_proxy_index") or 0
+                        )
+                        preferred_proxy = (
+                            checkout_proxies[checkout_proxy_index % len(checkout_proxies)]
+                            if checkout_proxies
+                            else ""
+                        )
+                        if preferred_proxy and "://" not in preferred_proxy:
+                            preferred_proxy = f"socks5h://{preferred_proxy}"
                         material = _gcash_browser_account_material(
                             account_id,
                             email,
                             item_config,
+                            preferred_proxy=preferred_proxy,
                         )
                         browser_config = dict(material["config"])
                         qr_path = (

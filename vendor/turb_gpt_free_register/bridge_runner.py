@@ -1563,8 +1563,11 @@ def run_gcash(request: dict[str, Any]) -> dict[str, Any]:
                 "GCash extraction cancelled",
                 error_code="gcash_cancelled",
             )
-        checkout_proxy = gcash_core.random.choice(checkout_proxies)
-        promotion_proxy = gcash_core.random.choice(promotion_proxies)
+        proxy_index = attempt - 1
+        # Each account receives a rotated pool whose first entry is reserved
+        # for that account. Sequential retry slots preserve that isolation.
+        checkout_proxy = checkout_proxies[proxy_index % len(checkout_proxies)]
+        promotion_proxy = promotion_proxies[proxy_index % len(promotion_proxies)]
         emit(
             "progress",
             stage="preflight",
@@ -1618,6 +1621,8 @@ def run_gcash(request: dict[str, Any]) -> dict[str, Any]:
                 "link": link,
                 "attempt": attempt,
                 "max_attempts": max_attempts,
+                "checkout_proxy_index": proxy_index % len(checkout_proxies),
+                "promotion_proxy_index": proxy_index % len(promotion_proxies),
                 "checkout_id": str(result.get("checkout_id") or ""),
                 "verification_url": str(result.get("verification_url") or ""),
                 "gcash_redirect_url": str(result.get("gcash_redirect_url") or link),
@@ -1686,6 +1691,8 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
             # request.  A BrowserProxyChain exposes a local HTTP CONNECT
             # endpoint that Roxy can configure, while still negotiating the
             # provider proxy through the project-wide proxy.
+            import socket
+
             from core.proxy_chain import BrowserProxyChain
 
             emit(
@@ -1694,7 +1701,16 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
                 message="Starting the GCash browser proxy chain",
                 detail={"upstream": "configured", "global_proxy": local_proxy},
             )
-            proxy_chain = BrowserProxyChain(registration_proxy, local_proxy)
+            roxy_proxy_host = socket.gethostbyname(socket.gethostname())
+            if not roxy_proxy_host or roxy_proxy_host.startswith("127."):
+                raise RuntimeError(
+                    "GCash browser proxy chain could not determine a Roxy-visible local IPv4 address"
+                )
+            proxy_chain = BrowserProxyChain(
+                registration_proxy,
+                local_proxy,
+                listen_host=roxy_proxy_host,
+            )
             try:
                 request_proxy = proxy_chain.start()
             except Exception as exc:

@@ -288,6 +288,8 @@ class BrowserProxyChain(LocalProxyChain):
         *,
         bypass_clash_hosts: list[str] | tuple[str, ...] | None = None,
         bypass_source_ip: str = "",
+        listen_host: str = "127.0.0.1",
+        advertise_host: str = "",
     ):
         self.upstream_proxy = normalize_proxy_url(upstream_proxy) if upstream_proxy else ""
         self.clash_proxy = normalize_proxy_url(clash_proxy) if clash_proxy else ""
@@ -297,6 +299,8 @@ class BrowserProxyChain(LocalProxyChain):
             if str(value or "").strip().strip(".")
         )
         self.bypass_source_ip = str(bypass_source_ip or "").strip()
+        self.listen_host = str(listen_host or "127.0.0.1").strip()
+        self.advertise_host = str(advertise_host or self.listen_host).strip()
         self._server: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -313,11 +317,14 @@ class BrowserProxyChain(LocalProxyChain):
             return self.local_url
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind(("127.0.0.1", 0))
+        server.bind((self.listen_host, 0))
         server.listen(64)
         server.settimeout(0.5)
         self._server = server
-        self.local_url = f"http://127.0.0.1:{int(server.getsockname()[1])}"
+        advertised = self.advertise_host
+        if ":" in advertised and not advertised.startswith("["):
+            advertised = f"[{advertised}]"
+        self.local_url = f"http://{advertised}:{int(server.getsockname()[1])}"
         self._thread = threading.Thread(
             target=self._accept_loop,
             name=f"browser-proxy-chain-{server.getsockname()[1]}",

@@ -416,7 +416,22 @@ def run_gcash_browser_checkout(
     driver = None
     try:
         _emit(progress, "gcash_browser_login", "正在创建 Roxy 环境并登录当前账号")
-        expected_exit = roxy_registration._preflight_proxy_exit(request_proxy)
+        expected_exit = None
+        for preflight_attempt in range(1, 4):
+            try:
+                expected_exit = roxy_registration._preflight_proxy_exit(request_proxy)
+                break
+            except Exception:
+                if preflight_attempt >= 3:
+                    raise
+                _emit(
+                    progress,
+                    "gcash_proxy_preflight_retry",
+                    "GCash proxy preflight failed temporarily; retrying",
+                    attempt=preflight_attempt,
+                    max_attempts=3,
+                )
+                _wait_interruptibly(1.5 * preflight_attempt, should_cancel)
         opened = client.open_profile(
             proxy_url=registration_proxy,
             headless=bool(headless),

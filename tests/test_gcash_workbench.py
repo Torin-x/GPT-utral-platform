@@ -235,6 +235,7 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
         return {
             "ok": True,
             "link": "https://payments.gcash.com/qr/test",
+            "checkout_proxy_index": 0,
             "checkout_id": "oaics_test",
             "gcash_qr_link": "https://payments.gcash.com/qr/test",
             "extraction": {
@@ -244,17 +245,21 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
         }
 
     monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
-    monkeypatch.setattr(
-        pipeline_module,
-        "_gcash_browser_account_material",
-        lambda *_args, **_kwargs: {
+    def fake_browser_material(*_args, preferred_proxy="", **_kwargs):
+        assert preferred_proxy == "http://ph.example:8080"
+        return {
             "email": "item1@example.com",
             "password": "secret",
             "old_access_token": "TOKEN_1",
-            "registration_proxy": "http://register.example:8080",
+            "registration_proxy": preferred_proxy,
             "mailbox": {"provider": "icloud"},
             "config": {},
-        },
+        }
+
+    monkeypatch.setattr(
+        pipeline_module,
+        "_gcash_browser_account_material",
+        fake_browser_material,
     )
     monkeypatch.setattr(
         pipeline_module,
@@ -606,6 +611,7 @@ def test_gcash_bridge_chains_global_proxy_before_both_stage_proxies(monkeypatch)
     )
 
     assert result["link"] == "https://pay.example/gcash"
+    assert result["checkout_proxy_index"] == 0
     assert chains == [
         (
             "http://127.0.0.1:7897",
@@ -619,6 +625,51 @@ def test_gcash_bridge_chains_global_proxy_before_both_stage_proxies(monkeypatch)
         ),
     ]
     assert calls == [("http://127.0.0.1:41000", "http://127.0.0.1:41001")]
+
+
+def test_gcash_bridge_uses_next_rotated_proxy_slot_on_retry(monkeypatch):
+    from vendor.turb_gpt_free_register import bridge_runner
+
+    calls = []
+
+    def normalize_proxy_url(value, default_scheme="http"):
+        value = str(value or "").strip()
+        if not value:
+            return ""
+        return value if "://" in value else f"{default_scheme}://{value}"
+
+    def generate_link(_token, checkout_proxy, promotion_proxy, **_kwargs):
+        calls.append((checkout_proxy, promotion_proxy))
+        if len(calls) == 1:
+            raise RuntimeError("first slot failed")
+        return {"long_url": "https://pay.example/gcash", "checkout_id": "oaics_test"}
+
+    fake_core = SimpleNamespace(
+        normalize_proxy_url=normalize_proxy_url,
+        ProxyChainServer=None,
+        generate_opll_ph_gcash_link=generate_link,
+    )
+    fake_package = SimpleNamespace(core=fake_core)
+    monkeypatch.setitem(sys.modules, "core.gcash_source", fake_package)
+    monkeypatch.setitem(sys.modules, "core.gcash_source.core", fake_core)
+
+    result = bridge_runner.run_gcash(
+        {
+            "input": {"access_token": "token"},
+            "config": {
+                "gcash_checkout_proxy_pool": "ph-0.example:1080\nph-1.example:1080",
+                "gcash_promotion_proxy_pool": "promo-0.example:1080\npromo-1.example:1080",
+                "gcash_max_attempts": 2,
+            },
+        }
+    )
+
+    assert calls == [
+        ("socks5h://ph-0.example:1080", "socks5h://promo-0.example:1080"),
+        ("socks5h://ph-1.example:1080", "socks5h://promo-1.example:1080"),
+    ]
+    assert result["checkout_proxy_index"] == 1
+    assert result["promotion_proxy_index"] == 1
 
 
 def test_gcash_custom_method_finder_uses_gcash_sibling_metadata():
