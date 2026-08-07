@@ -11,6 +11,7 @@ from sqlmodel import Session, select
 from application.tasks import create_account_check_all_task, create_account_check_task
 from application.workbenches import WorkbenchesService
 from core.account_graph import patch_account_graph
+from core.datetime_utils import serialize_datetime
 from core.db import (
     AccountCredentialModel,
     AccountModel,
@@ -106,6 +107,31 @@ class AccountChecksService:
             yield {"type": "completed", "result": self._empty_refresh_result()}
             return
 
+        def current_account_state(account_id: int) -> dict[str, Any]:
+            with Session(engine) as session:
+                model = session.get(AccountModel, account_id)
+                if not model:
+                    return {"deleted": True}
+                overview = session.get(AccountOverviewModel, account_id)
+                if not overview:
+                    return {}
+                summary = overview.get_summary()
+                subscription_check = summary.get("subscription_check")
+                return {
+                    "deleted": False,
+                    "lifecycle_status": str(overview.lifecycle_status or "registered"),
+                    "validity_status": str(overview.validity_status or "unknown"),
+                    "plan_state": str(overview.plan_state or "unknown"),
+                    "plan_name": str(overview.plan_name or ""),
+                    "display_status": str(overview.display_status or "registered"),
+                    "checked_at": serialize_datetime(overview.checked_at),
+                    "subscription_check": (
+                        dict(subscription_check)
+                        if isinstance(subscription_check, dict)
+                        else {}
+                    ),
+                }
+
         def refresh_one(account_id: int) -> dict[str, Any]:
             try:
                 payload = WorkbenchesService().verify_account_subscription(account_id)
@@ -119,6 +145,7 @@ class AccountChecksService:
                     "route": payload.get("route", ""),
                     "attempt_count": int(payload.get("attempt_count") or 1),
                     "proxy_source": payload.get("proxy_source", ""),
+                    **current_account_state(account_id),
                 }
             except Exception as exc:
                 error_code = str(
@@ -133,6 +160,7 @@ class AccountChecksService:
                     "error_code": error_code,
                     "error": str(exc)[:1000],
                     "attempt_count": int(getattr(exc, "attempts", 0) or 0),
+                    **current_account_state(account_id),
                 }
 
         worker_count = max(1, min(int(max_workers or 10), 10))

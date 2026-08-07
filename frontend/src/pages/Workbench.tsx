@@ -2131,7 +2131,26 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
         const event = JSON.parse(line) as Record<string, any>
         if (event.type === 'progress' && event.item && typeof event.item === 'object') {
           const id = String(event.item.account_id || '')
-          if (id) setSubscriptionResults((current) => ({ ...current, [id]: event.item }))
+          if (id) {
+            const progressItem = event.item
+            setSubscriptionResults((current) => ({ ...current, [id]: progressItem }))
+            setItems((current) => {
+              if (progressItem.deleted) return current.filter((account) => String(account?.id || '') !== id)
+              return current.map((account) => String(account?.id || '') === id
+                ? {
+                    ...account,
+                    lifecycle_status: progressItem.lifecycle_status ?? account.lifecycle_status,
+                    validity_status: progressItem.validity_status ?? account.validity_status,
+                    plan_state: progressItem.plan_state ?? account.plan_state,
+                    plan_name: progressItem.plan_name ?? account.plan_name,
+                    display_status: progressItem.display_status ?? account.display_status,
+                    checked_at: progressItem.checked_at ?? account.checked_at,
+                    subscription_check: progressItem.subscription_check ?? account.subscription_check,
+                  }
+                : account)
+            })
+            if (progressItem.deleted) setTotal((current) => Math.max(0, current - 1))
+          }
         } else if (event.type === 'completed' && event.result && typeof event.result === 'object') {
           finalResult = event.result
         }

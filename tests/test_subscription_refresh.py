@@ -509,6 +509,11 @@ def test_bulk_subscription_refresh_streams_cumulative_progress(monkeypatch):
     assert progress[-1]["success"] == 2
     assert progress[-1]["failed"] == 1
     assert progress[-1]["plans"] == {"free": 2, "plus": 0, "team": 0}
+    assert all(
+        event["item"]["validity_status"] == "valid"
+        and event["item"]["plan_state"] == "free"
+        for event in progress
+    )
     assert events[-1]["type"] == "completed"
     assert events[-1]["result"]["success"] == 2
     assert events[-1]["result"]["failed"] == 1

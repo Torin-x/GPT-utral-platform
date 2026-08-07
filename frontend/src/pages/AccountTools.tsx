@@ -694,7 +694,25 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           const item = event.item && typeof event.item === 'object' ? event.item : {}
           const email = String(item.email || item.account_id || '')
           const accountId = String(item.account_id || '')
-          if (accountId) setSubscriptionResults((current) => ({ ...current, [accountId]: item }))
+          if (accountId) {
+            setSubscriptionResults((current) => ({ ...current, [accountId]: item }))
+            setItems((current) => {
+              if (item.deleted) return current.filter((account) => String(account?.id || '') !== accountId)
+              return current.map((account) => String(account?.id || '') === accountId
+                ? {
+                    ...account,
+                    lifecycle_status: item.lifecycle_status ?? account.lifecycle_status,
+                    validity_status: item.validity_status ?? account.validity_status,
+                    plan_state: item.plan_state ?? account.plan_state,
+                    plan_name: item.plan_name ?? account.plan_name,
+                    display_status: item.display_status ?? account.display_status,
+                    checked_at: item.checked_at ?? account.checked_at,
+                    subscription_check: item.subscription_check ?? account.subscription_check,
+                  }
+                : account)
+            })
+            if (item.deleted) setTotal((current) => Math.max(0, current - 1))
+          }
           const plans = {
             free: countValue(event.plans?.free),
             plus: countValue(event.plans?.plus),
