@@ -165,6 +165,47 @@ def test_free_subscription_refresh_recovers_invalid_lifecycle(monkeypatch):
         assert overview.display_status == "registered"
 
 
+def test_plus_subscription_refresh_recovers_invalid_lifecycle(monkeypatch):
+    account_id = _create_account(
+        "invalid-plus@example.com",
+        plan="free",
+        validity="invalid",
+        lifecycle="invalid",
+    )
+
+    def fake_bridge(operation, **kwargs):
+        assert operation == "upi.subscription"
+        return {
+            "ok": True,
+            "subscription": {
+                "status": "plus",
+                "source": "chatgpt_accounts_check",
+                "route": "channel_via_local",
+            },
+        }
+
+    monkeypatch.setattr("application.workbenches.legacy_engine_bridge.run", fake_bridge)
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "http://127.0.0.1:7890",
+    )
+    WorkbenchesRepository().save_profile(
+        "kakao",
+        {"registration_proxy_pool": "http://pool.example:8080"},
+    )
+
+    result = WorkbenchesService().verify_account_subscription(account_id)
+
+    assert result["plan"] == "plus"
+    with Session(db_module.engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        assert overview.validity_status == "valid"
+        assert overview.lifecycle_status == "subscribed"
+        assert overview.plan_state == "subscribed"
+        assert overview.display_status == "subscribed"
+
+
 def test_subscription_proxy_fallbacks_are_sampled_from_pool(monkeypatch):
     sampled: dict[str, object] = {}
 

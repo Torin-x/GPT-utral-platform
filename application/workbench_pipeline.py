@@ -1045,7 +1045,9 @@ def _mark_account_subscription(account_id: int | None, checked: dict[str, Any]) 
         # not keep forcing validity_status back to ``invalid``.
         graph = {
             "lifecycle_status": overview.lifecycle_status if overview else "",
-            "plan_state": overview.plan_state if overview else "",
+            # Use the freshly verified plan rather than the stale value that
+            # may have been recorded while the account was invalid.
+            "plan_state": plan,
             "overview": overview.get_summary() if overview else {},
         }
         recovered_lifecycle = recover_lifecycle_status_for_valid_account(graph)
