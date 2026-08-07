@@ -24,6 +24,7 @@ def _create_account(
     *,
     plan: str = "free",
     validity: str = "valid",
+    lifecycle: str = "registered",
     proxy_used: str = "",
 ) -> int:
     with Session(db_module.engine) as session:
@@ -45,7 +46,7 @@ def _create_account(
         )
         overview = AccountOverviewModel(
             account_id=account_id,
-            lifecycle_status="registered",
+            lifecycle_status=lifecycle,
             validity_status=validity,
             plan_state=plan,
             plan_name=plan.title(),
@@ -53,7 +54,7 @@ def _create_account(
         )
         overview.set_summary(
             {
-                "lifecycle_status": "registered",
+                "lifecycle_status": lifecycle,
                 "valid": validity == "valid",
                 "plan_state": plan,
                 "plan_name": plan.title(),
@@ -121,6 +122,47 @@ def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
         assert overview is not None
         assert overview.validity_status == "valid"
         assert overview.get_summary()["legacy_extra"]["proxy_used"] == pool_proxy
+
+
+def test_free_subscription_refresh_recovers_invalid_lifecycle(monkeypatch):
+    account_id = _create_account(
+        "invalid-free@example.com",
+        plan="free",
+        validity="invalid",
+        lifecycle="invalid",
+    )
+
+    def fake_bridge(operation, **kwargs):
+        assert operation == "upi.subscription"
+        return {
+            "ok": True,
+            "subscription": {
+                "status": "free",
+                "source": "chatgpt_accounts_check",
+                "route": "channel_via_local",
+            },
+        }
+
+    monkeypatch.setattr("application.workbenches.legacy_engine_bridge.run", fake_bridge)
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "http://127.0.0.1:7890",
+    )
+    WorkbenchesRepository().save_profile(
+        "kakao",
+        {"registration_proxy_pool": "http://pool.example:8080"},
+    )
+
+    result = WorkbenchesService().verify_account_subscription(account_id)
+
+    assert result["plan"] == "free"
+    with Session(db_module.engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        assert overview.validity_status == "valid"
+        assert overview.lifecycle_status == "registered"
+        assert overview.plan_state == "free"
+        assert overview.display_status == "registered"
 
 
 def test_subscription_proxy_fallbacks_are_sampled_from_pool(monkeypatch):

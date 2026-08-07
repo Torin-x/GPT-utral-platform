@@ -1004,7 +1004,10 @@ def _mark_account_subscription(account_id: int | None, checked: dict[str, Any]) 
     plan = str(checked.get("plan") or "").strip().lower()
     if plan not in {"free", "plus", "team"}:
         return
-    from core.account_graph import patch_account_graph
+    from core.account_graph import (
+        patch_account_graph,
+        recover_lifecycle_status_for_valid_account,
+    )
 
     with Session(engine) as session:
         model = session.get(AccountModel, int(account_id))
@@ -1037,9 +1040,19 @@ def _mark_account_subscription(account_id: int | None, checked: dict[str, Any]) 
             or checked.get("record_plus_confirmation") is True
         ):
             summary_updates["plus_confirmed_at"] = checked_at
+        # A successful subscription check proves the account is usable again.
+        # Restore the lifecycle before patching so the graph derivation does
+        # not keep forcing validity_status back to ``invalid``.
+        graph = {
+            "lifecycle_status": overview.lifecycle_status if overview else "",
+            "plan_state": overview.plan_state if overview else "",
+            "overview": overview.get_summary() if overview else {},
+        }
+        recovered_lifecycle = recover_lifecycle_status_for_valid_account(graph)
         patch_account_graph(
             session,
             model,
+            lifecycle_status=recovered_lifecycle,
             summary_updates=summary_updates,
         )
         session.commit()
