@@ -833,7 +833,12 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       await loadAccounts({ quiet: true })
     } catch (error) {
       const message = errorMessage(error)
-      setSubscriptionResults((current) => ({ ...current, [String(id)]: { account_id: id, ok: false, error: message } }))
+      const checkedAt = new Date().toISOString()
+      const failedCheck = { account_id: id, ok: false, error: message, checked_at: checkedAt }
+      setSubscriptionResults((current) => ({ ...current, [String(id)]: failedCheck }))
+      setItems((current) => current.map((account) => Number(account?.id || 0) === id
+        ? { ...account, checked_at: checkedAt, subscription_check: { ...failedCheck, status: 'failed' } }
+        : account))
       addActivity(message, 'danger')
     } finally {
       setBusyAction('')

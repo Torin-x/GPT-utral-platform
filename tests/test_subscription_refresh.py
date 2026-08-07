@@ -358,6 +358,10 @@ def test_subscription_route_failures_preserve_last_known_state(monkeypatch):
         assert overview.plan_name == "Plus"
         assert overview.validity_status == "valid"
         summary = overview.get_summary()
+        assert overview.checked_at is not None
+        assert summary["subscription_check"]["status"] == "failed"
+        assert summary["subscription_check"]["error_code"] == "proxy_unavailable"
+        assert summary["subscription_check"]["checked_at"]
         assert not summary.get("account_banned")
         assert not summary.get("link_workbench_retry_blocked")
         assert summary.get("ban_status_code") != 401

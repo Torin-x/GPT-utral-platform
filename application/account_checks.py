@@ -153,6 +153,13 @@ class AccountChecksService:
                 )
                 if error_code == "unauthorized":
                     self._mark_account_unauthorized(account_id, str(exc))
+                elif error_code != "account_deleted":
+                    WorkbenchesService._mark_subscription_verification_failure(
+                        account_id,
+                        error_code=error_code,
+                        error=str(exc),
+                        attempts=int(getattr(exc, "attempts", 0) or 0),
+                    )
                 return {
                     "account_id": account_id,
                     "email": email_by_id.get(account_id, ""),

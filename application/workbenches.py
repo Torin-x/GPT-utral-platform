@@ -1359,6 +1359,39 @@ class WorkbenchesService:
             "error_type": str(details.get("error_type") or ""),
         }
 
+    @staticmethod
+    def _mark_subscription_verification_failure(
+        account_id: int,
+        *,
+        error_code: str,
+        error: str,
+        attempts: int = 0,
+    ) -> str:
+        checked_at = _utcnow().isoformat().replace("+00:00", "Z")
+        with Session(engine) as session:
+            model = session.get(AccountModel, int(account_id or 0))
+            if not model:
+                return checked_at
+            from core.account_graph import patch_account_graph
+
+            patch_account_graph(
+                session,
+                model,
+                summary_updates={
+                    "checked_at": checked_at,
+                    "subscription_check": {
+                        "status": "failed",
+                        "ok": False,
+                        "error_code": str(error_code or "subscription_verify_failed"),
+                        "error": str(error or "")[:1000],
+                        "attempt_count": max(0, int(attempts or 0)),
+                        "checked_at": checked_at,
+                    },
+                },
+            )
+            session.commit()
+        return checked_at
+
     def verify_account_subscription(self, account_id: int) -> dict[str, Any]:
         normalized_account_id = int(account_id or 0)
         if normalized_account_id <= 0:
@@ -1397,6 +1430,11 @@ class WorkbenchesService:
             message="已提交订阅验证，正在通过账号代理和注册代理池检查 Free / Plus",
         )
         if not token:
+            self._mark_subscription_verification_failure(
+                normalized_account_id,
+                error_code="missing_access_token",
+                error=f"账号缺少 Access Token: {email}",
+            )
             self._record_account_action(
                 normalized_account_id,
                 action_id=action_id,
@@ -1431,6 +1469,11 @@ class WorkbenchesService:
         ).strip()
         proxy_pool = str(config.get("registration_proxy_pool") or "")
         if not normalize_proxy_lines(proxy_used) and not normalize_proxy_lines(proxy_pool):
+            self._mark_subscription_verification_failure(
+                normalized_account_id,
+                error_code="proxy_pool_empty",
+                error="账号代理和注册代理池均为空",
+            )
             self._record_account_action(
                 normalized_account_id,
                 action_id=action_id,
@@ -1630,6 +1673,12 @@ class WorkbenchesService:
             ]
             if refresh_failures:
                 error_text = f"{error_text}；自动刷新 AT 失败：{refresh_failures[-1]}"
+            failed_at = self._mark_subscription_verification_failure(
+                normalized_account_id,
+                error_code=terminal_error_code,
+                error=error_text,
+                attempts=len(attempts),
+            )
             self._record_account_action(
                 normalized_account_id,
                 action_id=action_id,
@@ -1639,6 +1688,7 @@ class WorkbenchesService:
                 details={
                     "error_code": terminal_error_code,
                     "attempts": attempts,
+                    "checked_at": failed_at,
                 },
             )
             raise SubscriptionVerificationError(
