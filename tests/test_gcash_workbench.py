@@ -88,6 +88,19 @@ def _proxy(role: str, index: int) -> str:
     return f"http://user:pass@{role}{index}.example:8080"
 
 
+def test_gcash_roxy_registration_proxy_adds_default_scheme_before_login():
+    from application.workbench_pipeline import _gcash_registration_proxy_candidates
+
+    candidates = _gcash_registration_proxy_candidates(
+        "provider-user:provider-pass@register.example:8080",
+        "http://provider-user:provider-pass@register.example:8080",
+    )
+
+    assert candidates == [
+        "http://provider-user:provider-pass@register.example:8080"
+    ]
+
+
 def test_gcash_manifest_is_registered_for_existing_accounts_and_manual_tokens():
     manifest = get_workbench("gcash")
 
@@ -125,6 +138,9 @@ def test_gcash_config_and_allocator_rotate_separate_proxy_pools():
     repository = FakeCursorRepository()
     config = canonical_gcash_config(
         {
+            "registration_proxy_pool": "\n".join(
+                _proxy("register", index) for index in range(4)
+            ),
             "gcash_checkout_proxy_pool": "\n".join(
                 _proxy("ph", index) for index in range(4)
             ),
@@ -145,10 +161,16 @@ def test_gcash_config_and_allocator_rotate_separate_proxy_pools():
     )
 
     assert repository.module_key == "gcash"
-    assert [request.role for request in repository.requests] == ["channel", "promotion"]
+    assert [request.role for request in repository.requests] == [
+        "registration",
+        "channel",
+        "promotion",
+    ]
     assert config["gcash_max_attempts"] == 10
     assert config["gcash_at_poll_interval"] == 10
     assert config["gcash_browser_headless"] is False
+    assert assignments[0]["registration_proxy_pool"].splitlines()[0] == _proxy("register", 0)
+    assert assignments[1]["registration_proxy_pool"].splitlines()[0] == _proxy("register", 1)
     assert assignments[0]["gcash_checkout_proxy_pool"].splitlines()[0] == _proxy("ph", 0)
     assert assignments[1]["gcash_checkout_proxy_pool"].splitlines()[0] == _proxy("ph", 1)
     assert assignments[0]["gcash_promotion_proxy_pool"].splitlines()[0] == _proxy("promo", 0)
@@ -167,6 +189,7 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
 
     repository, run, stored = _seed_run("gcash", "manual_token", 1)
     operations = []
+    scheduled = []
 
     monkeypatch.setattr(
         pipeline_module,
@@ -182,7 +205,27 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
     def fake_bridge(operation, *, config, input_data=None, on_event=None, **_kwargs):
         operations.append(operation)
         assert on_event is not None
+        if operation == "gcash.browser_login":
+            on_event(
+                {
+                    "type": "progress",
+                    "stage": "gcash_browser_authenticated",
+                    "message": "login ready",
+                    "detail": {"login_confirmed": True},
+                }
+            )
+            return {
+                "ok": True,
+                "gcash_browser_login": {
+                    "roxy_profile_id": "profile-1",
+                    "session_material": {
+                        "access_token": "LOGIN_AT",
+                        "cookies": "__Secure-next-auth.session-token=login-cookie",
+                    }
+                },
+            }
         if operation == "gcash.browser_checkout":
+            assert input_data["profile_id"] == "profile-1"
             assert config.get("gcash_browser_headless", True) is True
             Path(input_data["screenshot_path"]).parent.mkdir(parents=True, exist_ok=True)
             Path(input_data["screenshot_path"]).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 12_000)
@@ -215,6 +258,10 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
         assert config["gcash_checkout_proxy_pool"] == "http://ph.example:8080"
         assert config["gcash_promotion_proxy_pool"] == "http://promo.example:8080"
         assert "chatgpt_cookie" in dict(input_data or {})
+        assert input_data["access_token"] == "LOGIN_AT"
+        assert input_data["chatgpt_cookie"] == (
+            "__Secure-next-auth.session-token=login-cookie"
+        )
         for stage, attempt in (
             ("preflight", 1),
             ("gcash_checkout", 1),
@@ -271,6 +318,12 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
         },
     )
     monkeypatch.setattr(
+        pipeline_module,
+        "_schedule_codex_oauth_followup",
+        lambda config, account_id, logger, **_kwargs: scheduled.append(account_id)
+        or {"queued": True, "task_id": "gcash-codex-task"},
+    )
+    monkeypatch.setattr(
         gcash_proxy_allocator,
         "reserve_gcash_proxy_assignments",
         lambda *_args, **_kwargs: (
@@ -300,6 +353,7 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
             "config_snapshot": {
                 "gcash_checkout_proxy_pool": "http://ph.example:8080",
                 "gcash_promotion_proxy_pool": "http://promo.example:8080",
+                "codex_followup": {"enabled": True},
             },
             "items": [
                 {
@@ -313,7 +367,11 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
         logger,
     )
 
-    assert operations == ["gcash.extract", "gcash.browser_checkout"], logger.errors
+    assert operations == [
+        "gcash.browser_login",
+        "gcash.extract",
+        "gcash.browser_checkout",
+    ], logger.errors
     assert logger.success == 1
     assert logger.finished == "succeeded"
     saved = repository.list_items(run.id, include_secret=True)[0]
@@ -326,6 +384,11 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
     assert "NEW_SECRET_AT" not in str(saved["result"])
     assert saved["result"]["link"] == "https://payments.gcash.com/qr/test"
     assert saved["result"]["gcash_qr_link"] == "https://payments.gcash.com/qr/test"
+    assert saved["result"]["codex_followup"] == {
+        "queued": True,
+        "task_id": "gcash-codex-task",
+    }
+    assert scheduled == [saved["account_id"]]
 
 
 def test_gcash_old_at_waits_through_transient_error_until_unauthorized(monkeypatch):
@@ -486,6 +549,112 @@ def test_gcash_checkout_preserves_and_refocuses_authenticated_chatgpt_tab(monkey
         ("chatgpt", "https://chatgpt.com/"),
     ]
     assert session["accessToken"] == "logged-in-at"
+
+
+def test_gcash_checkout_attaches_to_preserved_browser_without_reopening_profile(
+    monkeypatch,
+    tmp_path,
+):
+    gcash_browser_checkout, _ = _load_gcash_browser_checkout_module(monkeypatch)
+    client_events = []
+    built = []
+
+    class FakeClient:
+        def reopen_profile(self, *_args, **_kwargs):
+            raise AssertionError("preserved browser must not be reopened")
+
+        def open_profile(self, *_args, **_kwargs):
+            raise AssertionError("preserved browser must not create a new profile")
+
+        def close_profile(self, profile_id):
+            client_events.append(("close", profile_id))
+
+        def delete_profile(self, profile_id):
+            client_events.append(("delete", profile_id))
+
+    class FakeDriver:
+        current_window_handle = "chatgpt"
+
+        def set_page_load_timeout(self, _timeout):
+            return None
+
+        def get(self, _url):
+            return None
+
+        def quit(self):
+            client_events.append(("quit", "profile-1"))
+
+    driver = FakeDriver()
+    monkeypatch.setattr(gcash_browser_checkout, "RoxyBrowserClient", FakeClient)
+    gcash_browser_checkout.roxy_registration._preflight_proxy_exit = (
+        lambda _proxy: {"ip": "139.135.241.82", "country": "PH"}
+    )
+    gcash_browser_checkout.roxy_registration._verify_roxy_proxy_exit = (
+        lambda *_args, **_kwargs: {"ip": "139.135.241.182", "country": "PH"}
+    )
+
+    def build_driver(opened):
+        built.append(opened)
+        return driver
+
+    gcash_browser_checkout.roxy_registration._build_driver = build_driver
+    gcash_browser_checkout.roxy_registration._center_browser_window = lambda _driver: None
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_show_logged_in_chatgpt",
+        lambda *_args: {"accessToken": "old-at"},
+    )
+    monkeypatch.setattr(gcash_browser_checkout, "_open_checkout_in_new_tab", lambda _driver: "chatgpt")
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_wait_for_complete_qr_page",
+        lambda *_args: {"url": "https://m.gcash.com/checkout", "title": "GCash"},
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_capture_qr_screenshot",
+        lambda *_args: {"width": 913, "height": 734, "bytes": 12000},
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_wait_for_old_token_invalidation",
+        lambda *_args, **_kwargs: {"invalidated": True},
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_read_fresh_session",
+        lambda *_args, **_kwargs: {"accessToken": "new-at"},
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_session_material",
+        lambda *_args: {"access_token": "new-at", "cookies": "session=new"},
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_wait_for_plus",
+        lambda *_args, **_kwargs: {"plan": "plus"},
+    )
+
+    result = gcash_browser_checkout.run_gcash_browser_checkout(
+        email="member@example.com",
+        old_access_token="old-at",
+        checkout_url="https://m.gcash.com/checkout",
+        registration_proxy="http://register.example:8080",
+        request_proxy="http://register.example:8080",
+        screenshot_path=str(tmp_path / "gcash.png"),
+        profile_id="profile-1",
+        browser_connection={"debugger_address": "127.0.0.1:9222"},
+    )
+
+    assert result["session_material"]["access_token"] == "new-at"
+    assert built[0].profile_id == "profile-1"
+    assert built[0].debugger_address == "127.0.0.1:9222"
+    assert client_events == [
+        ("quit", "profile-1"),
+        ("close", "profile-1"),
+        ("delete", "profile-1"),
+    ]
 
 
 def test_gcash_pipeline_marks_definitive_ineligible_account_and_skips_link(monkeypatch):

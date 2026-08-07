@@ -9,6 +9,7 @@ import logging
 import struct
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from core import roxy_registration
@@ -388,6 +389,114 @@ def _session_material(driver, session: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def run_gcash_browser_login(
+    *,
+    email: str,
+    old_access_token: str,
+    registration_proxy: str,
+    request_proxy: str,
+    session_timeout: float = 180,
+    headless: bool = True,
+    otp_provider=None,
+    progress: ProgressCallback | None = None,
+    should_cancel: CancelCallback | None = None,
+) -> dict[str, Any]:
+    """Log into ChatGPT and return the authenticated browser session material.
+
+    GCash eligibility is checked by the caller before this operation starts.
+    Keeping login separate lets the caller feed the authenticated AT/Cookie to
+    link extraction, so extraction never runs with the pre-login credential.
+    """
+    if not email or not old_access_token:
+        raise ValueError("GCash browser login requires email and old AT")
+    if not registration_proxy:
+        raise ValueError("GCash browser login requires a registration proxy")
+
+    client = RoxyBrowserClient()
+    opened = None
+    driver = None
+    preserve_profile = False
+    try:
+        _emit(progress, "gcash_browser_login", "正在创建 Roxy 环境并登录当前账号")
+        expected_exit = None
+        for preflight_attempt in range(1, 4):
+            try:
+                expected_exit = roxy_registration._preflight_proxy_exit(request_proxy)
+                break
+            except Exception:
+                if preflight_attempt >= 3:
+                    raise
+                _emit(
+                    progress,
+                    "gcash_proxy_preflight_retry",
+                    "GCash proxy preflight failed temporarily; retrying",
+                    attempt=preflight_attempt,
+                    max_attempts=3,
+                )
+                _wait_interruptibly(1.5 * preflight_attempt, should_cancel)
+        opened = client.open_profile(
+            proxy_url=registration_proxy,
+            headless=bool(headless),
+        )
+        _emit(
+            progress,
+            "gcash_browser_login",
+            "Roxy 环境已创建，正在登录当前账号",
+            roxy_profile_id=str(opened.profile_id or ""),
+            browser_visible=not bool(headless),
+        )
+        driver = roxy_registration._build_driver(opened)
+        roxy_registration._center_browser_window(driver)
+        driver.set_page_load_timeout(120)
+        roxy_registration._verify_roxy_proxy_exit(
+            driver,
+            expected_exit,
+            allow_rotating_network=True,
+        )
+        login_session = _login_existing_account(
+            driver,
+            email,
+            otp_provider=otp_provider,
+            session_timeout=max(30, int(session_timeout)),
+        )
+        material = _session_material(driver, login_session)
+        if not material["access_token"]:
+            raise GcashBrowserCheckoutError("GCash 登录完成但没有取得 Access Token")
+        _emit(
+            progress,
+            "gcash_browser_authenticated",
+            "当前账号登录完成，已准备使用该登录态提链",
+            roxy_profile_id=str(opened.profile_id or ""),
+            login_confirmed=True,
+            login_token_matches_old=(material["access_token"] == old_access_token),
+        )
+        preserve_profile = True
+        return {
+            "ok": True,
+            "session_material": material,
+            "roxy_profile_id": str(opened.profile_id or ""),
+            "browser_connection": {
+                "debugger_address": str(opened.debugger_address or ""),
+                "webdriver_url": str(opened.webdriver_url or ""),
+                "ws_endpoint": str(opened.ws_endpoint or ""),
+            },
+            "profile_preserved": True,
+        }
+    finally:
+        # Keep the authenticated Roxy browser and its ChatGPT tab alive while
+        # the caller performs link extraction. The checkout operation reopens
+        # this profile and closes it after the QR/payment flow finishes.
+        if driver is not None and not preserve_profile:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        if opened is not None and not preserve_profile:
+            client.close_profile(opened.profile_id)
+            if opened.created_by_run:
+                client.delete_profile(opened.profile_id)
+
+
 def run_gcash_browser_checkout(
     *,
     email: str,
@@ -396,6 +505,8 @@ def run_gcash_browser_checkout(
     registration_proxy: str,
     request_proxy: str,
     screenshot_path: str,
+    profile_id: str = "",
+    browser_connection: dict[str, Any] | None = None,
     poll_interval: float = 10,
     payment_timeout: float = 3600,
     qr_timeout: float = 120,
@@ -432,31 +543,66 @@ def run_gcash_browser_checkout(
                     max_attempts=3,
                 )
                 _wait_interruptibly(1.5 * preflight_attempt, should_cancel)
-        opened = client.open_profile(
-            proxy_url=registration_proxy,
-            headless=bool(headless),
-        )
+        connection = dict(browser_connection or {})
+        debugger_address = str(connection.get("debugger_address") or "").strip()
+        webdriver_url = str(connection.get("webdriver_url") or "").strip()
+        if profile_id and (debugger_address or webdriver_url):
+            opened = SimpleNamespace(
+                profile_id=profile_id,
+                raw={},
+                debugger_address=debugger_address or None,
+                webdriver_url=webdriver_url or None,
+                ws_endpoint=str(connection.get("ws_endpoint") or "").strip() or None,
+                created_by_run=False,
+                proxy_url=registration_proxy,
+            )
+        else:
+            opened = (
+                client.reopen_profile(profile_id, headless=bool(headless))
+                if profile_id
+                else client.open_profile(
+                    proxy_url=registration_proxy,
+                    headless=bool(headless),
+                )
+            )
         _emit(
             progress,
             "gcash_browser_login",
             "Roxy 环境已创建，正在登录当前账号",
             roxy_profile_id=str(opened.profile_id or ""),
             browser_visible=not bool(headless),
+            browser_reused_without_reopen=bool(
+                profile_id and (debugger_address or webdriver_url)
+            ),
         )
         driver = roxy_registration._build_driver(opened)
         roxy_registration._center_browser_window(driver)
         driver.set_page_load_timeout(120)
-        roxy_registration._verify_roxy_proxy_exit(driver, expected_exit)
-        login_session = _login_existing_account(
+        roxy_registration._verify_roxy_proxy_exit(
             driver,
-            email,
-            otp_provider=otp_provider,
-            session_timeout=max(30, int(session_timeout)),
+            expected_exit,
+            allow_rotating_network=True,
         )
+        if profile_id:
+            login_session = _show_logged_in_chatgpt(
+                driver,
+                str(driver.current_window_handle or ""),
+            )
+        else:
+            login_session = _login_existing_account(
+                driver,
+                email,
+                otp_provider=otp_provider,
+                session_timeout=max(30, int(session_timeout)),
+            )
         _emit(
             progress,
             "gcash_browser_open",
-            "当前账号登录完成，正在同一浏览器打开 GCash 链接",
+            (
+                "已恢复提链前保持的登录态，正在同一浏览器打开 GCash 链接"
+                if profile_id
+                else "当前账号登录完成，正在同一浏览器打开 GCash 链接"
+            ),
             login_token_matches_old=(
                 str(login_session.get("accessToken") or "").strip() == old_access_token
             ),
@@ -534,5 +680,5 @@ def run_gcash_browser_checkout(
                 pass
         if opened is not None:
             client.close_profile(opened.profile_id)
-            if opened.created_by_run:
+            if profile_id or opened.created_by_run:
                 client.delete_profile(opened.profile_id)

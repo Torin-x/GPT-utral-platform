@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import logging
 import random
 import re
@@ -710,10 +711,30 @@ def _build_driver(opened: RoxyOpenResult):
     from selenium.webdriver.chrome.service import Service
     from selenium.webdriver.remote.webdriver import WebDriver as RemoteWebDriver
 
-    if opened.debugger_address:
+    # Prefer Roxy's WebDriver endpoint when available. Attaching through only
+    # the CDP debugger address still requires a local ChromeDriver binary.
+    webdriver_url = str(getattr(opened, "webdriver_url", "") or "").strip()
+    debugger_address = str(getattr(opened, "debugger_address", "") or "").strip()
+    if webdriver_url:
+        logger.info("[Roxy] Selenium webdriver_url=%s", opened.webdriver_url)
+        options = Options()
+        try:
+            return RemoteWebDriver(command_executor=webdriver_url, options=options)
+        except Exception as exc:
+            if not debugger_address:
+                raise RuntimeError(
+                    f"Roxy WebDriver endpoint connection failed: {type(exc).__name__}: {str(exc)[:240]}"
+                ) from exc
+            logger.warning(
+                "[Roxy] webdriver_url connection failed; falling back to debuggerAddress: %s: %s",
+                type(exc).__name__,
+                str(exc)[:180],
+            )
+
+    if debugger_address:
         logger.info("[Roxy] Selenium 连接 debuggerAddress=%s", opened.debugger_address)
         options = Options()
-        options.add_experimental_option("debuggerAddress", opened.debugger_address)
+        options.add_experimental_option("debuggerAddress", debugger_address)
         options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
         driver_path = ""
         try:
@@ -723,18 +744,39 @@ def _build_driver(opened: RoxyOpenResult):
         except Exception:
             driver_path = ""
         configured_driver = str(getattr(_cfg, "ROXY_CHROMEDRIVER_PATH", "") or "").strip()
-        for candidate in (driver_path, configured_driver):
+        bundled_drivers: list[str] = []
+        for base in (
+            Path.home() / "AppData" / "Roaming" / "RoxyBrowser" / "chrome-bin",
+            Path.home() / "AppData" / "Local" / "RoxyBrowser" / "chrome-bin",
+        ):
+            if not base.is_dir():
+                continue
+            bundled_drivers.extend(
+                str(path)
+                for path in sorted(
+                    base.glob("*/chromedriver.exe"),
+                    key=lambda path: (
+                        int(path.parent.name) if path.parent.name.isdigit() else -1,
+                        str(path),
+                    ),
+                    reverse=True,
+                )
+            )
+        for candidate in (driver_path, configured_driver, *bundled_drivers):
             if candidate and Path(candidate).is_file():
                 logger.info("[Roxy] 使用 chromedriver=%s", candidate)
                 return webdriver.Chrome(service=Service(executable_path=candidate), options=options)
         if driver_path:
             logger.info("[Roxy] Roxy 返回的主机驱动路径在当前运行环境中不可用：%s", driver_path)
-        return webdriver.Chrome(options=options)
-
-    if opened.webdriver_url:
-        logger.info("[Roxy] Selenium 连接 webdriver_url=%s", opened.webdriver_url)
-        options = Options()
-        return RemoteWebDriver(command_executor=opened.webdriver_url, options=options)
+        try:
+            return webdriver.Chrome(options=options)
+        except Exception as exc:
+            raise RuntimeError(
+                "Roxy returned only debuggerAddress, but no usable ChromeDriver is available "
+                "in the current runtime. Configure ROXY_CHROMEDRIVER_PATH or make Roxy return "
+                "a Selenium/WebDriver endpoint. "
+                f"Original error: {type(exc).__name__}: {str(exc)[:240]}"
+            ) from exc
 
     raise RuntimeError("Roxy 未返回可连接的 Selenium 地址")
 
@@ -2766,9 +2808,43 @@ def _browser_proxy_exit(driver) -> dict:
     return _normalize_proxy_exit_payload(payload)
 
 
-def _verify_roxy_proxy_exit(driver, expected: dict) -> dict:
+def _same_rotating_proxy_network(expected_ip: str, actual_ip: str) -> bool:
+    try:
+        expected = ipaddress.ip_address(expected_ip)
+        actual = ipaddress.ip_address(actual_ip)
+    except ValueError:
+        return False
+    if expected.version != actual.version:
+        return False
+    prefix = 24 if expected.version == 4 else 64
+    return ipaddress.ip_network(f"{expected}/{prefix}", strict=False) == ipaddress.ip_network(
+        f"{actual}/{prefix}", strict=False
+    )
+
+
+def _verify_roxy_proxy_exit(
+    driver,
+    expected: dict,
+    *,
+    allow_rotating_network: bool = False,
+) -> dict:
     actual = _browser_proxy_exit(driver)
     if actual["ip"] != expected["ip"]:
+        expected_country = str(expected.get("country") or "").strip().upper()
+        actual_country = str(actual.get("country") or "").strip().upper()
+        same_country = not expected_country or not actual_country or expected_country == actual_country
+        if (
+            allow_rotating_network
+            and same_country
+            and _same_rotating_proxy_network(expected["ip"], actual["ip"])
+        ):
+            logger.info(
+                "[Roxy注册][代理校验] 注册代理为轮换出口，同网段校验通过：预检=%s 浏览器=%s country=%s",
+                expected["ip"],
+                actual["ip"],
+                actual_country or expected_country or "-",
+            )
+            return actual
         raise RoxyChallengeError(
             "Roxy 浏览器未使用指定代理链，已阻止注册："
             f"预检出口={expected['ip']}，浏览器出口={actual['ip']}"

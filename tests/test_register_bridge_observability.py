@@ -30,6 +30,28 @@ def _load_vendor_roxy_registration():
         sys.path[:] = original_path
 
 
+def test_roxy_driver_prefers_remote_webdriver_endpoint(monkeypatch):
+    roxy_registration = _load_vendor_roxy_registration()
+
+    class FakeRemoteDriver:
+        def __init__(self, command_executor, options):
+            self.command_executor = command_executor
+            self.options = options
+
+    import selenium.webdriver.remote.webdriver as remote_webdriver
+
+    monkeypatch.setattr(remote_webdriver, "WebDriver", FakeRemoteDriver)
+    opened = SimpleNamespace(
+        webdriver_url="http://127.0.0.1:4444/wd/hub",
+        debugger_address="127.0.0.1:9222",
+        raw={},
+    )
+
+    driver = roxy_registration._build_driver(opened)
+
+    assert driver.command_executor == "http://127.0.0.1:4444/wd/hub"
+
+
 def test_register_bridge_instrumentation_emits_core_phases_and_restores(monkeypatch):
     original_path = list(sys.path)
     try:
@@ -350,6 +372,53 @@ def test_roxy_profile_payload_enables_random_fingerprint(monkeypatch):
     assert captured["randomFingerprint"] is True
 
 
+def test_gcash_request_proxy_reuses_registration_roxy_chain(monkeypatch):
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+    finally:
+        sys.path[:] = original_path
+
+    events = []
+
+    class FakeChain:
+        def __init__(self, upstream_proxy, clash_proxy):
+            events.append(("chain_init", upstream_proxy, clash_proxy))
+
+        def start(self):
+            events.append(("chain_start",))
+            return "http://127.0.0.1:34567"
+
+        def close(self):
+            events.append(("chain_close",))
+
+    monkeypatch.setitem(
+        sys.modules,
+        "core.proxy_chain",
+        SimpleNamespace(BrowserProxyChain=FakeChain),
+    )
+    roxy_config = SimpleNamespace(
+        ROXY_PROXY_CHAIN_ENABLED=True,
+        ROXY_PROXY_CHAIN_CLASH_URL="http://127.0.0.1:7897",
+    )
+
+    with bridge_runner._gcash_request_proxy(
+        "http://provider-user:provider-pass@proxy.example:10000",
+        roxy_config,
+    ) as request_proxy:
+        assert request_proxy == "http://127.0.0.1:34567"
+
+    assert events == [
+        (
+            "chain_init",
+            "http://provider-user:provider-pass@proxy.example:10000",
+            "http://127.0.0.1:7897",
+        ),
+        ("chain_start",),
+        ("chain_close",),
+    ]
+
+
 def test_roxy_registration_closes_proxy_chain_when_browser_exit_mismatches(monkeypatch):
     registration_module = _load_vendor_roxy_registration()
 
@@ -425,6 +494,28 @@ def test_roxy_registration_closes_proxy_chain_when_browser_exit_mismatches(monke
     assert ("driver_quit",) in events
     assert ("cleanup_profile", "profile-1") in events
     assert events[-1] == ("chain_close",)
+
+
+def test_roxy_proxy_exit_accepts_gcash_rotating_ip_in_same_network(monkeypatch):
+    registration_module = _load_vendor_roxy_registration()
+    monkeypatch.setattr(
+        registration_module,
+        "_browser_proxy_exit",
+        lambda _driver: {"ip": "139.135.241.182", "country": "PH"},
+    )
+
+    actual = registration_module._verify_roxy_proxy_exit(
+        object(),
+        {"ip": "139.135.241.82", "country": "PH"},
+        allow_rotating_network=True,
+    )
+
+    assert actual["ip"] == "139.135.241.182"
+    with pytest.raises(registration_module.RoxyChallengeError):
+        registration_module._verify_roxy_proxy_exit(
+            object(),
+            {"ip": "139.135.241.82", "country": "PH"},
+        )
 
 
 def test_roxy_proxy_mask_hides_scheme_less_credentials():

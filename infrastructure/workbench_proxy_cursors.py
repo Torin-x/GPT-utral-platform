@@ -14,7 +14,7 @@ from workbenches.proxy_config import normalized_upi_proxy_pool, proxy_pool_finge
 
 _SCHEMA_LOCK = Lock()
 _SCHEMA_ENGINES: set[int] = set()
-_VALID_ROLES = {"channel", "promotion"}
+_VALID_ROLES = {"registration", "channel", "promotion"}
 
 
 # Register the raw-SQL table in shared metadata as well. Production can create
@@ -56,7 +56,9 @@ def _utcnow_text() -> str:
 def _normalize_role(value: str) -> str:
     role = str(value or "").strip().lower()
     if role not in _VALID_ROLES:
-        raise ValueError("UPI proxy pool role must be channel/promotion")
+        raise ValueError(
+            "proxy pool role must be registration/channel/promotion"
+        )
     return role
 
 
@@ -130,13 +132,13 @@ class WorkbenchProxyCursorRepository:
         pool = normalized_upi_proxy_pool(request.pool)
         pool_size = len(pool.splitlines()) if pool else 0
         if pool_size <= 0:
-            raise ValueError(f"UPI {role} proxy pool is empty")
+            raise ValueError(f"{role} proxy pool is empty")
         try:
             reserve_count = int(request.reserve_count)
         except (TypeError, ValueError) as exc:
-            raise ValueError("UPI proxy reservation must be an integer") from exc
+            raise ValueError("proxy reservation must be an integer") from exc
         if reserve_count < 0:
-            raise ValueError("UPI proxy reservation cannot be negative")
+            raise ValueError("proxy reservation cannot be negative")
         return role, pool, pool_size, proxy_pool_fingerprint(pool), reserve_count
 
     def reserve_many(

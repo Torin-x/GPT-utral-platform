@@ -57,6 +57,17 @@ type ActivityItem = {
   message: string
   time: string
 }
+type SubscriptionScanState = {
+  running: boolean
+  completed: number
+  total: number
+  success: number
+  failed: number
+  unauthorized: number
+  plans: { free: number; plus: number; team: number }
+  currentEmail: string
+  bannedEmails: string[]
+}
 type MailStatus = 'all' | 'available' | 'used' | 'failed' | 'disabled'
 type MailPoolSource = 'all' | 'outlook' | 'generic_api' | 'icloud'
 type CodexExportStatus = 'all' | 'exported' | 'unexported'
@@ -370,6 +381,8 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const [codexExportStatus, setCodexExportStatus] = useState<CodexExportStatus>('all')
   const [activity, setActivity] = useState<ActivityItem[]>([])
   const [busyAction, setBusyAction] = useState('')
+  const [subscriptionCheckCount, setSubscriptionCheckCount] = useState(50)
+  const [subscriptionScan, setSubscriptionScan] = useState<SubscriptionScanState | null>(null)
   const [exportFormat, setExportFormat] = useState<'cpa' | 'sub2api' | 'json'>('cpa')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [codexSettings, setCodexSettings] = useState<Record<string, any>>(() => {
@@ -614,16 +627,35 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   }
 
   const refreshPlans = async () => {
-    const ids = (selected.size ? Array.from(selected) : visibleIds).map(Number).filter(Number.isFinite)
-    if (ids.length === 0) {
+    const candidateMode = mode === 'filter'
+    const ids = candidateMode
+      ? []
+      : (selected.size ? Array.from(selected) : visibleIds).map(Number).filter(Number.isFinite)
+    const requestedCount = Math.max(1, Math.min(Math.trunc(subscriptionCheckCount || 50), 500))
+    if (!candidateMode && ids.length === 0) {
       addActivity(text(language, '当前没有可刷新的账号。', 'No accounts are available to refresh.'), 'warning')
       return
     }
+    if (candidateMode) setSubscriptionCheckCount(requestedCount)
+    const expectedTotal = candidateMode ? requestedCount : ids.length
     const activityId = addActivity(text(
       language,
-      `套餐刷新中：0/${ids.length}`,
-      `Plan refresh in progress: 0/${ids.length}`,
+      `${candidateMode ? '订阅检测' : '套餐刷新'}中：0/${expectedTotal}`,
+      `${candidateMode ? 'Subscription check' : 'Plan refresh'} in progress: 0/${expectedTotal}`,
     ), 'default')
+    if (candidateMode) {
+      setSubscriptionScan({
+        running: true,
+        completed: 0,
+        total: expectedTotal,
+        success: 0,
+        failed: 0,
+        unauthorized: 0,
+        plans: { free: 0, plus: 0, team: 0 },
+        currentEmail: '',
+        bannedEmails: [],
+      })
+    }
     setBusyAction('refresh-plan')
     try {
       const response = await fetch(`${API_BASE}/accounts/refresh-plan/stream?platform=chatgpt`, {
@@ -632,7 +664,9 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           'Content-Type': 'application/json',
           ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
         },
-        body: JSON.stringify({ ids }),
+        body: JSON.stringify(candidateMode
+          ? { candidates_only: true, limit: requestedCount }
+          : { ids }),
       })
       if (!response.ok) throw new Error(await response.text())
       if (!response.body) throw new Error('The refresh progress stream is unavailable.')
@@ -643,16 +677,47 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       const consume = (line: string) => {
         if (!line.trim()) return
         const event = JSON.parse(line) as Record<string, any>
-        if (event.type === 'progress') {
+        if (event.type === 'started') {
+          const total = countValue(event.total)
+          if (candidateMode) {
+            setSubscriptionScan((current) => current ? { ...current, total } : current)
+          }
+        } else if (event.type === 'progress') {
           const completed = countValue(event.completed)
-          const total = countValue(event.total) || ids.length
+          const total = countValue(event.total) || expectedTotal
           const success = countValue(event.success)
           const failed = countValue(event.failed)
           const unauthorized = countValue(event.unauthorized)
+          const item = event.item && typeof event.item === 'object' ? event.item : {}
+          const email = String(item.email || item.account_id || '')
+          const plans = {
+            free: countValue(event.plans?.free),
+            plus: countValue(event.plans?.plus),
+            team: countValue(event.plans?.team),
+          }
+          if (candidateMode) {
+            setSubscriptionScan((current) => {
+              const bannedEmails = current?.bannedEmails || []
+              const nextBanned = item.error_code === 'unauthorized' && email && !bannedEmails.includes(email)
+                ? [...bannedEmails, email]
+                : bannedEmails
+              return {
+                running: true,
+                completed,
+                total,
+                success,
+                failed,
+                unauthorized,
+                plans,
+                currentEmail: email,
+                bannedEmails: nextBanned,
+              }
+            })
+          }
           updateActivity(activityId, text(
             language,
-            `套餐刷新中：${completed}/${total}，成功 ${success}，失败 ${failed}${unauthorized ? `，Token 失效 ${unauthorized}` : ''}`,
-            `Plan refresh in progress: ${completed}/${total}, ${success} succeeded, ${failed} failed${unauthorized ? `, ${unauthorized} unauthorized` : ''}`,
+            `${candidateMode ? '订阅检测' : '套餐刷新'}中：${completed}/${total}，当前 ${email || '-'}，成功 ${success}，失败 ${failed}${unauthorized ? `，401 封禁 ${unauthorized}` : ''}`,
+            `${candidateMode ? 'Subscription check' : 'Plan refresh'} in progress: ${completed}/${total}, current ${email || '-'}, ${success} succeeded, ${failed} failed${unauthorized ? `, ${unauthorized} banned by 401` : ''}`,
           ), 'default')
         } else if (event.type === 'completed') {
           finalResultRef.value = event.result && typeof event.result === 'object' ? event.result : null
@@ -669,17 +734,38 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       if (buffer.trim()) consume(buffer)
       const finalResult = finalResultRef.value
       if (!finalResult) throw new Error('The refresh progress stream ended before completion.')
+      const finalTotal = countValue(finalResult.total)
       const success = countValue(finalResult.success ?? finalResult.updated)
-      const failed = countValue(finalResult.failed ?? Math.max(0, ids.length - success))
+      const failed = countValue(finalResult.failed ?? Math.max(0, finalTotal - success))
       const unauthorized = countValue(finalResult.unauthorized)
+      if (candidateMode) {
+        setSubscriptionScan((current) => ({
+          running: false,
+          completed: finalTotal,
+          total: finalTotal,
+          success,
+          failed,
+          unauthorized,
+          plans: {
+            free: countValue(finalResult.plans?.free),
+            plus: countValue(finalResult.plans?.plus),
+            team: countValue(finalResult.plans?.team),
+          },
+          currentEmail: current?.currentEmail || '',
+          bannedEmails: current?.bannedEmails || [],
+        }))
+      }
       updateActivity(activityId, text(
         language,
-        `套餐刷新完成：成功 ${success}/${ids.length}${failed ? `，失败 ${failed}` : ''}${unauthorized ? `，Token 失效 ${unauthorized}` : ''}`,
-        `Plan refresh finished: ${success}/${ids.length} succeeded${failed ? `, ${failed} failed` : ''}${unauthorized ? `, ${unauthorized} unauthorized` : ''}`,
+        `${candidateMode ? '订阅检测' : '套餐刷新'}完成：成功 ${success}/${finalTotal}${failed ? `，失败 ${failed}` : ''}${unauthorized ? `，401 封禁并剔除 ${unauthorized}` : ''}`,
+        `${candidateMode ? 'Subscription check' : 'Plan refresh'} finished: ${success}/${finalTotal} succeeded${failed ? `, ${failed} failed` : ''}${unauthorized ? `, ${unauthorized} banned by 401 and excluded` : ''}`,
       ), failed ? 'warning' : 'success')
       await loadAccounts({ quiet: true })
     } catch (error) {
       updateActivity(activityId, errorMessage(error), 'danger')
+      if (candidateMode) {
+        setSubscriptionScan((current) => current ? { ...current, running: false } : current)
+      }
     } finally {
       setBusyAction('')
     }
@@ -1360,8 +1446,51 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         <Card className="space-y-4 p-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div><div className="flex items-center gap-2 text-lg font-semibold text-[var(--text-primary)]"><Filter className="h-5 w-5 text-[var(--accent)]" />{mode === 'codex' ? text(language, '完成库配置与导出', 'Completed library and export') : text(language, '筛选与批量操作', 'Filters and bulk actions')}</div><p className="mt-1 text-sm text-[var(--text-muted)]">{mode === 'codex' ? text(language, '默认只查看补跑成功账号，导出前再根据凭证完整度筛选。', 'Successful follow-ups are shown by default; refine by credential completeness before export.') : text(language, '筛选不会丢失已选账号，批量操作始终以已选列表为准。', 'Changing filters keeps selected accounts; bulk actions use the full selection.')}</p></div>
-            <div className="flex flex-wrap gap-2"><Button type="button" variant="outline" onClick={() => setSettingsOpen(true)}><Settings2 className="mr-2 h-4 w-4" />{text(language, '补跑参数', 'Follow-up settings')}</Button><Button type="button" variant="outline" onClick={refreshPlans} disabled={busyAction === 'refresh-plan'}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '刷新套餐', 'Refresh plans')}</Button></div>
+            <div className="flex flex-wrap items-end gap-2">
+              <Button type="button" variant="outline" onClick={() => setSettingsOpen(true)}><Settings2 className="mr-2 h-4 w-4" />{text(language, '补跑参数', 'Follow-up settings')}</Button>
+              {mode === 'filter' ? (
+                <label className="flex shrink-0 items-center gap-2 text-sm text-[var(--text-secondary)]">
+                  <span className="whitespace-nowrap">{text(language, '检测数量', 'Check count')}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={500}
+                    step={1}
+                    value={subscriptionCheckCount}
+                    onChange={(event) => setSubscriptionCheckCount(Number(event.target.value))}
+                    onBlur={() => setSubscriptionCheckCount(Math.max(1, Math.min(Math.trunc(subscriptionCheckCount || 50), 500)))}
+                    disabled={busyAction === 'refresh-plan'}
+                    className="control-surface h-10 w-24 px-3 text-center"
+                    aria-label={text(language, '订阅检测数量', 'Subscription check count')}
+                  />
+                </label>
+              ) : null}
+              <Button type="button" variant="outline" onClick={refreshPlans} disabled={busyAction === 'refresh-plan'}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : mode === 'filter' ? <ShieldCheck className="mr-2 h-4 w-4" /> : <RefreshCw className="mr-2 h-4 w-4" />}{mode === 'filter' ? text(language, '一键检测订阅', 'Check subscriptions') : text(language, '刷新套餐', 'Refresh plans')}</Button>
+            </div>
           </div>
+          {mode === 'filter' && subscriptionScan ? (
+            <div className="space-y-3 border-y border-[var(--border)] py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <div className="flex min-w-0 items-center gap-2 text-[var(--text-secondary)]">
+                  {subscriptionScan.running ? <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent)]" /> : <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" />}
+                  <span className="font-medium text-[var(--text-primary)]">{text(language, '订阅检测进度', 'Subscription check progress')}</span>
+                  <span>{subscriptionScan.completed} / {subscriptionScan.total}</span>
+                </div>
+                <span className="max-w-full truncate font-mono text-xs text-[var(--text-muted)]" title={subscriptionScan.currentEmail}>{subscriptionScan.currentEmail || text(language, '等待检测账号', 'Waiting for an account')}</span>
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-input)]" role="progressbar" aria-valuemin={0} aria-valuemax={Math.max(1, subscriptionScan.total)} aria-valuenow={subscriptionScan.completed}>
+                <div className="h-full bg-[var(--accent)] transition-[width] duration-300" style={{ width: `${subscriptionScan.total ? Math.min(100, subscriptionScan.completed / subscriptionScan.total * 100) : 0}%` }} />
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Badge variant="secondary">Free {subscriptionScan.plans.free}</Badge>
+                <Badge variant="success">Plus {subscriptionScan.plans.plus}</Badge>
+                <Badge variant="default">Team {subscriptionScan.plans.team}</Badge>
+                <Badge variant={subscriptionScan.failed ? 'warning' : 'secondary'}>{text(language, `失败 ${subscriptionScan.failed}`, `Failed ${subscriptionScan.failed}`)}</Badge>
+                <Badge variant={subscriptionScan.unauthorized ? 'danger' : 'secondary'}>{text(language, `401 封禁 ${subscriptionScan.unauthorized}`, `401 banned ${subscriptionScan.unauthorized}`)}</Badge>
+              </div>
+              {subscriptionScan.bannedEmails.length ? <div className="break-words text-xs leading-5 text-red-500">{text(language, '已封禁并从全部工作台剔除：', 'Banned and excluded from all workbenches: ')}{subscriptionScan.bannedEmails.join('、')}</div> : null}
+            </div>
+          ) : null}
           {renderFilterControls(mode === 'codex')}
           {mode === 'filter' ? <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">Codex</span><button type="button" onClick={() => updateFilter('codexStatus', '')} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', !filters.codexStatus ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {summary.total ?? total}</button>{CODEX_STATUS_OPTIONS.map((item) => <button key={item.value} type="button" onClick={() => updateFilter('codexStatus', item.value)} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', filters.codexStatus === item.value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, item.zh, item.en)} {summary[item.summaryKey] ?? 0}</button>)}</div> : <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '凭证完整度', 'Credential readiness')}</span><button type="button" onClick={() => { setPage(1); setReadiness('exportable') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'exportable' ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '可导出', 'Exportable')} {summary.codex_exportable ?? 0}</button><button type="button" onClick={() => { setPage(1); setReadiness('incomplete') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'incomplete' ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '凭证不完整', 'Incomplete')} {summary.codex_incomplete ?? 0}</button><button type="button" onClick={() => { setPage(1); setReadiness('all') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部成功', 'All successful')} {summary.codex_succeeded ?? total}</button></div>}
           <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '导出状态', 'Export status')}</span><button type="button" onClick={() => { setPage(1); setCodexExportStatus('all') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {mode === 'codex' ? summary.codex_exportable ?? 0 : countValue(summary.exported) + countValue(summary.unexported)}</button><button type="button" onClick={() => { setPage(1); setCodexExportStatus('unexported') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'unexported' ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '未导出', 'Unexported')} {mode === 'codex' ? summary.codex_unexported ?? 0 : summary.unexported ?? 0}</button><button type="button" onClick={() => { setPage(1); setCodexExportStatus('exported') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'exported' ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '已导出', 'Exported')} {mode === 'codex' ? summary.codex_exported ?? 0 : summary.exported ?? 0}</button></div>

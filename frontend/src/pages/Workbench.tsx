@@ -357,6 +357,13 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     gcash_qr_page_timeout: 120,
     gcash_session_refresh_timeout: 180,
     gcash_plus_verify_timeout: 180,
+    codex_followup: {
+      enabled: false,
+      browser_mode: 'legacy_cloak',
+      cloak_headed: false,
+      bit_profile_id: '',
+      concurrency: 1,
+    },
     smart_account_refill: true,
     account_batch_target: 10,
     account_scan_limit: 200,
@@ -814,6 +821,7 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   gcash_session_refresh: ['读取新会话', 'Read refreshed session'],
   gcash_plus_verify: ['新 AT 验证 Plus', 'Verify Plus with new AT'],
   gcash_browser_done: ['保存新 AT', 'Save refreshed AT'],
+  gcash_codex_followup: ['Codex 补跑接码', 'Codex OAuth and SMS'],
   gcash_complete: ['完成', 'Complete'],
   retrying: ['更换代理重试', 'Retry with new proxies'],
   failed: ['提链失败', 'Link failed'],
@@ -4181,7 +4189,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       })
     : null
   const activeGcashProgress = moduleKey === 'gcash' && activeItem
-    ? buildGcashProgress(activeItem)
+    ? buildGcashProgress(activeItem, {
+        codexEnabled: codexEnabledForRun,
+        codex: upiCodexByAccount[String(activeItem?.account_id || runItemResult(activeItem).account_id || '')],
+      })
     : null
   const itemResult = activeItem?.result && typeof activeItem.result === 'object'
     ? activeItem.result
@@ -4218,8 +4229,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const selectedProgressPercent = activeItem
     ? activeUpiProgress?.progress ?? activeKakaoProgress?.progress ?? activeGcashProgress?.progress ?? itemProgressPercent(activeItem, moduleKey, stages)
     : progressPercent
-  const codexProgressVisible = currentStage === 'upi_codex_followup' || currentStage === 'kakao_codex_followup'
-  const activeCodexStatus = activeUpiProgress?.codexStatus || activeKakaoProgress?.codexStatus || 'not_run'
+  const codexProgressVisible = currentStage === 'upi_codex_followup' || currentStage === 'kakao_codex_followup' || currentStage === 'gcash_codex_followup'
+  const activeCodexStatus = activeUpiProgress?.codexStatus || activeKakaoProgress?.codexStatus || activeGcashProgress?.codexStatus || 'not_run'
   const codexProgressRunning = codexProgressVisible && ['queued', 'running'].includes(activeCodexStatus)
   const codexProgressFailed = codexProgressVisible && ['failed', 'deactivated'].includes(activeCodexStatus)
   const progressHeadline = activeGcashProgress
@@ -4411,6 +4422,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               </> : moduleKey === 'gcash' ? <>
                 <CompactProxyPoolRow compact label={text(language, '菲律宾 Checkout 代理池', 'Philippines checkout proxy pool')} description={text(language, 'Checkout、账单同步、GCash 提交与扫码解析全程复用', 'Reused for checkout, billing sync, GCash submission, and QR resolution')} routeLabel="PH Checkout + Billing + GCash QR" value={String(config.gcash_checkout_proxy_pool || '')} savedAt={proxySavedAt.gcash_checkout_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@ph-host:port" language={language} testKind="direct_card_ph" onSave={(value) => saveProxyPool('gcash_checkout_proxy_pool', value)} />
                 <CompactProxyPoolRow compact label={text(language, 'Promotion 代理池', 'Promotion proxy pool')} description={text(language, '优惠更新阶段使用', 'Used for the promotion update stage')} routeLabel="Promotion" value={String(config.gcash_promotion_proxy_pool || '')} savedAt={proxySavedAt.gcash_promotion_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user:pass@host:port" language={language} testKind="promotion" onSave={(value) => saveProxyPool('gcash_promotion_proxy_pool', value)} />
+                <UpiServiceDialogRow compact kind="codex" value={config.codex_followup || {}} savedAt={proxySavedAt.codex_followup || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('codex_followup', value)} />
               </> : <>
                 <CompactProxyPoolRow compact label={text(language, '荷兰 NL 代理池', 'Netherlands NL proxy pool')} description={text(language, 'Checkout、Provider、Approve 共用', 'Shared by checkout, provider, and approve')} routeLabel="NL Checkout / Provider / Approve" value={String(config.ideal_nl_proxy_pool || '')} savedAt={proxySavedAt.ideal_nl_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user-region-NL-session-id:pass@host:port" language={language} testKind="ideal_nl" onSave={(value) => saveProxyPool('ideal_nl_proxy_pool', value)} />
                 <CompactProxyPoolRow compact label={text(language, '越南 VN 优惠代理池', 'Vietnam VN promotion pool')} description={text(language, '只用于 Promotion 优惠阶段', 'Used only for the promotion discount stage')} routeLabel="VN Promotion" value={String(config.ideal_vn_proxy_pool || '')} savedAt={proxySavedAt.ideal_vn_proxy_pool || profile?.updated_at} disabled={runActive} placeholder="http://user-region-VN-session-id:pass@host:port" language={language} testKind="ideal_vn" onSave={(value) => saveProxyPool('ideal_vn_proxy_pool', value)} />
@@ -4681,6 +4693,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       testKind="promotion"
                       onSave={(value) => saveProxyPool('gcash_promotion_proxy_pool', value)}
                     />
+                    <UpiServiceDialogRow kind="codex" value={config.codex_followup || {}} savedAt={proxySavedAt.codex_followup || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('codex_followup', value)} />
                   </>
                 ) : moduleKey === 'paypal' ? (
                   <>
@@ -4897,7 +4910,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
       {moduleKey === 'register'
         ? <RegistrationBatchAccounts items={progressItems} loading={resultsLoading} language={language} runId={runId} stages={stages} selectedItemId={selectedProgressItemId} onSelectItem={selectProgressItem} />
-        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={selectProgressItem} onCodexStatusesChange={['upi', 'kakao'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={['upi', 'kakao', 'gcash'].includes(moduleKey) && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={['kakao', 'gcash'].includes(moduleKey) ? selectedAccounts : undefined} onSelectedAccountIdsChange={['kakao', 'gcash'].includes(moduleKey) ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao', 'gcash'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={selectProgressItem} onCodexStatusesChange={['upi', 'kakao', 'gcash'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={['upi', 'kakao', 'gcash'].includes(moduleKey) && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={['kakao', 'gcash'].includes(moduleKey) ? selectedAccounts : undefined} onSelectedAccountIdsChange={['kakao', 'gcash'].includes(moduleKey) ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
 
       {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'gcash' ? null : (
         <Card className="overflow-hidden p-0">

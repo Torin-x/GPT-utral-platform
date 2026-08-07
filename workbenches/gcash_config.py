@@ -53,6 +53,8 @@ def canonical_gcash_config(config: dict[str, Any]) -> dict[str, Any]:
     data["gcash_plus_verify_timeout"] = _bounded_int(
         data.get("gcash_plus_verify_timeout"), 180, 30, 900
     )
+    followup = data.get("codex_followup")
+    data["codex_followup"] = dict(followup) if isinstance(followup, dict) else {"enabled": False}
     data["smart_account_refill"] = _normalized_bool(
         data.get("smart_account_refill"), True
     )

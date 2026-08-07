@@ -470,8 +470,8 @@ function buildAccountMeta(
     codexEnabled,
     codex,
   })
-  const gcashProgress = linkOnly ? buildGcashProgress(item) : null
-  const codexStatus = progressModel.codexStatus
+  const gcashProgress = linkOnly ? buildGcashProgress(item, { codexEnabled, codex }) : null
+  const codexStatus = linkOnly ? gcashProgress?.codexStatus || 'not_run' : progressModel.codexStatus
   const workflowStatus = progressModel.status
   const accountPool = item?.account_pool && typeof item.account_pool === 'object' ? item.account_pool : {}
 
@@ -579,7 +579,7 @@ function buildAccountMeta(
       })
     : []
 
-  const post = linkOnly ? [] : [paymentState, plusState, codexState]
+  const post = linkOnly ? [codexState] : [paymentState, plusState, codexState]
   const fullComplete = linkOnly ? gcashProgress?.tone === 'success' : progressModel.stageStates.kakao_complete === 'success'
   const primaryComplete = progressModel.linkOnlyComplete || workflowStatus === 'completed'
   const workflowLabel = KAKAO_STATUS_LABELS[workflowStatus]
@@ -912,7 +912,6 @@ export function KakaoAccountResults({
   const accountIdsKey = accountIds.join(',')
 
   const loadCodexStatuses = useCallback(async () => {
-    if (linkOnly) return
     const ids = accountIdsKey.split(',').map(Number).filter((id) => Number.isFinite(id) && id > 0)
     if (ids.length === 0) return
     try {
@@ -939,7 +938,7 @@ export function KakaoAccountResults({
     } catch {
       // Preserve the last visible state and retry on the next refresh/poll.
     }
-  }, [accountIdsKey, linkOnly, onCodexStatusesChange])
+  }, [accountIdsKey, onCodexStatusesChange])
 
   const queuedFollowupKey = useMemo(
     () => viewSourceItems
@@ -1004,7 +1003,7 @@ export function KakaoAccountResults({
   const linkedCount = viewMetas.filter((meta) => Boolean(meta.url)).length
   const attentionCount = viewMetas.filter((meta) => meta.needsAttention).length
   const loadingForView = view === 'current' ? loading : historyLoading
-  const filterGroups = linkOnly
+  const filterGroups = linkOnly && moduleKey !== 'gcash'
     ? FILTER_GROUPS.filter((group) => group.labelEn !== 'Post-processing')
     : FILTER_GROUPS
 
@@ -1393,6 +1392,7 @@ export function KakaoAccountResults({
                               {canRetry ? <ActionMenuItem icon={retryingItemId === meta.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />} title={t(language, '补跑该账号', 'Retry this account')} description={t(language, '仅在没有生成链接或支付副作用时允许补跑', 'Retry only when no link or payment side effect exists')} tone="amber" disabled={Boolean(retryingItemId)} onSelect={() => { void retryAccount(meta) }} /> : null}
                               <ActionMenuItem icon={refreshingSessionAccountIds.has(meta.accountId) ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} title={t(language, '重新获取 AT', 'Refresh access token')} description={t(language, '省流无头登录并更新 AT、Session 与 Cookie', 'Low-traffic headless sign-in updates the token, session, and cookies')} tone="emerald" disabled={!meta.accountId || refreshingSessionAccountIds.has(meta.accountId)} onSelect={() => { void refreshAccountSession(meta) }} />
                               <ActionMenuItem icon={<ShieldCheck className="h-4 w-4" />} title={t(language, '验证订阅', 'Verify subscription')} description={t(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!meta.accountId || Boolean(verifyingAccountId)} onSelect={() => { void verifySubscription(meta) }} />
+                              {linkOnly && moduleKey === 'gcash' ? <ActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? t(language, 'Codex 补跑中', 'Codex follow-up running') : t(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? t(language, '状态会自动刷新', 'Status refreshes automatically') : t(language, '把该账号加入 Codex OAuth 补跑队列并接收验证码', 'Queue this account for Codex OAuth and receive the SMS code')} tone="violet" disabled={!meta.accountId || Boolean(codexAccountId) || codexActive} onSelect={() => { void rerunCodex(meta) }} /> : null}
                               {!linkOnly ? <>
                                 <ActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? t(language, 'Codex 补跑中', 'Codex follow-up running') : t(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? t(language, '状态会自动刷新', 'Status refreshes automatically') : t(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!meta.accountId || Boolean(codexAccountId) || codexActive} onSelect={() => { void rerunCodex(meta) }} />
                                 <ActionMenuItem icon={cancellationActive ? <Loader2 className="h-4 w-4 animate-spin" /> : meta.subscriptionCancelled ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={meta.subscriptionCancelled ? t(language, '已取消续订', 'Renewal cancelled') : t(language, '取消订阅', 'Cancel subscription')} description={meta.subscriptionCancelled ? t(language, '取消结果已持久化', 'Cancellation is persisted') : t(language, '使用注册代理关闭自动续订', 'Disable auto-renewal through the registration proxy')} tone={meta.subscriptionCancelled ? 'emerald' : 'red'} disabled={!meta.accountId || Boolean(cancellingAccountId) || meta.subscriptionCancelled} onSelect={() => { void cancelSubscription(meta) }} />

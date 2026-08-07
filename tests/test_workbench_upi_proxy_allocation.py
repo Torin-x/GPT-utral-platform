@@ -205,6 +205,25 @@ def test_changed_pool_fingerprint_starts_new_cursor_without_rewinding_old_snapsh
     assert (old_again.start, old_again.end) == (7, 9)
 
 
+def test_shared_cursor_repository_supports_registration_role():
+    repository = WorkbenchProxyCursorRepository()
+    pool = _pool("register", 10)
+
+    first = repository.reserve_many(
+        17,
+        [ProxyPoolRequest("registration", pool, 2)],
+        module_key="gcash",
+    )["registration"]
+    second = repository.reserve_many(
+        17,
+        [ProxyPoolRequest("registration", pool, 2)],
+        module_key="gcash",
+    )["registration"]
+
+    assert (first.start, first.end) == (0, 2)
+    assert (second.start, second.end) == (2, 4)
+
+
 def test_concurrent_database_reservations_never_overlap():
     repository = WorkbenchProxyCursorRepository()
     pool = _pool("in", 50)

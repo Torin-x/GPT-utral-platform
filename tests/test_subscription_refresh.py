@@ -142,6 +142,34 @@ def test_subscription_route_failures_preserve_last_known_state(monkeypatch):
         assert overview.plan_state == "subscribed"
         assert overview.plan_name == "Plus"
         assert overview.validity_status == "valid"
+        summary = overview.get_summary()
+        assert not summary.get("account_banned")
+        assert not summary.get("link_workbench_retry_blocked")
+        assert summary.get("ban_status_code") != 401
+
+
+def test_subscription_candidate_selection_respects_limit_and_exclusions():
+    eligible_ids = [
+        _create_account(f"candidate-{index}@example.com") for index in range(6)
+    ]
+    _create_account("candidate-plus@example.com", plan="plus")
+    _create_account("candidate-invalid@example.com", validity="invalid")
+    no_token_id = _create_account("candidate-no-token@example.com")
+    with Session(db_module.engine) as session:
+        credential = session.exec(
+            select(AccountCredentialModel).where(
+                AccountCredentialModel.account_id == no_token_id
+            )
+        ).one()
+        session.delete(credential)
+        session.commit()
+
+    selected = AccountChecksService.select_subscription_candidate_ids(
+        "chatgpt",
+        limit=3,
+    )
+
+    assert selected == list(reversed(eligible_ids[-3:]))
 
 
 def test_bulk_subscription_refresh_caps_concurrency_at_ten(monkeypatch):
@@ -265,6 +293,7 @@ def test_bulk_subscription_refresh_streams_cumulative_progress(monkeypatch):
     assert [event["completed"] for event in progress] == [1, 2, 3]
     assert progress[-1]["success"] == 2
     assert progress[-1]["failed"] == 1
+    assert progress[-1]["plans"] == {"free": 2, "plus": 0, "team": 0}
     assert events[-1]["type"] == "completed"
     assert events[-1]["result"]["success"] == 2
     assert events[-1]["result"]["failed"] == 1
@@ -284,6 +313,39 @@ def test_streaming_refresh_with_empty_selection_does_not_refresh_all(monkeypatch
     assert verify_calls == []
     assert events[0]["total"] == 0
     assert events[-1]["result"]["total"] == 0
+
+
+def test_subscription_candidate_stream_forwards_requested_limit(client, monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_events(platform, *, account_ids, candidate_limit):
+        captured.update(
+            platform=platform,
+            account_ids=account_ids,
+            candidate_limit=candidate_limit,
+        )
+        yield {"type": "started", "total": 0, "max_workers": 1}
+        yield {
+            "type": "completed",
+            "result": AccountChecksService._empty_refresh_result(),
+        }
+
+    monkeypatch.setattr(
+        "api.account_checks.service.refresh_plan_events",
+        fake_events,
+    )
+
+    response = client.post(
+        "/api/accounts/refresh-plan/stream?platform=chatgpt",
+        json={"candidates_only": True, "limit": 73},
+    )
+
+    assert response.status_code == 200
+    assert captured == {
+        "platform": "chatgpt",
+        "account_ids": None,
+        "candidate_limit": 73,
+    }
 
 
 def test_bulk_unauthorized_is_the_only_failure_that_invalidates(monkeypatch):
@@ -311,4 +373,23 @@ def test_bulk_unauthorized_is_the_only_failure_that_invalidates(monkeypatch):
             select(AccountOverviewModel).where(AccountOverviewModel.account_id == account_id)
         ).one()
         assert overview.validity_status == "invalid"
+        assert overview.lifecycle_status == "invalid"
         assert overview.plan_state == "free"
+        summary = overview.get_summary()
+        assert summary["account_banned"] is True
+        assert summary["ban_status_code"] == 401
+        assert summary["link_workbench_retry_blocked"] is True
+        assert summary["link_workbench_block_code"] == "account_banned_401"
+        assert summary["subscription_check"]["error_code"] == "unauthorized"
+
+    repository = WorkbenchesRepository()
+    for module_key in ("upi", "kakao", "gcash"):
+        candidate_ids = {
+            int(item["id"])
+            for item in repository.list_never_run_workbench_accounts(
+                module_key,
+                scan_limit=100,
+                limit=100,
+            )
+        }
+        assert account_id not in candidate_ids

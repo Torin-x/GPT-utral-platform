@@ -5,12 +5,18 @@ from datetime import datetime, timezone
 from collections.abc import Iterator
 from typing import Any
 
+from sqlalchemy import func, or_
 from sqlmodel import Session, select
 
 from application.tasks import create_account_check_all_task, create_account_check_task
 from application.workbenches import WorkbenchesService
 from core.account_graph import patch_account_graph
-from core.db import AccountModel, engine
+from core.db import (
+    AccountCredentialModel,
+    AccountModel,
+    AccountOverviewModel,
+    engine,
+)
 from infrastructure.accounts_repository import AccountsRepository
 from services.task_runtime import task_runtime
 
@@ -57,12 +63,20 @@ class AccountChecksService:
         *,
         account_ids: list[int] | None = None,
         max_workers: int = 10,
+        candidate_limit: int | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield one start/progress/completion event for a bulk refresh.
 
         The generator owns the worker pool so a streaming HTTP response can
         forward each completed account without creating a second refresh job.
         """
+        if candidate_limit is not None and account_ids is None:
+            account_ids = self.select_subscription_candidate_ids(
+                platform,
+                limit=candidate_limit,
+            )
+
+        email_by_id: dict[int, str] = {}
         with Session(engine) as session:
             query = select(AccountModel)
             if platform:
@@ -78,6 +92,14 @@ class AccountChecksService:
             else:
                 query = query.order_by(AccountModel.id.desc())
                 resolved_ids = [int(model.id or 0) for model in session.exec(query).all() if model.id]
+            if resolved_ids:
+                email_by_id = {
+                    int(model.id or 0): str(model.email or "")
+                    for model in session.exec(
+                        select(AccountModel).where(AccountModel.id.in_(resolved_ids))
+                    ).all()
+                    if int(model.id or 0) > 0
+                }
 
         if not resolved_ids:
             yield {"type": "started", "total": 0, "max_workers": 1}
@@ -106,6 +128,7 @@ class AccountChecksService:
                     self._mark_account_unauthorized(account_id, str(exc))
                 return {
                     "account_id": account_id,
+                    "email": email_by_id.get(account_id, ""),
                     "ok": False,
                     "error_code": error_code,
                     "error": str(exc)[:1000],
@@ -119,6 +142,7 @@ class AccountChecksService:
         failed = 0
         unauthorized = 0
         timed_out = 0
+        plan_counts = {"free": 0, "plus": 0, "team": 0}
         yield {"type": "started", "total": len(resolved_ids), "max_workers": worker_count}
         with ThreadPoolExecutor(max_workers=worker_count) as pool:
             futures = {pool.submit(refresh_one, account_id): account_id for account_id in resolved_ids}
@@ -139,6 +163,9 @@ class AccountChecksService:
                 completed += 1
                 if item.get("ok"):
                     success += 1
+                    plan = str(item.get("plan") or "unknown")
+                    if plan in plan_counts:
+                        plan_counts[plan] += 1
                 else:
                     failed += 1
                 if item.get("error_code") == "unauthorized":
@@ -153,6 +180,7 @@ class AccountChecksService:
                     "failed": failed,
                     "unauthorized": unauthorized,
                     "timed_out": timed_out,
+                    "plans": dict(plan_counts),
                     "item": item,
                 }
 
@@ -184,6 +212,77 @@ class AccountChecksService:
         }
 
     @staticmethod
+    def select_subscription_candidate_ids(
+        platform: str = "chatgpt",
+        *,
+        limit: int = 50,
+    ) -> list[int]:
+        """Select newest global Free candidates that still have an access token."""
+        normalized_platform = str(platform or "chatgpt").strip().lower() or "chatgpt"
+        safe_limit = max(1, min(int(limit or 50), 500))
+        token_exists = (
+            select(AccountCredentialModel.id)
+            .where(AccountCredentialModel.account_id == AccountModel.id)
+            .where(AccountCredentialModel.scope == "platform")
+            .where(
+                AccountCredentialModel.key.in_(
+                    ("access_token", "accessToken", "legacy_token")
+                )
+            )
+            .where(AccountCredentialModel.value != "")
+            .exists()
+        )
+        canonical_ids = (
+            select(func.min(AccountModel.id).label("account_id"))
+            .where(AccountModel.platform == normalized_platform)
+            .group_by(func.lower(AccountModel.email))
+            .subquery()
+        )
+        with Session(engine) as session:
+            rows = session.exec(
+                select(AccountModel.id)
+                .join(
+                    AccountOverviewModel,
+                    AccountOverviewModel.account_id == AccountModel.id,
+                    isouter=True,
+                )
+                .where(AccountModel.platform == normalized_platform)
+                .where(AccountModel.id.in_(select(canonical_ids.c.account_id)))
+                .where(token_exists)
+                .where(
+                    or_(
+                        AccountOverviewModel.account_id.is_(None),
+                        (
+                            func.lower(
+                                func.coalesce(AccountOverviewModel.plan_state, "unknown")
+                            ).in_(("", "free", "unknown"))
+                            & (
+                                func.lower(
+                                    func.coalesce(
+                                        AccountOverviewModel.validity_status,
+                                        "unknown",
+                                    )
+                                )
+                                != "invalid"
+                            )
+                            & (
+                                func.lower(
+                                    func.coalesce(
+                                        AccountOverviewModel.lifecycle_status,
+                                        "registered",
+                                    )
+                                )
+                                .notin_(("invalid", "expired", "subscribed", "trial"))
+                            )
+                        ),
+                    )
+                )
+                .order_by(AccountModel.created_at.desc(), AccountModel.id.desc())
+                .limit(safe_limit)
+            ).all()
+        return [int(account_id) for account_id in rows if int(account_id or 0) > 0]
+
+    @staticmethod
     def _empty_refresh_result() -> dict[str, Any]:
         return {
             "total": 0,
@@ -207,9 +306,18 @@ class AccountChecksService:
             patch_account_graph(
                 session,
                 model,
+                lifecycle_status="invalid",
                 summary_updates={
                     "valid": False,
                     "checked_at": checked_at,
+                    "account_banned": True,
+                    "link_workbench_retry_blocked": True,
+                    "link_workbench_block_reason": str(error or "HTTP 401 / unauthorized")[:500],
+                    "link_workbench_block_code": "account_banned_401",
+                    "link_workbench_blocked_at": checked_at,
+                    "ban_reason": str(error or "HTTP 401 / unauthorized")[:500],
+                    "ban_status_code": 401,
+                    "banned_at": checked_at,
                     "subscription_check": {
                         "status": "failed",
                         "error_code": "unauthorized",

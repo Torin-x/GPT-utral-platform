@@ -9,7 +9,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from sqlalchemy import func
 from sqlmodel import Session, select
@@ -609,11 +609,77 @@ def _refresh_chatgpt_session_headless(
     }
 
 
+def _normalize_gcash_registration_proxy(value: str) -> str:
+    """Return a registration proxy URL accepted by Roxy."""
+
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        legacy_parts = text.split(":", 3)
+        if (
+            "@" not in text
+            and len(legacy_parts) == 4
+            and legacy_parts[1].isdigit()
+        ):
+            host, port, username, password = legacy_parts
+            text = (
+                f"{quote(username, safe='')}:{quote(password, safe='')}"
+                f"@{host}:{port}"
+            )
+        text = f"http://{text}"
+
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() not in {"http", "https", "socks5", "socks5h"}:
+        raise ValueError("unsupported scheme")
+    if not parsed.hostname:
+        raise ValueError("missing host")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("invalid port") from exc
+    if port is None:
+        raise ValueError("missing port")
+    return text
+
+
+def _gcash_registration_proxy_candidates(
+    configured_pool: str,
+    account_proxy: str,
+) -> list[str]:
+    candidates: list[str] = []
+    seen: set[str] = set()
+    sources = [
+        ("registration pool", index, value)
+        for index, value in enumerate(
+            normalize_proxy_lines(configured_pool),
+            start=1,
+        )
+    ]
+    sources.extend(
+        ("account history", index, value)
+        for index, value in enumerate(
+            normalize_proxy_lines(account_proxy),
+            start=1,
+        )
+    )
+    for source, index, value in sources:
+        try:
+            normalized = _normalize_gcash_registration_proxy(value)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"GCash Roxy {source} proxy #{index} is invalid: {exc}"
+            ) from exc
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            candidates.append(normalized)
+    return candidates
+
+
 def _gcash_browser_account_material(
     account_id: int | None,
     email: str,
     config: dict[str, Any],
-    preferred_proxy: str = "",
 ) -> dict[str, Any]:
     normalized_account_id = int(account_id or 0)
     if normalized_account_id <= 0:
@@ -674,15 +740,10 @@ def _gcash_browser_account_material(
         or register_config.get("registration_proxy_pool")
         or ""
     )
-    # The checkout proxy that produced the QR link must remain first so the
-    # Roxy login and payment completion keep the same provider session/exit.
-    proxy_candidates = normalize_proxy_lines(preferred_proxy)
-    for candidate in normalize_proxy_lines(account_proxy):
-        if candidate not in proxy_candidates:
-            proxy_candidates.append(candidate)
-    for candidate in normalize_proxy_lines(configured_pool):
-        if candidate not in proxy_candidates:
-            proxy_candidates.append(candidate)
+    proxy_candidates = _gcash_registration_proxy_candidates(
+        configured_pool,
+        account_proxy,
+    )
     if not proxy_candidates:
         raise RuntimeError("GCash Roxy 登录需要注册代理池，禁止本地 IP 直连")
     browser_config["registration_proxy_pool"] = "\n".join(proxy_candidates)
@@ -2784,6 +2845,12 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
     elif module_key == "gcash":
         from workbenches.gcash_proxy_allocator import reserve_gcash_proxy_assignments
 
+        if not str(config.get("registration_proxy_pool") or "").strip():
+            register_profile = repository.get_profile("register") or {}
+            register_config = dict(register_profile.get("config") or {})
+            config["registration_proxy_pool"] = str(
+                register_config.get("registration_proxy_pool") or ""
+            ).strip()
         canonical = canonical_gcash_config(config)
         profile_id = int(payload.get("profile_id") or 1)
         proxy_assignments, proxy_usage = reserve_gcash_proxy_assignments(
@@ -2797,7 +2864,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             )
             assignment["local_proxy"] = config.get("local_proxy") or ""
         logger.log(
-            "GCash PH checkout/promotion proxy cursors reserved",
+            "GCash registration/checkout/promotion proxy cursors reserved",
             detail={"run_id": run_id, "proxy_usage": proxy_usage},
         )
 
@@ -3066,6 +3133,8 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             )
         upi_recorder: UpiStateRecorder | None = None
         upi_evidence: UpiBridgeEvidence | None = None
+        gcash_browser_material: dict[str, Any] | None = None
+        gcash_browser_profile_id = ""
         item_config = dict(
             proxy_assignments[index]
             if module_key in {"upi", "kakao", "ideal", "gcash", "paypal"}
@@ -3190,6 +3259,120 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         },
                     )
 
+                # Establish the authenticated ChatGPT session before link
+                # extraction. Definitive ineligible accounts return above and
+                # never create a Roxy login session.
+                checkout_proxy_candidates = normalize_proxy_lines(
+                    str(item_config.get("gcash_checkout_proxy_pool") or "")
+                )
+                preferred_proxy = checkout_proxy_candidates[0] if checkout_proxy_candidates else ""
+                if preferred_proxy and "://" not in preferred_proxy:
+                    preferred_proxy = f"socks5h://{preferred_proxy}"
+                gcash_browser_material = _gcash_browser_account_material(
+                    account_id,
+                    email,
+                    item_config,
+                    preferred_proxy=preferred_proxy,
+                )
+                browser_config = dict(gcash_browser_material["config"])
+                final_result["last_stage"] = "gcash_browser_login"
+                repository.update_item(
+                    item_id,
+                    result=final_result,
+                    stage="gcash_browser_login",
+                )
+                logger.log(
+                    "GCash 资格已确认，正在先登录当前账号并准备提链",
+                    detail={
+                        "stage": "gcash_browser_login",
+                        "run_item_id": item_id,
+                        "account_id": account_id,
+                        "proxy": _masked_proxy(gcash_browser_material["registration_proxy"]),
+                    },
+                )
+
+                def handle_gcash_login_event(event: dict[str, Any]) -> None:
+                    stage = str(event.get("stage") or "gcash_browser_login")
+                    detail = (
+                        dict(event.get("detail") or {})
+                        if isinstance(event.get("detail"), dict)
+                        else {}
+                    )
+                    final_result["last_stage"] = stage
+                    final_result["gcash_progress"] = {
+                        "stage": stage,
+                        "message": str(event.get("message") or "")[:500],
+                        **{
+                            key: detail[key]
+                            for key in ("browser_visible", "login_confirmed")
+                            if key in detail
+                        },
+                    }
+                    _handle_bridge_event(
+                        repository,
+                        item_id,
+                        logger,
+                        event,
+                        final_result=final_result,
+                    )
+
+                login_response = legacy_engine_bridge.run(
+                    "gcash.browser_login",
+                    run_item_id=item_id,
+                    input_data={
+                        "account_id": account_id,
+                        "email": gcash_browser_material["email"],
+                        "access_token": gcash_browser_material["old_access_token"],
+                        "registration_proxy": gcash_browser_material["registration_proxy"],
+                        "mailbox": gcash_browser_material["mailbox"],
+                    },
+                    config=browser_config,
+                    on_event=handle_gcash_login_event,
+                    should_cancel=logger.is_cancel_requested,
+                    timeout=max(
+                        _bridge_timeout(browser_config),
+                        float(browser_config.get("gcash_session_refresh_timeout") or 180)
+                        + 900,
+                    ),
+                )
+                login_payload = dict(
+                    login_response.get("gcash_browser_login") or {}
+                )
+                gcash_browser_profile_id = str(
+                    login_payload.get("roxy_profile_id") or ""
+                ).strip()
+                login_session = dict(login_payload.get("session_material") or {})
+                logged_in_token = str(login_session.get("access_token") or "").strip()
+                if not logged_in_token:
+                    raise RuntimeError("GCash 登录完成但没有取得新的 Access Token")
+                previous_token = str(
+                    gcash_browser_material.get("old_access_token") or ""
+                ).strip()
+                token = logged_in_token
+                session_credential = str(
+                    login_session.get("cookies")
+                    or login_session.get("session")
+                    or ""
+                ).strip()
+                gcash_browser_material["old_access_token"] = token
+                gcash_browser_material["profile_id"] = gcash_browser_profile_id
+                gcash_browser_material["browser_connection"] = dict(
+                    login_payload.get("browser_connection") or {}
+                )
+                final_result["gcash_login"] = {
+                    "confirmed": True,
+                    "token_changed": bool(
+                        logged_in_token
+                        and logged_in_token
+                        != previous_token
+                    ),
+                }
+                repository.update_item(
+                    item_id,
+                    result=final_result,
+                    stage="gcash_login_ready",
+                )
+
             if module_key == "upi":
                 item_config = _upi_item_config(item_config)
                 final_result["proxy_allocation"] = {
@@ -3305,25 +3488,9 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         details=extraction_result,
                     )
                     if module_key == "gcash":
-                        checkout_proxies = normalize_proxy_lines(
-                            str(item_config.get("gcash_checkout_proxy_pool") or "")
-                        )
-                        checkout_proxy_index = int(
-                            extraction_result.get("checkout_proxy_index") or 0
-                        )
-                        preferred_proxy = (
-                            checkout_proxies[checkout_proxy_index % len(checkout_proxies)]
-                            if checkout_proxies
-                            else ""
-                        )
-                        if preferred_proxy and "://" not in preferred_proxy:
-                            preferred_proxy = f"socks5h://{preferred_proxy}"
-                        material = _gcash_browser_account_material(
-                            account_id,
-                            email,
-                            item_config,
-                            preferred_proxy=preferred_proxy,
-                        )
+                        material = dict(gcash_browser_material or {})
+                        if not material:
+                            raise RuntimeError("GCash 登录态尚未准备完成")
                         browser_config = dict(material["config"])
                         qr_path = (
                             _app_data_dir()
@@ -3413,6 +3580,10 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                 "password": material["password"],
                                 "access_token": material["old_access_token"],
                                 "checkout_url": link,
+                                "profile_id": material.get("profile_id") or "",
+                                "browser_connection": dict(
+                                    material.get("browser_connection") or {}
+                                ),
                                 "registration_proxy": material["registration_proxy"],
                                 "mailbox": material["mailbox"],
                                 "screenshot_path": str(qr_path),
@@ -3429,6 +3600,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         gcash_browser = dict(
                             browser_response.get("gcash_browser") or {}
                         )
+                        gcash_browser_profile_id = ""
                         persisted = _persist_gcash_browser_session(
                             int(account_id or 0),
                             gcash_browser,
@@ -3468,6 +3640,18 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                             result=final_result,
                             stage="gcash_browser_done",
                         )
+                        repository.update_item(item_id, result=final_result, stage="codex_followup")
+                        final_result["codex_followup"] = _schedule_codex_oauth_followup(
+                            item_config,
+                            account_id,
+                            logger,
+                            registration=(
+                                final_result.get("registration")
+                                if isinstance(final_result.get("registration"), dict)
+                                else None
+                            ),
+                        )
+                        repository.update_item(item_id, result=final_result)
                     if module_key == "kakao":
                         payment_config = dict(item_config.get("api_payment") or {})
                         if payment_config.get("enabled"):
@@ -3736,6 +3920,28 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             logger.log("账号流程完成", detail={"stage": "completed", "run_item_id": item_id, "account_id": account_id})
             return {"status": "succeeded", "item_id": item_id}
         except Exception as exc:
+            if gcash_browser_profile_id:
+                try:
+                    cleanup_config = dict(
+                        (gcash_browser_material or {}).get("config") or item_config
+                    )
+                    legacy_engine_bridge.run(
+                        "gcash.browser_cleanup",
+                        run_item_id=item_id,
+                        input_data={"profile_id": gcash_browser_profile_id},
+                        config=cleanup_config,
+                        timeout=120,
+                    )
+                except Exception as cleanup_exc:
+                    logger.log(
+                        f"GCash 登录环境清理失败: {type(cleanup_exc).__name__}",
+                        level="warning",
+                        detail={
+                            "stage": "gcash_browser_cleanup",
+                            "run_item_id": item_id,
+                        },
+                    )
+                gcash_browser_profile_id = ""
             if final_result.get("last_stage"):
                 final_result["failed_stage"] = final_result["last_stage"]
             if module_key == "upi" and upi_recorder is not None:

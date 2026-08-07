@@ -13,13 +13,15 @@ service = AccountChecksService()
 
 
 class _RefreshPlanBody(BaseModel):
-    """``POST /accounts/refresh-plan`` 请求体。
+    """订阅刷新请求体。
 
-    ``ids`` 为空时跑该 platform 全部账户；非空只跑指定 ID。
-    前端"刷新配额"按钮按勾选传 ids 实现"勾哪个刷哪个"。
+    ``ids`` 非空时只跑指定账号；流式接口可通过 ``candidates_only``
+    按 ``limit`` 检测 Free 候选账号。
     """
 
     ids: list[int] = Field(default_factory=list)
+    candidates_only: bool = False
+    limit: int = Field(default=50, ge=1, le=500)
 
 
 @router.post("/check-all")
@@ -51,9 +53,14 @@ def refresh_plan_stream(
     body: _RefreshPlanBody | None = None,
 ):
     ids = body.ids if body else []
+    candidates_only = bool(body and body.candidates_only and not ids)
 
     def events():
-        for event in service.refresh_plan_events(platform, account_ids=ids):
+        for event in service.refresh_plan_events(
+            platform,
+            account_ids=None if candidates_only else ids,
+            candidate_limit=body.limit if candidates_only and body else None,
+        ):
             yield json.dumps(event, ensure_ascii=False) + "\n"
 
     return StreamingResponse(

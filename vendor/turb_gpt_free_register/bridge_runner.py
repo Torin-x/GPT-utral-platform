@@ -1564,8 +1564,8 @@ def run_gcash(request: dict[str, Any]) -> dict[str, Any]:
                 error_code="gcash_cancelled",
             )
         proxy_index = attempt - 1
-        # Each account receives a rotated pool whose first entry is reserved
-        # for that account. Sequential retry slots preserve that isolation.
+        # Keep retries deterministic so each account stays on its reserved
+        # checkout/promotion pair instead of randomly crossing proxy routes.
         checkout_proxy = checkout_proxies[proxy_index % len(checkout_proxies)]
         promotion_proxy = promotion_proxies[proxy_index % len(promotion_proxies)]
         emit(
@@ -1656,6 +1656,86 @@ def run_gcash(request: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+@contextmanager
+def _gcash_request_proxy(
+    registration_proxy: str,
+    roxy_config: Any,
+    *,
+    local_proxy: str = "",
+):
+    """Route request-side checks through the same local chain as registration."""
+
+    proxy_chain = None
+    request_proxy = registration_proxy
+    try:
+        clash_proxy = str(
+            getattr(roxy_config, "ROXY_PROXY_CHAIN_CLASH_URL", "") or local_proxy or ""
+        ).strip()
+        if (
+            bool(getattr(roxy_config, "ROXY_PROXY_CHAIN_ENABLED", False))
+            or bool(local_proxy)
+        ) and clash_proxy and clash_proxy != registration_proxy:
+            from core.proxy_chain import BrowserProxyChain
+
+            proxy_chain = BrowserProxyChain(
+                upstream_proxy=registration_proxy,
+                clash_proxy=clash_proxy,
+            )
+            request_proxy = proxy_chain.start()
+        yield request_proxy
+    finally:
+        if proxy_chain is not None:
+            proxy_chain.close()
+
+
+def run_gcash_browser_login(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    configure_legacy_runtime(config)
+    from config import roxybrowser as roxy_config
+
+    _configure_roxy_registration(config, roxy_config)
+
+    email = str(data.get("email") or "").strip()
+    old_token = str(data.get("access_token") or "").strip()
+    registration_proxy = str(data.get("registration_proxy") or "").strip()
+    if not all((email, old_token, registration_proxy)):
+        raise ValueError("GCash browser login requires email, AT, and registration proxy")
+
+    from core import gcash_browser_checkout
+
+    mailbox = dict(data.get("mailbox") or {})
+    otp_provider = _explicit_mailbox_otp_provider(mailbox, email)
+    if str(mailbox.get("source") or "").strip().lower() == "icloud" and otp_provider is None:
+        raise ValueError("iCloud 账号缺少取件密钥，无法完成 GCash Roxy 登录")
+
+    def progress(stage: str, message: str, detail: dict[str, Any]) -> None:
+        emit(
+            "progress",
+            stage=str(stage or "gcash_browser_login"),
+            message=safe_message(message),
+            detail=dict(detail or {}),
+        )
+
+    with _gcash_request_proxy(
+        registration_proxy,
+        roxy_config,
+        local_proxy=str(config.get("local_proxy") or "").strip(),
+    ) as request_proxy:
+        result = gcash_browser_checkout.run_gcash_browser_login(
+            email=email,
+            old_access_token=old_token,
+            registration_proxy=registration_proxy,
+            request_proxy=request_proxy,
+            session_timeout=float(config.get("gcash_session_refresh_timeout") or 180),
+            headless=_config_bool(config.get("gcash_browser_headless", True)),
+            otp_provider=otp_provider,
+            progress=progress,
+            should_cancel=_CANCEL_REQUESTED.is_set,
+        )
+    return {"ok": True, "gcash_browser_login": result}
+
+
 def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
     data = dict(request.get("input") or {})
     config = dict(request.get("config") or {})
@@ -1669,6 +1749,8 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
     checkout_url = str(data.get("checkout_url") or "").strip()
     registration_proxy = str(data.get("registration_proxy") or "").strip()
     screenshot_path = str(data.get("screenshot_path") or "").strip()
+    profile_id = str(data.get("profile_id") or "").strip()
+    browser_connection = dict(data.get("browser_connection") or {})
     if not all((email, old_token, checkout_url, registration_proxy, screenshot_path)):
         raise ValueError(
             "GCash browser checkout requires email, AT, link, registration proxy, and screenshot path"
@@ -1681,53 +1763,28 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
     if str(mailbox.get("source") or "").strip().lower() == "icloud" and otp_provider is None:
         raise ValueError("iCloud 账号缺少取件密钥，无法完成 GCash Roxy 登录")
 
-    local_proxy = str(config.get("local_proxy") or "").strip()
-    proxy_chain = None
-    request_proxy = registration_proxy
-    try:
-        if local_proxy and local_proxy != registration_proxy:
-            from core.proxy_chain import BrowserProxyChain
+    def progress(stage: str, message: str, detail: dict[str, Any]) -> None:
+        emit(
+            "progress",
+            stage=str(stage or "gcash_browser_login"),
+            message=safe_message(message),
+            detail=dict(detail or {}),
+        )
 
-            emit(
-                "progress",
-                stage="gcash_proxy_chain_starting",
-                message="Starting the GCash browser proxy chain",
-                detail={"upstream": "configured", "global_proxy": local_proxy},
-            )
-            proxy_chain = BrowserProxyChain(
-                registration_proxy,
-                local_proxy,
-            )
-            try:
-                request_proxy = proxy_chain.start()
-            except Exception as exc:
-                raise RuntimeError(
-                    f"GCash browser proxy chain failed to start: {type(exc).__name__}: {exc}"
-                ) from exc
-            emit(
-                "progress",
-                stage="gcash_proxy_chain_ready",
-                message="GCash browser proxy chain is ready",
-                detail={"browser_proxy": request_proxy},
-            )
-
-        def progress(stage: str, message: str, detail: dict[str, Any]) -> None:
-            emit(
-                "progress",
-                stage=str(stage or "gcash_browser_login"),
-                message=safe_message(message),
-                detail=dict(detail or {}),
-            )
-
+    with _gcash_request_proxy(
+        registration_proxy,
+        roxy_config,
+        local_proxy=str(config.get("local_proxy") or "").strip(),
+    ) as request_proxy:
         result = gcash_browser_checkout.run_gcash_browser_checkout(
             email=email,
             old_access_token=old_token,
             checkout_url=checkout_url,
-            # Match Roxy registration: profile receives the provider proxy;
-            # only request-side preflight uses the local chained endpoint.
             registration_proxy=registration_proxy,
             request_proxy=request_proxy,
             screenshot_path=screenshot_path,
+            profile_id=profile_id,
+            browser_connection=browser_connection,
             poll_interval=float(config.get("gcash_at_poll_interval") or 10),
             payment_timeout=float(config.get("gcash_payment_timeout") or 3600),
             qr_timeout=float(config.get("gcash_qr_page_timeout") or 120),
@@ -1738,10 +1795,24 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
             progress=progress,
             should_cancel=_CANCEL_REQUESTED.is_set,
         )
-        return {"ok": True, "gcash_browser": result}
-    finally:
-        if proxy_chain is not None:
-            proxy_chain.close()
+    return {"ok": True, "gcash_browser": result}
+
+
+def run_gcash_browser_cleanup(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    profile_id = str(data.get("profile_id") or "").strip()
+    if not profile_id:
+        return {"ok": True, "cleaned": False}
+    configure_legacy_runtime(config)
+    from config import roxybrowser as roxy_config
+    from core.roxybrowser_client import RoxyBrowserClient
+
+    _configure_roxy_registration(config, roxy_config)
+    client = RoxyBrowserClient()
+    client.close_profile(profile_id)
+    client.delete_profile(profile_id)
+    return {"ok": True, "cleaned": True, "profile_id": profile_id}
 
 
 def run_gcash_show_browser(request: dict[str, Any]) -> dict[str, Any]:
@@ -3387,7 +3458,9 @@ OPERATIONS = {
     "kakao.extract": run_kakao,
     "ideal.extract": run_ideal,
     "gcash.extract": run_gcash,
+    "gcash.browser_login": run_gcash_browser_login,
     "gcash.browser_checkout": run_gcash_browser_checkout,
+    "gcash.browser_cleanup": run_gcash_browser_cleanup,
     "gcash.show_browser": run_gcash_show_browser,
     "paypal.extract": run_paypal,
     "kakao.subscription_cancel": run_kakao_subscription_cancel,

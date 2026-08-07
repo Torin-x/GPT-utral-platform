@@ -28,9 +28,12 @@ def reserve_gcash_proxy_assignments(
     canonical = canonical_gcash_config(config)
     count = max(0, int(account_count))
     if count <= 0:
-        return [], {"channel": {}, "promotion": {}}
+        return [], {"registration": {}, "channel": {}, "promotion": {}}
 
     pools = {
+        "registration": normalize_proxy_lines(
+            str(canonical.get("registration_proxy_pool") or "")
+        ),
         "channel": normalize_proxy_lines(
             str(canonical.get("gcash_checkout_proxy_pool") or "")
         ),
@@ -38,9 +41,16 @@ def reserve_gcash_proxy_assignments(
             str(canonical.get("gcash_promotion_proxy_pool") or "")
         ),
     }
-    for role, proxies in pools.items():
+    required_roles = ("channel", "promotion")
+    active_roles = tuple(
+        role for role in ("registration", *required_roles) if pools[role]
+    )
+    for role in required_roles:
+        proxies = pools[role]
         if not proxies:
             raise ValueError(f"GCash {role} proxy pool is empty")
+    for role in active_roles:
+        proxies = pools[role]
         if len(proxies) < count:
             raise ValueError(
                 f"GCash {role} proxy pool has {len(proxies)} records for "
@@ -55,13 +65,17 @@ def reserve_gcash_proxy_assignments(
                 pool="\n".join(pools[role]),
                 reserve_count=count,
             )
-            for role in ("channel", "promotion")
+            for role in active_roles
         ],
         module_key="gcash",
     )
     assignments: list[dict[str, Any]] = []
     for index in range(count):
         item_config = dict(canonical)
+        if "registration" in reservations:
+            item_config["registration_proxy_pool"] = _rotated_pool(
+                pools["registration"], reservations["registration"].start + index
+            )
         item_config["gcash_checkout_proxy_pool"] = _rotated_pool(
             pools["channel"], reservations["channel"].start + index
         )
@@ -80,6 +94,6 @@ def reserve_gcash_proxy_assignments(
             "reserved": count,
             "view_size": len(pools[role]),
         }
-        for role in ("channel", "promotion")
+        for role in active_roles
     }
     return assignments, usage
