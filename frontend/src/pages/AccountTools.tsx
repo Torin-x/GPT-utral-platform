@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Clipboard,
   Clock3,
+  Copy,
   Download,
   Ellipsis,
   FileJson2,
@@ -383,6 +384,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const [busyAction, setBusyAction] = useState('')
   const [subscriptionCheckCount, setSubscriptionCheckCount] = useState(50)
   const [subscriptionScan, setSubscriptionScan] = useState<SubscriptionScanState | null>(null)
+  const [subscriptionResults, setSubscriptionResults] = useState<Record<string, Record<string, any>>>({})
   const [exportFormat, setExportFormat] = useState<'cpa' | 'sub2api' | 'json'>('cpa')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [codexSettings, setCodexSettings] = useState<Record<string, any>>(() => {
@@ -432,6 +434,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     setMailPoolSource('all')
     setPage(1)
     setSelected(new Set())
+    setSubscriptionResults({})
     setLoadError('')
   }, [mode])
 
@@ -644,6 +647,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       `${candidateMode ? 'Subscription check' : 'Plan refresh'} in progress: 0/${expectedTotal}`,
     ), 'default')
     if (candidateMode) {
+      setSubscriptionResults({})
       setSubscriptionScan({
         running: true,
         completed: 0,
@@ -654,6 +658,12 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         plans: { free: 0, plus: 0, team: 0 },
         currentEmail: '',
         bannedEmails: [],
+      })
+    } else {
+      setSubscriptionResults((current) => {
+        const next = { ...current }
+        ids.forEach((id) => { next[String(id)] = { checking: true } })
+        return next
       })
     }
     setBusyAction('refresh-plan')
@@ -690,6 +700,8 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           const unauthorized = countValue(event.unauthorized)
           const item = event.item && typeof event.item === 'object' ? event.item : {}
           const email = String(item.email || item.account_id || '')
+          const accountId = String(item.account_id || '')
+          if (accountId) setSubscriptionResults((current) => ({ ...current, [accountId]: item }))
           const plans = {
             free: countValue(event.plans?.free),
             plus: countValue(event.plans?.plus),
@@ -734,6 +746,17 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       if (buffer.trim()) consume(buffer)
       const finalResult = finalResultRef.value
       if (!finalResult) throw new Error('The refresh progress stream ended before completion.')
+      const finalItems = Array.isArray(finalResult.items) ? finalResult.items : []
+      if (finalItems.length > 0) {
+        setSubscriptionResults((current) => {
+          const next = { ...current }
+          finalItems.forEach((item: any) => {
+            const accountId = String(item?.account_id || '')
+            if (accountId) next[accountId] = item
+          })
+          return next
+        })
+      }
       const finalTotal = countValue(finalResult.total)
       const success = countValue(finalResult.success ?? finalResult.updated)
       const failed = countValue(finalResult.failed ?? Math.max(0, finalTotal - success))
@@ -762,10 +785,40 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       ), failed ? 'warning' : 'success')
       await loadAccounts({ quiet: true })
     } catch (error) {
-      updateActivity(activityId, errorMessage(error), 'danger')
+      const message = errorMessage(error)
+      if (!candidateMode) {
+        setSubscriptionResults((current) => {
+          const next = { ...current }
+          ids.forEach((id) => {
+            if (next[String(id)]?.checking) next[String(id)] = { ok: false, error: message }
+          })
+          return next
+        })
+      }
+      updateActivity(activityId, message, 'danger')
       if (candidateMode) {
         setSubscriptionScan((current) => current ? { ...current, running: false } : current)
       }
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const copySelectedAccessTokens = async () => {
+    const ids = Array.from(selected).map(Number).filter(Number.isFinite)
+    if (ids.length === 0) return
+    setBusyAction('copy-selected-at')
+    try {
+      const { blob } = await apiDownload('/accounts/export/tokens', {
+        method: 'POST',
+        body: JSON.stringify({ platform: 'chatgpt', ids, select_all: false }),
+      })
+      const tokens = (await blob.text()).split(/\r?\n/).map((token) => token.trim()).filter(Boolean)
+      if (tokens.length === 0) throw new Error(text(language, '选中账号没有可复制的 Access Token。', 'No Access Token is available for the selected accounts.'))
+      await writeClipboard(tokens.join('\n'))
+      addActivity(text(language, `已复制 ${tokens.length} 个账号的 AT。`, `Copied AT for ${tokens.length} accounts.`), 'success')
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
     } finally {
       setBusyAction('')
     }
@@ -775,12 +828,16 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     const id = Number(item?.id || 0)
     if (!id) return
     setBusyAction(`verify-${id}`)
+    setSubscriptionResults((current) => ({ ...current, [String(id)]: { checking: true } }))
     try {
       const response = await apiFetch(`/workbenches/accounts/${id}/subscription/verify`, { method: 'POST' })
+      setSubscriptionResults((current) => ({ ...current, [String(id)]: { ...response, account_id: id, ok: true, plan: response?.plan || response?.plan_name } }))
       addActivity(text(language, `${item?.email || id} 订阅验证完成：${response?.plan_name || response?.plan || '-'}`, `${item?.email || id} subscription verified: ${response?.plan_name || response?.plan || '-'}`), 'success')
       await loadAccounts({ quiet: true })
     } catch (error) {
-      addActivity(errorMessage(error), 'danger')
+      const message = errorMessage(error)
+      setSubscriptionResults((current) => ({ ...current, [String(id)]: { account_id: id, ok: false, error: message } }))
+      addActivity(message, 'danger')
     } finally {
       setBusyAction('')
     }
@@ -1260,12 +1317,13 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       </div>
       <div className="max-h-[620px] overflow-auto">
         {loadError ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-red-500"><AlertCircle className="h-4 w-4" />{loadError}</div> : loading && items.length === 0 ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Loader2 className="h-4 w-4 animate-spin" />{text(language, '正在读取账号库…', 'Loading account library…')}</div> : directoryItems.length === 0 ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Inbox className="h-4 w-4" />{text(language, '没有符合当前筛选的账号。', 'No accounts match the current filters.')}</div> : (
-          <table className="w-full min-w-[1220px] text-sm">
+          <table className="w-full min-w-[1420px] text-sm">
             <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
               <tr className="border-b border-[var(--border)] text-left">
                 <th className="w-12 px-4 py-3"><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisible} className="checkbox-accent h-4 w-4" aria-label={text(language, '选择当前页', 'Select current page')} /></th>
                 <th className="px-4 py-3">{text(language, '账号', 'Account')}</th>
                 <th className="px-4 py-3">{text(language, '套餐 / 有效性', 'Plan / validity')}</th>
+                <th className="min-w-52 px-4 py-3">{text(language, '订阅验证', 'Subscription check')}</th>
                 <th className="px-4 py-3">{text(language, '账号状态', 'Account state')}</th>
                 <th className="min-w-64 px-4 py-3">Codex</th>
                 <th className="min-w-48 px-4 py-3">{text(language, '凭证 / 导出', 'Credentials / export')}</th>
@@ -1276,6 +1334,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
             <tbody>
               {directoryItems.map((item) => {
                 const id = String(item.id)
+                const subscriptionResult = subscriptionResults[id] || {}
                 const codex = item.latest_codex && typeof item.latest_codex === 'object' ? item.latest_codex : {}
                 const codexState = codexMeta(codex.status)
                 const planIsPlus = String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus'
@@ -1297,6 +1356,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                       <div className="flex flex-wrap gap-1.5"><Badge variant={planIsPlus ? 'success' : 'secondary'}>{planIsPlus ? 'Plus' : String(item.plan_state || 'unknown')}</Badge><Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge></div>
                       <div className="mt-1.5 text-xs text-[var(--text-muted)]">{item.plan_name || '-'}</div>
                     </td>
+                    <td className="px-4 py-3.5"><div className="flex items-center gap-1.5">{subscriptionResult.checking ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> : null}<Badge variant={subscriptionResult.checking ? 'warning' : subscriptionResult.ok ? String(subscriptionResult.plan || '').toLowerCase() === 'plus' ? 'success' : 'default' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionResult.ok ? String(subscriptionResult.plan || 'unknown') : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge></div>{subscriptionResult.checked_at ? <div className="mt-1.5 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}{subscriptionResult.error ? <div className="mt-1.5 max-w-64 whitespace-normal text-xs leading-5 text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}</td>
                     <td className="px-4 py-3.5"><Badge variant="secondary">{item.display_status || '-'}</Badge></td>
                     <td className="px-4 py-3.5">
                       <div className="flex flex-wrap items-center gap-1.5"><Badge variant={codexState.variant}>{text(language, codexState.zh, codexState.en)}</Badge>{codex.exportable ? <Badge variant="success">{text(language, '凭证完整', 'Complete')}</Badge> : codexState.value === 'succeeded' ? <Badge variant="warning">{text(language, '凭证不完整', 'Incomplete')}</Badge> : null}</div>
@@ -1466,6 +1526,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 </label>
               ) : null}
               <Button type="button" variant="outline" onClick={refreshPlans} disabled={busyAction === 'refresh-plan'}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : mode === 'filter' ? <ShieldCheck className="mr-2 h-4 w-4" /> : <RefreshCw className="mr-2 h-4 w-4" />}{mode === 'filter' ? text(language, '一键检测订阅', 'Check subscriptions') : text(language, '刷新套餐', 'Refresh plans')}</Button>
+              {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void copySelectedAccessTokens() }} disabled={Boolean(busyAction) || selected.size === 0}>{busyAction === 'copy-selected-at' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Copy className="mr-2 h-4 w-4" />}{text(language, `复制已选 AT (${selected.size})`, `Copy selected AT (${selected.size})`)}</Button> : null}
             </div>
           </div>
           {mode === 'filter' && subscriptionScan ? (

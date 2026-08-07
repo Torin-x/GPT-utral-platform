@@ -2002,6 +2002,9 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   const [loading, setLoading] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [codexRunning, setCodexRunning] = useState(false)
+  const [copyingAccessTokens, setCopyingAccessTokens] = useState(false)
+  const [verifyingSubscriptions, setVerifyingSubscriptions] = useState(false)
+  const [subscriptionResults, setSubscriptionResults] = useState<Record<string, Record<string, any>>>({})
   const [cancellingSubscriptionId, setCancellingSubscriptionId] = useState('')
   const [exportFormat, setExportFormat] = useState<'cpa' | 'sub2api'>('cpa')
   const [exporting, setExporting] = useState<'' | 'selected' | 'filtered'>('')
@@ -2076,6 +2079,106 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   }
 
   const clearAllSelected = () => onSelectedChange(new Set())
+
+  const copySelectedAccessTokens = async () => {
+    const ids = Array.from(selected).map(Number).filter(Number.isFinite)
+    if (ids.length === 0) return
+    setCopyingAccessTokens(true)
+    setActionMessage('')
+    try {
+      const { blob } = await apiDownload('/accounts/export/tokens', {
+        method: 'POST',
+        body: JSON.stringify({ platform: 'chatgpt', ids, select_all: false }),
+      })
+      const tokens = (await blob.text()).split(/\r?\n/).map((token) => token.trim()).filter(Boolean)
+      if (tokens.length === 0) throw new Error(text(language, '选中账号没有可复制的 Access Token', 'No Access Token is available for the selected accounts.'))
+      await writeClipboard(tokens.join('\n'))
+      setActionMessage(text(language, `已复制 ${tokens.length} 个账号的 AT`, `Copied AT for ${tokens.length} accounts.`))
+    } catch (caught) {
+      setActionMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setCopyingAccessTokens(false)
+    }
+  }
+
+  const verifySelectedSubscriptions = async () => {
+    const ids = Array.from(selected).map(Number).filter(Number.isFinite)
+    if (ids.length === 0) return
+    setVerifyingSubscriptions(true)
+    setActionMessage('')
+    setSubscriptionResults((current) => {
+      const next = { ...current }
+      ids.forEach((id) => { next[String(id)] = { checking: true } })
+      return next
+    })
+    try {
+      const response = await fetch(`${API_BASE}/accounts/refresh-plan/stream?platform=chatgpt`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
+        },
+        body: JSON.stringify({ ids }),
+      })
+      if (!response.ok) throw new Error(await response.text())
+      if (!response.body) throw new Error(text(language, '订阅验证进度流不可用', 'The subscription verification progress stream is unavailable.'))
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let finalResult: Record<string, any> = {}
+      const consume = (line: string) => {
+        if (!line.trim()) return
+        const event = JSON.parse(line) as Record<string, any>
+        if (event.type === 'progress' && event.item && typeof event.item === 'object') {
+          const id = String(event.item.account_id || '')
+          if (id) setSubscriptionResults((current) => ({ ...current, [id]: event.item }))
+        } else if (event.type === 'completed' && event.result && typeof event.result === 'object') {
+          finalResult = event.result
+        }
+      }
+      while (true) {
+        const { done, value } = await reader.read()
+        buffer += decoder.decode(value || new Uint8Array(), { stream: !done })
+        const lines = buffer.split('\n')
+        buffer = lines.pop() || ''
+        lines.forEach(consume)
+        if (done) break
+      }
+      consume(buffer)
+      const finalItems = Array.isArray(finalResult.items) ? finalResult.items : []
+      if (finalItems.length > 0) {
+        setSubscriptionResults((current) => {
+          const next = { ...current }
+          finalItems.forEach((result: any) => {
+            const id = String(result?.account_id || '')
+            if (id) next[id] = result
+          })
+          return next
+        })
+      }
+      const success = Number(finalResult.success ?? finalResult.updated ?? 0)
+      const failed = Number(finalResult.failed ?? Math.max(0, ids.length - success))
+      const unauthorized = Number(finalResult.unauthorized ?? 0)
+      setActionMessage(text(
+        language,
+        `订阅验证完成：成功 ${success}/${ids.length}${failed ? `，失败 ${failed}` : ''}${unauthorized ? `，401 ${unauthorized}` : ''}`,
+        `Subscription verification finished: ${success}/${ids.length} succeeded${failed ? `, ${failed} failed` : ''}${unauthorized ? `, ${unauthorized} unauthorized` : ''}`,
+      ))
+      await load()
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : String(caught)
+      setSubscriptionResults((current) => {
+        const next = { ...current }
+        ids.forEach((id) => {
+          if (next[String(id)]?.checking) next[String(id)] = { ok: false, error: message }
+        })
+        return next
+      })
+      setActionMessage(message)
+    } finally {
+      setVerifyingSubscriptions(false)
+    }
+  }
 
   const refreshPlans = async () => {
     const ids = (selected.size ? Array.from(selected) : visibleIds).map(Number).filter(Number.isFinite)
@@ -2257,6 +2360,12 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
           <Button type="button" variant="outline" size="sm" onClick={refreshPlans} disabled={refreshing || loading}>
             <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', refreshing && 'animate-spin')} />{text(language, '刷新套餐', 'Refresh plan')}
           </Button>
+          {selectable ? <Button type="button" variant="outline" size="sm" onClick={() => { void verifySelectedSubscriptions() }} disabled={verifyingSubscriptions || loading || selected.size === 0}>
+            {verifyingSubscriptions ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}{text(language, `一键验证订阅 (${selected.size})`, `Verify subscriptions (${selected.size})`)}
+          </Button> : null}
+          {selectable ? <Button type="button" variant="outline" size="sm" onClick={() => { void copySelectedAccessTokens() }} disabled={copyingAccessTokens || loading || selected.size === 0}>
+            {copyingAccessTokens ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Copy className="mr-1.5 h-3.5 w-3.5" />}{text(language, `复制已选 AT (${selected.size})`, `Copy selected AT (${selected.size})`)}
+          </Button> : null}
           {allowCodexFollowup ? <Button type="button" variant="outline" size="sm" onClick={runSelectedCodex} disabled={codexRunning || selected.size === 0}>
             {codexRunning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <FileKey2 className="mr-1.5 h-3.5 w-3.5" />}{text(language, '选中账号补跑 Codex', 'Run Codex for selected')}
           </Button> : null}
@@ -2312,7 +2421,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             {loading ? text(language, '载入账号…', 'Loading accounts…') : text(language, '没有匹配账号', 'No matching accounts')}
           </div>
         ) : (
-          <table className={cn('w-full', enhanced ? allowCodexFollowup ? 'min-w-[1240px] text-sm' : allowSubscriptionCancel ? 'min-w-[1120px] text-sm' : 'min-w-[980px] text-sm' : 'text-xs')}>
+          <table className={cn('w-full', enhanced ? allowCodexFollowup ? 'min-w-[1360px] text-sm' : allowSubscriptionCancel ? 'min-w-[1240px] text-sm' : 'min-w-[1100px] text-sm' : 'text-xs')}>
             <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
               <tr className="border-b border-[var(--border)]">
                 <th className="w-9 px-3 py-2 text-left">
@@ -2320,6 +2429,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 </th>
                 <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '账号', 'Account')}</th>
                 {enhanced ? <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '套餐', 'Plan')}</th> : null}
+                {enhanced ? <th className="min-w-32 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '订阅验证', 'Subscription check')}</th> : null}
                 {enhanced ? <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '有效性', 'Validity')}</th> : null}
                 <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '状态', 'Status')}</th>
                 {allowCodexFollowup ? <th className="min-w-56 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, 'Codex 补跑', 'Codex follow-up')}</th> : null}
@@ -2331,6 +2441,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             <tbody>
               {items.map((item) => {
                 const id = String(item.id)
+                const subscriptionResult = subscriptionResults[id] || {}
                 const latestWorkflow = item.latest_workflow && typeof item.latest_workflow === 'object' ? item.latest_workflow : {}
                 const workflowStatus = getUpiWorkflowStatus(latestWorkflow.status)
                 const workflowLabel = latestWorkflow.label || text(language, workflowStatus.zh, workflowStatus.en)
@@ -2389,6 +2500,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                       <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{shortId(id)}</div>
                     </td>
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'success' : 'secondary'}>{String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'Plus' : String(item.plan_state || 'Unknown')}</Badge></td> : null}
+                    {enhanced ? <td className="px-3 py-2.5 align-top"><Badge variant={subscriptionResult.checking ? 'warning' : subscriptionResult.ok ? 'success' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionResult.ok ? String(subscriptionResult.plan || item.plan_state || 'Unknown') : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge>{subscriptionResult.checked_at ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}{subscriptionResult.error ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}</td> : null}
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge></td> : null}
                     <td className="px-3 py-2.5"><Badge variant={selectionBlocked ? 'danger' : 'secondary'}>{selectionBlocked ? upiPoolLabel || text(language, '提链失败', 'Link failed') : item.display_status || item.plan_state || '-'}</Badge>{selectionBlocked ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={selectionReason}>{selectionReason || text(language, '当前不可选择', 'Selection disabled')}</div> : null}</td>
                     {allowCodexFollowup ? (
