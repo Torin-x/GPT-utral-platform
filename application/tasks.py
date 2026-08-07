@@ -2430,6 +2430,7 @@ def _execute_subscription_verify_task(payload: dict[str, Any], logger: TaskLogge
     from application.account_checks import AccountChecksService
 
     final_result: dict[str, Any] | None = None
+    progress_items: dict[int, dict[str, Any]] = {}
     for event in AccountChecksService().refresh_plan_events(
         "chatgpt",
         account_ids=account_ids,
@@ -2437,6 +2438,10 @@ def _execute_subscription_verify_task(payload: dict[str, Any], logger: TaskLogge
     ):
         if event.get("type") == "progress":
             item = dict(event.get("item") or {})
+            account_id = int(item.get("account_id") or 0)
+            if account_id > 0:
+                progress_items[account_id] = item
+            logger.set_current_email(str(item.get("email") or account_id or ""))
             if item.get("ok"):
                 logger.record_success()
                 logger.log(
@@ -2454,8 +2459,23 @@ def _execute_subscription_verify_task(payload: dict[str, Any], logger: TaskLogge
                 int(event.get("completed") or 0),
                 int(event.get("total") or len(account_ids)),
             )
+            logger.set_result_data(
+                {
+                    "total": int(event.get("total") or len(account_ids)),
+                    "success": int(event.get("success") or 0),
+                    "failed": int(event.get("failed") or 0),
+                    "unauthorized": int(event.get("unauthorized") or 0),
+                    "timed_out": int(event.get("timed_out") or 0),
+                    "plans": dict(event.get("plans") or {}),
+                    "items": list(progress_items.values()),
+                }
+            )
         elif event.get("type") == "completed":
             final_result = dict(event.get("result") or {})
 
+    if final_result is None:
+        final_result = {}
+    if not isinstance(final_result.get("items"), list):
+        final_result["items"] = list(progress_items.values())
     logger.set_result_data(final_result or {})
     logger.finish(TASK_STATUS_SUCCEEDED)
