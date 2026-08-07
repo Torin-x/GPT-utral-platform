@@ -62,6 +62,77 @@ def _cookie_value(driver, name: str) -> str:
     return ""
 
 
+def _chatgpt_session_material(driver) -> dict:
+    """Capture the live Selenium cookie jar before the Roxy profile is removed."""
+
+    raw_cookies = [
+        dict(item)
+        for item in (driver.get_cookies() or [])
+        if isinstance(item, dict)
+        and str(item.get("name") or "").strip()
+        and str(item.get("value") or "")
+    ]
+    cookies = []
+    for raw in raw_cookies:
+        cookie = {
+            "name": str(raw.get("name") or "").strip(),
+            "value": str(raw.get("value") or ""),
+            "domain": str(raw.get("domain") or ".chatgpt.com").strip(),
+            "path": str(raw.get("path") or "/"),
+            "httpOnly": bool(raw.get("httpOnly")),
+            "secure": bool(raw.get("secure", True)),
+        }
+        expiry = raw.get("expiry")
+        if expiry not in (None, ""):
+            try:
+                cookie["expires"] = float(expiry)
+            except (TypeError, ValueError):
+                pass
+        same_site = str(raw.get("sameSite") or "").strip().title()
+        if same_site in {"Strict", "Lax", "None"}:
+            cookie["sameSite"] = same_site
+        cookies.append(cookie)
+
+    session_token = next(
+        (
+            str(item.get("value") or "")
+            for item in cookies
+            if str(item.get("name") or "")
+            in {
+                "__Secure-next-auth.session-token",
+                "__Secure-authjs.session-token",
+            }
+        ),
+        "",
+    )
+    if not session_token:
+        for prefix in (
+            "__Secure-next-auth.session-token.",
+            "__Secure-authjs.session-token.",
+        ):
+            chunks = sorted(
+                (
+                    (int(str(item.get("name") or "")[len(prefix):]), str(item.get("value") or ""))
+                    for item in cookies
+                    if str(item.get("name") or "").startswith(prefix)
+                    and str(item.get("name") or "")[len(prefix):].isdigit()
+                ),
+                key=lambda item: item[0],
+            )
+            if chunks:
+                session_token = "".join(value for _, value in chunks)
+                break
+
+    cookie_header = "; ".join(
+        f"{item['name']}={item['value']}" for item in cookies
+    )
+    return {
+        "storage_state": {"cookies": cookies, "origins": []},
+        "session_token": session_token,
+        "cookies": cookie_header,
+    }
+
+
 def _ensure_chatgpt_device_id(driver) -> str:
     device_id = _cookie_value(driver, "oai-did")
     if device_id:
@@ -2972,24 +3043,23 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
         logger.info("[Roxy注册] 已拿到 accessToken：%s", email)
         _check_manual_stop()
 
-        session_store_summary = None
-        try:
-            from core.chatgpt_session_state import capture_chatgpt_session_state
-
-            session_store_summary = capture_chatgpt_session_state(
-                driver,
-                email,
-                session_info,
-                source="roxy_registration",
-            )
-            logger.info(
-                "[Roxy注册] 已保存可续签登录态：%s cookies=%s",
-                email,
-                session_store_summary.get("has_storage_state_json"),
-            )
-        except Exception as exc:
-            # AT 已获取时不因本地 SessionStore 异常判定注册失败；401 续签会回退到登录。
-            logger.warning("[Roxy注册] 保存续签登录态失败：%s: %s", type(exc).__name__, str(exc)[:240])
+        session_material = _chatgpt_session_material(driver)
+        if not session_material.get("cookies"):
+            raise RuntimeError("Roxy 注册已取得 AT，但清理 Profile 前没有捕获到登录 Cookie")
+        session_store_summary = {
+            "source": "roxy_registration",
+            "cookie_count": len(
+                dict(session_material.get("storage_state") or {}).get("cookies") or []
+            ),
+            "has_storage_state_json": True,
+            "has_session_token": bool(session_material.get("session_token")),
+        }
+        logger.info(
+            "[Roxy注册] 清理 Profile 前已捕获续签登录态：%s cookies=%s session_token=%s",
+            email,
+            session_store_summary["cookie_count"],
+            session_store_summary["has_session_token"],
+        )
 
         if _twofa_cfg.ENABLE_2FA:
             logger.warning("[Roxy注册] 当前 Roxy 自动化路径暂不执行 2FA 设置，已跳过")
@@ -3021,6 +3091,19 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
         except Exception as exc:
             codex_result = {"status": "failed", "ok": False, "message": f"{type(exc).__name__}: {str(exc)[:180]}"}
 
+        registration_extra = {
+            "user": session_info.get("user"),
+            "account": session_info.get("account"),
+            "expires": session_info.get("expires"),
+            "roxybrowser": {"profile_id": opened.profile_id, "open_result": opened.raw},
+            "registration_password": openai_password,
+            "proxy_used": proxy or "",
+            "storage_state": session_material["storage_state"],
+            "session_token": session_material["session_token"],
+            "cookies": session_material["cookies"],
+            "chatgpt_session_store": session_store_summary,
+            "codex": codex_result,
+        }
         account_id = save_account_data(
             email=email,
             access_token=access_token,
@@ -3028,15 +3111,7 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             email_source=resolve_email_source(email),
             proxy_used=proxy or None,
             batch_dir=batch_dir,
-            extra={
-                "user": session_info.get("user"),
-                "account": session_info.get("account"),
-                "expires": session_info.get("expires"),
-                "roxybrowser": {"profile_id": opened.profile_id, "open_result": opened.raw},
-                "registration_password": openai_password,
-                "chatgpt_session_store": session_store_summary,
-                "codex": codex_result,
-            },
+            extra=registration_extra,
         )
         codex_ok = codex_result.get("ok") or codex_result.get("status") == "skipped"
         return {
@@ -3044,6 +3119,10 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             "email": email,
             "account_id": account_id,
             "access_token": access_token,
+            "session": session_info,
+            "session_token": session_material["session_token"],
+            "cookies": session_material["cookies"],
+            "extra": registration_extra,
             "totp_secret": totp_secret,
             "codex": codex_result,
             "error": None if codex_ok else f"Codex 未完成: {codex_result.get('message')}",

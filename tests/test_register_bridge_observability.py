@@ -52,6 +52,83 @@ def test_roxy_driver_prefers_remote_webdriver_endpoint(monkeypatch):
     assert driver.command_executor == "http://127.0.0.1:4444/wd/hub"
 
 
+def test_roxy_registration_captures_session_token_and_cookie_jar():
+    # The helper under test does not need TOTP; keep this unit test independent
+    # from the optional registration-time pyotp dependency.
+    sys.modules.setdefault("pyotp", SimpleNamespace())
+    roxy_registration = _load_vendor_roxy_registration()
+
+    class Driver:
+        @staticmethod
+        def get_cookies():
+            return [
+                {
+                    "name": "__Secure-next-auth.session-token.1",
+                    "value": "PART_B",
+                    "domain": ".chatgpt.com",
+                    "path": "/",
+                    "secure": True,
+                    "httpOnly": True,
+                },
+                {
+                    "name": "__Secure-next-auth.session-token.0",
+                    "value": "PART_A",
+                    "domain": ".chatgpt.com",
+                    "path": "/",
+                    "secure": True,
+                    "httpOnly": True,
+                },
+                {
+                    "name": "oai-did",
+                    "value": "device-id",
+                    "domain": ".chatgpt.com",
+                    "path": "/",
+                },
+            ]
+
+    material = roxy_registration._chatgpt_session_material(Driver())
+
+    assert material["session_token"] == "PART_APART_B"
+    assert "oai-did=device-id" in material["cookies"]
+    assert len(material["storage_state"]["cookies"]) == 3
+
+
+def test_registration_session_material_accepts_direct_roxy_fields():
+    from vendor.turb_gpt_free_register import bridge_runner
+
+    material = bridge_runner._registration_session_material(
+        {"accessToken": "AT", "sessionToken": "SESSION_FROM_PAYLOAD"},
+        {
+            "session_token": "SESSION_DIRECT",
+            "cookies": "oai-did=device; cf_clearance=clearance",
+        },
+    )
+
+    assert material["session_token"] == "SESSION_DIRECT"
+    assert material["cookies"] == "oai-did=device; cf_clearance=clearance"
+    assert '"accessToken":"AT"' in material["session"]
+
+
+def test_session_refresh_cookie_normalizer_reconstructs_chunked_token():
+    from vendor.turb_gpt_free_register import bridge_runner
+
+    assert "chatgpt.session.refresh_from_token" in bridge_runner.OPERATIONS
+    cookies = bridge_runner._session_refresh_browser_cookies(
+        {
+            "cookies": (
+                "__Secure-next-auth.session-token.1=part-b; "
+                "__Secure-next-auth.session-token.0=part-a; oai-did=device"
+            )
+        }
+    )
+
+    assert {item["name"] for item in cookies} == {
+        "__Secure-next-auth.session-token.0",
+        "__Secure-next-auth.session-token.1",
+        "oai-did",
+    }
+
+
 def test_register_bridge_instrumentation_emits_core_phases_and_restores(monkeypatch):
     original_path = list(sys.path)
     try:

@@ -629,25 +629,28 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     })
   }
 
-  const refreshPlans = async () => {
-    const candidateMode = mode === 'filter'
-    const ids = candidateMode
-      ? []
-      : (selected.size ? Array.from(selected) : visibleIds).map(Number).filter(Number.isFinite)
+  const refreshPlans = async (scope: 'selection' | 'page_prefix' = 'selection') => {
     const requestedCount = Math.max(1, Math.min(Math.trunc(subscriptionCheckCount || 50), 500))
-    if (!candidateMode && ids.length === 0) {
+    const visibleAccountIds = visibleIds.map(Number).filter(Number.isFinite)
+    const ids = scope === 'page_prefix'
+      ? visibleAccountIds.slice(0, requestedCount)
+      : (selected.size ? Array.from(selected) : visibleIds).map(Number).filter(Number.isFinite)
+    if (ids.length === 0) {
       addActivity(text(language, '当前没有可刷新的账号。', 'No accounts are available to refresh.'), 'warning')
       return
     }
-    if (candidateMode) setSubscriptionCheckCount(requestedCount)
-    const expectedTotal = candidateMode ? requestedCount : ids.length
+    const expectedTotal = ids.length
     const activityId = addActivity(text(
       language,
-      `${candidateMode ? '订阅检测' : '套餐刷新'}中：0/${expectedTotal}`,
-      `${candidateMode ? 'Subscription check' : 'Plan refresh'} in progress: 0/${expectedTotal}`,
+      `套餐刷新中：0/${expectedTotal}`,
+      `Plan refresh in progress: 0/${expectedTotal}`,
     ), 'default')
-    if (candidateMode) {
-      setSubscriptionResults({})
+    setSubscriptionResults((current) => {
+      const next = { ...current }
+      ids.forEach((id) => { next[String(id)] = { checking: true } })
+      return next
+    })
+    if (mode === 'filter') {
       setSubscriptionScan({
         running: true,
         completed: 0,
@@ -659,12 +662,6 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         currentEmail: '',
         bannedEmails: [],
       })
-    } else {
-      setSubscriptionResults((current) => {
-        const next = { ...current }
-        ids.forEach((id) => { next[String(id)] = { checking: true } })
-        return next
-      })
     }
     setBusyAction('refresh-plan')
     try {
@@ -674,9 +671,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           'Content-Type': 'application/json',
           ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
         },
-        body: JSON.stringify(candidateMode
-          ? { candidates_only: true, limit: requestedCount }
-          : { ids }),
+        body: JSON.stringify({ ids }),
       })
       if (!response.ok) throw new Error(await response.text())
       if (!response.body) throw new Error('The refresh progress stream is unavailable.')
@@ -689,9 +684,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         const event = JSON.parse(line) as Record<string, any>
         if (event.type === 'started') {
           const total = countValue(event.total)
-          if (candidateMode) {
-            setSubscriptionScan((current) => current ? { ...current, total } : current)
-          }
+          if (mode === 'filter') setSubscriptionScan((current) => current ? { ...current, total } : current)
         } else if (event.type === 'progress') {
           const completed = countValue(event.completed)
           const total = countValue(event.total) || expectedTotal
@@ -707,29 +700,19 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
             plus: countValue(event.plans?.plus),
             team: countValue(event.plans?.team),
           }
-          if (candidateMode) {
+          if (mode === 'filter') {
             setSubscriptionScan((current) => {
               const bannedEmails = current?.bannedEmails || []
               const nextBanned = item.error_code === 'unauthorized' && email && !bannedEmails.includes(email)
                 ? [...bannedEmails, email]
                 : bannedEmails
-              return {
-                running: true,
-                completed,
-                total,
-                success,
-                failed,
-                unauthorized,
-                plans,
-                currentEmail: email,
-                bannedEmails: nextBanned,
-              }
+              return { running: true, completed, total, success, failed, unauthorized, plans, currentEmail: email, bannedEmails: nextBanned }
             })
           }
           updateActivity(activityId, text(
             language,
-            `${candidateMode ? '订阅检测' : '套餐刷新'}中：${completed}/${total}，当前 ${email || '-'}，成功 ${success}，失败 ${failed}${unauthorized ? `，401 封禁 ${unauthorized}` : ''}`,
-            `${candidateMode ? 'Subscription check' : 'Plan refresh'} in progress: ${completed}/${total}, current ${email || '-'}, ${success} succeeded, ${failed} failed${unauthorized ? `, ${unauthorized} banned by 401` : ''}`,
+            `套餐刷新中：${completed}/${total}，当前 ${email || '-'}，成功 ${success}，失败 ${failed}${unauthorized ? `，401 封禁 ${unauthorized}` : ''}`,
+            `Plan refresh in progress: ${completed}/${total}, current ${email || '-'}, ${success} succeeded, ${failed} failed${unauthorized ? `, ${unauthorized} banned by 401` : ''}`,
           ), 'default')
         } else if (event.type === 'completed') {
           finalResultRef.value = event.result && typeof event.result === 'object' ? event.result : null
@@ -761,7 +744,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       const success = countValue(finalResult.success ?? finalResult.updated)
       const failed = countValue(finalResult.failed ?? Math.max(0, finalTotal - success))
       const unauthorized = countValue(finalResult.unauthorized)
-      if (candidateMode) {
+      if (mode === 'filter') {
         setSubscriptionScan((current) => ({
           running: false,
           completed: finalTotal,
@@ -780,25 +763,21 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       }
       updateActivity(activityId, text(
         language,
-        `${candidateMode ? '订阅检测' : '套餐刷新'}完成：成功 ${success}/${finalTotal}${failed ? `，失败 ${failed}` : ''}${unauthorized ? `，401 封禁并剔除 ${unauthorized}` : ''}`,
-        `${candidateMode ? 'Subscription check' : 'Plan refresh'} finished: ${success}/${finalTotal} succeeded${failed ? `, ${failed} failed` : ''}${unauthorized ? `, ${unauthorized} banned by 401 and excluded` : ''}`,
+        `套餐刷新完成：成功 ${success}/${finalTotal}${failed ? `，失败 ${failed}` : ''}${unauthorized ? `，401 封禁并剔除 ${unauthorized}` : ''}`,
+        `Plan refresh finished: ${success}/${finalTotal} succeeded${failed ? `, ${failed} failed` : ''}${unauthorized ? `, ${unauthorized} banned and excluded` : ''}`,
       ), failed ? 'warning' : 'success')
       await loadAccounts({ quiet: true })
     } catch (error) {
       const message = errorMessage(error)
-      if (!candidateMode) {
-        setSubscriptionResults((current) => {
-          const next = { ...current }
-          ids.forEach((id) => {
-            if (next[String(id)]?.checking) next[String(id)] = { ok: false, error: message }
-          })
-          return next
+      setSubscriptionResults((current) => {
+        const next = { ...current }
+        ids.forEach((id) => {
+          if (next[String(id)]?.checking) next[String(id)] = { ok: false, error: message }
         })
-      }
+        return next
+      })
       updateActivity(activityId, message, 'danger')
-      if (candidateMode) {
-        setSubscriptionScan((current) => current ? { ...current, running: false } : current)
-      }
+      if (mode === 'filter') setSubscriptionScan((current) => current ? { ...current, running: false } : current)
     } finally {
       setBusyAction('')
     }
@@ -1510,7 +1489,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
               <Button type="button" variant="outline" onClick={() => setSettingsOpen(true)}><Settings2 className="mr-2 h-4 w-4" />{text(language, '补跑参数', 'Follow-up settings')}</Button>
               {mode === 'filter' ? (
                 <label className="flex shrink-0 items-center gap-2 text-sm text-[var(--text-secondary)]">
-                  <span className="whitespace-nowrap">{text(language, '检测数量', 'Check count')}</span>
+                  <span className="whitespace-nowrap">{text(language, '当前页前 N 个', 'Current page first N')}</span>
                   <input
                     type="number"
                     min={1}
@@ -1521,11 +1500,12 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                     onBlur={() => setSubscriptionCheckCount(Math.max(1, Math.min(Math.trunc(subscriptionCheckCount || 50), 500)))}
                     disabled={busyAction === 'refresh-plan'}
                     className="control-surface h-10 w-24 px-3 text-center"
-                    aria-label={text(language, '订阅检测数量', 'Subscription check count')}
+                    aria-label={text(language, '当前页前 N 个账号数量', 'Number of accounts from current page')}
                   />
                 </label>
               ) : null}
-              <Button type="button" variant="outline" onClick={refreshPlans} disabled={busyAction === 'refresh-plan'}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : mode === 'filter' ? <ShieldCheck className="mr-2 h-4 w-4" /> : <RefreshCw className="mr-2 h-4 w-4" />}{mode === 'filter' ? text(language, '一键检测订阅', 'Check subscriptions') : text(language, '刷新套餐', 'Refresh plans')}</Button>
+              <Button type="button" variant="outline" onClick={() => { void refreshPlans('selection') }} disabled={busyAction === 'refresh-plan'}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '刷新套餐', 'Refresh plans')}</Button>
+              {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshPlans('page_prefix') }} disabled={busyAction === 'refresh-plan' || visibleIds.length === 0}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '刷新当前页前 N 个', 'Refresh current page first N')}</Button> : null}
               {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void copySelectedAccessTokens() }} disabled={Boolean(busyAction) || selected.size === 0}>{busyAction === 'copy-selected-at' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Copy className="mr-2 h-4 w-4" />}{text(language, `复制已选 AT (${selected.size})`, `Copy selected AT (${selected.size})`)}</Button> : null}
             </div>
           </div>
@@ -1534,10 +1514,10 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
               <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                 <div className="flex min-w-0 items-center gap-2 text-[var(--text-secondary)]">
                   {subscriptionScan.running ? <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent)]" /> : <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" />}
-                  <span className="font-medium text-[var(--text-primary)]">{text(language, '订阅检测进度', 'Subscription check progress')}</span>
+                  <span className="font-medium text-[var(--text-primary)]">{text(language, '套餐刷新进度', 'Plan refresh progress')}</span>
                   <span>{subscriptionScan.completed} / {subscriptionScan.total}</span>
                 </div>
-                <span className="max-w-full truncate font-mono text-xs text-[var(--text-muted)]" title={subscriptionScan.currentEmail}>{subscriptionScan.currentEmail || text(language, '等待检测账号', 'Waiting for an account')}</span>
+                <span className="max-w-full truncate font-mono text-xs text-[var(--text-muted)]" title={subscriptionScan.currentEmail}>{subscriptionScan.currentEmail || text(language, '等待刷新账号', 'Waiting for an account')}</span>
               </div>
               <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-input)]" role="progressbar" aria-valuemin={0} aria-valuemax={Math.max(1, subscriptionScan.total)} aria-valuenow={subscriptionScan.completed}>
                 <div className="h-full bg-[var(--accent)] transition-[width] duration-300" style={{ width: `${subscriptionScan.total ? Math.min(100, subscriptionScan.completed / subscriptionScan.total * 100) : 0}%` }} />

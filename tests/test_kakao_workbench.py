@@ -1114,6 +1114,153 @@ def test_headless_session_refresh_persists_new_at_session_and_cookies(monkeypatc
         )
 
 
+def test_session_refresh_prefers_saved_session_token_before_login(monkeypatch):
+    from application.workbench_pipeline import _refresh_chatgpt_session_headless
+
+    old_token = _access_token("same-account")
+    new_token = _access_token("same-account")
+    with Session(db_module.engine) as session:
+        account = AccountModel(
+            platform="chatgpt",
+            email="refresh-token@example.com",
+            password="",
+        )
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        account_id = int(account.id)
+        patch_account_graph(
+            session,
+            account,
+            primary_token=old_token,
+            credential_updates={
+                "session_token": "saved-session-token",
+                "cookies": "oai-did=saved-device",
+                "session": '{"accessToken":"old"}',
+            },
+            summary_updates={"legacy_extra": {}},
+        )
+        session.commit()
+
+    bridge_calls = []
+
+    def fake_bridge_run(operation, **kwargs):
+        bridge_calls.append((operation, kwargs))
+        assert operation == "chatgpt.session.refresh_from_token"
+        assert kwargs["input_data"]["session_token"] == "saved-session-token"
+        assert kwargs["input_data"]["cookies"] == "oai-did=saved-device"
+        return {
+            "ok": True,
+            "session_refresh": {
+                "access_token": new_token,
+                "session": '{"accessToken":"new"}',
+                "session_token": "renewed-session-token",
+                "cookies": "oai-did=renewed-device",
+                "driver": "session_token_browser",
+                "extra": {
+                    "registration_driver": "session_token_browser",
+                    "storage_state": {"cookies": []},
+                },
+            },
+        }
+
+    monkeypatch.setattr(
+        "application.workbench_pipeline.legacy_engine_bridge.run",
+        fake_bridge_run,
+    )
+
+    class Logger:
+        @staticmethod
+        def log(*_args, **_kwargs):
+            return None
+
+    refreshed = _refresh_chatgpt_session_headless(
+        account_id=account_id,
+        email="refresh-token@example.com",
+        config={"registration_proxy_pool": "http://register.example:8080"},
+        run_item_id=0,
+        logger=Logger(),
+    )
+
+    assert [item[0] for item in bridge_calls] == [
+        "chatgpt.session.refresh_from_token"
+    ]
+    assert refreshed["driver"] == "session_token_browser"
+    with Session(db_module.engine) as session:
+        graph = load_account_graphs(session, [account_id])[account_id]
+        credentials = {
+            item["key"]: item["value"]
+            for item in graph["credentials"]
+            if item["scope"] == "platform"
+        }
+        assert credentials["session_token"] == "renewed-session-token"
+        assert graph["overview"]["legacy_extra"]["session_refresh_driver"] == (
+            "session_token_browser"
+        )
+
+
+def test_subscription_401_refreshes_at_and_retries_once(monkeypatch):
+    from services.legacy_engine_bridge import LegacyBridgeError
+
+    WorkbenchesRepository().save_profile(
+        "kakao",
+        {"registration_proxy_pool": "http://register.example:8080"},
+    )
+    with Session(db_module.engine) as session:
+        account = AccountModel(
+            platform="chatgpt",
+            email="verify-refresh@example.com",
+            password="",
+        )
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        account_id = int(account.id)
+        patch_account_graph(
+            session,
+            account,
+            primary_token="expired-token",
+            credential_updates={"session_token": "saved-session-token"},
+        )
+        session.commit()
+
+    checked_tokens = []
+
+    def fake_bridge_run(operation, **kwargs):
+        assert operation == "upi.subscription"
+        checked_tokens.append(kwargs["input_data"]["access_token"])
+        if len(checked_tokens) == 1:
+            raise LegacyBridgeError("HTTP 401 unauthorized")
+        return {
+            "ok": True,
+            "subscription": {
+                "status": "plus",
+                "source": "subscriptions",
+                "account_id": "same-account",
+                "active": True,
+                "route": "channel_via_local",
+            },
+        }
+
+    monkeypatch.setattr(
+        "application.workbenches.legacy_engine_bridge.run",
+        fake_bridge_run,
+    )
+    monkeypatch.setattr(
+        "application.workbench_pipeline._refresh_chatgpt_session_headless",
+        lambda **_kwargs: {
+            "access_token": "refreshed-token",
+            "driver": "session_token_browser",
+        },
+    )
+
+    response = WorkbenchesService().verify_account_subscription(account_id)
+
+    assert checked_tokens == ["expired-token", "refreshed-token"]
+    assert response["plan"] == "plus"
+    assert any(item["status"] == "token_refreshed" for item in response["attempts"])
+
+
 def test_manual_session_refresh_returns_safe_metadata(monkeypatch):
     WorkbenchesRepository().save_profile(
         "kakao",
