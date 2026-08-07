@@ -11,6 +11,7 @@ from application.tasks import create_subscription_verify_task, execute_task
 from application.workbenches import (
     SubscriptionVerificationError,
     WorkbenchesService,
+    _subscription_proxy_candidates,
 )
 from core import db as db_module
 from core.db import AccountCredentialModel, AccountModel, AccountOverviewModel
@@ -79,6 +80,10 @@ def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
         proxy_used=stale_proxy,
     )
     calls: list[dict] = []
+    monkeypatch.setattr(
+        "application.workbenches.random.sample",
+        lambda values, count: list(values)[:count],
+    )
 
     def fake_bridge(operation, **kwargs):
         assert operation == "upi.subscription"
@@ -116,6 +121,37 @@ def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
         assert overview is not None
         assert overview.validity_status == "valid"
         assert overview.get_summary()["legacy_extra"]["proxy_used"] == pool_proxy
+
+
+def test_subscription_proxy_fallbacks_are_sampled_from_pool(monkeypatch):
+    sampled: dict[str, object] = {}
+
+    def fake_sample(values, count):
+        sampled["values"] = list(values)
+        sampled["count"] = count
+        return list(values)[-count:]
+
+    monkeypatch.setattr("application.workbenches.random.sample", fake_sample)
+    result = _subscription_proxy_candidates(
+        "http://account.example:8080",
+        "\n".join(f"http://pool-{index}.example:8080" for index in range(6)),
+        max_attempts=3,
+    )
+
+    assert result == [
+        "http://account.example:8080",
+        "http://pool-4.example:8080",
+        "http://pool-5.example:8080",
+    ]
+    assert sampled["count"] == 2
+    assert sampled["values"] == [
+        "http://pool-0.example:8080",
+        "http://pool-1.example:8080",
+        "http://pool-2.example:8080",
+        "http://pool-3.example:8080",
+        "http://pool-4.example:8080",
+        "http://pool-5.example:8080",
+    ]
 
 
 def test_subscription_route_failures_preserve_last_known_state(monkeypatch):
