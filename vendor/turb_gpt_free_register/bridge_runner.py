@@ -1684,15 +1684,8 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
     local_proxy = str(config.get("local_proxy") or "").strip()
     proxy_chain = None
     request_proxy = registration_proxy
-    browser_proxy = registration_proxy
     try:
         if local_proxy and local_proxy != registration_proxy:
-            # Roxy's Chrome must use the same chained route as the preflight
-            # request.  A BrowserProxyChain exposes a local HTTP CONNECT
-            # endpoint that Roxy can configure, while still negotiating the
-            # provider proxy through the project-wide proxy.
-            import socket
-
             from core.proxy_chain import BrowserProxyChain
 
             emit(
@@ -1701,15 +1694,9 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
                 message="Starting the GCash browser proxy chain",
                 detail={"upstream": "configured", "global_proxy": local_proxy},
             )
-            roxy_proxy_host = socket.gethostbyname(socket.gethostname())
-            if not roxy_proxy_host or roxy_proxy_host.startswith("127."):
-                raise RuntimeError(
-                    "GCash browser proxy chain could not determine a Roxy-visible local IPv4 address"
-                )
             proxy_chain = BrowserProxyChain(
                 registration_proxy,
                 local_proxy,
-                listen_host=roxy_proxy_host,
             )
             try:
                 request_proxy = proxy_chain.start()
@@ -1717,7 +1704,6 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
                 raise RuntimeError(
                     f"GCash browser proxy chain failed to start: {type(exc).__name__}: {exc}"
                 ) from exc
-            browser_proxy = request_proxy
             emit(
                 "progress",
                 stage="gcash_proxy_chain_ready",
@@ -1737,7 +1723,9 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
             email=email,
             old_access_token=old_token,
             checkout_url=checkout_url,
-            registration_proxy=browser_proxy,
+            # Match Roxy registration: profile receives the provider proxy;
+            # only request-side preflight uses the local chained endpoint.
+            registration_proxy=registration_proxy,
             request_proxy=request_proxy,
             screenshot_path=screenshot_path,
             poll_interval=float(config.get("gcash_at_poll_interval") or 10),

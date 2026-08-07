@@ -627,6 +627,81 @@ def test_gcash_bridge_chains_global_proxy_before_both_stage_proxies(monkeypatch)
     assert calls == [("http://127.0.0.1:41000", "http://127.0.0.1:41001")]
 
 
+def test_gcash_browser_bridge_uses_chain_for_preflight_and_provider_proxy_for_roxy(
+    monkeypatch,
+):
+    from vendor.turb_gpt_free_register import bridge_runner
+
+    events = []
+    provider_proxy = "socks5h://user:pass@ph.example:1080"
+    global_proxy = "http://127.0.0.1:7897"
+
+    class FakeBrowserProxyChain:
+        def __init__(self, upstream_proxy, clash_proxy):
+            events.append(("chain_init", upstream_proxy, clash_proxy))
+
+        def start(self):
+            events.append(("chain_start",))
+            return "http://127.0.0.1:45678"
+
+        def close(self):
+            events.append(("chain_close",))
+
+    def fake_browser_checkout(**kwargs):
+        events.append(
+            (
+                "browser_checkout",
+                kwargs["registration_proxy"],
+                kwargs["request_proxy"],
+            )
+        )
+        return {"profile_id": "profile-1"}
+
+    fake_browser_module = ModuleType("core.gcash_browser_checkout")
+    fake_browser_module.run_gcash_browser_checkout = fake_browser_checkout
+    fake_proxy_chain_module = ModuleType("core.proxy_chain")
+    fake_proxy_chain_module.BrowserProxyChain = FakeBrowserProxyChain
+
+    import core as core_package
+
+    monkeypatch.setattr(
+        core_package,
+        "gcash_browser_checkout",
+        fake_browser_module,
+        raising=False,
+    )
+    monkeypatch.setitem(sys.modules, "core.gcash_browser_checkout", fake_browser_module)
+    monkeypatch.setitem(sys.modules, "core.proxy_chain", fake_proxy_chain_module)
+    monkeypatch.setattr(bridge_runner, "configure_legacy_runtime", lambda _config: None)
+    monkeypatch.setattr(bridge_runner, "_configure_roxy_registration", lambda *_args: None)
+    monkeypatch.setattr(bridge_runner, "emit", lambda *_args, **_kwargs: None)
+
+    result = bridge_runner.run_gcash_browser_checkout(
+        {
+            "input": {
+                "email": "fixture@example.invalid",
+                "access_token": "old-token",
+                "checkout_url": "https://pay.example/gcash",
+                "registration_proxy": provider_proxy,
+                "screenshot_path": "C:/temp/gcash-qr.png",
+            },
+            "config": {"local_proxy": global_proxy},
+        }
+    )
+
+    assert result == {"ok": True, "gcash_browser": {"profile_id": "profile-1"}}
+    assert events == [
+        ("chain_init", provider_proxy, global_proxy),
+        ("chain_start",),
+        (
+            "browser_checkout",
+            provider_proxy,
+            "http://127.0.0.1:45678",
+        ),
+        ("chain_close",),
+    ]
+
+
 def test_gcash_bridge_uses_next_rotated_proxy_slot_on_retry(monkeypatch):
     from vendor.turb_gpt_free_register import bridge_runner
 
