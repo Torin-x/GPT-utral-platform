@@ -435,6 +435,54 @@ def test_gcash_existing_login_reuses_codex_browser_flow(monkeypatch):
     assert calls == [(driver, "member@example.com", otp_provider, 180)]
 
 
+def test_gcash_checkout_preserves_and_refocuses_authenticated_chatgpt_tab(monkeypatch):
+    gcash_browser_checkout, _ = _load_gcash_browser_checkout_module(monkeypatch)
+
+    class FakeSwitchTo:
+        def __init__(self, driver):
+            self.driver = driver
+
+        def new_window(self, kind):
+            assert kind == "tab"
+            self.driver.handles.append("gcash")
+            self.driver.current_window_handle = "gcash"
+
+        def window(self, handle):
+            assert handle in self.driver.handles
+            self.driver.current_window_handle = handle
+
+    class FakeDriver:
+        def __init__(self):
+            self.handles = ["chatgpt"]
+            self.current_window_handle = "chatgpt"
+            self.switch_to = FakeSwitchTo(self)
+            self.urls = []
+
+        @property
+        def window_handles(self):
+            return list(self.handles)
+
+        def get(self, url):
+            self.urls.append((self.current_window_handle, url))
+
+    driver = FakeDriver()
+    gcash_browser_checkout.roxy_registration._fetch_chatgpt_session = (
+        lambda *_args, **_kwargs: {"accessToken": "logged-in-at"}
+    )
+
+    handle = gcash_browser_checkout._open_checkout_in_new_tab(driver)
+    driver.get("https://m.gcash.com/checkout")
+    session = gcash_browser_checkout._show_logged_in_chatgpt(driver, handle)
+
+    assert handle == "chatgpt"
+    assert driver.current_window_handle == "chatgpt"
+    assert driver.urls == [
+        ("gcash", "https://m.gcash.com/checkout"),
+        ("chatgpt", "https://chatgpt.com/"),
+    ]
+    assert session["accessToken"] == "logged-in-at"
+
+
 def test_gcash_pipeline_marks_definitive_ineligible_account_and_skips_link(monkeypatch):
     import application.workbench_pipeline as pipeline_module
     from application.workbench_pipeline import execute_workbench_pipeline

@@ -2849,6 +2849,23 @@ class WorkbenchesService:
         profile_id = str(control.get("profile_id") or "").strip()
         if not profile_id:
             raise ValueError("GCash 运行记录缺少 Roxy profile id")
+        if control.get("visible"):
+            control.update(
+                {
+                    "requested": False,
+                    "viewed_at": _utcnow().isoformat().replace("+00:00", "Z"),
+                }
+            )
+            latest = self.repository.get_item_model(normalized_item_id)
+            latest_result = latest.get_result() if latest else result
+            latest_result["gcash_browser_control"] = control
+            self.repository.update_item(normalized_item_id, result=latest_result)
+            return {
+                "ok": True,
+                "status": "visible",
+                "already_visible": True,
+                "page": "chatgpt_logged_in",
+            }
         register_profile = self.repository.get_profile("register") or {}
         config = {
             **dict(register_profile.get("config") or {}),
@@ -2878,8 +2895,10 @@ class WorkbenchesService:
                 "viewed_at": _utcnow().isoformat().replace("+00:00", "Z"),
             }
         )
-        result["gcash_browser_control"] = control
-        self.repository.update_item(normalized_item_id, result=result)
+        latest = self.repository.get_item_model(normalized_item_id)
+        latest_result = latest.get_result() if latest else result
+        latest_result["gcash_browser_control"] = control
+        self.repository.update_item(normalized_item_id, result=latest_result)
         return {"ok": True, "status": "visible"}
 
     def clear_module_failed_results(self, module_key: str) -> dict[str, Any]:

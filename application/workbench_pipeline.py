@@ -3353,6 +3353,8 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                         "width",
                                         "height",
                                         "browser_visible",
+                                        "browser_page",
+                                        "login_confirmed",
                                     )
                                     if key in detail
                                 },

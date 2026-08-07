@@ -69,6 +69,39 @@ def _login_existing_account(
     )
 
 
+def _open_checkout_in_new_tab(driver) -> str:
+    """Keep the authenticated ChatGPT page open while loading GCash."""
+    chatgpt_handle = str(driver.current_window_handle or "")
+    if not chatgpt_handle:
+        raise GcashBrowserCheckoutError("ChatGPT 登录标签页不存在")
+    try:
+        driver.switch_to.new_window("tab")
+    except Exception:
+        previous = set(driver.window_handles)
+        driver.execute_script("window.open('about:blank', '_blank')")
+        created = [handle for handle in driver.window_handles if handle not in previous]
+        if not created:
+            raise GcashBrowserCheckoutError("无法为 GCash 创建独立标签页")
+        driver.switch_to.window(created[-1])
+    return chatgpt_handle
+
+
+def _show_logged_in_chatgpt(driver, chatgpt_handle: str) -> dict[str, Any]:
+    """Focus the preserved ChatGPT tab and prove that it is authenticated."""
+    if chatgpt_handle not in set(driver.window_handles):
+        raise GcashBrowserCheckoutError("ChatGPT 登录标签页已经关闭")
+    driver.switch_to.window(chatgpt_handle)
+    driver.get("https://chatgpt.com/")
+    session = roxy_registration._fetch_chatgpt_session(
+        driver,
+        timeout=45,
+        auto_jump_wait=3,
+    )
+    if not str(session.get("accessToken") or "").strip():
+        raise GcashBrowserCheckoutError("ChatGPT 页面已打开，但账号登录态未确认")
+    return session
+
+
 def _qr_page_state(driver) -> dict[str, Any]:
     return driver.execute_script(
         r"""
@@ -413,6 +446,7 @@ def run_gcash_browser_checkout(
                 str(login_session.get("accessToken") or "").strip() == old_access_token
             ),
         )
+        chatgpt_handle = _open_checkout_in_new_tab(driver)
         try:
             driver.get(checkout_url)
         except Exception as exc:
@@ -423,11 +457,18 @@ def run_gcash_browser_checkout(
                 ) from exc
         page = _wait_for_complete_qr_page(driver, qr_timeout, should_cancel)
         image = _capture_qr_screenshot(driver, Path(screenshot_path))
+        visible_session = _show_logged_in_chatgpt(driver, chatgpt_handle)
         _emit(
             progress,
             "gcash_qr_captured",
-            "完整 GCash 二维码已保存，可复制给扫码人",
+            "完整 GCash 二维码已保存，浏览器已切回当前账号的 ChatGPT 登录态",
             **image,
+            browser_page="chatgpt_logged_in",
+            login_confirmed=True,
+            login_token_matches_old=(
+                str(visible_session.get("accessToken") or "").strip()
+                == old_access_token
+            ),
         )
         invalidation = _wait_for_old_token_invalidation(
             old_access_token,

@@ -3203,5 +3203,6 @@ def test_gcash_show_browser_endpoint_focuses_active_profile(client, monkeypatch,
 
     assert response.status_code == 200
     assert response.json()["status"] == "visible"
-    assert calls[0][0] == "gcash.show_browser"
-    assert calls[0][1]["input_data"] == {"profile_id": "roxy-profile-test"}
+    assert response.json()["already_visible"] is True
+    assert response.json()["page"] == "chatgpt_logged_in"
+    assert calls == []
