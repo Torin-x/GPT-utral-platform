@@ -3,8 +3,10 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import zipfile
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from sqlalchemy import event
@@ -3098,3 +3100,108 @@ def test_workbench_run_config_hides_suffixed_credentials(client):
     assert "foarge_credential" not in config
     assert "provider_api_key" not in config
     assert config["api_payment"] == {"enabled": True, "auth_mode": "pbk"}
+
+
+def test_gcash_qr_image_endpoint_serves_only_recorded_item_png(client):
+    with Session(engine) as session:
+        run = WorkbenchRunModel(
+            id="gcash-qr-image",
+            task_id="task-gcash-qr-image",
+            module_key="gcash",
+            entry_mode="existing_accounts",
+            status="running",
+            stage="gcash_payment_wait",
+        )
+        item = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=1,
+            email="gcash-qr@example.com",
+            status="running",
+            stage="gcash_payment_wait",
+        )
+        session.add(run)
+        session.add(item)
+        session.commit()
+        session.refresh(item)
+        item_id = int(item.id or 0)
+        item.set_result(
+            {
+                "gcash_qr_image": {
+                    "available": True,
+                    "url": f"/api/workbenches/gcash/items/{item_id}/qr-image",
+                    "filename": f"gcash-qr-{item_id}.png",
+                    "width": 913,
+                    "height": 734,
+                }
+            }
+        )
+        session.add(item)
+        session.commit()
+
+    payload = b"\x89PNG\r\n\x1a\n" + b"qr-image"
+    target = (
+        Path(os.environ["APP_DATA_DIR"])
+        / "runtime-artifacts"
+        / str(item_id)
+        / "gcash-qr.png"
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(payload)
+
+    response = client.get(f"/api/workbenches/gcash/items/{item_id}/qr-image")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/png"
+    assert response.headers["content-disposition"].startswith("inline")
+    assert response.content == payload
+
+
+@pytest.mark.parametrize("headless", [False, True])
+def test_gcash_show_browser_endpoint_focuses_active_profile(client, monkeypatch, headless):
+    import application.workbenches as workbenches_module
+
+    calls = []
+    monkeypatch.setattr(
+        workbenches_module.legacy_engine_bridge,
+        "run",
+        lambda operation, **kwargs: calls.append((operation, kwargs)) or {"ok": True},
+    )
+    with Session(engine) as session:
+        run = WorkbenchRunModel(
+            id="gcash-show-browser",
+            task_id="task-gcash-show-browser",
+            module_key="gcash",
+            entry_mode="existing_accounts",
+            status="running",
+            stage="gcash_payment_wait",
+        )
+        item = WorkbenchRunItemModel(
+            run_id=run.id,
+            sequence=1,
+            email="gcash-show@example.com",
+            status="running",
+            stage="gcash_payment_wait",
+        )
+        item.set_result(
+            {
+                "gcash_browser_control": {
+                    "headless": headless,
+                    "visible": True,
+                    "can_show": True,
+                    "requested": False,
+                    "profile_id": "roxy-profile-test",
+                }
+            }
+        )
+        session.add(run)
+        session.add(item)
+        session.commit()
+        session.refresh(item)
+        item_id = int(item.id or 0)
+
+    response = client.post(f"/api/workbenches/gcash/items/{item_id}/show-browser")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "visible"
+    assert calls[0][0] == "gcash.show_browser"
+    assert calls[0][1]["input_data"] == {"profile_id": "roxy-profile-test"}

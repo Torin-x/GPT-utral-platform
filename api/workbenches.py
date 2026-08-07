@@ -5,7 +5,7 @@ import json
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from application.workbenches import WorkbenchesService
@@ -325,6 +325,28 @@ def list_module_results(
         )
     except ValueError as exc:
         _raise_validation(exc)
+
+
+@router.get("/gcash/items/{item_id}/qr-image")
+def get_gcash_qr_image(item_id: int):
+    try:
+        target = service.get_gcash_qr_image(item_id)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    return FileResponse(
+        target,
+        media_type="image/png",
+        filename=f"gcash-qr-{int(item_id)}.png",
+        content_disposition_type="inline",
+    )
+
+
+@router.post("/gcash/items/{item_id}/show-browser")
+def show_gcash_browser(item_id: int):
+    try:
+        return service.show_gcash_browser(item_id)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
 
 
 @router.post("/{module_key}/results/clear-failed")

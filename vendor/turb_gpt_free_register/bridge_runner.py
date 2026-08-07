@@ -1651,6 +1651,87 @@ def run_gcash(request: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    configure_legacy_runtime(config)
+    from config import roxybrowser as roxy_config
+
+    _configure_roxy_registration(config, roxy_config)
+
+    email = str(data.get("email") or "").strip()
+    old_token = str(data.get("access_token") or "").strip()
+    checkout_url = str(data.get("checkout_url") or "").strip()
+    registration_proxy = str(data.get("registration_proxy") or "").strip()
+    screenshot_path = str(data.get("screenshot_path") or "").strip()
+    if not all((email, old_token, checkout_url, registration_proxy, screenshot_path)):
+        raise ValueError(
+            "GCash browser checkout requires email, AT, link, registration proxy, and screenshot path"
+        )
+
+    from core import gcash_browser_checkout
+
+    mailbox = dict(data.get("mailbox") or {})
+    otp_provider = _explicit_mailbox_otp_provider(mailbox, email)
+    if str(mailbox.get("source") or "").strip().lower() == "icloud" and otp_provider is None:
+        raise ValueError("iCloud 账号缺少取件密钥，无法完成 GCash Roxy 登录")
+
+    local_proxy = str(config.get("local_proxy") or "").strip()
+    proxy_chain = None
+    request_proxy = registration_proxy
+    try:
+        if local_proxy and local_proxy != registration_proxy:
+            from core.proxy_chain import LocalProxyChain
+
+            proxy_chain = LocalProxyChain(registration_proxy, local_proxy)
+            request_proxy = proxy_chain.start()
+
+        def progress(stage: str, message: str, detail: dict[str, Any]) -> None:
+            emit(
+                "progress",
+                stage=str(stage or "gcash_browser_login"),
+                message=safe_message(message),
+                detail=dict(detail or {}),
+            )
+
+        result = gcash_browser_checkout.run_gcash_browser_checkout(
+            email=email,
+            old_access_token=old_token,
+            checkout_url=checkout_url,
+            registration_proxy=registration_proxy,
+            request_proxy=request_proxy,
+            screenshot_path=screenshot_path,
+            poll_interval=float(config.get("gcash_at_poll_interval") or 10),
+            payment_timeout=float(config.get("gcash_payment_timeout") or 3600),
+            qr_timeout=float(config.get("gcash_qr_page_timeout") or 120),
+            session_timeout=float(config.get("gcash_session_refresh_timeout") or 180),
+            plus_timeout=float(config.get("gcash_plus_verify_timeout") or 180),
+            headless=_config_bool(config.get("gcash_browser_headless", True)),
+            otp_provider=otp_provider,
+            progress=progress,
+            should_cancel=_CANCEL_REQUESTED.is_set,
+        )
+        return {"ok": True, "gcash_browser": result}
+    finally:
+        if proxy_chain is not None:
+            proxy_chain.close()
+
+
+def run_gcash_show_browser(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    profile_id = str(data.get("profile_id") or "").strip()
+    if not profile_id:
+        raise ValueError("GCash show-browser requires a Roxy profile id")
+    configure_legacy_runtime(config)
+    from config import roxybrowser as roxy_config
+    from core.roxybrowser_client import RoxyBrowserClient
+
+    _configure_roxy_registration(config, roxy_config)
+    opened = RoxyBrowserClient().reopen_profile(profile_id, headless=False)
+    return {"ok": True, "profile_id": str(opened.profile_id or profile_id)}
+
+
 def run_paypal(request: dict[str, Any]) -> dict[str, Any]:
     data = dict(request.get("input") or {})
     config = dict(request.get("config") or {})
@@ -3279,6 +3360,8 @@ OPERATIONS = {
     "kakao.extract": run_kakao,
     "ideal.extract": run_ideal,
     "gcash.extract": run_gcash,
+    "gcash.browser_checkout": run_gcash_browser_checkout,
+    "gcash.show_browser": run_gcash_show_browser,
     "paypal.extract": run_paypal,
     "kakao.subscription_cancel": run_kakao_subscription_cancel,
     "register.headless": run_register,

@@ -23,6 +23,9 @@ def _normalized_bool(value: Any, default: bool) -> bool:
 
 def canonical_gcash_config(config: dict[str, Any]) -> dict[str, Any]:
     data = dict(config or {})
+    data["registration_proxy_pool"] = normalized_proxy_pool(
+        str(data.get("registration_proxy_pool") or "")
+    )
     data["gcash_checkout_proxy_pool"] = normalized_proxy_pool(
         str(data.get("gcash_checkout_proxy_pool") or "")
     )
@@ -31,6 +34,24 @@ def canonical_gcash_config(config: dict[str, Any]) -> dict[str, Any]:
     )
     data["gcash_max_attempts"] = _bounded_int(
         data.get("gcash_max_attempts"), 3, 1, 10
+    )
+    # Payment confirmation intentionally follows the old-AT invalidation signal
+    # every ten seconds. Keep the interval fixed so saved profiles cannot drift.
+    data["gcash_at_poll_interval"] = 10
+    data["gcash_browser_headless"] = _normalized_bool(
+        data.get("gcash_browser_headless"), True
+    )
+    data["gcash_payment_timeout"] = _bounded_int(
+        data.get("gcash_payment_timeout"), 3600, 60, 14_400
+    )
+    data["gcash_qr_page_timeout"] = _bounded_int(
+        data.get("gcash_qr_page_timeout"), 120, 30, 600
+    )
+    data["gcash_session_refresh_timeout"] = _bounded_int(
+        data.get("gcash_session_refresh_timeout"), 180, 30, 600
+    )
+    data["gcash_plus_verify_timeout"] = _bounded_int(
+        data.get("gcash_plus_verify_timeout"), 180, 30, 900
     )
     data["smart_account_refill"] = _normalized_bool(
         data.get("smart_account_refill"), True

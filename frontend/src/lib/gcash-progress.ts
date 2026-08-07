@@ -9,6 +9,13 @@ export const GCASH_PROGRESS_STAGES = [
   'gcash_action',
   'gcash_qr',
   'gcash_saving',
+  'gcash_browser_login',
+  'gcash_browser_open',
+  'gcash_qr_captured',
+  'gcash_payment_wait',
+  'gcash_session_refresh',
+  'gcash_plus_verify',
+  'gcash_browser_done',
   'gcash_complete',
 ] as const
 
@@ -25,6 +32,13 @@ export const GCASH_STAGE_META: Record<GcashProgressStage, { zh: string; en: stri
   gcash_action: { zh: '提交 GCash', en: 'Submit GCash', timingKeys: ['gcash_action'] },
   gcash_qr: { zh: '提取扫码链接', en: 'Extract QR link', timingKeys: ['gcash_qr'] },
   gcash_saving: { zh: '保存提链结果', en: 'Save link result', timingKeys: ['gcash_done', 'saving'] },
+  gcash_browser_login: { zh: 'Roxy 登录账号', en: 'Roxy account login', timingKeys: ['gcash_browser_login'] },
+  gcash_browser_open: { zh: '登录态打开链接', en: 'Open signed-in link', timingKeys: ['gcash_browser_open'] },
+  gcash_qr_captured: { zh: '保存完整二维码', en: 'Save complete QR image', timingKeys: ['gcash_qr_captured'] },
+  gcash_payment_wait: { zh: '等待扫码到账', en: 'Wait for QR payment', timingKeys: ['gcash_payment_wait'] },
+  gcash_session_refresh: { zh: '读取新会话', en: 'Read refreshed session', timingKeys: ['gcash_session_refresh'] },
+  gcash_plus_verify: { zh: '新 AT 验证 Plus', en: 'Verify Plus with new AT', timingKeys: ['gcash_plus_verify'] },
+  gcash_browser_done: { zh: '保存新 AT', en: 'Save refreshed AT', timingKeys: ['gcash_browser_done'] },
   gcash_complete: { zh: '完成', en: 'Complete', timingKeys: ['completed'] },
 }
 
@@ -49,7 +63,14 @@ const STAGE_PROGRESS: Record<GcashProgressStage, number> = {
   gcash_billing: 60,
   gcash_action: 74,
   gcash_qr: 88,
-  gcash_saving: 96,
+  gcash_saving: 90,
+  gcash_browser_login: 91,
+  gcash_browser_open: 92,
+  gcash_qr_captured: 94,
+  gcash_payment_wait: 95,
+  gcash_session_refresh: 97,
+  gcash_plus_verify: 98,
+  gcash_browser_done: 99,
   gcash_complete: 100,
 }
 
@@ -78,12 +99,19 @@ function normalizeGcashStage(value: unknown, terminal = false): GcashProgressSta
   if (raw === 'gcash_qr') return 'gcash_qr'
   if (['extracting', 'extract'].includes(raw)) return 'gcash_preflight'
   if (['gcash_done', 'saving', 'persisted'].includes(raw)) return 'gcash_saving'
+  if (raw === 'gcash_browser_login') return 'gcash_browser_login'
+  if (raw === 'gcash_browser_open') return 'gcash_browser_open'
+  if (raw === 'gcash_qr_captured') return 'gcash_qr_captured'
+  if (raw === 'gcash_payment_wait') return 'gcash_payment_wait'
+  if (raw === 'gcash_session_refresh') return 'gcash_session_refresh'
+  if (raw === 'gcash_plus_verify') return 'gcash_plus_verify'
+  if (raw === 'gcash_browser_done') return 'gcash_browser_done'
   if (['completed', 'complete', 'done'].includes(raw)) return 'gcash_complete'
   return 'gcash_account_setup'
 }
 
 function labelFor(stage: GcashProgressStage, state: 'active' | 'failed' | 'cancelled' | 'complete', retrying: boolean) {
-  if (state === 'complete') return { zh: 'GCash 扫码链接提取完成', en: 'GCash QR link complete' }
+  if (state === 'complete') return { zh: 'GCash 到账并确认 Plus', en: 'GCash payment and Plus confirmed' }
   if (state === 'cancelled') return { zh: 'GCash 提链已停止', en: 'GCash link stopped' }
   if (retrying && state === 'active') return { zh: '更换代理重试完整链路', en: 'Retrying full flow with new proxies' }
   const labels: Record<GcashProgressStage, [string, string]> = {
@@ -95,7 +123,14 @@ function labelFor(stage: GcashProgressStage, state: 'active' | 'failed' | 'cance
     gcash_action: ['选择并提交 GCash 支付方式', 'Selecting and submitting GCash'],
     gcash_qr: ['提取 GCash 扫码链接', 'Extracting GCash QR link'],
     gcash_saving: ['保存 GCash 扫码链接', 'Saving GCash QR link'],
-    gcash_complete: ['GCash 扫码链接提取完成', 'GCash QR link complete'],
+    gcash_browser_login: ['使用 Roxy 登录当前账号', 'Signing in to the current account with Roxy'],
+    gcash_browser_open: ['在登录浏览器打开 GCash 链接', 'Opening the GCash link in the signed-in browser'],
+    gcash_qr_captured: ['保存完整 GCash 二维码', 'Saving the complete GCash QR image'],
+    gcash_payment_wait: ['每 10 秒检测旧 AT，等待到账', 'Checking the old AT every 10 seconds while waiting for payment'],
+    gcash_session_refresh: ['从登录浏览器读取新会话', 'Reading the refreshed session from the signed-in browser'],
+    gcash_plus_verify: ['使用新 AT 验证 Plus', 'Verifying Plus with the refreshed AT'],
+    gcash_browser_done: ['保存新 AT 和 Session', 'Saving the refreshed AT and session'],
+    gcash_complete: ['GCash 到账并确认 Plus', 'GCash payment and Plus confirmed'],
   }
   const pair = labels[stage]
   return state === 'failed'
@@ -108,7 +143,9 @@ export function buildGcashProgress(item: any): GcashProgressModel {
   const evidence = result.gcash_progress && typeof result.gcash_progress === 'object' ? result.gcash_progress : {}
   const rawStatus = normalized(item?.status || item?.result_status)
   const url = linkOf(item, result)
-  const succeeded = rawStatus === 'succeeded' || Boolean(url)
+  const payment = result.payment && typeof result.payment === 'object' ? result.payment : {}
+  const browserDone = normalized(result.last_stage || item?.stage) === 'gcash_browser_done'
+  const succeeded = rawStatus === 'succeeded' && browserDone && payment.plus_confirmed === true
   const failed = ['failed', 'interrupted', 'banned'].includes(rawStatus) && !succeeded
   const cancelled = rawStatus === 'cancelled' && !succeeded
   const ineligible = normalized(item?.error_code) === 'gcash_ineligible'

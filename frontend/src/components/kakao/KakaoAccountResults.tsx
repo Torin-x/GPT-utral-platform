@@ -12,12 +12,15 @@ import {
   CircleStop,
   Clipboard,
   Copy,
+  Download,
   Ellipsis,
   ExternalLink,
   FileKey2,
+  Image as ImageIcon,
   Loader2,
   Mail,
   Minus,
+  MonitorUp,
   RefreshCw,
   RotateCcw,
   Search,
@@ -31,7 +34,7 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { GCASH_PROGRESS_STAGES, GCASH_STAGE_META, buildGcashProgress } from '@/lib/gcash-progress'
 import { buildKakaoProgress, type KakaoProgressModel, type KakaoStageState, type KakaoWorkflowStatus } from '@/lib/kakao-progress'
-import { apiFetch, cn } from '@/lib/utils'
+import { apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
 
 type KakaoAccountResultsProps = {
   moduleKey?: 'kakao' | 'gcash'
@@ -94,6 +97,19 @@ type AccountMeta = {
   accountId: string
   email: string
   url: string
+  gcashQrImage: {
+    available: boolean
+    url: string
+    filename: string
+    width: number
+    height: number
+  }
+  gcashBrowserControl: {
+    headless: boolean
+    visible: boolean
+    canShow: boolean
+    requested: boolean
+  }
   planLabel: string
   rawStatus: string
   workflowStatus: KakaoWorkflowStatus
@@ -395,11 +411,26 @@ function buildAccountMeta(
   const accountId = String(item?.account_id || result.account_id || '')
   const email = String(item?.email || item?.account_email || result.email || t(language, '未知账号', 'Unknown account'))
   const url = String(item?.url || item?.link || item?.long_link || item?.checkout_url || item?.result_url || result.url || result.link || '')
+  const qrImage = result.gcash_qr_image && typeof result.gcash_qr_image === 'object' ? result.gcash_qr_image : {}
+  const gcashQrImage = {
+    available: Boolean(qrImage.available),
+    url: String(qrImage.url || ''),
+    filename: String(qrImage.filename || `gcash-qr-${id}.png`),
+    width: Math.max(1, Number(qrImage.width || 913)),
+    height: Math.max(1, Number(qrImage.height || 734)),
+  }
+  const browserControl = result.gcash_browser_control && typeof result.gcash_browser_control === 'object' ? result.gcash_browser_control : {}
+  const gcashBrowserControl = {
+    headless: Boolean(browserControl.headless),
+    visible: Boolean(browserControl.visible),
+    canShow: Boolean(browserControl.can_show),
+    requested: Boolean(browserControl.requested),
+  }
   const rawStatus = String(item?.status || item?.result_status || 'pending').trim().toLowerCase()
   const currentStage = normalizeStage(item?.stage || result.last_stage || '')
   const failedStage = stageFailure(result, item)
   const active = ACTIVE_STATUSES.has(rawStatus) && !TERMINAL_STATUSES.has(rawStatus)
-  const mainFailed = FAILURE_STATUSES.has(rawStatus) && !url
+  const mainFailed = FAILURE_STATUSES.has(rawStatus) && (linkOnly || !url)
   const rawPlan = String(verifiedPlans[accountId] || item?.plan_name || item?.plan_state || result.preflight_plan || 'unknown').trim().toLowerCase()
   const planLabel = ['plus', 'subscribed'].includes(rawPlan) ? 'Plus' : rawPlan === 'free' ? 'Free' : rawPlan === 'team' ? 'Team' : t(language, '待验证', 'Unverified')
   const payment = result.payment && typeof result.payment === 'object' ? result.payment : {}
@@ -589,6 +620,8 @@ function buildAccountMeta(
     accountId,
     email,
     url,
+    gcashQrImage,
+    gcashBrowserControl,
     planLabel,
     rawStatus,
     workflowStatus,
@@ -679,6 +712,82 @@ async function writeClipboard(value: string) {
   document.body.removeChild(element)
 }
 
+function GcashQrPanel({ meta, language, onMessage }: { meta: AccountMeta; language: string; onMessage: (message: string) => void }) {
+  const [blob, setBlob] = useState<Blob | null>(null)
+  const [objectUrl, setObjectUrl] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [copying, setCopying] = useState(false)
+  const image = meta.gcashQrImage
+
+  useEffect(() => {
+    let alive = true
+    let nextObjectUrl = ''
+    setBlob(null)
+    setObjectUrl('')
+    setError('')
+    setLoading(false)
+    if (!image.available || !image.url) return () => { alive = false }
+    setLoading(true)
+    const path = image.url.replace(/^\/api(?=\/)/, '')
+    void apiDownload(path)
+      .then(({ blob: downloaded }) => {
+        if (!alive) return
+        nextObjectUrl = URL.createObjectURL(downloaded)
+        setBlob(downloaded)
+        setObjectUrl(nextObjectUrl)
+      })
+      .catch((caught) => {
+        if (alive) setError(caught instanceof Error ? caught.message : String(caught))
+      })
+      .finally(() => { if (alive) setLoading(false) })
+    return () => {
+      alive = false
+      if (nextObjectUrl) URL.revokeObjectURL(nextObjectUrl)
+    }
+  }, [image.available, image.url, meta.id])
+
+  const copyImage = async () => {
+    if (!blob) return
+    if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+      onMessage(t(language, '当前浏览器不支持复制图片，请使用下载按钮保存 PNG。', 'This browser cannot copy images; use the download button to save the PNG.'))
+      return
+    }
+    setCopying(true)
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+      onMessage(t(language, `${meta.email} 的完整二维码图片已复制。`, `The complete QR image for ${meta.email} was copied.`))
+    } catch (caught) {
+      onMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setCopying(false)
+    }
+  }
+
+  if (!image.available) {
+    return (
+      <div className="flex min-h-48 items-center justify-center border-t border-[var(--border)] px-4 pt-3 text-center text-xs text-[var(--text-muted)] xl:border-l xl:border-t-0 xl:pt-0">
+        <div><ImageIcon className="mx-auto mb-2 h-5 w-5" />{t(language, '登录态二维码生成后显示在这里', 'The signed-in QR image will appear here')}</div>
+      </div>
+    )
+  }
+
+  return (
+    <section className="min-w-0 border-t border-[var(--border)] pt-3 xl:border-l xl:border-t-0 xl:pl-3 xl:pt-0" aria-label={t(language, 'GCash 二维码图片', 'GCash QR image')}>
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <div className="min-w-0"><div className="text-xs font-semibold text-[var(--text-primary)]">{t(language, '完整 GCash 二维码', 'Complete GCash QR image')}</div><div className="text-[10px] text-[var(--text-muted)]">{image.width} x {image.height} PNG</div></div>
+        <div className="flex shrink-0 gap-1">
+          <button type="button" className="table-action-btn h-8 w-8" disabled={!blob || copying} onClick={() => { void copyImage() }} title={t(language, '复制二维码图片', 'Copy QR image')}>{copying ? <Loader2 className="h-4 w-4 animate-spin" /> : <Clipboard className="h-4 w-4" />}</button>
+          <button type="button" className="table-action-btn h-8 w-8" disabled={!blob} onClick={() => { if (blob) triggerBrowserDownload(blob, image.filename) }} title={t(language, '下载二维码 PNG', 'Download QR PNG')}><Download className="h-4 w-4" /></button>
+        </div>
+      </div>
+      <div className="flex aspect-[913/734] w-full items-center justify-center overflow-hidden border border-[var(--border)] bg-white">
+        {loading ? <Loader2 className="h-5 w-5 animate-spin text-slate-500" /> : error ? <div className="px-4 text-center text-xs text-red-500">{error}</div> : objectUrl ? <img src={objectUrl} alt={t(language, `${meta.email} 的 GCash 二维码`, `GCash QR code for ${meta.email}`)} className="h-full w-full object-contain" /> : null}
+      </div>
+    </section>
+  )
+}
+
 function getPrimaryToken(account: any) {
   if (account?.primary_token) return String(account.primary_token)
   const credentials = Array.isArray(account?.credentials) ? account.credentials : []
@@ -752,6 +861,7 @@ export function KakaoAccountResults({
   const [verifyingAccountId, setVerifyingAccountId] = useState('')
   const [codexAccountId, setCodexAccountId] = useState('')
   const [retryingItemId, setRetryingItemId] = useState('')
+  const [openingBrowserItemId, setOpeningBrowserItemId] = useState('')
   const [cancelledAccounts, setCancelledAccounts] = useState<Set<string>>(new Set())
   const [verifiedPlans, setVerifiedPlans] = useState<Record<string, string>>({})
   const [codexByAccount, setCodexByAccount] = useState<Record<string, any>>({})
@@ -990,6 +1100,22 @@ export function KakaoAccountResults({
       await copyValue(value, `${meta.id}-${kind}`, t(language, `${meta.email} 的${kind === 'email' ? '邮箱' : kind === 'token' ? ' Token' : '账号整行'}已复制。`, `${meta.email} copied.`))
     } catch (caught) {
       setMessage(caught instanceof Error ? caught.message : String(caught))
+    }
+  }
+
+  const showGcashBrowser = async (meta: AccountMeta) => {
+    setOpeningBrowserItemId(meta.id)
+    setMessage('')
+    try {
+      const response = await apiFetch(`/workbenches/gcash/items/${encodeURIComponent(meta.id)}/show-browser`, { method: 'POST' })
+      setMessage(response?.status === 'visible'
+        ? t(language, `已打开 ${meta.email} 的 Roxy 窗口。`, `Opened the Roxy window for ${meta.email}.`)
+        : t(language, `${meta.email} 的浏览器窗口尚不可用。`, `The browser window for ${meta.email} is not available yet.`))
+      await reloadVisibleResults()
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setOpeningBrowserItemId('')
     }
   }
 
@@ -1255,6 +1381,7 @@ export function KakaoAccountResults({
                       <div className="flex items-center justify-end gap-1.5">
                         {meta.url ? <button type="button" className="table-action-btn h-8 w-8" onClick={() => { void copyValue(meta.url, `${meta.id}-link`, t(language, `${meta.email} 的${linkOnly ? '扫码' : '提链'}链接已复制。`, `${meta.email} ${linkOnly ? 'QR' : 'payment'} link copied.`)) }} title={linkOnly ? t(language, '复制扫码链接', 'Copy QR link') : t(language, '复制提链链接', 'Copy payment link')}>{copied === `${meta.id}-link` ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}</button> : null}
                         {meta.url ? <button type="button" className="table-action-btn h-8 w-8" onClick={() => window.open(meta.url, '_blank', 'noopener,noreferrer')} title={linkOnly ? t(language, '打开扫码链接', 'Open QR link') : t(language, '打开提链链接', 'Open payment link')}><ExternalLink className="h-4 w-4" /></button> : null}
+                        {linkOnly && meta.active && meta.gcashBrowserControl.canShow ? <button type="button" className="table-action-btn h-8 w-8" disabled={openingBrowserItemId === meta.id || meta.gcashBrowserControl.requested} onClick={() => { void showGcashBrowser(meta) }} title={t(language, '查看当前账号窗口', 'View this account window')}>{openingBrowserItemId === meta.id || meta.gcashBrowserControl.requested ? <Loader2 className="h-4 w-4 animate-spin" /> : <MonitorUp className="h-4 w-4" />}</button> : null}
                         <button type="button" className="table-action-btn h-8 px-2" onClick={() => toggleDetails(meta)}>{expanded ? t(language, '收起', 'Collapse') : t(language, '详情', 'Details')}<ChevronDown className={cn('ml-1 h-3.5 w-3.5 transition-transform', expanded && 'rotate-180')} /></button>
                         <DropdownMenu.Root>
                           <DropdownMenu.Trigger asChild>
@@ -1289,7 +1416,7 @@ export function KakaoAccountResults({
                             <div className="min-w-0"><div className="truncate text-sm font-semibold text-[var(--text-primary)]">{meta.email}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{t(language, '每个并发账号独立记录阶段；缺少历史计时的数据明确显示 —。', 'Each concurrent account has an independent timeline; unavailable legacy timings show —.')}</div></div>
                             <Badge variant={meta.fullComplete ? 'success' : meta.needsAttention ? 'warning' : meta.postPending ? 'default' : toneVariant(meta.mainTone)}>
                               {meta.fullComplete
-                                ? linkOnly ? t(language, 'GCash 扫码链接提取完成', 'GCash QR link complete') : t(language, '全流程完成', 'Full workflow complete')
+                                ? linkOnly ? t(language, 'GCash 到账并确认 Plus', 'GCash payment and Plus confirmed') : t(language, '全流程完成', 'Full workflow complete')
                                 : meta.needsAttention
                                   ? t(language, '需要处理', 'Needs attention')
                                   : meta.postPending
@@ -1299,13 +1426,16 @@ export function KakaoAccountResults({
                                     : t(language, meta.mainLabelZh, meta.mainLabelEn)}
                             </Badge>
                           </div>
-                          <div className={cn('mt-3 grid gap-2 sm:grid-cols-2', linkOnly ? 'lg:grid-cols-3' : 'lg:grid-cols-4 2xl:grid-cols-7')} aria-label={t(language, '账号处理阶段', 'Account processing stages')}>
-                            {meta.stages.map((stage) => (
-                              <div key={stage.key} className={cn('rounded-lg border px-3 py-2.5', stage.tone === 'error' ? 'border-red-500/25 bg-red-500/5' : stage.tone === 'success' ? 'border-emerald-500/20 bg-emerald-500/5' : stage.tone === 'active' ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)]/45')}>
-                                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)]"><StateIcon tone={stage.tone} className={cn('h-3.5 w-3.5', stage.tone === 'success' && 'text-emerald-500', stage.tone === 'error' && 'text-red-500', stage.tone === 'warning' && 'text-amber-500', stage.tone === 'active' && 'text-[var(--accent)]')} />{t(language, stage.zh, stage.en)}</div>
-                                <div className="mt-1 text-[10px] text-[var(--text-muted)]">{t(language, stage.valueZh, stage.valueEn)} · <LiveStageElapsed result={runItemResult(meta.item)} keys={stage.timingKeys || []} active={Boolean(stage.active)} fallback={stage.elapsed} /></div>
-                              </div>
-                            ))}
+                          <div className={cn('mt-3 grid gap-3', linkOnly && 'xl:grid-cols-[minmax(0,1fr)_minmax(320px,456px)]')}>
+                            <div className={cn('grid content-start gap-2 sm:grid-cols-2', linkOnly ? '2xl:grid-cols-3' : 'lg:grid-cols-4 2xl:grid-cols-7')} aria-label={t(language, '账号处理阶段', 'Account processing stages')}>
+                              {meta.stages.map((stage) => (
+                                <div key={stage.key} className={cn('rounded-lg border px-3 py-2.5', stage.tone === 'error' ? 'border-red-500/25 bg-red-500/5' : stage.tone === 'success' ? 'border-emerald-500/20 bg-emerald-500/5' : stage.tone === 'active' ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)]' : 'border-[var(--border)] bg-[var(--bg-input)]/45')}>
+                                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-primary)]"><StateIcon tone={stage.tone} className={cn('h-3.5 w-3.5', stage.tone === 'success' && 'text-emerald-500', stage.tone === 'error' && 'text-red-500', stage.tone === 'warning' && 'text-amber-500', stage.tone === 'active' && 'text-[var(--accent)]')} />{t(language, stage.zh, stage.en)}</div>
+                                  <div className="mt-1 text-[10px] text-[var(--text-muted)]">{t(language, stage.valueZh, stage.valueEn)} · <LiveStageElapsed result={runItemResult(meta.item)} keys={stage.timingKeys || []} active={Boolean(stage.active)} fallback={stage.elapsed} /></div>
+                                </div>
+                              ))}
+                            </div>
+                            {linkOnly ? <GcashQrPanel meta={meta} language={language} onMessage={setMessage} /> : null}
                           </div>
                         </div>
                       </td>

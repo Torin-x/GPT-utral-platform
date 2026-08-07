@@ -560,10 +560,11 @@ class RoxyBrowserClient:
         use_configured_proxy_pool: bool = True,
         headless: bool | None = None,
         profile_payload: dict | None = None,
+        allow_existing_reopen: bool = False,
     ) -> RoxyOpenResult:
         one_profile = bool(getattr(_cfg, "ROXY_ONE_PROFILE_PER_ACCOUNT", True))
         configured_pid = self._normalize_profile_id(profile_id if profile_id is not None else getattr(_cfg, "ROXY_PROFILE_ID", ""))
-        if one_profile and configured_pid:
+        if one_profile and configured_pid and not allow_existing_reopen:
             raise RuntimeError(
                 "已启用 ROXY_ONE_PROFILE_PER_ACCOUNT=True（一号一环境），"
                 "不能配置/传入固定 ROXY_PROFILE_ID；请留空以便每个账号创建新环境。"
@@ -636,6 +637,18 @@ class RoxyBrowserClient:
                 self.close_profile(pid)
                 self.delete_profile(pid)
             raise
+
+    def reopen_profile(self, profile_id: str, *, headless: bool) -> RoxyOpenResult:
+        """Reopen a profile created by this run without weakening fixed-profile policy."""
+        normalized = self._normalize_profile_id(profile_id)
+        if not normalized:
+            raise ValueError("Roxy reopen requires a profile id")
+        return self.open_profile(
+            profile_id=normalized,
+            use_configured_proxy_pool=False,
+            headless=headless,
+            allow_existing_reopen=True,
+        )
 
     def close_profile(self, profile_id: str) -> None:
         if not profile_id:

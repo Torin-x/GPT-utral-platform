@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import importlib.util
 import sys
-from types import SimpleNamespace
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -46,6 +48,40 @@ class FakeResponse:
 
     def json(self):
         return self._payload
+
+
+def _load_gcash_browser_checkout_module(monkeypatch):
+    class FakeSubscriptionStatusError(RuntimeError):
+        def __init__(self, message, *, error_code="subscription_check_failed", status_code=None):
+            super().__init__(message)
+            self.error_code = error_code
+            self.status_code = status_code
+
+    fake_core = ModuleType("core")
+    fake_core.roxy_registration = SimpleNamespace()
+    fake_roxy_client = ModuleType("core.roxybrowser_client")
+    fake_roxy_client.RoxyBrowserClient = object
+    fake_subscription = ModuleType("core.subscription_status")
+    fake_subscription.SubscriptionStatusError = FakeSubscriptionStatusError
+    fake_subscription.is_plus_subscription = lambda _value: False
+    fake_subscription.verify_subscription = lambda *_args, **_kwargs: {}
+    monkeypatch.setitem(sys.modules, "core", fake_core)
+    monkeypatch.setitem(sys.modules, "core.roxybrowser_client", fake_roxy_client)
+    monkeypatch.setitem(sys.modules, "core.subscription_status", fake_subscription)
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "vendor"
+        / "turb_gpt_free_register"
+        / "core"
+        / "gcash_browser_checkout.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        f"gcash_browser_checkout_test_{id(monkeypatch)}", path
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, FakeSubscriptionStatusError
 
 
 def _proxy(role: str, index: int) -> str:
@@ -96,6 +132,8 @@ def test_gcash_config_and_allocator_rotate_separate_proxy_pools():
                 _proxy("promo", index) for index in range(4)
             ),
             "gcash_max_attempts": 99,
+            "gcash_at_poll_interval": 2,
+            "gcash_browser_headless": False,
         }
     )
 
@@ -109,6 +147,8 @@ def test_gcash_config_and_allocator_rotate_separate_proxy_pools():
     assert repository.module_key == "gcash"
     assert [request.role for request in repository.requests] == ["channel", "promotion"]
     assert config["gcash_max_attempts"] == 10
+    assert config["gcash_at_poll_interval"] == 10
+    assert config["gcash_browser_headless"] is False
     assert assignments[0]["gcash_checkout_proxy_pool"].splitlines()[0] == _proxy("ph", 0)
     assert assignments[1]["gcash_checkout_proxy_pool"].splitlines()[0] == _proxy("ph", 1)
     assert assignments[0]["gcash_promotion_proxy_pool"].splitlines()[0] == _proxy("promo", 0)
@@ -141,10 +181,40 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
 
     def fake_bridge(operation, *, config, input_data=None, on_event=None, **_kwargs):
         operations.append(operation)
+        assert on_event is not None
+        if operation == "gcash.browser_checkout":
+            assert config.get("gcash_browser_headless", True) is True
+            Path(input_data["screenshot_path"]).parent.mkdir(parents=True, exist_ok=True)
+            Path(input_data["screenshot_path"]).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 12_000)
+            on_event(
+                {
+                    "type": "progress",
+                    "stage": "gcash_qr_captured",
+                    "message": "qr ready",
+                    "detail": {"width": 913, "height": 734},
+                }
+            )
+            on_event(
+                {
+                    "type": "progress",
+                    "stage": "gcash_browser_done",
+                    "message": "plus confirmed",
+                    "detail": {"plan": "plus"},
+                }
+            )
+            return {
+                "ok": True,
+                "gcash_browser": {
+                    "qr_image": {"width": 913, "height": 734},
+                    "qr_page": {"title": "GCash"},
+                    "old_token": {"invalidated": True},
+                    "subscription": {"plan": "plus"},
+                    "session_material": {"access_token": "NEW_SECRET_AT"},
+                },
+            }
         assert config["gcash_checkout_proxy_pool"] == "http://ph.example:8080"
         assert config["gcash_promotion_proxy_pool"] == "http://promo.example:8080"
         assert "chatgpt_cookie" in dict(input_data or {})
-        assert on_event is not None
         for stage, attempt in (
             ("preflight", 1),
             ("gcash_checkout", 1),
@@ -174,6 +244,27 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
         }
 
     monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(
+        pipeline_module,
+        "_gcash_browser_account_material",
+        lambda *_args, **_kwargs: {
+            "email": "item1@example.com",
+            "password": "secret",
+            "old_access_token": "TOKEN_1",
+            "registration_proxy": "http://register.example:8080",
+            "mailbox": {"provider": "icloud"},
+            "config": {},
+        },
+    )
+    monkeypatch.setattr(
+        pipeline_module,
+        "_persist_gcash_browser_session",
+        lambda *_args, **_kwargs: {
+            "token_changed": True,
+            "plan": "plus",
+            "checked_at": "2026-08-07T00:00:00Z",
+        },
+    )
     monkeypatch.setattr(
         gcash_proxy_allocator,
         "reserve_gcash_proxy_assignments",
@@ -217,20 +308,131 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
         logger,
     )
 
-    assert operations == ["gcash.extract"]
+    assert operations == ["gcash.extract", "gcash.browser_checkout"], logger.errors
     assert logger.success == 1
     assert logger.finished == "succeeded"
     saved = repository.list_items(run.id, include_secret=True)[0]
     assert saved["result"]["checkout_id"] == "oaics_test"
-    assert saved["result"]["last_stage"] == "gcash_done"
-    assert saved["result"]["gcash_progress"] == {
-        "stage": "gcash_done",
-        "attempt": 1,
-        "max_attempts": 3,
-        "message": "gcash_done",
-    }
+    assert saved["result"]["last_stage"] == "gcash_browser_done"
+    assert saved["result"]["payment"]["plus_confirmed"] is True
+    assert saved["result"]["gcash_qr_image"]["available"] is True
+    assert saved["result"]["gcash_qr_image"]["width"] == 913
+    assert "session_material" not in saved["result"]["gcash_browser"]
+    assert "NEW_SECRET_AT" not in str(saved["result"])
     assert saved["result"]["link"] == "https://payments.gcash.com/qr/test"
     assert saved["result"]["gcash_qr_link"] == "https://payments.gcash.com/qr/test"
+
+
+def test_gcash_old_at_waits_through_transient_error_until_unauthorized(monkeypatch):
+    gcash_browser_checkout, SubscriptionStatusError = (
+        _load_gcash_browser_checkout_module(monkeypatch)
+    )
+
+    checks = [
+        SubscriptionStatusError("forbidden", error_code="http_403", status_code=403),
+        {"plan": "free"},
+        SubscriptionStatusError(
+            "unauthorized", error_code="unauthorized", status_code=401
+        ),
+    ]
+    events = []
+
+    def fake_verify(*_args, **_kwargs):
+        result = checks.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(gcash_browser_checkout, "verify_subscription", fake_verify)
+    monkeypatch.setattr(
+        gcash_browser_checkout, "_wait_interruptibly", lambda *_args, **_kwargs: None
+    )
+
+    result = gcash_browser_checkout._wait_for_old_token_invalidation(
+        "old-at",
+        proxy="http://register.example:8080",
+        interval=10,
+        timeout=60,
+        progress=lambda stage, message, detail: events.append(
+            (stage, message, detail)
+        ),
+        should_cancel=None,
+    )
+
+    assert result == {
+        "invalidated": True,
+        "poll_attempts": 3,
+        "reason": "unauthorized",
+    }
+    assert [event[0] for event in events] == [
+        "gcash_payment_wait",
+        "gcash_payment_wait",
+    ]
+    assert events[0][2]["error_code"] == "http_403"
+
+
+def test_gcash_qr_capture_uses_complete_reference_dimensions(monkeypatch, tmp_path):
+    gcash_browser_checkout, _ = _load_gcash_browser_checkout_module(monkeypatch)
+    import base64
+    import struct
+
+    payload = (
+        b"\x89PNG\r\n\x1a\n"
+        + b"\x00\x00\x00\rIHDR"
+        + struct.pack(">II", 913, 734)
+        + b"0" * 12_000
+    )
+    encoded = "data:image/png;base64," + base64.b64encode(payload).decode("ascii")
+
+    class FakeDriver:
+        def execute_script(self, _script):
+            return {"sourceUrl": "data:image/svg+xml,test"}
+
+        def execute_async_script(self, _script, source_url):
+            assert source_url == "data:image/svg+xml,test"
+            return encoded
+
+    driver = FakeDriver()
+    monkeypatch.setattr(gcash_browser_checkout.time, "sleep", lambda *_args: None)
+    target = tmp_path / "gcash-qr.png"
+
+    result = gcash_browser_checkout._capture_qr_screenshot(driver, target)
+
+    assert result["width"] == 913
+    assert result["height"] == 734
+    assert target.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_gcash_existing_login_reuses_codex_browser_flow(monkeypatch):
+    gcash_browser_checkout, _ = _load_gcash_browser_checkout_module(monkeypatch)
+    calls = []
+    driver = object()
+    otp_provider = object()
+    expected = {"accessToken": "fresh-at"}
+
+    def login_existing_chatgpt_account(
+        received_driver,
+        email,
+        *,
+        otp_provider,
+        session_timeout,
+    ):
+        calls.append((received_driver, email, otp_provider, session_timeout))
+        return expected
+
+    sys.modules["core"].roxy_codex_oauth = SimpleNamespace(
+        login_existing_chatgpt_account=login_existing_chatgpt_account
+    )
+
+    result = gcash_browser_checkout._login_existing_account(
+        driver,
+        "member@example.com",
+        otp_provider=otp_provider,
+        session_timeout=180,
+    )
+
+    assert result is expected
+    assert calls == [(driver, "member@example.com", otp_provider, 180)]
 
 
 def test_gcash_pipeline_marks_definitive_ineligible_account_and_skips_link(monkeypatch):

@@ -741,8 +741,25 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
     # 提交邮箱后不再执行任何全局“继续/授权/分支”兜底点击；后续只等待验证码页。
     # 避免页面已进入 OAuth consent 时误点授权按钮。
 
+    _complete_email_otp_with_retry(
+        driver,
+        email,
+        otp_provider,
+        otp_after_ts=otp_after_ts,
+    )
+
+
+def _complete_email_otp_with_retry(
+    driver,
+    email: str,
+    otp_provider,
+    *,
+    otp_after_ts: float,
+    max_otp_attempts: int = 3,
+) -> None:
+    """Complete the email OTP step using the hardened Codex retry flow."""
     used_codes: set[str] = set()
-    max_otp_attempts = 3
+    max_otp_attempts = max(1, int(max_otp_attempts or 1))
     for otp_attempt in range(1, max_otp_attempts + 1):
         _raise_if_codex_cancelled()
         logger.info("[Codex][Browser] 等待邮箱 OTP：%s（第 %s/%s 次）", email, otp_attempt, max_otp_attempts)
@@ -793,6 +810,78 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
         except Exception as exc:
             logger.warning("[Codex][Browser] 点击重新发送邮箱验证码失败，仍将继续轮询最新验证码：%s", str(exc)[:200])
         human_delay("api")
+
+
+def login_existing_chatgpt_account(
+    driver,
+    email: str,
+    *,
+    otp_provider=None,
+    session_timeout: int = 120,
+) -> dict:
+    """Log an existing account into an already-open Roxy driver.
+
+    This is the reusable browser-login portion of the Codex retry flow.  The
+    caller owns the driver/profile so GCash can continue in the same browser.
+    """
+    from core import roxy_registration
+
+    if not str(email or "").strip():
+        raise ValueError("existing ChatGPT login requires an email")
+    if otp_provider is None:
+        otp_provider = wait_for_otp
+
+    otp_after_ts = time.time()
+    logger.info("[Codex][Browser] 复用补跑登录流程登录现有账号：%s", email)
+    roxy_registration._open_chatgpt_signup_entry(driver, email)
+    _maybe_accept(driver)
+
+    classification, page_state = _wait_for_oauth_page_state(driver, timeout=15)
+    if classification == "auth_error":
+        raise RuntimeError(
+            "现有账号登录返回认证错误：" + _oauth_state_for_log(page_state, classification)
+        )
+    if classification == "cloudflare_challenge":
+        raise RuntimeError(
+            "现有账号登录安全检查超时：" + _oauth_state_for_log(page_state, classification)
+        )
+
+    if classification == "login_password":
+        classification, page_state = _switch_login_password_to_email_otp(
+            driver,
+            timeout=25,
+        )
+    elif classification == "email_login":
+        email_state = _prepare_oauth_email_login(driver, email)
+        classification = "email_otp" if email_state == "email_otp" else "downstream"
+
+    if classification == "email_otp":
+        _complete_email_otp_with_retry(
+            driver,
+            email,
+            otp_provider,
+            otp_after_ts=otp_after_ts,
+        )
+    elif classification not in {
+        "callback",
+        "phone_input",
+        "phone_otp",
+        "consent_workspace",
+        "downstream",
+    }:
+        raise RuntimeError(
+            "现有账号登录页面状态不明确："
+            + _oauth_state_for_log(page_state, classification)
+        )
+
+    session = roxy_registration._fetch_chatgpt_session(
+        driver,
+        timeout=max(30, int(session_timeout or 120)),
+        auto_jump_wait=3,
+    )
+    if not str(session.get("accessToken") or "").strip():
+        raise RuntimeError("现有账号登录完成但没有取得 Access Token")
+    return session
 
 
 

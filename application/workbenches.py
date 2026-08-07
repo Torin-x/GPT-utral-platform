@@ -7,6 +7,7 @@ import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
+from pathlib import Path
 from queue import Queue
 from typing import Any, Callable, Iterator
 
@@ -2790,6 +2791,96 @@ class WorkbenchesService:
                 account_id = int(item.get("account_id") or 0)
                 item["account_pool"] = dict(pool_states.get(account_id) or {})
         return {"total": total, "page": max(1, int(page or 1)), "items": items}
+
+    def get_gcash_qr_image(self, item_id: int) -> Path:
+        normalized_item_id = int(item_id or 0)
+        item = self.repository.get_item_model(normalized_item_id)
+        if not item:
+            raise ValueError("GCash result item does not exist")
+        run = self.repository.get_run(str(item.run_id or "")) or {}
+        if str(run.get("module_key") or "").strip().lower() != "gcash":
+            raise ValueError("Result item is not a GCash item")
+        result = item.get_result()
+        image = (
+            dict(result.get("gcash_qr_image") or {})
+            if isinstance(result.get("gcash_qr_image"), dict)
+            else {}
+        )
+        if not image.get("available"):
+            raise ValueError("GCash QR image is not available")
+        data_dir = Path(
+            os.getenv("APP_DATA_DIR")
+            or (Path(__file__).resolve().parent.parent / "data")
+        ).expanduser().resolve()
+        expected_root = (
+            data_dir / "runtime-artifacts" / str(normalized_item_id)
+        ).resolve()
+        target = (expected_root / "gcash-qr.png").resolve()
+        if target.parent != expected_root or not target.is_file():
+            raise ValueError("GCash QR image file is missing")
+        return target
+
+    def show_gcash_browser(self, item_id: int) -> dict[str, Any]:
+        normalized_item_id = int(item_id or 0)
+        item = self.repository.get_item_model(normalized_item_id)
+        if not item:
+            raise ValueError("GCash result item does not exist")
+        run = self.repository.get_run(
+            str(item.run_id or ""), include_secret=True
+        ) or {}
+        if str(run.get("module_key") or "").strip().lower() != "gcash":
+            raise ValueError("Result item is not a GCash item")
+        if str(item.status or "").strip().lower() not in {
+            "pending",
+            "claimed",
+            "queued",
+            "running",
+            "extracting",
+        }:
+            raise ValueError("GCash browser is no longer running")
+        result = item.get_result()
+        control = (
+            dict(result.get("gcash_browser_control") or {})
+            if isinstance(result.get("gcash_browser_control"), dict)
+            else {}
+        )
+        if not control.get("can_show"):
+            raise ValueError("GCash 浏览器 profile 尚未创建或已经关闭")
+        profile_id = str(control.get("profile_id") or "").strip()
+        if not profile_id:
+            raise ValueError("GCash 运行记录缺少 Roxy profile id")
+        register_profile = self.repository.get_profile("register") or {}
+        config = {
+            **dict(register_profile.get("config") or {}),
+            **dict(run.get("config_snapshot") or {}),
+        }
+        control["requested"] = True
+        result["gcash_browser_control"] = control
+        self.repository.update_item(normalized_item_id, result=result)
+        try:
+            legacy_engine_bridge.run(
+                "gcash.show_browser",
+                run_item_id=normalized_item_id,
+                input_data={"profile_id": profile_id},
+                config=config,
+                timeout=120,
+            )
+        except Exception as exc:
+            control["requested"] = False
+            control["error"] = str(exc)[:500]
+            result["gcash_browser_control"] = control
+            self.repository.update_item(normalized_item_id, result=result)
+            raise ValueError(f"打开 GCash 账号窗口失败: {exc}") from exc
+        control.update(
+            {
+                "visible": True,
+                "requested": False,
+                "viewed_at": _utcnow().isoformat().replace("+00:00", "Z"),
+            }
+        )
+        result["gcash_browser_control"] = control
+        self.repository.update_item(normalized_item_id, result=result)
+        return {"ok": True, "status": "visible"}
 
     def clear_module_failed_results(self, module_key: str) -> dict[str, Any]:
         key = _normalized_module(module_key)
