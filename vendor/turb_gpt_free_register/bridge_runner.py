@@ -1679,12 +1679,35 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
     local_proxy = str(config.get("local_proxy") or "").strip()
     proxy_chain = None
     request_proxy = registration_proxy
+    browser_proxy = registration_proxy
     try:
         if local_proxy and local_proxy != registration_proxy:
-            from core.proxy_chain import LocalProxyChain
+            # Roxy's Chrome must use the same chained route as the preflight
+            # request.  A BrowserProxyChain exposes a local HTTP CONNECT
+            # endpoint that Roxy can configure, while still negotiating the
+            # provider proxy through the project-wide proxy.
+            from core.proxy_chain import BrowserProxyChain
 
-            proxy_chain = LocalProxyChain(registration_proxy, local_proxy)
-            request_proxy = proxy_chain.start()
+            emit(
+                "progress",
+                stage="gcash_proxy_chain_starting",
+                message="Starting the GCash browser proxy chain",
+                detail={"upstream": "configured", "global_proxy": local_proxy},
+            )
+            proxy_chain = BrowserProxyChain(registration_proxy, local_proxy)
+            try:
+                request_proxy = proxy_chain.start()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"GCash browser proxy chain failed to start: {type(exc).__name__}: {exc}"
+                ) from exc
+            browser_proxy = request_proxy
+            emit(
+                "progress",
+                stage="gcash_proxy_chain_ready",
+                message="GCash browser proxy chain is ready",
+                detail={"browser_proxy": request_proxy},
+            )
 
         def progress(stage: str, message: str, detail: dict[str, Any]) -> None:
             emit(
@@ -1698,7 +1721,7 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
             email=email,
             old_access_token=old_token,
             checkout_url=checkout_url,
-            registration_proxy=registration_proxy,
+            registration_proxy=browser_proxy,
             request_proxy=request_proxy,
             screenshot_path=screenshot_path,
             poll_interval=float(config.get("gcash_at_poll_interval") or 10),
