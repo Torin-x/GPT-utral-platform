@@ -1023,6 +1023,7 @@ def test_manual_subscription_verification_persists_plan(monkeypatch):
 
 def test_headless_session_refresh_persists_new_at_session_and_cookies(monkeypatch):
     from application.workbench_pipeline import _refresh_chatgpt_session_headless
+    from services.legacy_engine_bridge import LegacyBridgeError
 
     old_token = _access_token("old-account")
     new_token = _access_token("new-account")
@@ -1058,6 +1059,8 @@ def test_headless_session_refresh_persists_new_at_session_and_cookies(monkeypatc
 
     def fake_bridge_run(operation, **kwargs):
         bridge_calls.append((operation, kwargs))
+        if kwargs["input_data"]["proxy"] == "http://broken.example:8080":
+            raise LegacyBridgeError("Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED")
         return {
             "ok": True,
             "session_refresh": {
@@ -1085,14 +1088,22 @@ def test_headless_session_refresh_persists_new_at_session_and_cookies(monkeypatc
     refreshed = _refresh_chatgpt_session_headless(
         account_id=account_id,
         email="refresh-session@example.com",
-        config={"registration_proxy_pool": "http://register.example:8080"},
+        config={
+            "registration_proxy_pool": (
+                "http://broken.example:8080\nhttp://register.example:8080"
+            )
+        },
         run_item_id=0,
         logger=Logger(),
     )
 
     assert refreshed["access_token"] == new_token
     assert refreshed["token_changed"] is True
-    operation, call = bridge_calls[0]
+    assert [call[1]["input_data"]["proxy"] for call in bridge_calls] == [
+        "http://broken.example:8080",
+        "http://register.example:8080",
+    ]
+    operation, call = bridge_calls[-1]
     assert operation == "chatgpt.session.refresh_headless"
     assert call["input_data"]["password"] == "saved-password"
     assert call["input_data"]["proxy"] == "http://register.example:8080"

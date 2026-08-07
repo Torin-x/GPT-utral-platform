@@ -584,42 +584,62 @@ def _refresh_chatgpt_session_headless(
             if normalized_account_id > 0
             else {}
         )
-        logger.log(
-            "正在通过省流无头浏览器重新登录并获取新的 AT/Session",
-            event_type="state",
-            detail={
-                "stage": "session_refresh",
-                "run_item_id": run_item_id,
-                "account_id": normalized_account_id,
-                "proxy": _masked_proxy(selected_proxy),
-                "strategy": "headless_login",
-            },
-        )
-        result = legacy_engine_bridge.run(
-            "chatgpt.session.refresh_headless",
-            run_item_id=run_item_id,
-            input_data={
-                "account_id": normalized_account_id,
-                "email": email,
-                "password": password,
-                "proxy": selected_proxy,
-                "mailbox": mailbox,
-            },
-            config=refresh_config,
-            on_event=lambda event: _handle_bridge_event(
-                WorkbenchesRepository(),
-                run_item_id,
-                logger,
-                event,
-            ) if run_item_id > 0 else None,
-            should_cancel=should_cancel,
-            timeout=_bridge_timeout(refresh_config),
-        )
-        refreshed = (
-            dict(result.get("session_refresh") or {})
-            if isinstance(result.get("session_refresh"), dict)
-            else {}
-        )
+        headless_refresh_errors: list[str] = []
+        last_headless_error: Exception | None = None
+        for candidate in proxy_candidates:
+            selected_proxy = candidate
+            logger.log(
+                "正在通过省流无头浏览器重新登录并获取新的 AT/Session",
+                event_type="state",
+                detail={
+                    "stage": "session_refresh",
+                    "run_item_id": run_item_id,
+                    "account_id": normalized_account_id,
+                    "proxy": _masked_proxy(selected_proxy),
+                    "strategy": "headless_login",
+                    "attempt": len(headless_refresh_errors) + 1,
+                },
+            )
+            try:
+                result = legacy_engine_bridge.run(
+                    "chatgpt.session.refresh_headless",
+                    run_item_id=run_item_id,
+                    input_data={
+                        "account_id": normalized_account_id,
+                        "email": email,
+                        "password": password,
+                        "proxy": selected_proxy,
+                        "mailbox": mailbox,
+                    },
+                    config=refresh_config,
+                    on_event=lambda event: _handle_bridge_event(
+                        WorkbenchesRepository(),
+                        run_item_id,
+                        logger,
+                        event,
+                    ) if run_item_id > 0 else None,
+                    should_cancel=should_cancel,
+                    timeout=_bridge_timeout(refresh_config),
+                )
+                candidate_refresh = (
+                    dict(result.get("session_refresh") or {})
+                    if isinstance(result.get("session_refresh"), dict)
+                    else {}
+                )
+                if str(candidate_refresh.get("access_token") or "").strip():
+                    refreshed = candidate_refresh
+                    break
+                headless_refresh_errors.append("RuntimeError: headless login returned no Access Token")
+            except Exception as exc:
+                last_headless_error = exc
+                headless_refresh_errors.append(f"{type(exc).__name__}: {exc}"[:1000])
+                if should_cancel and should_cancel():
+                    raise
+        if not refreshed and headless_refresh_errors:
+            detail = " | ".join(headless_refresh_errors[:5])
+            raise RuntimeError(
+                f"省流无头登录已轮换 {len(headless_refresh_errors)} 个代理，全部失败：{detail}"
+            ) from last_headless_error
     token = str(refreshed.get("access_token") or "").strip()
     if not token:
         raise RuntimeError("省流无头重新登录完成，但没有取得新的 Access Token")
