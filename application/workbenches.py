@@ -1494,6 +1494,19 @@ class WorkbenchesService:
                 if error_code == "unauthorized" and not automatic_refresh_attempted:
                     automatic_refresh_attempted = True
 
+                    self._record_account_action(
+                        normalized_account_id,
+                        action_id=action_id,
+                        action="subscription_verify",
+                        status="started",
+                        message="Access Token 已失效，正在尝试 Session/Cookie 刷新，失败后回退无头登录",
+                        details={
+                            "stage": "session_refresh",
+                            "strategy": "session_token_then_headless",
+                            "attempt": attempt_index,
+                        },
+                    )
+
                     class RefreshLogger:
                         @staticmethod
                         def log(*_args, **_kwargs):
@@ -1555,10 +1568,12 @@ class WorkbenchesService:
                         )
                         break
                     except Exception as refresh_exc:
+                        refresh_error = f"{type(refresh_exc).__name__}: {refresh_exc}"[:1000]
                         attempts.append(
                             {
                                 "attempt": attempt_index,
                                 "status": "token_refresh_failed",
+                                "message": refresh_error,
                                 "error_code": _subscription_verification_error_code(
                                     refresh_exc
                                 ),
@@ -1573,6 +1588,14 @@ class WorkbenchesService:
 
         if not successful_proxy:
             error_text = str(terminal_error or "所有订阅验证代理均不可用")
+            refresh_failures = [
+                str(item.get("message") or "")
+                for item in attempts
+                if item.get("status") == "token_refresh_failed"
+                and str(item.get("message") or "").strip()
+            ]
+            if refresh_failures:
+                error_text = f"{error_text}；自动刷新 AT 失败：{refresh_failures[-1]}"
             self._record_account_action(
                 normalized_account_id,
                 action_id=action_id,

@@ -129,6 +129,54 @@ def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
     assert listed_item["subscription_check"]["plan"] == "free"
 
 
+def test_subscription_401_refreshes_session_before_retrying(monkeypatch):
+    account_id = _create_account("expired-token@example.com")
+    WorkbenchesRepository().save_profile(
+        "kakao",
+        {"registration_proxy_pool": "http://pool.example:8080"},
+    )
+    bridge_calls: list[str] = []
+    refresh_calls: list[dict] = []
+
+    def fake_bridge(operation, **kwargs):
+        assert operation == "upi.subscription"
+        bridge_calls.append(str(kwargs["input_data"]["access_token"]))
+        if len(bridge_calls) == 1:
+            raise LegacyBridgeError("账号 Access Token 已失效")
+        return {
+            "ok": True,
+            "subscription": {
+                "status": "free",
+                "source": "chatgpt_accounts_check",
+                "route": "channel_via_local",
+            },
+        }
+
+    def fake_refresh(**kwargs):
+        refresh_calls.append(kwargs)
+        return {
+            "access_token": "refreshed-token",
+            "driver": "headless_low_traffic",
+            "refreshed_at": "2026-08-08T00:00:00Z",
+        }
+
+    monkeypatch.setattr("application.workbenches.legacy_engine_bridge.run", fake_bridge)
+    monkeypatch.setattr(
+        "application.workbench_pipeline._refresh_chatgpt_session_headless",
+        fake_refresh,
+    )
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "http://127.0.0.1:7890",
+    )
+
+    result = WorkbenchesService().verify_account_subscription(account_id)
+
+    assert result["plan"] == "free"
+    assert bridge_calls == [f"token-{account_id}", "refreshed-token"]
+    assert refresh_calls and refresh_calls[0]["account_id"] == account_id
+
+
 def test_free_subscription_refresh_recovers_invalid_lifecycle(monkeypatch):
     account_id = _create_account(
         "invalid-free@example.com",
