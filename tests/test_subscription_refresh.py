@@ -11,6 +11,7 @@ from application.tasks import create_subscription_verify_task, execute_task
 from application.workbenches import (
     SubscriptionVerificationError,
     WorkbenchesService,
+    _is_explicitly_deleted_account_error,
     _subscription_proxy_candidates,
 )
 from core import db as db_module
@@ -175,6 +176,48 @@ def test_subscription_401_refreshes_session_before_retrying(monkeypatch):
     assert result["plan"] == "free"
     assert bridge_calls == [f"token-{account_id}", "refreshed-token"]
     assert refresh_calls and refresh_calls[0]["account_id"] == account_id
+
+
+def test_explicitly_deactivated_account_is_deleted_after_refresh_failure(monkeypatch):
+    account_id = _create_account("deactivated@example.com")
+    WorkbenchesRepository().save_profile(
+        "kakao",
+        {"registration_proxy_pool": "http://pool.example:8080"},
+    )
+
+    monkeypatch.setattr(
+        "application.workbenches.legacy_engine_bridge.run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            LegacyBridgeError("账号 Access Token 已失效")
+        ),
+    )
+    monkeypatch.setattr(
+        "application.workbench_pipeline._refresh_chatgpt_session_headless",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            LegacyBridgeError(
+                "RuntimeError: Email OTP validation failed: HTTP 403: "
+                "You do not have an account because it has been deleted or deactivated."
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "http://127.0.0.1:7890",
+    )
+
+    with pytest.raises(SubscriptionVerificationError) as caught:
+        WorkbenchesService().verify_account_subscription(account_id)
+
+    assert caught.value.error_code == "account_deleted"
+    with Session(db_module.engine) as session:
+        assert session.get(AccountModel, account_id) is None
+        assert session.get(AccountOverviewModel, account_id) is None
+
+
+def test_generic_otp_403_is_not_classified_as_deleted_account():
+    assert not _is_explicitly_deleted_account_error(
+        "Email OTP validation failed: HTTP 403: temporary verification failure"
+    )
 
 
 def test_free_subscription_refresh_recovers_invalid_lifecycle(monkeypatch):

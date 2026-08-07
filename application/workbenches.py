@@ -211,6 +211,22 @@ def _subscription_verification_error_code(error: Exception) -> str:
     return "subscription_verify_failed"
 
 
+def _is_explicitly_deleted_account_error(error: Exception | str) -> bool:
+    text = str(error or "").strip().lower()
+    return any(
+        marker in text
+        for marker in (
+            "you do not have an account because it has been deleted or deactivated",
+            "account_deactivated",
+            "account_deleted",
+            "account_banned",
+            "账号已删除",
+            "账号已停用",
+            "账号已封禁",
+        )
+    )
+
+
 def _subscription_proxy_candidates(
     account_proxy: str,
     proxy_pool: str,
@@ -1579,6 +1595,24 @@ class WorkbenchesService:
                                 ),
                             }
                         )
+                        if _is_explicitly_deleted_account_error(refresh_exc):
+                            from infrastructure.accounts_repository import AccountsRepository
+
+                            deleted = AccountsRepository().delete(normalized_account_id)
+                            if deleted:
+                                attempts.append(
+                                    {
+                                        "attempt": attempt_index,
+                                        "status": "account_deleted",
+                                        "reason": "remote_account_deleted_or_deactivated",
+                                    }
+                                )
+                                terminal_error = SubscriptionVerificationError(
+                                    "账号已被服务端明确标记为删除、停用或封禁，已从账号库删除",
+                                    error_code="account_deleted",
+                                    attempts=len(attempts),
+                                )
+                                terminal_error_code = "account_deleted"
                 if error_code in {
                     "unauthorized",
                     "missing_access_token",

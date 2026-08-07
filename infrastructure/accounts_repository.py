@@ -4,11 +4,12 @@ import csv
 import io
 from datetime import datetime, timezone
 
+from sqlalchemy import update
 from sqlmodel import Session, select
 
 from core.datetime_utils import serialize_datetime
 from core.account_display import build_account_display_summary
-from core.db import AccountModel, engine
+from core.db import AccountModel, ExtractedLinkModel, WorkbenchRunItemModel, engine
 from core.account_graph import (
     compute_account_stats,
     load_account_graphs,
@@ -236,6 +237,18 @@ class AccountsRepository:
             model = session.get(AccountModel, account_id)
             if not model:
                 return False
+            # Preserve workbench history while releasing its foreign-key
+            # references to the account being removed.
+            session.exec(
+                update(ExtractedLinkModel)
+                .where(ExtractedLinkModel.account_id == account_id)
+                .values(account_id=None)
+            )
+            session.exec(
+                update(WorkbenchRunItemModel)
+                .where(WorkbenchRunItemModel.account_id == account_id)
+                .values(account_id=None)
+            )
             purge_account_graph(session, account_id)
             session.delete(model)
             session.commit()
