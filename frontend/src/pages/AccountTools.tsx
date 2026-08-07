@@ -48,7 +48,7 @@ type AccountFilters = {
   search: string
   plan: string
   validity: string
-  displayStatus: string
+  subscriptionStatus: string
   codexStatus: string
   sortBy: AccountSortBy
 }
@@ -84,7 +84,7 @@ const EMPTY_FILTERS: AccountFilters = {
   search: '',
   plan: '',
   validity: '',
-  displayStatus: '',
+  subscriptionStatus: '',
   codexStatus: '',
   sortBy: 'recent_plus',
 }
@@ -112,8 +112,8 @@ const MODE_META = {
     icon: ListFilter,
     titleZh: '账号筛选',
     titleEn: 'Account filters',
-    descriptionZh: '独立查看套餐、有效性、账号状态和 Codex 补跑状态。',
-    descriptionEn: 'Review plan, validity, account state, and Codex follow-up state in one directory.',
+    descriptionZh: '独立查看套餐、有效性、订阅验证和 Codex 补跑状态。',
+    descriptionEn: 'Review plan, validity, subscription verification, and Codex follow-up state in one directory.',
   },
   import: {
     icon: MailPlus,
@@ -485,7 +485,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       if (filters.search.trim()) params.set('search', filters.search.trim())
       if (filters.plan) params.set('plan', filters.plan)
       if (filters.validity) params.set('validity_status', filters.validity)
-      if (filters.displayStatus) params.set('display_status', filters.displayStatus)
+      if (filters.subscriptionStatus) params.set('subscription_status', filters.subscriptionStatus)
       if (filters.codexStatus) params.set('codex_status', filters.codexStatus)
       params.set('sort_by', filters.sortBy)
       if (codexExportStatus !== 'all') params.set('codex_export_status', codexExportStatus)
@@ -705,7 +705,6 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                     validity_status: item.validity_status ?? account.validity_status,
                     plan_state: item.plan_state ?? account.plan_state,
                     plan_name: item.plan_name ?? account.plan_name,
-                    display_status: item.display_status ?? account.display_status,
                     checked_at: item.checked_at ?? account.checked_at,
                     subscription_check: item.subscription_check ?? account.subscription_check,
                   }
@@ -985,7 +984,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           search: filters.search.trim(),
           plan: filters.plan,
           validity_status: filters.validity,
-          display_status: filters.displayStatus,
+          subscription_status: filters.subscriptionStatus,
           codex_status: 'succeeded',
           codex_export_status: scope === 'unexported' ? 'unexported' : codexExportStatus,
         }),
@@ -1274,9 +1273,11 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         <option value="">{text(language, '全部有效性', 'All validity')}</option>
         <option value="valid">{text(language, '有效', 'Valid')}</option><option value="invalid">{text(language, '失效', 'Invalid')}</option><option value="unknown">Unknown</option>
       </select>
-      {!compact ? <select value={filters.displayStatus} onChange={(event) => updateFilter('displayStatus', event.target.value)} className="control-surface h-11 text-[15px]">
-        <option value="">{text(language, '全部账号状态', 'All account states')}</option>
-        <option value="plus">Plus</option><option value="subscribed">Subscribed</option><option value="trial">Trial</option><option value="free">Free</option><option value="registered">Registered</option><option value="active">Active</option><option value="invalid">Invalid</option><option value="expired">Expired</option><option value="unknown">Unknown</option>
+      {!compact ? <select value={filters.subscriptionStatus} onChange={(event) => updateFilter('subscriptionStatus', event.target.value)} className="control-surface h-11 text-[15px]">
+        <option value="">{text(language, '全部订阅验证', 'All subscription checks')}</option>
+        <option value="succeeded">{text(language, '成功', 'Succeeded')}</option>
+        <option value="failed">{text(language, '失败', 'Failed')}</option>
+        <option value="unverified">{text(language, '未验证', 'Unverified')}</option>
       </select> : null}
       {!compact ? <select value={filters.sortBy} onChange={(event) => updateFilter('sortBy', event.target.value as AccountSortBy)} className="control-surface h-11 text-[15px]" aria-label={text(language, '账号排序', 'Account sorting')}>
         <option value="recent_plus">{text(language, '最近生成 Plus 优先', 'Newest Plus first')}</option>
@@ -1319,14 +1320,13 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       </div>
       <div className="max-h-[620px] overflow-auto">
         {loadError ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-red-500"><AlertCircle className="h-4 w-4" />{loadError}</div> : loading && items.length === 0 ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Loader2 className="h-4 w-4 animate-spin" />{text(language, '正在读取账号库…', 'Loading account library…')}</div> : directoryItems.length === 0 ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Inbox className="h-4 w-4" />{text(language, '没有符合当前筛选的账号。', 'No accounts match the current filters.')}</div> : (
-          <table className="w-full min-w-[1420px] text-sm">
+          <table className="w-full min-w-[1280px] text-sm">
             <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
               <tr className="border-b border-[var(--border)] text-left">
                 <th className="w-12 px-4 py-3"><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisible} className="checkbox-accent h-4 w-4" aria-label={text(language, '选择当前页', 'Select current page')} /></th>
                 <th className="px-4 py-3">{text(language, '账号', 'Account')}</th>
                 <th className="px-4 py-3">{text(language, '套餐 / 有效性', 'Plan / validity')}</th>
                 <th className="min-w-52 px-4 py-3">{text(language, '订阅验证', 'Subscription check')}</th>
-                <th className="px-4 py-3">{text(language, '账号状态', 'Account state')}</th>
                 <th className="min-w-64 px-4 py-3">Codex</th>
                 <th className="min-w-48 px-4 py-3">{text(language, '凭证 / 导出', 'Credentials / export')}</th>
                 <th className="px-4 py-3">{filters.sortBy === 'recent_plus' ? text(language, 'Plus 生成时间', 'Plus created') : text(language, '更新时间', 'Updated')}</th>
@@ -1362,7 +1362,6 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                       <div className="mt-1.5 text-xs text-[var(--text-muted)]">{item.plan_name || '-'}</div>
                     </td>
                     <td className="px-4 py-3.5"><div className="flex items-center gap-1.5">{subscriptionResult.checking ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> : null}<Badge variant={subscriptionResult.checking ? 'warning' : subscriptionResult.ok ? String(subscriptionResult.plan || '').toLowerCase() === 'plus' ? 'success' : 'default' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionResult.ok ? String(subscriptionResult.plan || 'unknown') : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge></div>{subscriptionResult.checked_at ? <div className="mt-1.5 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}{subscriptionResult.error ? <div className="mt-1.5 max-w-64 whitespace-normal text-xs leading-5 text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}</td>
-                    <td className="px-4 py-3.5"><Badge variant="secondary">{item.display_status || '-'}</Badge></td>
                     <td className="px-4 py-3.5">
                       <div className="flex flex-wrap items-center gap-1.5"><Badge variant={codexState.variant}>{text(language, codexState.zh, codexState.en)}</Badge>{codex.exportable ? <Badge variant="success">{text(language, '凭证完整', 'Complete')}</Badge> : codexState.value === 'succeeded' ? <Badge variant="warning">{text(language, '凭证不完整', 'Incomplete')}</Badge> : null}</div>
                       <div className={cn('mt-1.5 max-w-80 whitespace-normal text-xs leading-5', codexState.value === 'failed' ? 'text-red-500' : 'text-[var(--text-secondary)]')}>{codex.error || codex.message || '-'}</div>

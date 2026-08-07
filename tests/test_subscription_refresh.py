@@ -130,6 +130,42 @@ def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
     assert listed_item["subscription_check"]["plan"] == "free"
 
 
+def test_account_list_filters_by_subscription_verification_state():
+    verified_id = _create_account("verified-subscription@example.com")
+    failed_id = _create_account("failed-subscription@example.com")
+    unverified_id = _create_account("unverified-subscription@example.com")
+    with Session(db_module.engine) as session:
+        for account_id, check in (
+            (verified_id, {"status": "succeeded", "ok": True}),
+            (failed_id, {"status": "failed", "ok": False}),
+        ):
+            overview = session.get(AccountOverviewModel, account_id)
+            assert overview is not None
+            summary = overview.get_summary()
+            summary["subscription_check"] = check
+            overview.set_summary(summary)
+            session.add(overview)
+        session.commit()
+
+    service = WorkbenchesService()
+    succeeded = service.list_accounts(
+        platform="chatgpt", subscription_status="succeeded", page=1, page_size=50
+    )
+    failed = service.list_accounts(
+        platform="chatgpt", subscription_status="failed", page=1, page_size=50
+    )
+    unverified = service.list_accounts(
+        platform="chatgpt", subscription_status="unverified", page=1, page_size=50
+    )
+
+    assert [item["id"] for item in succeeded["items"]] == [verified_id]
+    assert [item["id"] for item in failed["items"]] == [failed_id]
+    assert [item["id"] for item in unverified["items"]] == [unverified_id]
+    assert succeeded["total"] == 1
+    assert failed["total"] == 1
+    assert unverified["total"] == 1
+
+
 def test_subscription_401_refreshes_session_before_retrying(monkeypatch):
     account_id = _create_account("expired-token@example.com")
     WorkbenchesRepository().save_profile(

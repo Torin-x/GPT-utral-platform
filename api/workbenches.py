@@ -72,6 +72,7 @@ class CodexAccountExportRequest(BaseModel):
     search: str = ""
     plan: str = ""
     validity_status: str = ""
+    subscription_status: str = ""
     display_status: str = ""
     codex_status: str = "succeeded"
     codex_export_status: str = ""
@@ -110,6 +111,7 @@ def list_workbench_accounts(
     platform: str = "chatgpt",
     plan: str = "",
     validity_status: str = "",
+    subscription_status: str = "",
     display_status: str = "",
     workflow_status: str = "",
     codex_status: str = "",
@@ -125,6 +127,7 @@ def list_workbench_accounts(
             platform=platform,
             plan=plan,
             validity_status=validity_status,
+            subscription_status=subscription_status,
             display_status=display_status,
             workflow_status=workflow_status,
             codex_status=codex_status,

@@ -1905,6 +1905,7 @@ class WorkbenchesRepository:
         plan: str = "",
         validity_status: str = "",
         display_status: str = "",
+        subscription_status: str = "",
         codex_status: str = "",
         codex_export_status: str = "",
         sort_by: str = "created_at",
@@ -1991,6 +1992,32 @@ class WorkbenchesRepository:
             if normalized_display:
                 query = query.where(AccountOverviewModel.display_status == normalized_display)
                 total_query = total_query.where(AccountOverviewModel.display_status == normalized_display)
+
+            normalized_subscription = str(subscription_status or "").strip().lower()
+            if normalized_subscription == "verified":
+                normalized_subscription = "succeeded"
+            if normalized_subscription not in {"", "all", "succeeded", "failed", "unverified"}:
+                raise ValueError(f"unsupported subscription status: {normalized_subscription}")
+            if normalized_subscription == "all":
+                normalized_subscription = ""
+            subscription_state = func.json_extract(
+                AccountOverviewModel.summary_json,
+                "$.subscription_check.status",
+            )
+            if normalized_subscription == "succeeded":
+                subscription_condition = subscription_state == "succeeded"
+                query = query.where(subscription_condition)
+                total_query = total_query.where(subscription_condition)
+            elif normalized_subscription == "failed":
+                subscription_condition = subscription_state == "failed"
+                query = query.where(subscription_condition)
+                total_query = total_query.where(subscription_condition)
+            elif normalized_subscription == "unverified":
+                subscription_condition = func.coalesce(subscription_state, "").not_in(
+                    ["succeeded", "failed"]
+                )
+                query = query.where(subscription_condition)
+                total_query = total_query.where(subscription_condition)
 
             normalized_codex = str(codex_status or "").strip().lower()
             if normalized_codex == "not_run":
@@ -2157,6 +2184,7 @@ class WorkbenchesRepository:
         plan: str = "",
         validity_status: str = "",
         display_status: str = "",
+        subscription_status: str = "",
         codex_status: str = "",
         account_ids: list[int] | None = None,
     ) -> dict[str, int]:
@@ -2248,6 +2276,25 @@ class WorkbenchesRepository:
         if normalized_display:
             filtered = filtered.where(
                 AccountOverviewModel.display_status == normalized_display
+            )
+        normalized_subscription = str(subscription_status or "").strip().lower()
+        if normalized_subscription == "verified":
+            normalized_subscription = "succeeded"
+        if normalized_subscription not in {"", "all", "succeeded", "failed", "unverified"}:
+            raise ValueError(f"unsupported subscription status: {normalized_subscription}")
+        if normalized_subscription == "all":
+            normalized_subscription = ""
+        subscription_state = func.json_extract(
+            AccountOverviewModel.summary_json,
+            "$.subscription_check.status",
+        )
+        if normalized_subscription == "succeeded":
+            filtered = filtered.where(subscription_state == "succeeded")
+        elif normalized_subscription == "failed":
+            filtered = filtered.where(subscription_state == "failed")
+        elif normalized_subscription == "unverified":
+            filtered = filtered.where(
+                func.coalesce(subscription_state, "").not_in(["succeeded", "failed"])
             )
         normalized_codex = str(codex_status or "").strip().lower()
         if normalized_codex == "not_run":
