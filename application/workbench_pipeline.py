@@ -770,7 +770,12 @@ def _persist_gcash_browser_session(
     token = str(material.get("access_token") or "").strip()
     if not token:
         raise RuntimeError("GCash 到账后没有取得新的 Access Token")
-    plan = str(subscription.get("plan") or "").strip().lower()
+    plan = str(
+        subscription.get("plan")
+        or subscription.get("plan_type")
+        or subscription.get("planType")
+        or ""
+    ).strip().lower()
     if plan != "plus":
         raise RuntimeError(f"GCash 新 AT 未确认 Plus: {plan or 'unknown'}")
 
@@ -3262,17 +3267,10 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 # Establish the authenticated ChatGPT session before link
                 # extraction. Definitive ineligible accounts return above and
                 # never create a Roxy login session.
-                checkout_proxy_candidates = normalize_proxy_lines(
-                    str(item_config.get("gcash_checkout_proxy_pool") or "")
-                )
-                preferred_proxy = checkout_proxy_candidates[0] if checkout_proxy_candidates else ""
-                if preferred_proxy and "://" not in preferred_proxy:
-                    preferred_proxy = f"socks5h://{preferred_proxy}"
                 gcash_browser_material = _gcash_browser_account_material(
                     account_id,
                     email,
                     item_config,
-                    preferred_proxy=preferred_proxy,
                 )
                 browser_config = dict(gcash_browser_material["config"])
                 final_result["last_stage"] = "gcash_browser_login"

@@ -101,6 +101,43 @@ def test_gcash_roxy_registration_proxy_adds_default_scheme_before_login():
     ]
 
 
+def test_gcash_persist_accepts_subscription_plan_type(monkeypatch):
+    import application.workbench_pipeline as pipeline_module
+
+    model = SimpleNamespace(user_id="old-user", updated_at=None)
+    session = MagicMock()
+    session.get.return_value = model
+    session_context = MagicMock()
+    session_context.__enter__.return_value = session
+    session_context.__exit__.return_value = False
+    patched_graph = MagicMock()
+
+    monkeypatch.setattr(pipeline_module, "Session", lambda _engine: session_context)
+    monkeypatch.setattr(
+        pipeline_module,
+        "parse_credentials",
+        lambda _token: [SimpleNamespace(account_id="account-1", subject="user-1")],
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "core.account_graph",
+        SimpleNamespace(patch_account_graph=patched_graph),
+    )
+
+    result = pipeline_module._persist_gcash_browser_session(
+        42,
+        {
+            "session_material": {"access_token": "NEW_AT"},
+            "subscription": {"plan_type": "plus", "active": True},
+        },
+    )
+
+    assert result["plan"] == "plus"
+    assert result["token_changed"] is True
+    patched_graph.assert_called_once()
+    session.commit.assert_called_once_with()
+
+
 def test_gcash_manifest_is_registered_for_existing_accounts_and_manual_tokens():
     manifest = get_workbench("gcash")
 
@@ -292,13 +329,14 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
         }
 
     monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
-    def fake_browser_material(*_args, preferred_proxy="", **_kwargs):
-        assert preferred_proxy == "http://ph.example:8080"
+    def fake_browser_material(account_id, email, config):
+        assert email == "item1@example.com"
+        assert config["gcash_checkout_proxy_pool"] == "http://ph.example:8080"
         return {
             "email": "item1@example.com",
             "password": "secret",
             "old_access_token": "TOKEN_1",
-            "registration_proxy": preferred_proxy,
+            "registration_proxy": "http://register.example:8080",
             "mailbox": {"provider": "icloud"},
             "config": {},
         }
