@@ -2501,6 +2501,9 @@ class WorkbenchesService:
                 cancellation = overview_summary.get("subscription_cancellation")
                 if not isinstance(cancellation, dict):
                     cancellation = {}
+                subscription_check = overview_summary.get("subscription_check")
+                if not isinstance(subscription_check, dict):
+                    subscription_check = {}
                 items.append(
                     {
                         "id": int(model.id or 0),
@@ -2511,6 +2514,7 @@ class WorkbenchesService:
                         "plan_state": str(getattr(overview, "plan_state", "") or "unknown"),
                         "plan_name": str(getattr(overview, "plan_name", "") or ""),
                         "checked_at": getattr(overview, "checked_at", None),
+                        "subscription_check": dict(subscription_check),
                         "plus_confirmed_at": plus_confirmed_at or None,
                         "has_token": int(model.id or 0) in has_token_by_id,
                         "mailbox_source": mailbox_by_id.get(int(model.id or 0), ("", False))[0],

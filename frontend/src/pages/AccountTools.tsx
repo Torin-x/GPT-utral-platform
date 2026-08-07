@@ -1313,7 +1313,10 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
             <tbody>
               {directoryItems.map((item) => {
                 const id = String(item.id)
-                const subscriptionResult = subscriptionResults[id] || {}
+                const persistedSubscriptionResult = item.subscription_check && typeof item.subscription_check === 'object'
+                  ? { ...item.subscription_check, ok: item.subscription_check.ok ?? item.subscription_check.status === 'succeeded' }
+                  : {}
+                const subscriptionResult = subscriptionResults[id] || persistedSubscriptionResult
                 const codex = item.latest_codex && typeof item.latest_codex === 'object' ? item.latest_codex : {}
                 const codexState = codexMeta(codex.status)
                 const planIsPlus = String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus'

@@ -1034,6 +1034,16 @@ def _mark_account_subscription(account_id: int | None, checked: dict[str, Any]) 
             "individual_membership_type": plan,
             "subscription_source": str(checked.get("source") or ""),
             "checked_at": checked_at,
+            # Persist the verification result so the UI can reconstruct the
+            # badge after a reload or a page/mode change.
+            "subscription_check": {
+                "status": "succeeded",
+                "ok": True,
+                "plan": plan,
+                "source": str(checked.get("source") or ""),
+                "route": str(checked.get("route") or ""),
+                "checked_at": checked_at,
+            },
         }
         if plan == "plus" and (
             not was_plus

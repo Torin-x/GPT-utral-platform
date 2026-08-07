@@ -122,6 +122,11 @@ def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
         assert overview is not None
         assert overview.validity_status == "valid"
         assert overview.get_summary()["legacy_extra"]["proxy_used"] == pool_proxy
+        assert overview.get_summary()["subscription_check"]["status"] == "succeeded"
+    listed = WorkbenchesService().list_accounts(platform="chatgpt", page=1, page_size=50)
+    listed_item = next(item for item in listed["items"] if item["id"] == account_id)
+    assert listed_item["subscription_check"]["ok"] is True
+    assert listed_item["subscription_check"]["plan"] == "free"
 
 
 def test_free_subscription_refresh_recovers_invalid_lifecycle(monkeypatch):
