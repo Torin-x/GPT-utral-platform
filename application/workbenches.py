@@ -2308,6 +2308,14 @@ class WorkbenchesService:
                     if confirmed_at and confirmed_at > plus_confirmation_by_id.get(account_id, ""):
                         plus_confirmation_by_id[account_id] = confirmed_at
             normalized_activity_module = str(activity_module or "").strip().lower()
+            activity_query = (
+                select(
+                    WorkbenchRunItemModel.account_id.label("account_id"),
+                    func.max(WorkbenchRunItemModel.updated_at).label("last_activity_at"),
+                )
+                .where(WorkbenchRunItemModel.account_id.in_(page_account_ids))
+                .group_by(WorkbenchRunItemModel.account_id)
+            )
             if normalized_activity_module:
                 activity_query = activity_query.join(
                     WorkbenchRunModel,
