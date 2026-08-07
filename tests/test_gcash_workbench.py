@@ -118,6 +118,7 @@ def test_gcash_config_and_allocator_rotate_separate_proxy_pools():
 
 
 def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
+    import application.workbench_pipeline as pipeline_module
     from application.workbench_pipeline import execute_workbench_pipeline
     from services import legacy_engine_bridge as bridge_module
     from services import workbench_backup
@@ -126,6 +127,17 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
 
     repository, run, stored = _seed_run("gcash", "manual_token", 1)
     operations = []
+
+    monkeypatch.setattr(
+        pipeline_module,
+        "check_gcash_eligibility",
+        lambda *_args, **_kwargs: {
+            "status": "eligible",
+            "eligible": True,
+            "checkout_amount_is_zero": True,
+            "payment_method_available": True,
+        },
+    )
 
     def fake_bridge(operation, *, config, input_data=None, on_event=None, **_kwargs):
         operations.append(operation)
@@ -219,6 +231,79 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
     }
     assert saved["result"]["link"] == "https://payments.gcash.com/qr/test"
     assert saved["result"]["gcash_qr_link"] == "https://payments.gcash.com/qr/test"
+
+
+def test_gcash_pipeline_marks_definitive_ineligible_account_and_skips_link(monkeypatch):
+    import application.workbench_pipeline as pipeline_module
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from services import workbench_backup
+    from tests.test_workbench_pipeline import FakeLogger, _seed_run
+    from workbenches import gcash_proxy_allocator
+
+    repository, run, stored = _seed_run("gcash", "manual_token", 1)
+    monkeypatch.setattr(
+        pipeline_module,
+        "check_gcash_eligibility",
+        lambda *_args, **_kwargs: {
+            "status": "ineligible",
+            "eligible": False,
+            "reason": "gcash_zero_trial_unavailable",
+            "message": "GCash checkout is not zero-price",
+        },
+    )
+    bridge_run = MagicMock()
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", bridge_run)
+    monkeypatch.setattr(
+        gcash_proxy_allocator,
+        "reserve_gcash_proxy_assignments",
+        lambda *_args, **_kwargs: (
+            [
+                {
+                    "gcash_checkout_proxy_pool": "http://ph.example:8080",
+                    "gcash_promotion_proxy_pool": "http://promo.example:8080",
+                }
+            ],
+            {"channel": {}, "promotion": {}},
+        ),
+    )
+    monkeypatch.setattr(
+        workbench_backup.workbench_backup,
+        "request_snapshot",
+        lambda *_args, **_kwargs: None,
+    )
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "gcash",
+            "entry_mode": "manual_token",
+            "concurrency": 1,
+            "profile_id": 1,
+            "config_snapshot": {
+                "gcash_checkout_proxy_pool": "http://ph.example:8080",
+                "gcash_promotion_proxy_pool": "http://promo.example:8080",
+            },
+            "items": [
+                {
+                    "run_item_id": stored[0]["id"],
+                    "sequence": stored[0]["sequence"],
+                    "email": stored[0]["email"],
+                    "access_token": stored[0]["credential"]["access_token"],
+                }
+            ],
+        },
+        logger,
+    )
+
+    bridge_run.assert_not_called()
+    saved = repository.list_items(run.id, include_secret=True)[0]
+    assert saved["status"] == "failed"
+    assert saved["error_code"] == "gcash_ineligible"
+    assert "GCash 无资格，已跳过提链" in saved["error_message"]
+    assert saved["result"]["failed_stage"] == "gcash_eligibility"
+    assert saved["result"]["gcash_eligibility"]["status"] == "ineligible"
 
 
 def test_gcash_bridge_chains_global_proxy_before_both_stage_proxies(monkeypatch):
@@ -568,7 +653,29 @@ def test_gcash_cookie_session_refresh_reuses_checkout_proxy():
     )
 
 
-def test_gcash_source_reuses_generated_ph_billing_through_checkout_and_sync():
+def test_generated_gcash_profiles_are_complete_philippine_profiles():
+    for _ in range(100):
+        profile = gcash_core.opll_generate_ph_profile("gcash@example.com")
+
+        assert profile["country"] == "PH"
+        assert profile["phone"].startswith("+63")
+        assert profile["email"] == "gcash@example.com"
+        assert all(
+            str(profile.get(field) or "").strip()
+            for field in (
+                "name",
+                "first_name",
+                "last_name",
+                "line1",
+                "house_number",
+                "city",
+                "state",
+                "postal_code",
+            )
+        )
+
+
+def test_gcash_source_applies_generated_ph_billing_after_checkout_creation():
     billing = {
         "name": "Juan Santos",
         "email": "gcash@example.com",
@@ -626,7 +733,8 @@ def test_gcash_source_reuses_generated_ph_billing_through_checkout_and_sync():
             billing_email="gcash@example.com",
         )
 
-    assert create.call_args.kwargs["billing_profile"] is billing
+    assert create.call_args.args[1:3] == ("PH", "PHP")
+    assert "billing_profile" not in create.call_args.kwargs
     assert promote.call_args.kwargs["billing_profile"] is billing
     assert promote.call_args.kwargs["include_full_profile"] is True
     assert sync_billing.call_args.kwargs["billing_profile"] is billing
@@ -762,6 +870,42 @@ def test_gcash_inventory_uses_kakao_dispatch_and_refill_rules(client):
     assert body["dynamic_refill"] is True
 
 
+def test_gcash_selection_defers_visible_eligibility_check_without_refill():
+    from application.workbenches import WorkbenchesService
+    from tests.test_workbenches_api import _save_chatgpt_account
+
+    selected = _save_chatgpt_account("gcash-precheck-ineligible@example.com")
+
+    service = WorkbenchesService()
+    gcash = service._prepare_inputs(
+        "gcash",
+        "existing_accounts",
+        {
+            "account_ids": [selected["id"]],
+            "options": {
+                "account_batch_target": 1,
+                "account_scan_limit": 200,
+                "smart_account_refill": False,
+            },
+        },
+    )
+    kakao = service._prepare_inputs(
+        "kakao",
+        "existing_accounts",
+        {
+            "account_ids": [selected["id"]],
+            "options": {
+                "account_batch_target": 1,
+                "account_scan_limit": 200,
+                "smart_account_refill": False,
+            },
+        },
+    )
+
+    assert [item["account_id"] for item in gcash] == [selected["id"]]
+    assert [item["account_id"] for item in kakao] == [selected["id"]]
+
+
 def test_gcash_results_include_module_specific_pool_state():
     from application.workbenches import WorkbenchesService
     from tests.test_workbenches_api import _record_workbench_attempt, _save_chatgpt_account
@@ -779,3 +923,269 @@ def test_gcash_results_include_module_specific_pool_state():
     assert item["account_pool"]["status"] == "available"
     assert item["account_pool"]["selectable"] is True
     assert item["account_pool"]["reason"] == "link_generated_without_payment_success"
+
+
+def test_local_gcash_eligibility_probe_stops_before_provider_start():
+    session = MagicMock()
+    session.get.side_effect = [
+        FakeResponse(status_code=200, payload={"checkout_state": {"canConfirm": False}}),
+        FakeResponse(status_code=200, text="<html>gcash</html>"),
+    ]
+    session.post.return_value = FakeResponse(
+        status_code=409,
+        payload={"result": "requires_approval"},
+    )
+    checkout = {
+        "checkout_id": "oaics_probe",
+        "cs_id": "oaics_probe",
+        "processor_entity": "openai_llc",
+        "raw_checkout": {},
+    }
+    with (
+        patch.object(gcash_core, "opll_generate_ph_profile", return_value={"country": "PH"}),
+        patch.object(gcash_core, "opll_create_checkout", return_value=dict(checkout)),
+        patch.object(
+            gcash_core,
+            "opll_chatgpt_checkout_update_promotion",
+            return_value={"checkout_id": "oaics_probe", "amount_total": 0},
+        ),
+        patch.object(
+            gcash_core,
+            "opll_chatgpt_checkout_sync_billing",
+            return_value={"amount_total": 0},
+        ),
+        patch.object(gcash_core, "opll_access_token_with_cookie", return_value="token"),
+        patch.object(gcash_core, "opll_build_chatgpt_session", return_value=session),
+        patch.object(gcash_core, "opll_build_stripe_session", return_value=MagicMock()),
+        patch.object(
+            gcash_core,
+            "opll_stripe_init",
+            return_value={
+                "total_summary": {"due": 0},
+                "payment_method_types": ["gcash"],
+            },
+        ),
+        patch.object(
+            gcash_core,
+            "opll_find_gcash_custom_payment_method_id",
+            return_value="cpmt_gcash",
+        ),
+        patch.object(gcash_core, "opll_gcash_checkout_approval_headers", return_value={}),
+    ):
+        result = gcash_core.check_opll_ph_gcash_eligibility(
+            "token",
+            "http://ph.example:8080",
+            "http://promo.example:8080",
+        )
+
+    assert result["eligible"] is True
+    assert result["checkout_amount_is_zero"] is True
+    assert result["payment_method_available"] is True
+    assert all(
+        "custom_payment_method/start" not in str(call.args[0])
+        for call in session.post.call_args_list
+    )
+
+
+def test_local_gcash_eligibility_probe_rejects_incompatible_billing_currency():
+    session = MagicMock()
+    session.get.side_effect = [
+        FakeResponse(status_code=200, payload={}),
+        FakeResponse(status_code=200, text="<html>gcash</html>"),
+    ]
+    session.post.return_value = FakeResponse(
+        status_code=400,
+        payload={
+            "detail": "Checkout currency is incompatible with your existing billing account."
+        },
+    )
+    checkout = {
+        "checkout_id": "oaics_probe",
+        "cs_id": "oaics_probe",
+        "processor_entity": "openai_llc",
+        "raw_checkout": {},
+    }
+    with (
+        patch.object(gcash_core, "opll_generate_ph_profile", return_value={"country": "PH"}),
+        patch.object(gcash_core, "opll_create_checkout", return_value=dict(checkout)),
+        patch.object(
+            gcash_core,
+            "opll_chatgpt_checkout_update_promotion",
+            return_value={"checkout_id": "oaics_probe", "amount_total": 0},
+        ),
+        patch.object(
+            gcash_core,
+            "opll_chatgpt_checkout_sync_billing",
+            return_value={"amount_total": 0},
+        ),
+        patch.object(gcash_core, "opll_access_token_with_cookie", return_value="token"),
+        patch.object(gcash_core, "opll_build_chatgpt_session", return_value=session),
+        patch.object(gcash_core, "opll_build_stripe_session", return_value=MagicMock()),
+        patch.object(
+            gcash_core,
+            "opll_stripe_init",
+            return_value={"total_summary": {"due": 0}},
+        ),
+        patch.object(
+            gcash_core,
+            "opll_find_gcash_custom_payment_method_id",
+            return_value="cpmt_gcash",
+        ),
+        patch.object(gcash_core, "opll_gcash_checkout_approval_headers", return_value={}),
+    ):
+        result = gcash_core.check_opll_ph_gcash_eligibility(
+            "token",
+            "http://ph.example:8080",
+            "http://promo.example:8080",
+        )
+
+    assert result["eligible"] is False
+    assert result["reason"] == "gcash_billing_currency_incompatible"
+
+
+def test_gcash_ineligible_result_requires_matching_second_confirmation():
+    from workbenches import gcash_eligibility
+
+    calls = []
+
+    def fake_probe(*_args, excluded_route_keys=None, **_kwargs):
+        calls.append(set(excluded_route_keys or set()))
+        route = "route-one" if len(calls) == 1 else "route-two"
+        return {
+            "eligible": False,
+            "reason": "gcash_zero_trial_unavailable",
+            "message": "not zero-price",
+            "_probe_route_key": route,
+        }
+
+    with patch.object(gcash_eligibility, "_run_local_probe", side_effect=fake_probe):
+        result = gcash_eligibility.check_gcash_eligibility(
+            "token",
+            config={},
+        )
+
+    assert calls == [set(), {"route-one"}]
+    assert result["status"] == "ineligible"
+    assert result["confirmation_attempts"] == 2
+    assert result["confirmation_distinct_route"] is True
+
+
+def test_gcash_conflicting_confirmation_never_excludes_account():
+    from workbenches import gcash_eligibility
+
+    responses = iter(
+        [
+            {
+                "eligible": False,
+                "reason": "gcash_payment_method_unavailable",
+                "_probe_route_key": "route-one",
+            },
+            {
+                "eligible": True,
+                "reason": "",
+                "_probe_route_key": "route-two",
+            },
+        ]
+    )
+    with patch.object(
+        gcash_eligibility,
+        "_run_local_probe",
+        side_effect=lambda *_args, **_kwargs: next(responses),
+    ):
+        result = gcash_eligibility.check_gcash_eligibility(
+            "token",
+            config={},
+        )
+
+    assert result["status"] == "eligible"
+    assert result["confirmation_attempts"] == 2
+
+
+def test_gcash_same_route_confirmation_never_excludes_account():
+    from workbenches import gcash_eligibility
+
+    with patch.object(
+        gcash_eligibility,
+        "_run_local_probe",
+        return_value={
+            "eligible": False,
+            "reason": "gcash_payment_method_unavailable",
+            "_probe_route_key": "same-route",
+        },
+    ):
+        result = gcash_eligibility.check_gcash_eligibility(
+            "token",
+            config={},
+        )
+
+    assert result["status"] == "unknown"
+    assert result["reason"] == "gcash_ineligibility_not_confirmed"
+
+
+def test_gcash_failed_second_confirmation_keeps_account_unknown():
+    from workbenches import gcash_eligibility
+
+    responses = iter(
+        [
+            {
+                "eligible": False,
+                "reason": "gcash_payment_method_unavailable",
+                "_probe_route_key": "route-one",
+            },
+            TimeoutError("second probe timed out"),
+        ]
+    )
+
+    def fake_probe(*_args, **_kwargs):
+        value = next(responses)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    with patch.object(gcash_eligibility, "_run_local_probe", side_effect=fake_probe):
+        result = gcash_eligibility.check_gcash_eligibility(
+            "token",
+            config={},
+        )
+
+    assert result["status"] == "unknown"
+    assert result["reason"] == "gcash_ineligibility_confirmation_failed"
+    assert result["retryable"] is True
+
+
+def test_gcash_ineligible_cache_only_reduces_gcash_free_inventory():
+    from core.account_graph import patch_account_graph
+    from core.db import AccountModel, engine
+    from sqlmodel import Session
+    from tests.test_workbenches_api import _save_chatgpt_account, _token
+    from infrastructure.workbenches_repository import WorkbenchesRepository
+    from workbenches.gcash_eligibility import persist_gcash_eligibility
+
+    account = _save_chatgpt_account("gcash-only-ineligible@example.com")
+    with Session(engine) as session:
+        model = session.get(AccountModel, account["id"])
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={"valid": True, "plan_state": "free", "plan_name": "Free"},
+        )
+        session.commit()
+    persist_gcash_eligibility(
+        account["id"],
+        _token(account["email"]),
+        {
+            "status": "ineligible",
+            "eligible": False,
+            "reason": "gcash_payment_method_unavailable",
+            "checked_at": "2099-01-01T00:00:00Z",
+            "expires_at": 4102444800,
+        },
+    )
+
+    repository = WorkbenchesRepository()
+    assert repository.get_gcash_account_pool_state(account["id"])["reason"] == "gcash_ineligible"
+    assert repository.get_kakao_account_pool_state(account["id"])["status"] == "available"
+    assert repository.get_workbench_inventory_summary("gcash")["unused_free"] == 0
+    assert repository.get_workbench_inventory_summary("kakao")["unused_free"] == 1
+    assert repository.get_workbench_inventory_summary("gcash")["eligible_in_window"] == 0
+    assert repository.get_workbench_inventory_summary("kakao")["eligible_in_window"] == 1

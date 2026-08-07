@@ -791,6 +791,7 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   kakao_codex_followup: ['Codex 补跑', 'Codex follow-up'],
   kakao_complete: ['完成', 'Complete'],
   gcash_account_setup: ['账号准备', 'Account setup'],
+  gcash_eligibility: ['GCash 资格检测', 'GCash eligibility'],
   gcash_preflight: ['代理与预检', 'Proxy and preflight'],
   gcash_checkout: ['创建 PH Checkout', 'Create PH checkout'],
   gcash_promo: ['提交 Promotion', 'Submit promotion'],
@@ -844,6 +845,7 @@ function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
       credential_ready: 'gcash_account_setup',
       parse_credentials: 'gcash_account_setup',
       select_accounts: 'gcash_account_setup',
+      gcash_eligibility: 'gcash_preflight',
       preflight: 'gcash_preflight',
       retrying: 'gcash_preflight',
       gcash_checkout: 'gcash_checkout',
@@ -4039,7 +4041,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       setTask(response?.task || null)
       setRunItems([])
       if (nextRun?.id || nextRun?.run_id) loadRun(String(nextRun.id || nextRun.run_id)).catch(() => {})
-      if (moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao') void loadEmailInventory()
+      if (moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'gcash') void loadEmailInventory()
     } catch (caught) {
       setPageError(caught instanceof Error ? caught.message : String(caught))
     } finally {

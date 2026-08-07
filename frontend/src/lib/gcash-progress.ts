@@ -18,7 +18,7 @@ export type GcashProgressTone = 'success' | 'active' | 'error' | 'warning' | 'ne
 
 export const GCASH_STAGE_META: Record<GcashProgressStage, { zh: string; en: string; timingKeys: string[] }> = {
   gcash_account_setup: { zh: '账号准备', en: 'Account setup', timingKeys: ['preparing', 'registering', 'credential_ready', 'parse_credentials', 'select_accounts'] },
-  gcash_preflight: { zh: '代理与预检', en: 'Proxy and preflight', timingKeys: ['preflight', 'retrying'] },
+  gcash_preflight: { zh: '代理与预检', en: 'Proxy and preflight', timingKeys: ['gcash_eligibility', 'gcash_eligibility_confirm', 'preflight', 'retrying'] },
   gcash_checkout: { zh: '创建 PH Checkout', en: 'Create PH checkout', timingKeys: ['gcash_checkout'] },
   gcash_promotion: { zh: '提交 Promotion', en: 'Submit promotion', timingKeys: ['gcash_promo'] },
   gcash_billing: { zh: '填写菲律宾资料', en: 'Fill PH billing', timingKeys: ['gcash_billing'] },
@@ -70,7 +70,7 @@ function linkOf(item: any, result: any) {
 function normalizeGcashStage(value: unknown, terminal = false): GcashProgressStage {
   const raw = normalized(value)
   if (['preparing', 'registering', 'credential_ready', 'parse_credentials', 'select_accounts', 'pending', 'queued', 'claimed'].includes(raw)) return 'gcash_account_setup'
-  if (['preflight', 'retrying'].includes(raw)) return 'gcash_preflight'
+  if (['gcash_eligibility', 'gcash_eligibility_confirm', 'preflight', 'retrying'].includes(raw)) return 'gcash_preflight'
   if (raw === 'gcash_checkout') return 'gcash_checkout'
   if (['gcash_promo', 'gcash_promotion'].includes(raw)) return 'gcash_promotion'
   if (raw === 'gcash_billing') return 'gcash_billing'
@@ -111,10 +111,12 @@ export function buildGcashProgress(item: any): GcashProgressModel {
   const succeeded = rawStatus === 'succeeded' || Boolean(url)
   const failed = ['failed', 'interrupted', 'banned'].includes(rawStatus) && !succeeded
   const cancelled = rawStatus === 'cancelled' && !succeeded
+  const ineligible = normalized(item?.error_code) === 'gcash_ineligible'
   const bridgeTask = result.bridge_error?.task && typeof result.bridge_error.task === 'object' ? result.bridge_error.task : {}
   const terminalStage = result.failed_stage || evidence.stage || result.last_stage
   const rawStage = normalized(item?.stage) === 'completed' ? terminalStage || item?.stage : evidence.stage || item?.stage || terminalStage
   const retrying = normalized(rawStage) === 'retrying'
+  const confirmingEligibility = normalized(rawStage) === 'gcash_eligibility_confirm'
   const currentStage = succeeded ? 'gcash_complete' : normalizeGcashStage(rawStage, failed || cancelled)
   const maxAttempts = Math.max(0, Number(evidence.max_attempts || result.max_attempts || bridgeTask.attempts || 0))
   const attempt = Math.max(0, Number(evidence.attempt || result.attempt || (failed ? maxAttempts : 0)))
@@ -136,7 +138,11 @@ export function buildGcashProgress(item: any): GcashProgressModel {
   })
 
   const terminalState = succeeded ? 'complete' : failed ? 'failed' : cancelled ? 'cancelled' : 'active'
-  const label = queued && !hasStarted
+  const label = ineligible
+    ? { zh: 'GCash 无资格，已跳过提链', en: 'GCash ineligible, link extraction skipped' }
+    : confirmingEligibility
+      ? { zh: '首次无资格，正在二次确认', en: 'First check was ineligible, confirming again' }
+    : queued && !hasStarted
     ? { zh: '等待运行', en: 'Waiting to run' }
     : labelFor(currentStage, terminalState, retrying)
   const attemptSuffixZh = attempt > 0 && maxAttempts > 0 && !succeeded ? ` · 第 ${attempt}/${maxAttempts} 次` : ''

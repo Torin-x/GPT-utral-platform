@@ -27,6 +27,7 @@ from workbenches.kakao_account_pool import (
     classify_kakao_account_pool_state,
 )
 from workbenches.kakao_workflow_status import classify_kakao_workflow_status
+from workbenches.gcash_eligibility import gcash_eligibility_from_summary
 from workbenches.upi_workflow_status import (
     classify_upi_workflow_status,
     is_upi_unauthorized_failure,
@@ -499,6 +500,33 @@ def _kakao_pool_states_for_accounts(
         account_id: aggregate_kakao_account_pool_states(attempts)
         for account_id, attempts in attempts_by_account.items()
     }
+
+
+def _apply_gcash_eligibility_overrides(
+    states: dict[int, dict],
+    account_rows,
+) -> dict[int, dict]:
+    for account, overview in account_rows:
+        account_id = int(account.id or 0)
+        if account_id <= 0 or overview is None:
+            continue
+        eligibility = gcash_eligibility_from_summary(overview.get_summary())
+        if eligibility is None:
+            continue
+        current = dict(states.get(account_id) or {})
+        current["gcash_eligibility"] = eligibility
+        if eligibility.get("status") == "ineligible":
+            current.update(
+                {
+                    "status": KAKAO_POOL_BLOCKED,
+                    "selectable": False,
+                    "workflow_status": current.get("workflow_status", "not_run"),
+                    "reason": "gcash_ineligible",
+                    "payment_risk": "none",
+                }
+            )
+        states[account_id] = current
+    return states
 
 
 def _persist_workbench_log_task_id(
@@ -2443,6 +2471,8 @@ class WorkbenchesRepository:
                     module_key=normalized_module,
                 )
             )
+            if normalized_module == "gcash":
+                _apply_gcash_eligibility_overrides(pool_states, window_rows)
             available_status = (
                 UPI_POOL_AVAILABLE if normalized_module == "upi" else KAKAO_POOL_AVAILABLE
             )
@@ -2712,6 +2742,9 @@ class WorkbenchesRepository:
                 normalized_ids,
                 module_key=normalized_module,
             )
+
+        if normalized_module == "gcash":
+            _apply_gcash_eligibility_overrides(states, accounts.values())
 
         for account_id in normalized_ids:
             account_row = accounts.get(account_id)
@@ -3019,6 +3052,8 @@ class WorkbenchesRepository:
             for account, _overview in window_rows
             if int(account.id or 0) > 0
         }
+        if normalized_module == "gcash":
+            _apply_gcash_eligibility_overrides(pool_states, window_rows)
         for account, overview in window_rows:
             if _is_claimable_upi_overview(overview, normalized_module):
                 continue
@@ -3097,6 +3132,16 @@ class WorkbenchesRepository:
             for _account, overview in window_rows
             if _link_workbench_failure(overview, normalized_module).get("failed") is True
         )
+        gcash_ineligible_in_window = (
+            sum(
+                1
+                for account, _overview in window_rows
+                if pool_states.get(int(account.id or 0), {}).get("reason")
+                == "gcash_ineligible"
+            )
+            if normalized_module == "gcash"
+            else 0
+        )
         newest = window_rows[0][0] if window_rows else None
         oldest = window_rows[-1][0] if window_rows else None
         pool_status_counts: dict[str, int] = {}
@@ -3122,6 +3167,7 @@ class WorkbenchesRepository:
             "subscribed_in_window": subscribed_in_window,
             "invalid_free_in_window": invalid_free_in_window,
             "failed_in_window": failed_in_window,
+            "gcash_ineligible_in_window": gcash_ineligible_in_window,
             "pool_status_counts": pool_status_counts,
             "unused_free": unused_free,
             "unused_unknown": len(eligible_rows) - unused_free,

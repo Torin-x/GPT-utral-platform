@@ -25,6 +25,11 @@ from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridg
 from workbenches.credential_parser import parse_credentials
 from workbenches.ideal_config import canonical_ideal_config
 from workbenches.gcash_config import canonical_gcash_config
+from workbenches.gcash_eligibility import (
+    GcashIneligibleError,
+    check_gcash_eligibility,
+    public_gcash_eligibility,
+)
 from workbenches.paypal_config import canonical_paypal_config
 from workbenches.kakao_config import (
     KAKAO_CUSTOMER_API,
@@ -2959,6 +2964,82 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 final_result["email"] = email
             elif not token:
                 raise RuntimeError("账号缺少 access token")
+
+            if module_key == "gcash":
+                final_result["last_stage"] = "gcash_eligibility"
+                repository.update_item(item_id, stage="gcash_eligibility")
+                logger.log(
+                    f"GCash 资格检测中: {email}",
+                    detail={
+                        "stage": "gcash_eligibility",
+                        "run_item_id": item_id,
+                        "account_id": account_id,
+                        "email": email,
+                    },
+                )
+
+                def emit_gcash_eligibility_progress(event: dict[str, Any]) -> None:
+                    detail = dict(event or {})
+                    stage = str(detail.get("stage") or "gcash_eligibility")
+                    final_result["gcash_progress"] = detail
+                    repository.update_item(item_id, result=final_result, stage=stage)
+                    logger.log(
+                        str(detail.get("message") or stage),
+                        detail={
+                            **detail,
+                            "stage": stage,
+                            "run_item_id": item_id,
+                            "account_id": account_id,
+                            "email": email,
+                        },
+                    )
+
+                eligibility = check_gcash_eligibility(
+                    token,
+                    account_id=account_id or 0,
+                    email=email,
+                    config=item_config,
+                    progress_callback=emit_gcash_eligibility_progress,
+                )
+                final_result["gcash_eligibility"] = public_gcash_eligibility(
+                    eligibility
+                )
+                repository.update_item(
+                    item_id,
+                    result=final_result,
+                    stage="gcash_eligibility",
+                )
+                if eligibility.get("status") == "ineligible":
+                    reason = str(
+                        eligibility.get("reason") or "gcash_ineligible"
+                    ).strip()
+                    raise GcashIneligibleError(
+                        f"{email}: GCash 无资格，已跳过提链"
+                        + (f" ({reason})" if reason else "")
+                    )
+                if eligibility.get("status") == "eligible":
+                    logger.log(
+                        f"GCash 资格通过: {email}，开始提链",
+                        detail={
+                            "stage": "gcash_eligibility",
+                            "run_item_id": item_id,
+                            "account_id": account_id,
+                            "email": email,
+                            "eligibility_status": "eligible",
+                        },
+                    )
+                else:
+                    logger.log(
+                        f"GCash 资格暂未确认: {email}，不作无资格剔除",
+                        level="warning",
+                        detail={
+                            "stage": "gcash_eligibility",
+                            "run_item_id": item_id,
+                            "account_id": account_id,
+                            "email": email,
+                            "eligibility_status": "unknown",
+                        },
+                    )
 
             if module_key == "upi":
                 item_config = _upi_item_config(item_config)

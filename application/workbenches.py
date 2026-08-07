@@ -3484,6 +3484,8 @@ class WorkbenchesService:
                             or pool_state.get("status")
                             or "unavailable"
                         )
+                        if module_key == "gcash" and reason == "gcash_ineligible":
+                            continue
                         if reason == "account_banned_401":
                             raise ValueError(
                                 f"账号已因 HTTP 401 标记封禁，不能继续提链: {account_id}"

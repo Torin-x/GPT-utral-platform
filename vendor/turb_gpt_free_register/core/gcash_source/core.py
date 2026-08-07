@@ -2364,10 +2364,14 @@ def opll_generate_vn_profile(payment_email: str = "") -> dict:
 
 
 def opll_generate_ph_profile(payment_email: str = "") -> dict:
-    return _opll_generate_southeast_asia_profile(
+    profile = _opll_generate_southeast_asia_profile(
         "PH", PH_PROFILE_LOCATIONS, PH_PROFILE_STREETS,
         PH_PROFILE_FIRST_NAMES, PH_PROFILE_LAST_NAMES, payment_email,
     )
+    profile["country"] = "PH"
+    if not str(profile.get("phone") or "").startswith("+63"):
+        profile["phone"] = opll_random_phone_for_country("PH")
+    return profile
 
 
 def opll_generate_ba_profile(payment_email: str = "") -> dict:
@@ -9230,6 +9234,235 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
     }
 
 
+def check_opll_ph_gcash_eligibility(
+        access_token: str,
+        checkout_proxy_url: str,
+        promotion_proxy_url: str,
+        chatgpt_cookie: str = "",
+        processor_entity: str = "openai_llc",
+        billing_email: str = "") -> dict:
+    """Probe zero-price GCash availability without starting the provider flow."""
+    checkout_proxy_url = str(checkout_proxy_url or "").strip()
+    promotion_proxy_url = str(promotion_proxy_url or "").strip()
+    if not checkout_proxy_url or not promotion_proxy_url:
+        raise RuntimeError("GCash eligibility probe requires both proxy routes")
+
+    billing = opll_generate_ph_profile(str(billing_email or "").strip())
+    checkout = opll_create_checkout(
+        access_token,
+        "PH",
+        "PHP",
+        checkout_proxy_url,
+        checkout_ui_mode="custom",
+        require_stripe_session=False,
+        preferred_processor_entity=processor_entity,
+        promo_campaign_id=None,
+    )
+    promotion = opll_chatgpt_checkout_update_promotion(
+        access_token,
+        checkout,
+        promotion_proxy_url,
+        chatgpt_cookie=str(chatgpt_cookie or ""),
+        normalize_vn=False,
+        billing_profile=billing,
+        include_full_profile=True,
+        include_promo=True,
+        checkout_ui_mode="custom",
+    )
+    checkout_id = str(
+        opll_extract_checkout_id(promotion)
+        or checkout.get("checkout_id")
+        or checkout.get("cs_id")
+        or ""
+    ).strip()
+    entity = str(
+        opll_extract_processor_entity(promotion)
+        or checkout.get("processor_entity")
+        or processor_entity
+        or "openai_llc"
+    ).strip()
+    if not checkout_id:
+        raise RuntimeError("GCash eligibility probe did not receive a checkout id")
+    checkout.update(
+        {
+            "checkout_id": checkout_id,
+            "cs_id": checkout_id,
+            "processor_entity": entity,
+            "_gcash_promotion_response": promotion,
+        }
+    )
+
+    billing_update = opll_chatgpt_checkout_sync_billing(
+        access_token,
+        checkout,
+        checkout_proxy_url,
+        billing_profile=billing,
+        chatgpt_cookie=str(chatgpt_cookie or ""),
+    )
+    checkout["_gcash_billing_response"] = billing_update
+
+    token = opll_access_token_with_cookie(
+        access_token,
+        chatgpt_cookie,
+        checkout_proxy_url,
+    )
+    chatgpt = opll_build_chatgpt_session(
+        token,
+        checkout_proxy_url,
+        chatgpt_cookie=chatgpt_cookie,
+    )
+    checkout_page = f"https://chatgpt.com/checkout/{entity}/{checkout_id}"
+    route_headers = {
+        "Referer": checkout_page,
+        "x-openai-target-path": f"/checkout/{entity}/{checkout_id}",
+        "x-openai-target-route": "/checkout/[processorEntity]/[checkoutSessionId]",
+        "OAI-Chat-Web-Route": "/checkout/[processorEntity]/[checkoutSessionId]",
+    }
+
+    def decode(response) -> dict:
+        try:
+            value = response.json() or {}
+        except Exception:
+            value = {"raw": str(getattr(response, "text", "") or "")[:1000]}
+        return value if isinstance(value, dict) else {"payload": value}
+
+    state_payload: dict = {}
+    state_response = chatgpt.get(
+        f"https://chatgpt.com/backend-api/payments/checkout/{entity}/{checkout_id}",
+        headers=route_headers,
+        timeout=PAY_LONG_LINK_TIMEOUT,
+    )
+    if state_response.status_code < 400:
+        state_payload = decode(state_response)
+
+    page_text = ""
+    try:
+        page_response = chatgpt.get(
+            checkout_page,
+            headers={"Referer": "https://chatgpt.com/"},
+            timeout=PAY_LONG_LINK_TIMEOUT,
+        )
+        if page_response.status_code < 400:
+            page_text = str(getattr(page_response, "text", "") or "")
+    except Exception:
+        pass
+
+    stripe_init_payload: dict = {}
+    stripe_init_error = ""
+    try:
+        stripe_init_payload = opll_stripe_init(
+            checkout_id,
+            "PH",
+            "PHP",
+            checkout_proxy_url,
+            payment_locale="en",
+            stripe=opll_build_stripe_session(checkout_proxy_url),
+            checkout=checkout,
+            browser_timezone="Asia/Manila",
+        )
+    except Exception as exc:
+        stripe_init_error = opll_short_error(str(exc), 220)
+
+    amount, amount_source = opll_stripe_amount_info(stripe_init_payload)
+    if amount_source in {"missing_payload", "fallback_zero"}:
+        for candidate in (billing_update, promotion):
+            candidate_amount, candidate_source = opll_stripe_amount_info(candidate)
+            if candidate_source not in {"missing_payload", "fallback_zero"}:
+                amount, amount_source = candidate_amount, candidate_source
+                break
+    amount_observed = amount_source not in {"missing_payload", "fallback_zero"}
+    amount_is_zero = bool(amount_observed and opll_amount_is_zero(amount))
+    method_id = opll_find_gcash_custom_payment_method_id(
+        checkout.get("raw_checkout"),
+        promotion,
+        billing_update,
+        state_payload,
+        stripe_init_payload,
+        page_text,
+    )
+    base = {
+        "checkout_amount": amount if amount_observed else "",
+        "checkout_amount_display": (
+            opll_format_minor_amount(amount, "PHP") if amount_observed else ""
+        ),
+        "checkout_amount_is_zero": amount_is_zero,
+        "payment_method_available": bool(method_id),
+        "promotion_enabled": True,
+    }
+    if not method_id:
+        return {
+            **base,
+            "eligible": False,
+            "reason": "gcash_payment_method_unavailable",
+            "message": (
+                "GCash is unavailable for this checkout"
+                + (f" ({stripe_init_error})" if stripe_init_error else "")
+            ),
+        }
+    if amount_observed and not amount_is_zero:
+        return {
+            **base,
+            "eligible": False,
+            "reason": "gcash_zero_trial_unavailable",
+            "message": f"GCash checkout is not zero-price: {amount} PHP minor units",
+        }
+
+    confirm_headers = dict(route_headers)
+    confirm_headers.update(opll_gcash_checkout_approval_headers(chatgpt))
+    confirm = opll_gcash_post_with_proxy_retry(
+        chatgpt,
+        "https://chatgpt.com/backend-api/payments/checkout/confirm",
+        operation="eligibility confirm",
+        json={
+            "checkout_session_id": checkout_id,
+            "selected_payment_method_type": method_id,
+        },
+        headers=confirm_headers,
+        timeout=PAY_LONG_LINK_TIMEOUT,
+    )
+    confirm_payload = decode(confirm)
+    confirm_state = str(
+        confirm_payload.get("result") or confirm_payload.get("status") or ""
+    ).strip().lower()
+    approval_states = {
+        "blocked",
+        "requires_approval",
+        "requires-approval",
+        "pending_approval",
+    }
+    confirm_accepted = bool(
+        confirm.status_code < 400
+        or confirm.status_code == 409
+        or confirm_state in approval_states
+    )
+    if not confirm_accepted:
+        detail = str(confirm_payload.get("detail") or "").strip()
+        reason = (
+            "gcash_billing_currency_incompatible"
+            if "currency is incompatible" in detail.lower()
+            else "gcash_confirm_rejected"
+        )
+        return {
+            **base,
+            "eligible": False,
+            "reason": reason,
+            "message": detail or f"GCash eligibility confirm failed: HTTP {confirm.status_code}",
+        }
+    if not amount_observed:
+        return {
+            **base,
+            "eligible": None,
+            "reason": "gcash_zero_amount_unverified",
+            "message": "GCash is available, but the zero-price amount could not be verified",
+        }
+    return {
+        **base,
+        "eligible": True,
+        "reason": "",
+        "message": "GCash zero-price checkout is eligible",
+    }
+
+
 def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
                                 promotion_proxy_url: str, progress_callback=None,
                                 chatgpt_cookie: str = "",
@@ -9254,7 +9487,6 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
         require_stripe_session=False,
         preferred_processor_entity=processor_entity,
         promo_campaign_id=None,
-        billing_profile=billing,
     )
 
     _emit_payment_stage(progress_callback, "gcash_promo",
