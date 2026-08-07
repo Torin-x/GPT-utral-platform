@@ -38,7 +38,7 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { useI18n } from '@/lib/i18n-context'
 import { MAX_CODEX_OAUTH_CONCURRENCY } from '@/lib/task-limits'
-import { API_BASE, apiDownload, apiFetch, cn, getAuthToken, triggerBrowserDownload } from '@/lib/utils'
+import { apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
 
 export type AccountToolMode = 'filter' | 'import' | 'codex'
 
@@ -68,6 +68,14 @@ type SubscriptionScanState = {
   plans: { free: number; plus: number; team: number }
   currentEmail: string
   bannedEmails: string[]
+}
+type SessionRefreshScanState = {
+  running: boolean
+  completed: number
+  total: number
+  succeeded: number
+  failed: number
+  currentEmail: string
 }
 type MailStatus = 'all' | 'available' | 'used' | 'failed' | 'disabled'
 type MailPoolSource = 'all' | 'outlook' | 'generic_api' | 'icloud'
@@ -384,6 +392,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const [busyAction, setBusyAction] = useState('')
   const [subscriptionCheckCount, setSubscriptionCheckCount] = useState(50)
   const [subscriptionScan, setSubscriptionScan] = useState<SubscriptionScanState | null>(null)
+  const [sessionRefreshScan, setSessionRefreshScan] = useState<SessionRefreshScanState | null>(null)
   const [subscriptionResults, setSubscriptionResults] = useState<Record<string, Record<string, any>>>({})
   const [exportFormat, setExportFormat] = useState<'cpa' | 'sub2api' | 'json'>('cpa')
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -422,6 +431,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const loadRequestRef = useRef(0)
   const codexStatusById = useRef(new Map<string, string>())
   const exportableById = useRef(new Map<string, boolean>())
+  const subscriptionMonitorTaskRef = useRef('')
   const requestPage = mode === 'codex' ? 1 : page
 
   useEffect(() => {
@@ -434,6 +444,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     setMailPoolSource('all')
     setPage(1)
     setSelected(new Set())
+    setSessionRefreshScan(null)
     setSubscriptionResults({})
     setLoadError('')
   }, [mode])
@@ -629,176 +640,172 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     })
   }
 
-  const refreshPlans = async (scope: 'selection' | 'page_prefix' = 'selection') => {
+  const accountIdsForScope = (scope: 'selection' | 'page_prefix' = 'selection') => {
     const requestedCount = Math.max(1, Math.min(Math.trunc(subscriptionCheckCount || 50), 500))
     const visibleAccountIds = visibleIds.map(Number).filter(Number.isFinite)
-    const ids = scope === 'page_prefix'
+    return scope === 'page_prefix'
       ? visibleAccountIds.slice(0, requestedCount)
       : (selected.size ? Array.from(selected) : visibleIds).map(Number).filter(Number.isFinite)
+  }
+
+  const refreshSessions = async (scope: 'selection' | 'page_prefix' = 'selection') => {
+    const ids = Array.from(new Set(accountIdsForScope(scope).filter((id) => id > 0)))
+    if (ids.length === 0) {
+      addActivity(text(language, '当前没有可重新获取 AT 的账号。', 'No accounts are available for an AT refresh.'), 'warning')
+      return
+    }
+    const activityId = addActivity(text(language, `重新获取 AT：0/${ids.length}`, `Refreshing AT: 0/${ids.length}`), 'default')
+    const emailById = new Map(items.map((item) => [String(item?.id || ''), String(item?.email || item?.id || '')]))
+    setSessionRefreshScan({ running: true, completed: 0, total: ids.length, succeeded: 0, failed: 0, currentEmail: '' })
+    setBusyAction('refresh-session')
+    try {
+      const response = await apiFetch('/workbenches/accounts/session/refresh-batch', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      })
+      const entries = Array.isArray(response?.items) ? response.items : []
+      const pending = entries.filter((item: any) => item?.action_id && !['succeeded', 'failed'].includes(String(item?.status || '').toLowerCase()))
+      let completed = entries.length - pending.length
+      let succeeded = entries.filter((item: any) => String(item?.status || '').toLowerCase() === 'succeeded').length
+      let failed = entries.filter((item: any) => String(item?.status || '').toLowerCase() === 'failed').length
+      const updateProgress = (currentEmail = '') => {
+        setSessionRefreshScan({ running: pending.length > 0, completed, total: ids.length, succeeded, failed, currentEmail })
+        updateActivity(activityId, text(language, `重新获取 AT：${completed}/${ids.length}，成功 ${succeeded}，失败 ${failed}`, `Refreshing AT: ${completed}/${ids.length}, ${succeeded} succeeded, ${failed} failed`), pending.length ? 'default' : failed ? 'warning' : 'success')
+      }
+      updateProgress()
+      while (pending.length > 0) {
+        const results = await Promise.all(pending.map(async (item: any) => {
+          try {
+            return await apiFetch(`/workbenches/accounts/${encodeURIComponent(item.account_id)}/session/refresh/${encodeURIComponent(item.action_id)}`)
+          } catch (error) {
+            return { status: 'failed', message: errorMessage(error), account_id: item.account_id }
+          }
+        }))
+        for (let index = pending.length - 1; index >= 0; index -= 1) {
+          const result = results[index]
+          if (!['succeeded', 'failed'].includes(String(result?.status || '').toLowerCase())) continue
+          const [item] = pending.splice(index, 1)
+          completed += 1
+          if (String(result.status).toLowerCase() === 'succeeded') succeeded += 1
+          else failed += 1
+          updateProgress(emailById.get(String(item.account_id)) || String(item.account_id))
+        }
+        if (pending.length > 0) await new Promise((resolve) => window.setTimeout(resolve, 1000))
+      }
+      setSessionRefreshScan((current) => current ? { ...current, running: false, completed: ids.length, currentEmail: '' } : current)
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      const message = errorMessage(error)
+      setSessionRefreshScan((current) => current ? { ...current, running: false, failed: current.failed + 1 } : current)
+      updateActivity(activityId, message, 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const applySubscriptionTask = (task: any, activityId: number, expectedTotal: number) => {
+    const data = task?.data && typeof task.data === 'object'
+      ? task.data
+      : task?.result?.data && typeof task.result.data === 'object'
+        ? task.result.data
+        : {}
+    const taskItems = Array.isArray(data.items) ? data.items : []
+    const progress = task?.progress_detail && typeof task.progress_detail === 'object' ? task.progress_detail : {}
+    const total = countValue(data.total || progress.total || expectedTotal) || expectedTotal
+    const completed = countValue(progress.current || taskItems.length)
+    const success = countValue(data.success)
+    const failed = countValue(data.failed || task?.error_count)
+    const unauthorized = countValue(data.unauthorized)
+    const plans = {
+      free: countValue(data.plans?.free),
+      plus: countValue(data.plans?.plus),
+      team: countValue(data.plans?.team),
+    }
+    if (taskItems.length > 0) {
+      setSubscriptionResults((current) => {
+        const next = { ...current }
+        taskItems.forEach((item: any) => {
+          const accountId = String(item?.account_id || '')
+          if (accountId) next[accountId] = item
+        })
+        return next
+      })
+      setItems((current) => taskItems.reduce((accounts: any[], item: any) => {
+        const accountId = String(item?.account_id || '')
+        if (item?.deleted) return accounts.filter((account) => String(account?.id || '') !== accountId)
+        return accounts.map((account) => String(account?.id || '') === accountId
+          ? { ...account, lifecycle_status: item.lifecycle_status ?? account.lifecycle_status, validity_status: item.validity_status ?? account.validity_status, plan_state: item.plan_state ?? account.plan_state, plan_name: item.plan_name ?? account.plan_name, checked_at: item.checked_at ?? account.checked_at, subscription_check: item.subscription_check ?? account.subscription_check }
+          : account)
+      }, current))
+    }
+    if (mode === 'filter') {
+      const bannedEmails = taskItems.filter((item: any) => item?.error_code === 'unauthorized' && item?.email).map((item: any) => String(item.email))
+      setSubscriptionScan({ running: !Boolean(task?.terminal), completed, total, success, failed, unauthorized, plans, currentEmail: String(task?.current_email || ''), bannedEmails })
+    }
+    updateActivity(activityId, text(language, `套餐刷新中：${completed}/${total}，成功 ${success}，失败 ${failed}`, `Plan refresh in progress: ${completed}/${total}, ${success} succeeded, ${failed} failed`), 'default')
+    return { total, completed, success, failed, unauthorized, plans, items: taskItems }
+  }
+
+  const monitorSubscriptionTask = async (taskId: string, activityId: number, expectedTotal: number) => {
+    if (subscriptionMonitorTaskRef.current === taskId) return
+    subscriptionMonitorTaskRef.current = taskId
+    setBusyAction('refresh-plan')
+    try {
+      while (true) {
+        const task = await apiFetch(`/tasks/${encodeURIComponent(taskId)}`)
+        const summary = applySubscriptionTask(task, activityId, expectedTotal)
+        if (task?.terminal || ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(String(task?.status || '').toLowerCase())) {
+          localStorage.removeItem('account-tools-subscription-task')
+          const failed = summary.failed || Math.max(0, summary.total - summary.success)
+          updateActivity(activityId, text(language, `套餐刷新完成：成功 ${summary.success}/${summary.total}${failed ? `，失败 ${failed}` : ''}${summary.unauthorized ? `，401 封禁并剔除 ${summary.unauthorized}` : ''}`, `Plan refresh finished: ${summary.success}/${summary.total} succeeded${failed ? `, ${failed} failed` : ''}${summary.unauthorized ? `, ${summary.unauthorized} banned and excluded` : ''}`), failed ? 'warning' : 'success')
+          await loadAccounts({ quiet: true })
+          return
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 1000))
+      }
+    } catch (error) {
+      localStorage.removeItem('account-tools-subscription-task')
+      updateActivity(activityId, errorMessage(error), 'danger')
+      setSubscriptionScan((current) => current ? { ...current, running: false } : current)
+    } finally {
+      subscriptionMonitorTaskRef.current = ''
+      setBusyAction('')
+    }
+  }
+
+  const refreshPlans = async (scope: 'selection' | 'page_prefix' = 'selection') => {
+    const ids = accountIdsForScope(scope)
     if (ids.length === 0) {
       addActivity(text(language, '当前没有可刷新的账号。', 'No accounts are available to refresh.'), 'warning')
       return
     }
     const expectedTotal = ids.length
-    const activityId = addActivity(text(
-      language,
-      `套餐刷新中：0/${expectedTotal}`,
-      `Plan refresh in progress: 0/${expectedTotal}`,
-    ), 'default')
+    const activityId = addActivity(text(language, `套餐刷新中：0/${expectedTotal}`, `Plan refresh in progress: 0/${expectedTotal}`), 'default')
     setSubscriptionResults((current) => {
       const next = { ...current }
       ids.forEach((id) => { next[String(id)] = { checking: true } })
       return next
     })
-    if (mode === 'filter') {
-      setSubscriptionScan({
-        running: true,
-        completed: 0,
-        total: expectedTotal,
-        success: 0,
-        failed: 0,
-        unauthorized: 0,
-        plans: { free: 0, plus: 0, team: 0 },
-        currentEmail: '',
-        bannedEmails: [],
-      })
-    }
-    setBusyAction('refresh-plan')
+    setSubscriptionScan({ running: true, completed: 0, total: expectedTotal, success: 0, failed: 0, unauthorized: 0, plans: { free: 0, plus: 0, team: 0 }, currentEmail: '', bannedEmails: [] })
     try {
-      const response = await fetch(`${API_BASE}/accounts/refresh-plan/stream?platform=chatgpt`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
-        },
-        body: JSON.stringify({ ids }),
-      })
-      if (!response.ok) throw new Error(await response.text())
-      if (!response.body) throw new Error('The refresh progress stream is unavailable.')
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-      const finalResultRef: { value: Record<string, any> | null } = { value: null }
-      const consume = (line: string) => {
-        if (!line.trim()) return
-        const event = JSON.parse(line) as Record<string, any>
-        if (event.type === 'started') {
-          const total = countValue(event.total)
-          if (mode === 'filter') setSubscriptionScan((current) => current ? { ...current, total } : current)
-        } else if (event.type === 'progress') {
-          const completed = countValue(event.completed)
-          const total = countValue(event.total) || expectedTotal
-          const success = countValue(event.success)
-          const failed = countValue(event.failed)
-          const unauthorized = countValue(event.unauthorized)
-          const item = event.item && typeof event.item === 'object' ? event.item : {}
-          const email = String(item.email || item.account_id || '')
-          const accountId = String(item.account_id || '')
-          if (accountId) {
-            setSubscriptionResults((current) => ({ ...current, [accountId]: item }))
-            setItems((current) => {
-              if (item.deleted) return current.filter((account) => String(account?.id || '') !== accountId)
-              return current.map((account) => String(account?.id || '') === accountId
-                ? {
-                    ...account,
-                    lifecycle_status: item.lifecycle_status ?? account.lifecycle_status,
-                    validity_status: item.validity_status ?? account.validity_status,
-                    plan_state: item.plan_state ?? account.plan_state,
-                    plan_name: item.plan_name ?? account.plan_name,
-                    checked_at: item.checked_at ?? account.checked_at,
-                    subscription_check: item.subscription_check ?? account.subscription_check,
-                  }
-                : account)
-            })
-            if (item.deleted) setTotal((current) => Math.max(0, current - 1))
-          }
-          const plans = {
-            free: countValue(event.plans?.free),
-            plus: countValue(event.plans?.plus),
-            team: countValue(event.plans?.team),
-          }
-          if (mode === 'filter') {
-            setSubscriptionScan((current) => {
-              const bannedEmails = current?.bannedEmails || []
-              const nextBanned = item.error_code === 'unauthorized' && email && !bannedEmails.includes(email)
-                ? [...bannedEmails, email]
-                : bannedEmails
-              return { running: true, completed, total, success, failed, unauthorized, plans, currentEmail: email, bannedEmails: nextBanned }
-            })
-          }
-          updateActivity(activityId, text(
-            language,
-            `套餐刷新中：${completed}/${total}，当前 ${email || '-'}，成功 ${success}，失败 ${failed}${unauthorized ? `，401 封禁 ${unauthorized}` : ''}`,
-            `Plan refresh in progress: ${completed}/${total}, current ${email || '-'}, ${success} succeeded, ${failed} failed${unauthorized ? `, ${unauthorized} banned by 401` : ''}`,
-          ), 'default')
-        } else if (event.type === 'completed') {
-          finalResultRef.value = event.result && typeof event.result === 'object' ? event.result : null
-        }
-      }
-      while (true) {
-        const { value, done } = await reader.read()
-        buffer += decoder.decode(value || new Uint8Array(), { stream: !done })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() || ''
-        lines.forEach(consume)
-        if (done) break
-      }
-      if (buffer.trim()) consume(buffer)
-      const finalResult = finalResultRef.value
-      if (!finalResult) throw new Error('The refresh progress stream ended before completion.')
-      const finalItems = Array.isArray(finalResult.items) ? finalResult.items : []
-      if (finalItems.length > 0) {
-        setSubscriptionResults((current) => {
-          const next = { ...current }
-          finalItems.forEach((item: any) => {
-            const accountId = String(item?.account_id || '')
-            if (accountId) next[accountId] = item
-          })
-          return next
-        })
-      }
-      const finalTotal = countValue(finalResult.total)
-      const success = countValue(finalResult.success ?? finalResult.updated)
-      const failed = countValue(finalResult.failed ?? Math.max(0, finalTotal - success))
-      const unauthorized = countValue(finalResult.unauthorized)
-      if (mode === 'filter') {
-        setSubscriptionScan((current) => ({
-          running: false,
-          completed: finalTotal,
-          total: finalTotal,
-          success,
-          failed,
-          unauthorized,
-          plans: {
-            free: countValue(finalResult.plans?.free),
-            plus: countValue(finalResult.plans?.plus),
-            team: countValue(finalResult.plans?.team),
-          },
-          currentEmail: current?.currentEmail || '',
-          bannedEmails: current?.bannedEmails || [],
-        }))
-      }
-      updateActivity(activityId, text(
-        language,
-        `套餐刷新完成：成功 ${success}/${finalTotal}${failed ? `，失败 ${failed}` : ''}${unauthorized ? `，401 封禁并剔除 ${unauthorized}` : ''}`,
-        `Plan refresh finished: ${success}/${finalTotal} succeeded${failed ? `, ${failed} failed` : ''}${unauthorized ? `, ${unauthorized} banned and excluded` : ''}`,
-      ), failed ? 'warning' : 'success')
-      await loadAccounts({ quiet: true })
+      const task = await apiFetch('/accounts/refresh-plan/task?platform=chatgpt', { method: 'POST', body: JSON.stringify({ ids }) })
+      const taskId = String(task?.task_id || task?.id || '')
+      if (!taskId) throw new Error(text(language, '订阅验证任务未返回任务编号。', 'The subscription task did not return an ID.'))
+      localStorage.setItem('account-tools-subscription-task', taskId)
+      await monitorSubscriptionTask(taskId, activityId, expectedTotal)
     } catch (error) {
-      const message = errorMessage(error)
-      setSubscriptionResults((current) => {
-        const next = { ...current }
-        ids.forEach((id) => {
-          if (next[String(id)]?.checking) next[String(id)] = { ok: false, error: message }
-        })
-        return next
-      })
-      updateActivity(activityId, message, 'danger')
-      if (mode === 'filter') setSubscriptionScan((current) => current ? { ...current, running: false } : current)
-    } finally {
-      setBusyAction('')
+      updateActivity(activityId, errorMessage(error), 'danger')
+      setSubscriptionScan((current) => current ? { ...current, running: false } : current)
     }
   }
+
+  useEffect(() => {
+    if (mode !== 'filter') return
+    const taskId = String(localStorage.getItem('account-tools-subscription-task') || '')
+    if (!taskId) return
+    const activityId = addActivity(text(language, '恢复后台套餐刷新进度…', 'Resuming background plan refresh…'), 'default')
+    void monitorSubscriptionTask(taskId, activityId, 0)
+  }, [mode])
 
   const copySelectedAccessTokens = async () => {
     const ids = Array.from(selected).map(Number).filter(Number.isFinite)
@@ -839,6 +846,30 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         ? { ...account, checked_at: checkedAt, subscription_check: { ...failedCheck, status: 'failed' } }
         : account))
       addActivity(message, 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const refreshAccountSession = async (item: any) => {
+    const id = Number(item?.id || 0)
+    if (!id) return
+    setBusyAction(`refresh-session-${id}`)
+    try {
+      let response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(id)}/session/refresh`, { method: 'POST' })
+      const actionId = String(response?.action_id || '')
+      if (!actionId) throw new Error(text(language, '重新获取 AT 未返回任务编号。', 'The AT refresh did not return an action ID.'))
+      while (!['succeeded', 'failed'].includes(String(response?.status || '').toLowerCase())) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000))
+        response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(id)}/session/refresh/${encodeURIComponent(actionId)}`)
+      }
+      if (String(response?.status || '').toLowerCase() === 'failed') {
+        throw new Error(String(response?.message || text(language, '重新获取 AT 失败。', 'AT refresh failed.')))
+      }
+      addActivity(text(language, `${item?.email || id} 已重新获取 AT（无头登录）。`, `${item?.email || id} refreshed its AT through headless login.`), 'success')
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
     } finally {
       setBusyAction('')
     }
@@ -1384,6 +1415,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                           <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
                             <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
                             <AccountActionMenuItem icon={busyAction === `verify-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />} title={text(language, '验证订阅', 'Verify subscription')} description={text(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!item.has_token || Boolean(busyAction)} onSelect={() => { void verifySubscription(item) }} />
+                            <AccountActionMenuItem icon={busyAction === `refresh-session-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} title={text(language, '重新获取 AT（无头登录）', 'Refresh AT (headless login)')} description={text(language, '无头登录并更新 AT、Session 与 Cookie', 'Headless sign-in updates the AT, session, and cookies')} tone="emerald" disabled={Boolean(busyAction)} onSelect={() => { void refreshAccountSession(item) }} />
                             <AccountActionMenuItem icon={codexActive || busyAction === `codex-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : retryLabel ? <RotateCcw className="h-4 w-4" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? text(language, 'Codex 补跑中', 'Codex follow-up running') : retryLabel ? text(language, '重新补跑 Codex', 'Retry Codex follow-up') : text(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? text(language, '页面会自动刷新成功或失败结果', 'The page will refresh the result automatically') : text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={codexActive || Boolean(busyAction)} onSelect={() => { void submitCodex([Number(id)], retryLabel, `codex-${id}`) }} />
                             <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
                             <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '复制与导出', 'Copy and export')}</DropdownMenu.Label>
@@ -1523,17 +1555,35 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                     value={subscriptionCheckCount}
                     onChange={(event) => setSubscriptionCheckCount(Number(event.target.value))}
                     onBlur={() => setSubscriptionCheckCount(Math.max(1, Math.min(Math.trunc(subscriptionCheckCount || 50), 500)))}
-                    disabled={busyAction === 'refresh-plan'}
+                    disabled={Boolean(busyAction)}
                     className="control-surface h-10 w-24 px-3 text-center"
                     aria-label={text(language, '当前页前 N 个账号数量', 'Number of accounts from current page')}
                   />
                 </label>
               ) : null}
-              <Button type="button" variant="outline" onClick={() => { void refreshPlans('selection') }} disabled={busyAction === 'refresh-plan'}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '刷新套餐', 'Refresh plans')}</Button>
-              {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshPlans('page_prefix') }} disabled={busyAction === 'refresh-plan' || visibleIds.length === 0}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '刷新当前页前 N 个', 'Refresh current page first N')}</Button> : null}
+              <Button type="button" variant="outline" onClick={() => { void refreshPlans('selection') }} disabled={Boolean(busyAction)}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '刷新套餐', 'Refresh plans')}</Button>
+              {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshPlans('page_prefix') }} disabled={Boolean(busyAction) || visibleIds.length === 0}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '刷新当前页前 N 个', 'Refresh current page first N')}</Button> : null}
+              {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshSessions('selection') }} disabled={Boolean(busyAction)}>{busyAction === 'refresh-session' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '重新获取 AT（无头登录）', 'Refresh AT (headless login)')}</Button> : null}
+              {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshSessions('page_prefix') }} disabled={Boolean(busyAction) || visibleIds.length === 0}>{busyAction === 'refresh-session' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '重新获取当前页前 N 个 AT', 'Refresh AT for current page first N')}</Button> : null}
               {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void copySelectedAccessTokens() }} disabled={Boolean(busyAction) || selected.size === 0}>{busyAction === 'copy-selected-at' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Copy className="mr-2 h-4 w-4" />}{text(language, `复制已选 AT (${selected.size})`, `Copy selected AT (${selected.size})`)}</Button> : null}
             </div>
           </div>
+          {mode === 'filter' && sessionRefreshScan ? (
+            <div className="space-y-3 border-y border-[var(--border)] py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <div className="flex min-w-0 items-center gap-2 text-[var(--text-secondary)]">
+                  {sessionRefreshScan.running ? <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent)]" /> : <RefreshCw className="h-4 w-4 shrink-0 text-emerald-500" />}
+                  <span className="font-medium text-[var(--text-primary)]">{text(language, 'AT 刷新进度', 'AT refresh progress')}</span>
+                  <span>{sessionRefreshScan.completed} / {sessionRefreshScan.total}</span>
+                </div>
+                <span className="max-w-full truncate font-mono text-xs text-[var(--text-muted)]">{sessionRefreshScan.currentEmail || text(language, '等待刷新账号', 'Waiting for an account')}</span>
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-input)]" role="progressbar" aria-valuemin={0} aria-valuemax={Math.max(1, sessionRefreshScan.total)} aria-valuenow={sessionRefreshScan.completed}>
+                <div className="h-full bg-[var(--accent)] transition-[width] duration-300" style={{ width: `${sessionRefreshScan.total ? Math.min(100, sessionRefreshScan.completed / sessionRefreshScan.total * 100) : 0}%` }} />
+              </div>
+              <div className="flex flex-wrap gap-2"><Badge variant="success">{text(language, `成功 ${sessionRefreshScan.succeeded}`, `Succeeded ${sessionRefreshScan.succeeded}`)}</Badge><Badge variant={sessionRefreshScan.failed ? 'warning' : 'secondary'}>{text(language, `失败 ${sessionRefreshScan.failed}`, `Failed ${sessionRefreshScan.failed}`)}</Badge></div>
+            </div>
+          ) : null}
           {mode === 'filter' && subscriptionScan ? (
             <div className="space-y-3 border-y border-[var(--border)] py-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-sm">

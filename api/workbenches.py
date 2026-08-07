@@ -86,6 +86,10 @@ class CodexAccountStatusRequest(BaseModel):
     ids: list[int] = Field(default_factory=list)
 
 
+class AccountSessionRefreshBatchRequest(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+
+
 def _raise_validation(exc: ValueError) -> None:
     detail = str(exc)
     if detail == "profile_revision_conflict":
@@ -214,6 +218,11 @@ def refresh_account_session(account_id: int):
         return service.queue_account_session_refresh(account_id)
     except ValueError as exc:
         _raise_validation(exc)
+
+
+@router.post("/accounts/session/refresh-batch", status_code=status.HTTP_202_ACCEPTED)
+def refresh_account_session_batch(body: AccountSessionRefreshBatchRequest):
+    return service.queue_account_session_refresh_batch(body.ids)
 
 
 @router.get("/accounts/{account_id}/session/refresh/{action_id}")

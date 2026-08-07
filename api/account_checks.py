@@ -7,6 +7,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from application.account_checks import AccountChecksService
+from application.tasks import create_subscription_verify_task
+from services.task_runtime import task_runtime
 
 router = APIRouter(prefix="/accounts", tags=["account-checks"])
 service = AccountChecksService()
@@ -45,6 +47,21 @@ def refresh_plan(
     """
     ids = body.ids if body else []
     return service.refresh_plan_sync(platform, account_ids=ids or None)
+
+
+@router.post("/refresh-plan/task", status_code=202)
+def refresh_plan_task(
+    platform: str = "",
+    body: _RefreshPlanBody | None = None,
+):
+    ids = [int(value) for value in (body.ids if body else []) if int(value or 0) > 0]
+    if not ids:
+        raise HTTPException(400, "缺少待验证账号")
+    if str(platform or "chatgpt").strip().lower() not in {"", "chatgpt"}:
+        raise HTTPException(400, "订阅验证任务仅支持 ChatGPT 账号")
+    task = create_subscription_verify_task(list(dict.fromkeys(ids)), concurrency=10)
+    task_runtime.wake_up()
+    return task
 
 
 @router.post("/refresh-plan/stream")

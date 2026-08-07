@@ -1318,6 +1318,44 @@ class WorkbenchesService:
             "action_id": action_id,
         }
 
+    def queue_account_session_refresh_batch(self, account_ids: list[int]) -> dict[str, Any]:
+        """Queue headless AT/session refreshes for a deduplicated account list."""
+        normalized_ids: list[int] = []
+        seen: set[int] = set()
+        for value in account_ids or []:
+            try:
+                account_id = int(value or 0)
+            except (TypeError, ValueError):
+                continue
+            if account_id > 0 and account_id not in seen:
+                seen.add(account_id)
+                normalized_ids.append(account_id)
+
+        items: list[dict[str, Any]] = []
+        for account_id in normalized_ids:
+            try:
+                items.append(self.queue_account_session_refresh(account_id))
+            except ValueError as exc:
+                items.append(
+                    {
+                        "ok": False,
+                        "accepted": False,
+                        "account_id": account_id,
+                        "status": "failed",
+                        "message": str(exc),
+                        "error": str(exc),
+                    }
+                )
+
+        return {
+            "ok": True,
+            "total": len(normalized_ids),
+            "accepted": sum(bool(item.get("accepted")) and not item.get("already_running") for item in items),
+            "already_running": sum(bool(item.get("already_running")) for item in items),
+            "failed": sum(not bool(item.get("ok")) for item in items),
+            "items": items,
+        }
+
     def get_account_session_refresh_status(
         self,
         account_id: int,
@@ -1503,7 +1541,6 @@ class WorkbenchesService:
         plan = "unknown"
         terminal_error: Exception | None = None
         terminal_error_code = "subscription_verify_failed"
-        automatic_refresh_attempted = False
 
         for attempt_index, candidate in enumerate(proxy_candidates, start=1):
             attempt_config = dict(config)
@@ -1550,129 +1587,34 @@ class WorkbenchesService:
                         "error_code": error_code,
                     }
                 )
-                if error_code == "unauthorized" and not automatic_refresh_attempted:
-                    automatic_refresh_attempted = True
+                if _is_explicitly_deleted_account_error(exc):
+                    from infrastructure.accounts_repository import AccountsRepository
 
-                    self._record_account_action(
-                        normalized_account_id,
-                        action_id=action_id,
-                        action="subscription_verify",
-                        status="started",
-                        message="Access Token 已失效，正在尝试 Session/Cookie 刷新，失败后回退无头登录",
-                        details={
-                            "stage": "session_refresh",
-                            "strategy": "session_token_then_headless",
-                            "attempt": attempt_index,
-                        },
-                    )
-
-                    class RefreshLogger:
-                        @staticmethod
-                        def log(*_args, **_kwargs):
-                            return None
-
-                    try:
-                        from application.workbench_pipeline import (
-                            _refresh_chatgpt_session_headless,
-                        )
-
-                        refreshed = _refresh_chatgpt_session_headless(
-                            account_id=normalized_account_id,
-                            email=email,
-                            config=config,
-                            run_item_id=0,
-                            logger=RefreshLogger(),
-                        )
-                        token = str(refreshed.get("access_token") or "").strip()
-                        if not token:
-                            raise RuntimeError("自动续签完成但未返回新的 Access Token")
+                    deleted = AccountsRepository().delete(normalized_account_id)
+                    if deleted:
                         attempts.append(
                             {
                                 "attempt": attempt_index,
-                                "status": "token_refreshed",
-                                "driver": str(refreshed.get("driver") or ""),
+                                "status": "account_deleted",
+                                "reason": "remote_account_deleted_or_deactivated",
                             }
                         )
-                        result = legacy_engine_bridge.run(
-                            "upi.subscription",
-                            run_item_id=0,
-                            input_data={"access_token": token},
-                            config=attempt_config,
-                            timeout=max(
-                                35.0,
-                                float(
-                                    attempt_config.get("subscription_check_timeout")
-                                    or 25.0
-                                )
-                                + 10.0,
-                            ),
+                        terminal_error = SubscriptionVerificationError(
+                            "账号已被服务端明确标记为删除、停用或封禁，已从账号库删除",
+                            error_code="account_deleted",
+                            attempts=len(attempts),
                         )
-                        subscription = (
-                            dict(result.get("subscription") or {})
-                            if isinstance(result.get("subscription"), dict)
-                            else {}
-                        )
-                        plan = str(
-                            subscription.get("status") or "unknown"
-                        ).strip().lower()
-                        if plan not in {"free", "plus", "team"}:
-                            raise SubscriptionVerificationError(
-                                "AT 自动续签后的订阅验证未返回明确状态",
-                                error_code="unknown_plan",
-                                attempts=attempt_index,
-                            )
-                        successful_proxy = candidate
-                        attempts.append(
-                            {"attempt": attempt_index, "status": "retry_succeeded"}
-                        )
-                        break
-                    except Exception as refresh_exc:
-                        refresh_error = f"{type(refresh_exc).__name__}: {refresh_exc}"[:1000]
-                        attempts.append(
-                            {
-                                "attempt": attempt_index,
-                                "status": "token_refresh_failed",
-                                "message": refresh_error,
-                                "error_code": _subscription_verification_error_code(
-                                    refresh_exc
-                                ),
-                            }
-                        )
-                        if _is_explicitly_deleted_account_error(refresh_exc):
-                            from infrastructure.accounts_repository import AccountsRepository
-
-                            deleted = AccountsRepository().delete(normalized_account_id)
-                            if deleted:
-                                attempts.append(
-                                    {
-                                        "attempt": attempt_index,
-                                        "status": "account_deleted",
-                                        "reason": "remote_account_deleted_or_deactivated",
-                                    }
-                                )
-                                terminal_error = SubscriptionVerificationError(
-                                    "账号已被服务端明确标记为删除、停用或封禁，已从账号库删除",
-                                    error_code="account_deleted",
-                                    attempts=len(attempts),
-                                )
-                                terminal_error_code = "account_deleted"
+                        terminal_error_code = "account_deleted"
                 if error_code in {
                     "unauthorized",
                     "missing_access_token",
                     "account_id_missing",
+                    "account_deleted",
                 }:
                     break
 
         if not successful_proxy:
             error_text = str(terminal_error or "所有订阅验证代理均不可用")
-            refresh_failures = [
-                str(item.get("message") or "")
-                for item in attempts
-                if item.get("status") == "token_refresh_failed"
-                and str(item.get("message") or "").strip()
-            ]
-            if refresh_failures:
-                error_text = f"{error_text}；自动刷新 AT 失败：{refresh_failures[-1]}"
             failed_at = self._mark_subscription_verification_failure(
                 normalized_account_id,
                 error_code=terminal_error_code,

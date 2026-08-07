@@ -166,6 +166,36 @@ def test_refresh_account_session_status_endpoint_returns_terminal_metadata(clien
     }
 
 
+def test_refresh_account_session_batch_endpoint_forwards_ids(client, monkeypatch):
+    from api import workbenches as workbenches_api
+
+    monkeypatch.setattr(
+        workbenches_api.service,
+        "queue_account_session_refresh_batch",
+        lambda ids: {
+            "ok": True,
+            "total": len(ids),
+            "items": [
+                {
+                    "account_id": value,
+                    "status": "started",
+                    "action_id": f"action-{value}",
+                }
+                for value in ids
+            ],
+        },
+    )
+
+    response = client.post(
+        "/api/workbenches/accounts/session/refresh-batch",
+        json={"ids": [42, 43]},
+    )
+
+    assert response.status_code == 202
+    assert response.json()["total"] == 2
+    assert [item["account_id"] for item in response.json()["items"]] == [42, 43]
+
+
 def test_repository_creates_run_parent_before_items_with_foreign_keys(monkeypatch, tmp_path):
     from infrastructure import workbenches_repository as repository_module
 

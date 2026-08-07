@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from sqlmodel import Session
 
-from application.workbenches import WorkbenchesService
+from application.workbenches import SubscriptionVerificationError, WorkbenchesService
 from core import db as db_module
 from core.account_graph import load_account_graphs, patch_account_graph
 from core.db import AccountCredentialModel, AccountModel, AccountOverviewModel
@@ -1210,7 +1210,7 @@ def test_session_refresh_prefers_saved_session_token_before_login(monkeypatch):
         )
 
 
-def test_subscription_401_refreshes_at_and_retries_once(monkeypatch):
+def test_subscription_401_fails_without_refreshing_at(monkeypatch):
     from services.legacy_engine_bridge import LegacyBridgeError
 
     WorkbenchesRepository().save_profile(
@@ -1257,19 +1257,18 @@ def test_subscription_401_refreshes_at_and_retries_once(monkeypatch):
         "application.workbenches.legacy_engine_bridge.run",
         fake_bridge_run,
     )
+    refresh_calls = []
     monkeypatch.setattr(
         "application.workbench_pipeline._refresh_chatgpt_session_headless",
-        lambda **_kwargs: {
-            "access_token": "refreshed-token",
-            "driver": "session_token_browser",
-        },
+        lambda **kwargs: refresh_calls.append(kwargs),
     )
 
-    response = WorkbenchesService().verify_account_subscription(account_id)
+    with pytest.raises(SubscriptionVerificationError) as caught:
+        WorkbenchesService().verify_account_subscription(account_id)
 
-    assert checked_tokens == ["expired-token", "refreshed-token"]
-    assert response["plan"] == "plus"
-    assert any(item["status"] == "token_refreshed" for item in response["attempts"])
+    assert caught.value.error_code == "unauthorized"
+    assert checked_tokens == ["expired-token"]
+    assert refresh_calls == []
 
 
 def test_manual_session_refresh_returns_safe_metadata(monkeypatch):
@@ -1333,6 +1332,33 @@ def test_manual_session_refresh_returns_safe_metadata(monkeypatch):
         item for item in activity["items"] if item["detail"].get("stage") == "session_refresh"
     ]
     assert [item["level"] for item in session_actions] == ["info", "success"]
+
+
+def test_manual_session_refresh_batch_deduplicates_and_preserves_failures(monkeypatch):
+    service = WorkbenchesService()
+
+    def fake_queue(account_id):
+        if account_id == 12:
+            raise ValueError("Account does not exist")
+        return {
+            "ok": True,
+            "accepted": True,
+            "already_running": account_id == 11,
+            "status": "started",
+            "account_id": account_id,
+            "action_id": f"action-{account_id}",
+        }
+
+    monkeypatch.setattr(service, "queue_account_session_refresh", fake_queue)
+
+    response = service.queue_account_session_refresh_batch([10, 11, 10, 0, 12])
+
+    assert response["total"] == 3
+    assert response["accepted"] == 1
+    assert response["already_running"] == 1
+    assert response["failed"] == 1
+    assert [item["account_id"] for item in response["items"]] == [10, 11, 12]
+    assert response["items"][-1]["status"] == "failed"
 
 
 def test_manual_session_refresh_runs_multiple_accounts_concurrently(monkeypatch):

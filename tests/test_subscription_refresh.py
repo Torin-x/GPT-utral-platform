@@ -166,7 +166,7 @@ def test_account_list_filters_by_subscription_verification_state():
     assert unverified["total"] == 1
 
 
-def test_subscription_401_refreshes_session_before_retrying(monkeypatch):
+def test_subscription_401_fails_without_refreshing_session(monkeypatch):
     account_id = _create_account("expired-token@example.com")
     WorkbenchesRepository().save_profile(
         "kakao",
@@ -207,14 +207,15 @@ def test_subscription_401_refreshes_session_before_retrying(monkeypatch):
         lambda _config: "http://127.0.0.1:7890",
     )
 
-    result = WorkbenchesService().verify_account_subscription(account_id)
+    with pytest.raises(SubscriptionVerificationError) as caught:
+        WorkbenchesService().verify_account_subscription(account_id)
 
-    assert result["plan"] == "free"
-    assert bridge_calls == [f"token-{account_id}", "refreshed-token"]
-    assert refresh_calls and refresh_calls[0]["account_id"] == account_id
+    assert caught.value.error_code == "unauthorized"
+    assert bridge_calls == [f"token-{account_id}"]
+    assert refresh_calls == []
 
 
-def test_explicitly_deactivated_account_is_deleted_after_refresh_failure(monkeypatch):
+def test_explicitly_deactivated_subscription_check_deletes_account(monkeypatch):
     account_id = _create_account("deactivated@example.com")
     WorkbenchesRepository().save_profile(
         "kakao",
@@ -224,15 +225,8 @@ def test_explicitly_deactivated_account_is_deleted_after_refresh_failure(monkeyp
     monkeypatch.setattr(
         "application.workbenches.legacy_engine_bridge.run",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            LegacyBridgeError("账号 Access Token 已失效")
-        ),
-    )
-    monkeypatch.setattr(
-        "application.workbench_pipeline._refresh_chatgpt_session_headless",
-        lambda **_kwargs: (_ for _ in ()).throw(
             LegacyBridgeError(
-                "RuntimeError: Email OTP validation failed: HTTP 403: "
-                "You do not have an account because it has been deleted or deactivated."
+                "HTTP 403: You do not have an account because it has been deleted or deactivated."
             )
         ),
     )
@@ -513,6 +507,7 @@ def test_import_subscription_verification_task_runs_with_ten_workers(monkeypatch
         assert stored.progress_current == len(account_ids)
         assert stored.success_count == len(account_ids)
         assert stored.get_result()["data"]["success"] == len(account_ids)
+        assert [item["account_id"] for item in stored.get_result()["data"]["items"]] == account_ids
 
 
 def test_bulk_subscription_refresh_streams_cumulative_progress(monkeypatch):
@@ -606,6 +601,26 @@ def test_subscription_candidate_stream_forwards_requested_limit(client, monkeypa
         "account_ids": None,
         "candidate_limit": 73,
     }
+
+
+def test_subscription_refresh_task_endpoint_queues_persistent_task(client, monkeypatch):
+    captured: dict[str, object] = {}
+
+    def fake_create(ids, *, concurrency):
+        captured.update(ids=list(ids), concurrency=concurrency)
+        return {"task_id": "task_subscription_background", "status": "pending"}
+
+    monkeypatch.setattr("api.account_checks.create_subscription_verify_task", fake_create)
+    monkeypatch.setattr("api.account_checks.task_runtime.wake_up", lambda: None)
+
+    response = client.post(
+        "/api/accounts/refresh-plan/task?platform=chatgpt",
+        json={"ids": [8, 8, 9]},
+    )
+
+    assert response.status_code == 202
+    assert response.json()["task_id"] == "task_subscription_background"
+    assert captured == {"ids": [8, 9], "concurrency": 10}
 
 
 def test_bulk_unauthorized_is_the_only_failure_that_invalidates(monkeypatch):
