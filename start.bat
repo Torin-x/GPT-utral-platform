@@ -85,7 +85,7 @@ if exist ".venv\Scripts\python.exe" (
     set "PYTHON_EXE=python"
 )
 
-"%PYTHON_EXE%" -c "import fastapi, uvicorn, sqlmodel" >nul 2>nul
+"%PYTHON_EXE%" -c "import fastapi, uvicorn, sqlmodel, qrcode" >nul 2>nul
 if errorlevel 1 (
     echo First run: installing backend dependencies...
     "%PYTHON_EXE%" -m pip install -r requirements.txt

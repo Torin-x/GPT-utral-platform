@@ -3234,6 +3234,30 @@ class WorkbenchesService:
             raise ValueError("GCash QR image file is missing")
         return target
 
+    def mark_gcash_qr_image_copied(self, item_id: int) -> dict[str, Any]:
+        normalized_item_id = int(item_id or 0)
+        item = self.repository.get_item_model(normalized_item_id)
+        if not item:
+            raise ValueError("GCash result item does not exist")
+        run = self.repository.get_run(str(item.run_id or "")) or {}
+        if str(run.get("module_key") or "").strip().lower() != "gcash":
+            raise ValueError("Result item is not a GCash item")
+        result = item.get_result()
+        image = result.get("gcash_qr_image")
+        if not isinstance(image, dict) or not image.get("available"):
+            raise ValueError("GCash QR image is not available")
+        copied_at = _utcnow().isoformat().replace("+00:00", "Z")
+        result["gcash_qr_image"] = {
+            **image,
+            "copied": True,
+            "copied_at": copied_at,
+            "copy_status": "success",
+        }
+        updated = self.repository.update_item(normalized_item_id, result=result) or {}
+        updated_result = updated.get("result") if isinstance(updated, dict) else result
+        updated_image = dict((updated_result or {}).get("gcash_qr_image") or result["gcash_qr_image"])
+        return {"ok": True, "item_id": normalized_item_id, "gcash_qr_image": updated_image}
+
     def show_gcash_browser(self, item_id: int) -> dict[str, Any]:
         normalized_item_id = int(item_id or 0)
         item = self.repository.get_item_model(normalized_item_id)

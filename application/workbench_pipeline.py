@@ -51,6 +51,7 @@ from workbenches.upi_state_machine import (
     extract_link_window,
     poll_plus_subscription,
     reconcile_payment_and_subscription,
+    require_free_subscription,
     should_poll_plus_subscription,
     validate_foarge_terminal,
 )
@@ -1070,6 +1071,77 @@ def _verify_upi_subscription(
         "route": str(checked.get("route") or ""),
         "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
     }
+
+
+def _gcash_subscription_check_config(config: dict[str, Any]) -> dict[str, Any]:
+    check_config = dict(config or {})
+    if not str(check_config.get("upi_inout_proxy_pool") or "").strip():
+        registration_proxies = normalize_proxy_lines(
+            str(check_config.get("registration_proxy_pool") or "")
+        )
+        if registration_proxies:
+            check_config["upi_inout_proxy_pool"] = registration_proxies[0]
+    return check_config
+
+
+def _gcash_subscription_check_configs(
+    config: dict[str, Any],
+    *,
+    retry_403: bool,
+) -> list[dict[str, Any]]:
+    base = _gcash_subscription_check_config(config)
+    if not retry_403:
+        return [base]
+    proxies = normalize_proxy_lines(str(base.get("registration_proxy_pool") or ""))
+    if not proxies:
+        return [base]
+    configs: list[dict[str, Any]] = []
+    for proxy in proxies[:5]:
+        attempt_config = dict(base)
+        attempt_config["upi_inout_proxy_pool"] = proxy
+        configs.append(attempt_config)
+    return configs
+
+
+def _gcash_subscription_error_code(
+    error: Exception,
+    bridge_error: dict[str, Any] | None = None,
+) -> str:
+    code = str(
+        (bridge_error or {}).get("error_code")
+        or getattr(error, "error_code", "")
+        or ""
+    ).strip().lower()
+    text = str(error or "").strip().lower()
+    if code in {"403", "http_403"} or "403" in text:
+        return "http_403"
+    return code or type(error).__name__
+
+
+def _write_gcash_qr_image(link: str, target: Path) -> dict[str, int]:
+    import qrcode
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(
+        f"{target.stem}.{os.getpid()}.{time.time_ns()}.tmp"
+    )
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=12,
+        border=4,
+    )
+    qr.add_data(str(link or "").strip())
+    qr.make(fit=True)
+    image = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+    try:
+        image.save(temporary, format="PNG")
+        os.replace(temporary, target)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    width, height = image.size
+    return {"width": int(width), "height": int(height)}
 
 
 def _mark_account_subscription(account_id: int | None, checked: dict[str, Any]) -> None:
@@ -3404,6 +3476,150 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 raise RuntimeError("账号缺少 access token")
 
             if module_key == "gcash":
+                final_result["last_stage"] = "gcash_subscription_check"
+                final_result["gcash_subscription_check"] = {
+                    "status": "checking",
+                    "plan": "unknown",
+                }
+                repository.update_item(
+                    item_id,
+                    result=final_result,
+                    stage="gcash_subscription_check",
+                )
+                logger.log(
+                    f"GCash 提链前正在验证 AT 和 Free 订阅: {email}",
+                    detail={
+                        "stage": "gcash_subscription_check",
+                        "run_item_id": item_id,
+                        "account_id": account_id,
+                        "email": email,
+                    },
+                )
+                subscription_attempts: list[dict[str, Any]] = []
+                subscription_check: dict[str, Any] = {}
+                check_configs = _gcash_subscription_check_configs(
+                    item_config,
+                    retry_403=entry_mode == "existing_accounts",
+                )
+                for attempt_index, check_config in enumerate(check_configs, start=1):
+                    attempt_bridge_error: dict[str, Any] = {}
+
+                    def handle_subscription_event(event: dict[str, Any]) -> None:
+                        if str(event.get("type") or "") == "error":
+                            attempt_bridge_error.update(
+                                {
+                                    "error_code": str(event.get("error_code") or ""),
+                                    "status_code": event.get("status_code"),
+                                    "message": str(event.get("message") or "")[:1000],
+                                }
+                            )
+                        _handle_bridge_event(
+                            repository,
+                            item_id,
+                            logger,
+                            event,
+                            final_result=final_result,
+                        )
+
+                    try:
+                        subscription_check = _verify_upi_subscription(
+                            run_item_id=item_id,
+                            token=token,
+                            config=check_config,
+                            on_event=handle_subscription_event,
+                            should_cancel=logger.is_cancel_requested,
+                        )
+                    except Exception as exc:
+                        error_code = _gcash_subscription_error_code(
+                            exc,
+                            attempt_bridge_error,
+                        )
+                        subscription_attempts.append(
+                            {
+                                "attempt": attempt_index,
+                                "status": "failed",
+                                "error_code": error_code,
+                                "proxy": _masked_proxy(
+                                    str(check_config.get("upi_inout_proxy_pool") or "")
+                                ),
+                            }
+                        )
+                        final_result["gcash_subscription_check"] = {
+                            "status": "failed",
+                            "plan": "unknown",
+                            "attempt_count": attempt_index,
+                            "max_attempts": len(check_configs),
+                            "attempts": subscription_attempts,
+                        }
+                        repository.update_item(
+                            item_id,
+                            result=final_result,
+                            stage="gcash_subscription_check",
+                        )
+                        should_retry = (
+                            entry_mode == "existing_accounts"
+                            and error_code == "http_403"
+                            and attempt_index < len(check_configs)
+                        )
+                        if not should_retry:
+                            raise
+                        final_result.pop("bridge_error", None)
+                        logger.log(
+                            (
+                                f"GCash 订阅验证第 {attempt_index}/{len(check_configs)} 条代理返回 403，"
+                                "正在切换下一条代理"
+                            ),
+                            level="warning",
+                            detail={
+                                "stage": "gcash_subscription_check",
+                                "run_item_id": item_id,
+                                "account_id": account_id,
+                                "attempt": attempt_index,
+                                "max_attempts": len(check_configs),
+                                "error_code": "http_403",
+                            },
+                        )
+                        continue
+                    subscription_attempts.append(
+                        {
+                            "attempt": attempt_index,
+                            "status": "succeeded",
+                            "proxy": _masked_proxy(
+                                str(check_config.get("upi_inout_proxy_pool") or "")
+                            ),
+                        }
+                    )
+                    final_result.pop("bridge_error", None)
+                    break
+                final_result["gcash_subscription_check"] = {
+                    "status": "succeeded",
+                    **subscription_check,
+                    "attempt_count": len(subscription_attempts),
+                    "max_attempts": len(check_configs),
+                    "attempts": subscription_attempts,
+                }
+                final_result["preflight_plan"] = str(
+                    subscription_check.get("plan") or "unknown"
+                )
+                _mark_account_subscription(account_id, subscription_check)
+                repository.update_item(
+                    item_id,
+                    result=final_result,
+                    stage="gcash_subscription_check",
+                )
+                require_free_subscription(subscription_check)
+                logger.log(
+                    f"GCash AT 有效且订阅为 Free: {email}，开始资格检测",
+                    detail={
+                        "stage": "gcash_subscription_check",
+                        "run_item_id": item_id,
+                        "account_id": account_id,
+                        "email": email,
+                        "plan": "free",
+                        "subscription_source": subscription_check.get("source"),
+                    },
+                )
+
                 final_result["last_stage"] = "gcash_eligibility"
                 repository.update_item(item_id, stage="gcash_eligibility")
                 logger.log(
@@ -3479,112 +3695,112 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         },
                     )
 
-                # Establish the authenticated ChatGPT session before link
-                # extraction. Definitive ineligible accounts return above and
-                # never create a Roxy login session.
-                gcash_browser_material = _gcash_browser_account_material(
-                    account_id,
-                    email,
-                    item_config,
-                )
-                browser_config = dict(gcash_browser_material["config"])
-                final_result["last_stage"] = "gcash_browser_login"
-                repository.update_item(
-                    item_id,
-                    result=final_result,
-                    stage="gcash_browser_login",
-                )
-                logger.log(
-                    "GCash 资格已确认，正在先登录当前账号并准备提链",
-                    detail={
-                        "stage": "gcash_browser_login",
-                        "run_item_id": item_id,
-                        "account_id": account_id,
-                        "proxy": _masked_proxy(gcash_browser_material["registration_proxy"]),
-                    },
-                )
-
-                def handle_gcash_login_event(event: dict[str, Any]) -> None:
-                    stage = str(event.get("stage") or "gcash_browser_login")
-                    detail = (
-                        dict(event.get("detail") or {})
-                        if isinstance(event.get("detail"), dict)
-                        else {}
+                if entry_mode != "manual_token":
+                    # Account-pool runs retain the authenticated browser so the
+                    # payment and refreshed Plus session can be persisted.
+                    gcash_browser_material = _gcash_browser_account_material(
+                        account_id,
+                        email,
+                        item_config,
                     )
-                    final_result["last_stage"] = stage
-                    final_result["gcash_progress"] = {
-                        "stage": stage,
-                        "message": str(event.get("message") or "")[:500],
-                        **{
-                            key: detail[key]
-                            for key in ("browser_visible", "login_confirmed")
-                            if key in detail
-                        },
-                    }
-                    _handle_bridge_event(
-                        repository,
+                    browser_config = dict(gcash_browser_material["config"])
+                    final_result["last_stage"] = "gcash_browser_login"
+                    repository.update_item(
                         item_id,
-                        logger,
-                        event,
-                        final_result=final_result,
+                        result=final_result,
+                        stage="gcash_browser_login",
+                    )
+                    logger.log(
+                        "GCash 资格已确认，正在先登录当前账号并准备提链",
+                        detail={
+                            "stage": "gcash_browser_login",
+                            "run_item_id": item_id,
+                            "account_id": account_id,
+                            "proxy": _masked_proxy(gcash_browser_material["registration_proxy"]),
+                        },
                     )
 
-                login_response = legacy_engine_bridge.run(
-                    "gcash.browser_login",
-                    run_item_id=item_id,
-                    input_data={
-                        "account_id": account_id,
-                        "email": gcash_browser_material["email"],
-                        "access_token": gcash_browser_material["old_access_token"],
-                        "registration_proxy": gcash_browser_material["registration_proxy"],
-                        "mailbox": gcash_browser_material["mailbox"],
-                    },
-                    config=browser_config,
-                    on_event=handle_gcash_login_event,
-                    should_cancel=logger.is_cancel_requested,
-                    timeout=max(
-                        _bridge_timeout(browser_config),
-                        float(browser_config.get("gcash_session_refresh_timeout") or 180)
-                        + 900,
-                    ),
-                )
-                login_payload = dict(
-                    login_response.get("gcash_browser_login") or {}
-                )
-                gcash_browser_profile_id = str(
-                    login_payload.get("roxy_profile_id") or ""
-                ).strip()
-                login_session = dict(login_payload.get("session_material") or {})
-                logged_in_token = str(login_session.get("access_token") or "").strip()
-                if not logged_in_token:
-                    raise RuntimeError("GCash 登录完成但没有取得新的 Access Token")
-                previous_token = str(
-                    gcash_browser_material.get("old_access_token") or ""
-                ).strip()
-                token = logged_in_token
-                session_credential = str(
-                    login_session.get("cookies")
-                    or login_session.get("session")
-                    or ""
-                ).strip()
-                gcash_browser_material["old_access_token"] = token
-                gcash_browser_material["profile_id"] = gcash_browser_profile_id
-                gcash_browser_material["browser_connection"] = dict(
-                    login_payload.get("browser_connection") or {}
-                )
-                final_result["gcash_login"] = {
-                    "confirmed": True,
-                    "token_changed": bool(
-                        logged_in_token
-                        and logged_in_token
-                        != previous_token
-                    ),
-                }
-                repository.update_item(
-                    item_id,
-                    result=final_result,
-                    stage="gcash_login_ready",
-                )
+                    def handle_gcash_login_event(event: dict[str, Any]) -> None:
+                        stage = str(event.get("stage") or "gcash_browser_login")
+                        detail = (
+                            dict(event.get("detail") or {})
+                            if isinstance(event.get("detail"), dict)
+                            else {}
+                        )
+                        final_result["last_stage"] = stage
+                        final_result["gcash_progress"] = {
+                            "stage": stage,
+                            "message": str(event.get("message") or "")[:500],
+                            **{
+                                key: detail[key]
+                                for key in ("browser_visible", "login_confirmed")
+                                if key in detail
+                            },
+                        }
+                        _handle_bridge_event(
+                            repository,
+                            item_id,
+                            logger,
+                            event,
+                            final_result=final_result,
+                        )
+
+                    login_response = legacy_engine_bridge.run(
+                        "gcash.browser_login",
+                        run_item_id=item_id,
+                        input_data={
+                            "account_id": account_id,
+                            "email": gcash_browser_material["email"],
+                            "access_token": gcash_browser_material["old_access_token"],
+                            "registration_proxy": gcash_browser_material["registration_proxy"],
+                            "mailbox": gcash_browser_material["mailbox"],
+                        },
+                        config=browser_config,
+                        on_event=handle_gcash_login_event,
+                        should_cancel=logger.is_cancel_requested,
+                        timeout=max(
+                            _bridge_timeout(browser_config),
+                            float(browser_config.get("gcash_session_refresh_timeout") or 180)
+                            + 900,
+                        ),
+                    )
+                    login_payload = dict(
+                        login_response.get("gcash_browser_login") or {}
+                    )
+                    gcash_browser_profile_id = str(
+                        login_payload.get("roxy_profile_id") or ""
+                    ).strip()
+                    login_session = dict(login_payload.get("session_material") or {})
+                    logged_in_token = str(login_session.get("access_token") or "").strip()
+                    if not logged_in_token:
+                        raise RuntimeError("GCash 登录完成但没有取得新的 Access Token")
+                    previous_token = str(
+                        gcash_browser_material.get("old_access_token") or ""
+                    ).strip()
+                    token = logged_in_token
+                    session_credential = str(
+                        login_session.get("cookies")
+                        or login_session.get("session")
+                        or ""
+                    ).strip()
+                    gcash_browser_material["old_access_token"] = token
+                    gcash_browser_material["profile_id"] = gcash_browser_profile_id
+                    gcash_browser_material["browser_connection"] = dict(
+                        login_payload.get("browser_connection") or {}
+                    )
+                    final_result["gcash_login"] = {
+                        "confirmed": True,
+                        "token_changed": bool(
+                            logged_in_token
+                            and logged_in_token
+                            != previous_token
+                        ),
+                    }
+                    repository.update_item(
+                        item_id,
+                        result=final_result,
+                        stage="gcash_login_ready",
+                    )
 
             if module_key == "upi":
                 item_config = _upi_item_config(item_config)
@@ -3701,170 +3917,198 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         details=extraction_result,
                     )
                     if module_key == "gcash":
-                        material = dict(gcash_browser_material or {})
-                        if not material:
-                            raise RuntimeError("GCash 登录态尚未准备完成")
-                        browser_config = dict(material["config"])
                         qr_path = (
                             _app_data_dir()
                             / "runtime-artifacts"
                             / str(item_id)
                             / "gcash-qr.png"
                         )
-                        browser_headless = bool(browser_config.get("gcash_browser_headless", True))
-                        final_result["gcash_browser_control"] = {
-                            "headless": browser_headless,
-                            "visible": False,
-                            "can_show": False,
-                            "requested": False,
-                        }
-                        final_result["last_stage"] = "gcash_browser_login"
-                        repository.update_item(
-                            item_id,
-                            result=final_result,
-                            stage="gcash_browser_login",
-                        )
-                        logger.log(
-                            "GCash 提链已保存，正在使用 Roxy 和注册代理登录当前账号",
-                            detail={
-                                "stage": "gcash_browser_login",
-                                "run_item_id": item_id,
-                                "account_id": account_id,
-                                "proxy": _masked_proxy(material["registration_proxy"]),
-                            },
-                        )
-
-                        def handle_gcash_browser_event(event: dict[str, Any]) -> None:
-                            stage = str(event.get("stage") or "gcash_browser_login")
-                            detail = (
-                                dict(event.get("detail") or {})
-                                if isinstance(event.get("detail"), dict)
-                                else {}
+                        if entry_mode == "manual_token":
+                            image = _write_gcash_qr_image(link, qr_path)
+                            final_result["gcash_qr_image"] = {
+                                "available": qr_path.is_file(),
+                                "url": f"/api/workbenches/gcash/items/{item_id}/qr-image",
+                                "filename": f"gcash-qr-{item_id}.png",
+                                "width": image["width"],
+                                "height": image["height"],
+                                "source": "link",
+                            }
+                            final_result["last_stage"] = "gcash_done"
+                            repository.update_item(
+                                item_id,
+                                result=final_result,
+                                stage="gcash_done",
                             )
-                            final_result["last_stage"] = stage
-                            final_result["gcash_progress"] = {
-                                "stage": stage,
-                                "message": str(event.get("message") or "")[:500],
-                                **{
-                                    key: detail[key]
-                                    for key in (
-                                        "poll_attempt",
-                                        "plan",
-                                        "width",
-                                        "height",
-                                        "browser_visible",
-                                        "browser_page",
-                                        "login_confirmed",
-                                    )
-                                    if key in detail
+                            logger.log(
+                                "GCash 手动 AT 提链完成，链接和二维码已保存",
+                                detail={
+                                    "stage": "gcash_done",
+                                    "run_item_id": item_id,
+                                    "account_id": account_id,
+                                    "qr_available": qr_path.is_file(),
+                                },
+                            )
+                            material = {}
+                        else:
+                            material = dict(gcash_browser_material or {})
+                        if entry_mode != "manual_token" and not material:
+                            raise RuntimeError("GCash 登录态尚未准备完成")
+                        if entry_mode != "manual_token":
+                            browser_config = dict(material["config"])
+                            browser_headless = bool(browser_config.get("gcash_browser_headless", True))
+                            final_result["gcash_browser_control"] = {
+                                "headless": browser_headless,
+                                "visible": False,
+                                "can_show": False,
+                                "requested": False,
+                            }
+                            final_result["last_stage"] = "gcash_browser_login"
+                            repository.update_item(
+                                item_id,
+                                result=final_result,
+                                stage="gcash_browser_login",
+                            )
+                            logger.log(
+                                "GCash 提链已保存，正在使用 Roxy 和注册代理登录当前账号",
+                                detail={
+                                    "stage": "gcash_browser_login",
+                                    "run_item_id": item_id,
+                                    "account_id": account_id,
+                                    "proxy": _masked_proxy(material["registration_proxy"]),
+                                },
+                            )
+
+                            def handle_gcash_browser_event(event: dict[str, Any]) -> None:
+                                stage = str(event.get("stage") or "gcash_browser_login")
+                                detail = (
+                                    dict(event.get("detail") or {})
+                                    if isinstance(event.get("detail"), dict)
+                                    else {}
+                                )
+                                final_result["last_stage"] = stage
+                                final_result["gcash_progress"] = {
+                                    "stage": stage,
+                                    "message": str(event.get("message") or "")[:500],
+                                    **{
+                                        key: detail[key]
+                                        for key in (
+                                            "poll_attempt",
+                                            "plan",
+                                            "width",
+                                            "height",
+                                            "browser_visible",
+                                            "browser_page",
+                                            "login_confirmed",
+                                        )
+                                        if key in detail
+                                    },
+                                }
+                                if "browser_visible" in detail or "roxy_profile_id" in detail:
+                                    control = dict(final_result.get("gcash_browser_control") or {})
+                                    if "browser_visible" in detail:
+                                        control["visible"] = bool(detail.get("browser_visible"))
+                                    if "roxy_profile_id" in detail:
+                                        control["profile_id"] = str(detail.get("roxy_profile_id") or "")
+                                    control["can_show"] = bool(control.get("profile_id"))
+                                    control["requested"] = False
+                                    final_result["gcash_browser_control"] = control
+                                if stage == "gcash_qr_captured":
+                                    final_result["gcash_qr_image"] = {
+                                        "available": qr_path.is_file(),
+                                        "url": f"/api/workbenches/gcash/items/{item_id}/qr-image",
+                                        "filename": f"gcash-qr-{item_id}.png",
+                                        "width": int(detail.get("width") or 913),
+                                        "height": int(detail.get("height") or 734),
+                                    }
+                                _handle_bridge_event(
+                                    repository,
+                                    item_id,
+                                    logger,
+                                    event,
+                                    final_result=final_result,
+                                )
+
+                            browser_response = legacy_engine_bridge.run(
+                                "gcash.browser_checkout",
+                                run_item_id=item_id,
+                                input_data={
+                                    "account_id": account_id,
+                                    "email": material["email"],
+                                    "password": material["password"],
+                                    "access_token": material["old_access_token"],
+                                    "checkout_url": link,
+                                    "profile_id": material.get("profile_id") or "",
+                                    "browser_connection": dict(
+                                        material.get("browser_connection") or {}
+                                    ),
+                                    "registration_proxy": material["registration_proxy"],
+                                    "mailbox": material["mailbox"],
+                                    "screenshot_path": str(qr_path),
+                                },
+                                config=browser_config,
+                                on_event=handle_gcash_browser_event,
+                                should_cancel=logger.is_cancel_requested,
+                                timeout=max(
+                                    _bridge_timeout(browser_config),
+                                    float(browser_config.get("gcash_payment_timeout") or 3600)
+                                    + 900,
+                                ),
+                            )
+                            gcash_browser = dict(
+                                browser_response.get("gcash_browser") or {}
+                            )
+                            gcash_browser_profile_id = ""
+                            persisted = _persist_gcash_browser_session(
+                                int(account_id or 0),
+                                gcash_browser,
+                            )
+                            image = dict(gcash_browser.get("qr_image") or {})
+                            final_result["gcash_browser"] = {
+                                "status": "plus_confirmed",
+                                "qr_page": dict(gcash_browser.get("qr_page") or {}),
+                                "old_token": dict(gcash_browser.get("old_token") or {}),
+                                "subscription": {
+                                    "plan": "plus",
+                                    "checked_at": persisted["checked_at"],
                                 },
                             }
-                            if "browser_visible" in detail or "roxy_profile_id" in detail:
-                                control = dict(final_result.get("gcash_browser_control") or {})
-                                if "browser_visible" in detail:
-                                    control["visible"] = bool(detail.get("browser_visible"))
-                                if "roxy_profile_id" in detail:
-                                    control["profile_id"] = str(detail.get("roxy_profile_id") or "")
-                                control["can_show"] = bool(control.get("profile_id"))
-                                control["requested"] = False
-                                final_result["gcash_browser_control"] = control
-                            if stage == "gcash_qr_captured":
-                                final_result["gcash_qr_image"] = {
-                                    "available": qr_path.is_file(),
-                                    "url": f"/api/workbenches/gcash/items/{item_id}/qr-image",
-                                    "filename": f"gcash-qr-{item_id}.png",
-                                    "width": int(detail.get("width") or 913),
-                                    "height": int(detail.get("height") or 734),
-                                }
-                            _handle_bridge_event(
-                                repository,
+                            final_result["gcash_browser_control"] = {
+                                "headless": browser_headless,
+                                "visible": False,
+                                "can_show": False,
+                                "requested": False,
+                            }
+                            final_result["gcash_qr_image"] = {
+                                "available": qr_path.is_file(),
+                                "url": f"/api/workbenches/gcash/items/{item_id}/qr-image",
+                                "filename": f"gcash-qr-{item_id}.png",
+                                "width": int(image.get("width") or 913),
+                                "height": int(image.get("height") or 734),
+                            }
+                            final_result["payment"] = {
+                                "status": "succeeded",
+                                "plus_confirmed": True,
+                                "token_changed": bool(persisted.get("token_changed")),
+                                "source": "gcash_roxy_browser",
+                            }
+                            final_result["last_stage"] = "gcash_browser_done"
+                            repository.update_item(
                                 item_id,
-                                logger,
-                                event,
-                                final_result=final_result,
+                                result=final_result,
+                                stage="gcash_browser_done",
                             )
-
-                        browser_response = legacy_engine_bridge.run(
-                            "gcash.browser_checkout",
-                            run_item_id=item_id,
-                            input_data={
-                                "account_id": account_id,
-                                "email": material["email"],
-                                "password": material["password"],
-                                "access_token": material["old_access_token"],
-                                "checkout_url": link,
-                                "profile_id": material.get("profile_id") or "",
-                                "browser_connection": dict(
-                                    material.get("browser_connection") or {}
+                            repository.update_item(item_id, result=final_result, stage="codex_followup")
+                            final_result["codex_followup"] = _schedule_codex_oauth_followup(
+                                item_config,
+                                account_id,
+                                logger,
+                                registration=(
+                                    final_result.get("registration")
+                                    if isinstance(final_result.get("registration"), dict)
+                                    else None
                                 ),
-                                "registration_proxy": material["registration_proxy"],
-                                "mailbox": material["mailbox"],
-                                "screenshot_path": str(qr_path),
-                            },
-                            config=browser_config,
-                            on_event=handle_gcash_browser_event,
-                            should_cancel=logger.is_cancel_requested,
-                            timeout=max(
-                                _bridge_timeout(browser_config),
-                                float(browser_config.get("gcash_payment_timeout") or 3600)
-                                + 900,
-                            ),
-                        )
-                        gcash_browser = dict(
-                            browser_response.get("gcash_browser") or {}
-                        )
-                        gcash_browser_profile_id = ""
-                        persisted = _persist_gcash_browser_session(
-                            int(account_id or 0),
-                            gcash_browser,
-                        )
-                        image = dict(gcash_browser.get("qr_image") or {})
-                        final_result["gcash_browser"] = {
-                            "status": "plus_confirmed",
-                            "qr_page": dict(gcash_browser.get("qr_page") or {}),
-                            "old_token": dict(gcash_browser.get("old_token") or {}),
-                            "subscription": {
-                                "plan": "plus",
-                                "checked_at": persisted["checked_at"],
-                            },
-                        }
-                        final_result["gcash_browser_control"] = {
-                            "headless": browser_headless,
-                            "visible": False,
-                            "can_show": False,
-                            "requested": False,
-                        }
-                        final_result["gcash_qr_image"] = {
-                            "available": qr_path.is_file(),
-                            "url": f"/api/workbenches/gcash/items/{item_id}/qr-image",
-                            "filename": f"gcash-qr-{item_id}.png",
-                            "width": int(image.get("width") or 913),
-                            "height": int(image.get("height") or 734),
-                        }
-                        final_result["payment"] = {
-                            "status": "succeeded",
-                            "plus_confirmed": True,
-                            "token_changed": bool(persisted.get("token_changed")),
-                            "source": "gcash_roxy_browser",
-                        }
-                        final_result["last_stage"] = "gcash_browser_done"
-                        repository.update_item(
-                            item_id,
-                            result=final_result,
-                            stage="gcash_browser_done",
-                        )
-                        repository.update_item(item_id, result=final_result, stage="codex_followup")
-                        final_result["codex_followup"] = _schedule_codex_oauth_followup(
-                            item_config,
-                            account_id,
-                            logger,
-                            registration=(
-                                final_result.get("registration")
-                                if isinstance(final_result.get("registration"), dict)
-                                else None
-                            ),
-                        )
-                        repository.update_item(item_id, result=final_result)
+                            )
+                            repository.update_item(item_id, result=final_result)
                     if module_key == "kakao":
                         payment_config = dict(item_config.get("api_payment") or {})
                         if payment_config.get("enabled"):
@@ -4173,6 +4417,17 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             error_code = exc.code if isinstance(exc, UpiWorkflowError) else str(
                 getattr(exc, "error_code", type(exc).__name__)
             )
+            if (
+                module_key == "gcash"
+                and str(final_result.get("failed_stage") or "")
+                == "gcash_subscription_check"
+            ):
+                bridge_error = (
+                    dict(final_result.get("bridge_error") or {})
+                    if isinstance(final_result.get("bridge_error"), dict)
+                    else {}
+                )
+                error_code = str(bridge_error.get("error_code") or error_code)
             cancelled = (
                 logger.is_cancel_requested()
                 or str(getattr(exc, "code", "")).strip().lower()

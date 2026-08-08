@@ -804,6 +804,7 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   kakao_codex_followup: ['Codex 补跑', 'Codex follow-up'],
   kakao_complete: ['完成', 'Complete'],
   gcash_account_setup: ['账号准备', 'Account setup'],
+  gcash_subscription_check: ['验证 AT 与 Free', 'Verify AT and Free'],
   gcash_eligibility: ['GCash 资格检测', 'GCash eligibility'],
   gcash_preflight: ['代理与预检', 'Proxy and preflight'],
   gcash_checkout: ['创建 PH Checkout', 'Create PH checkout'],
@@ -866,6 +867,8 @@ function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
       credential_ready: 'gcash_account_setup',
       parse_credentials: 'gcash_account_setup',
       select_accounts: 'gcash_account_setup',
+      gcash_subscription_check: 'gcash_preflight',
+      subscription_check: 'gcash_preflight',
       gcash_eligibility: 'gcash_preflight',
       preflight: 'gcash_preflight',
       retrying: 'gcash_preflight',
@@ -3098,17 +3101,41 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
         : ''
     if (!historyKey) return
     try {
-      const response = await apiFetch(selectedAccountId
-        ? `/workbenches/accounts/${encodeURIComponent(selectedAccountId)}/activity?limit=3000`
-        : `/workbenches/run-items/${encodeURIComponent(selectedRunItemId)}/activity?limit=3000`)
-      const next = normalizeList(response).map(structuredLogFromPayload).filter(Boolean) as StructuredLog[]
+      const result = runItemResult(selectedItem)
+      const followup = result?.codex_followup && typeof result.codex_followup === 'object' ? result.codex_followup : {}
+      const followupTaskIds = Array.from(new Set([
+        followup.task_id,
+        followup.taskId,
+        result?.codex_task_id,
+      ].map((value) => String(value || '').trim()).filter(Boolean)))
+      const requests: Promise<any>[] = [
+        apiFetch(selectedAccountId
+          ? `/workbenches/accounts/${encodeURIComponent(selectedAccountId)}/activity?limit=5000`
+          : `/workbenches/run-items/${encodeURIComponent(selectedRunItemId)}/activity?limit=5000`),
+      ]
+      if (selectedRunItemId && selectedAccountId) {
+        requests.push(apiFetch(`/workbenches/run-items/${encodeURIComponent(selectedRunItemId)}/activity?limit=5000`))
+      }
+      followupTaskIds.forEach((taskId) => {
+        requests.push(apiFetch(`/tasks/${encodeURIComponent(taskId)}/events?since=0&limit=5000`))
+      })
+      const responses = await Promise.allSettled(requests)
+      const merged = new Map<string, StructuredLog>()
+      responses.forEach((response) => {
+        if (response.status !== 'fulfilled') return
+        normalizeList(response.value).map(structuredLogFromPayload).filter(Boolean).forEach((entry: StructuredLog) => {
+          const log = entry as StructuredLog
+          merged.set(structuredLogIdentity(log), log)
+        })
+      })
+      const next = Array.from(merged.values()).sort((left, right) => String(left.time).localeCompare(String(right.time)))
       setAccountHistoryLogs(next)
-      setAccountHistoryKey(historyKey)
+      setAccountHistoryKey(`${historyKey}:${followupTaskIds.join(',')}`)
       setAccountHistoryLoaded(true)
     } catch {
       setAccountHistoryLoaded(false)
     }
-  }, [selectedAccountId, selectedRunItemId])
+  }, [selectedAccountId, selectedItem, selectedRunItemId])
 
   useEffect(() => {
     if (accountScope !== 'selected' || (!selectedRunItemId && !selectedAccountId)) return undefined
@@ -3135,12 +3162,16 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
       || (selectedAccountId && log.accountId === selectedAccountId)
       || (normalizedLabel && log.item.trim().toLowerCase() === normalizedLabel)
     ))
+    const result = runItemResult(selectedItem)
+    const followup = result?.codex_followup && typeof result.codex_followup === 'object' ? result.codex_followup : {}
+    const followupTaskIds = Array.from(new Set([followup.task_id, followup.taskId, result?.codex_task_id].map((value) => String(value || '').trim()).filter(Boolean)))
     const expectedHistoryKey = selectedAccountId
       ? `account:${selectedAccountId}`
       : selectedRunItemId
         ? `run-item:${selectedRunItemId}`
         : ''
-    if (!accountHistoryLoaded || accountHistoryKey !== expectedHistoryKey) return live
+    const expectedLoadedKey = `${expectedHistoryKey}:${followupTaskIds.join(',')}`
+    if (!accountHistoryLoaded || accountHistoryKey !== expectedLoadedKey) return live
     const merged = new Map<string, StructuredLog>()
     accountHistoryLogs.forEach((log) => merged.set(structuredLogIdentity(log), log))
     live.forEach((log) => merged.set(structuredLogIdentity(log), log))

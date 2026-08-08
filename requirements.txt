@@ -23,6 +23,7 @@ python-dotenv>=1.0.0
 selenium>=4.20.0
 flask>=3.0.0
 cloakbrowser[geoip]>=0.4.10
+qrcode[pil]>=8.0,<9
 
 # Testing
 pytest>=8.0.0

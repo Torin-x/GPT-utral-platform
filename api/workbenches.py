@@ -355,6 +355,14 @@ def get_gcash_qr_image(item_id: int):
     )
 
 
+@router.post("/gcash/items/{item_id}/qr-image/copied")
+def mark_gcash_qr_image_copied(item_id: int):
+    try:
+        return service.mark_gcash_qr_image_copied(item_id)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
 @router.post("/gcash/items/{item_id}/show-browser")
 def show_gcash_browser(item_id: int):
     try:
