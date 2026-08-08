@@ -480,12 +480,32 @@ def _refresh_chatgpt_session_headless(
             proxy_candidates.append(candidate)
     if not proxy_candidates:
         raise RuntimeError("省流无头重新登录需要注册代理池，禁止使用本地 IP 直连")
+    try:
+        proxy_attempt_limit = max(
+            1,
+            min(int(config.get("session_refresh_proxy_attempts") or 4), 8),
+        )
+    except (TypeError, ValueError):
+        proxy_attempt_limit = 4
+    proxy_candidates = proxy_candidates[:proxy_attempt_limit]
     refresh_config = dict(config)
     refresh_config["headless"] = True
     refresh_config["low_traffic"] = True
     refresh_config["static_cache"] = _bool_from_payload(
         config.get("static_cache"),
         default=True,
+    )
+    refresh_config["registration_page_timeout"] = max(
+        30,
+        min(int(config.get("session_refresh_page_timeout") or 60), 120),
+    )
+    refresh_config["registration_auth_timeout"] = max(
+        120,
+        min(int(config.get("session_refresh_auth_timeout") or 180), 300),
+    )
+    refresh_config["registration_otp_timeout"] = max(
+        30,
+        min(int(config.get("session_refresh_otp_timeout") or 90), 180),
     )
     refresh_config["registration_proxy_pool"] = "\n".join(proxy_candidates)
     refresh_config["local_proxy"] = _resolve_local_proxy(refresh_config)
@@ -526,6 +546,7 @@ def _refresh_chatgpt_session_headless(
                 "run_item_id": run_item_id,
                 "account_id": normalized_account_id,
                 "strategy": "session_token_browser",
+                "attempt_limit": proxy_attempt_limit,
             },
         )
         for candidate in proxy_candidates:
@@ -550,7 +571,7 @@ def _refresh_chatgpt_session_headless(
                         event,
                     ) if run_item_id > 0 else None,
                     should_cancel=should_cancel,
-                    timeout=_bridge_timeout(refresh_config),
+                    timeout=_session_refresh_bridge_timeout(refresh_config),
                 )
                 candidate_refresh = (
                     dict(result.get("session_refresh") or {})
@@ -563,6 +584,8 @@ def _refresh_chatgpt_session_headless(
                     break
             except Exception as exc:
                 token_refresh_errors.append(f"{type(exc).__name__}: {exc}"[:500])
+                if _is_terminal_session_refresh_error(exc):
+                    raise
                 if should_cancel and should_cancel():
                     raise
 
@@ -598,6 +621,7 @@ def _refresh_chatgpt_session_headless(
                     "proxy": _masked_proxy(selected_proxy),
                     "strategy": "headless_login",
                     "attempt": len(headless_refresh_errors) + 1,
+                    "max_attempts": proxy_attempt_limit,
                 },
             )
             try:
@@ -619,7 +643,7 @@ def _refresh_chatgpt_session_headless(
                         event,
                     ) if run_item_id > 0 else None,
                     should_cancel=should_cancel,
-                    timeout=_bridge_timeout(refresh_config),
+                    timeout=_session_refresh_bridge_timeout(refresh_config),
                 )
                 candidate_refresh = (
                     dict(result.get("session_refresh") or {})
@@ -633,12 +657,14 @@ def _refresh_chatgpt_session_headless(
             except Exception as exc:
                 last_headless_error = exc
                 headless_refresh_errors.append(f"{type(exc).__name__}: {exc}"[:1000])
+                if _is_terminal_session_refresh_error(exc):
+                    raise
                 if should_cancel and should_cancel():
                     raise
         if not refreshed and headless_refresh_errors:
             detail = " | ".join(headless_refresh_errors[:5])
             raise RuntimeError(
-                f"省流无头登录已轮换 {len(headless_refresh_errors)} 个代理，全部失败：{detail}"
+                f"省流无头登录已尝试 {len(headless_refresh_errors)}/{proxy_attempt_limit} 个代理，全部失败：{detail}"
             ) from last_headless_error
     token = str(refreshed.get("access_token") or "").strip()
     if not token:
@@ -960,6 +986,29 @@ def _bridge_timeout(config: dict[str, Any]) -> float:
             + 300,
         )
     return base
+
+
+def _session_refresh_bridge_timeout(config: dict[str, Any]) -> float:
+    """Keep one account's AT refresh from holding a worker indefinitely."""
+    try:
+        configured = float(config.get("session_refresh_timeout") or 240)
+    except (TypeError, ValueError):
+        configured = 240.0
+    configured = max(60.0, min(configured, 600.0))
+    return min(_bridge_timeout(config), configured)
+
+
+def _is_terminal_session_refresh_error(error: Exception | str) -> bool:
+    text = str(error or "").strip().lower()
+    return any(
+        marker in text
+        for marker in (
+            "you do not have an account because it has been deleted or deactivated",
+            "account_deleted",
+            "account_deactivated",
+            "account_banned",
+        )
+    )
 
 
 def _upi_item_config(config: dict[str, Any]) -> dict[str, Any]:

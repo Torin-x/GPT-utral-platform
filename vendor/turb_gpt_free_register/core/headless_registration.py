@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import random
@@ -10,7 +11,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import unquote, urlencode
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from config import headless_browser as _cfg
 from config import register as _register_cfg
@@ -216,17 +217,84 @@ def _has_email_input(page) -> bool:
     ], timeout_ms=500) is not None
 
 
-def _looks_like_profile_page(page) -> bool:
-    url = _ui._page_url(page).lower()
-    if any(x in url for x in ("about-you", "profile", "create-account/about", "signup/profile")):
-        return True
+def _page_body_text(page, *, timeout_ms: int = 800) -> str:
     try:
-        body = (page.locator("body").inner_text(timeout=800) or "").lower()
+        return str(page.locator("body").inner_text(timeout=timeout_ms) or "").strip()
     except Exception:
+        return ""
+
+
+def _decode_auth_error_payload(url: str) -> dict:
+    try:
+        raw = str(parse_qs(urlparse(str(url or "")).query).get("payload", [""])[0] or "").strip()
+        if not raw:
+            return {}
+        padded = raw + ("=" * ((4 - len(raw) % 4) % 4))
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8", errors="replace")
+        payload = json.loads(decoded)
+        return dict(payload) if isinstance(payload, dict) else {}
+    except Exception:
+        return {}
+
+
+def _auth_error_page_message(page, *, url: str = "") -> str:
+    current_url = str(url or _ui._page_url(page) or "").strip()
+    parsed = urlparse(current_url)
+    body = _page_body_text(page)
+    payload = _decode_auth_error_payload(current_url)
+    error_code = str(
+        payload.get("errorCode")
+        or payload.get("error_code")
+        or payload.get("code")
+        or ""
+    ).strip()
+    kind = str(payload.get("kind") or "").strip()
+    request_id = str(payload.get("requestId") or payload.get("request_id") or "").strip()
+    normalized = " ".join((current_url, error_code, kind, body)).lower()
+    is_error_page = parsed.path.rstrip("/").lower().endswith("/error")
+    rate_limit_markers = (
+        "rate_limit_exceeded",
+        "too many requests",
+        "request limit",
+        "リクエストが多すぎます",
+        "请求过多",
+        "請求過多",
+    )
+    if any(marker in normalized for marker in rate_limit_markers):
+        suffix = f"；request_id={request_id}" if request_id else ""
+        return f"认证请求触发限流：rate_limit_exceeded{suffix}"
+    if not is_error_page:
+        return ""
+    label = error_code or kind or "auth_error"
+    body_summary = " ".join(body.split())[:300]
+    suffix = f"；{body_summary}" if body_summary else ""
+    if request_id:
+        suffix += f"；request_id={request_id}"
+    return f"认证页面返回错误：{label}{suffix}"
+
+
+def _raise_for_auth_error_page(page, *, url: str = "") -> None:
+    message = _auth_error_page_message(page, url=url)
+    if message:
+        raise RuntimeError(message)
+
+
+def _looks_like_profile_page(page) -> bool:
+    path = urlparse(str(_ui._page_url(page) or "")).path.lower()
+    if any(x in path for x in ("about-you", "profile", "create-account/about", "signup/profile")):
+        return True
+    body = _page_body_text(page).lower()
+    if not body:
         return False
-    return any(x in body for x in (
-        "birthday", "birth", "age", "full name", "誕生日", "年齢", "名前", "生日", "年龄", "姓名",
-    ))
+    has_name = bool(
+        re.search(r"\bfull\s+name\b|\bname\b", body)
+        or any(marker in body for marker in ("名前", "姓名", "姓名全称"))
+    )
+    has_birth = bool(
+        re.search(r"\bbirthday\b|\bbirth(?:\s+date)?\b|\bdate\s+of\s+birth\b|\bage\b", body)
+        or any(marker in body for marker in ("誕生日", "年齢", "生日", "出生日期", "年龄"))
+    )
+    return has_name and has_birth
 
 
 def _click_email_continue(page, email_input) -> bool:
@@ -792,7 +860,9 @@ def run_headless_registration(
             last_state_log = 0.0
             while time.time() < deadline:
                 _check_manual_stop()
-                url = _ui._page_url(page).lower()
+                current_url = _ui._page_url(page)
+                url = current_url.lower()
+                _raise_for_auth_error_page(page, url=current_url)
                 session_probe, session_page = _browser_session(context, page)
                 if isinstance(session_probe, dict) and session_probe.get("accessToken"):
                     session_info = session_probe

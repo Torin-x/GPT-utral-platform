@@ -958,8 +958,12 @@ def test_manual_account_cancellation_persists_directory_status(monkeypatch):
 
 def test_manual_subscription_verification_persists_plan(monkeypatch):
     WorkbenchesRepository().save_profile(
+        "register",
+        {"registration_proxy_pool": "http://auto-register.example:8080"},
+    )
+    WorkbenchesRepository().save_profile(
         "kakao",
-        {"registration_proxy_pool": "http://register.example:8080"},
+        {"registration_proxy_pool": "http://kakao-refill.example:8080"},
     )
     with Session(db_module.engine) as session:
         account = AccountModel(
@@ -988,7 +992,7 @@ def test_manual_subscription_verification_persists_plan(monkeypatch):
         assert operation == "upi.subscription"
         assert kwargs["input_data"]["access_token"] == "access-token"
         assert kwargs["config"]["upi_inout_proxy_pool"] == (
-            "http://register.example:8080"
+            "http://auto-register.example:8080"
         )
         return {
             "ok": True,
@@ -1125,6 +1129,89 @@ def test_headless_session_refresh_persists_new_at_session_and_cookies(monkeypatc
         )
 
 
+def test_headless_session_refresh_limits_proxy_attempts(monkeypatch):
+    from application.workbench_pipeline import _refresh_chatgpt_session_headless
+    from services.legacy_engine_bridge import LegacyBridgeError
+
+    proxies = "\n".join(
+        f"http://proxy-{index}.example:8080" for index in range(20)
+    )
+    calls = []
+
+    def fake_bridge_run(operation, **kwargs):
+        calls.append(kwargs["input_data"]["proxy"])
+        raise LegacyBridgeError("Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED")
+
+    monkeypatch.setattr(
+        "application.workbench_pipeline.legacy_engine_bridge.run",
+        fake_bridge_run,
+    )
+
+    class Logger:
+        @staticmethod
+        def log(*_args, **_kwargs):
+            return None
+
+    with pytest.raises(RuntimeError, match="3/3"):
+        _refresh_chatgpt_session_headless(
+            account_id=None,
+            email="proxy-limit@example.com",
+            config={
+                "registration_proxy_pool": proxies,
+                "session_refresh_proxy_attempts": 3,
+            },
+            registration={"password": "password"},
+            run_item_id=0,
+            logger=Logger(),
+        )
+
+    assert calls == [
+        "http://proxy-0.example:8080",
+        "http://proxy-1.example:8080",
+        "http://proxy-2.example:8080",
+    ]
+
+
+def test_headless_session_refresh_stops_on_deleted_account_error(monkeypatch):
+    from application.workbench_pipeline import _refresh_chatgpt_session_headless
+    from services.legacy_engine_bridge import LegacyBridgeError
+
+    calls = []
+
+    def fake_bridge_run(operation, **kwargs):
+        calls.append(kwargs["input_data"]["proxy"])
+        raise LegacyBridgeError(
+            "RuntimeError: Email OTP validation failed: HTTP 403 "
+            '{"message":"You do not have an account because it has been deleted or deactivated."}'
+        )
+
+    monkeypatch.setattr(
+        "application.workbench_pipeline.legacy_engine_bridge.run",
+        fake_bridge_run,
+    )
+
+    class Logger:
+        @staticmethod
+        def log(*_args, **_kwargs):
+            return None
+
+    with pytest.raises(LegacyBridgeError, match="deleted or deactivated"):
+        _refresh_chatgpt_session_headless(
+            account_id=None,
+            email="deleted-account@example.com",
+            config={
+                "registration_proxy_pool": (
+                    "http://proxy-0.example:8080\nhttp://proxy-1.example:8080"
+                )
+            },
+            registration={"password": "password"},
+            run_item_id=0,
+            logger=Logger(),
+        )
+
+    assert calls == ["http://proxy-0.example:8080"]
+
+
 def test_session_refresh_prefers_saved_session_token_before_login(monkeypatch):
     from application.workbench_pipeline import _refresh_chatgpt_session_headless
 
@@ -1214,8 +1301,12 @@ def test_subscription_401_fails_without_refreshing_at(monkeypatch):
     from services.legacy_engine_bridge import LegacyBridgeError
 
     WorkbenchesRepository().save_profile(
+        "register",
+        {"registration_proxy_pool": "http://auto-register.example:8080"},
+    )
+    WorkbenchesRepository().save_profile(
         "kakao",
-        {"registration_proxy_pool": "http://register.example:8080"},
+        {"registration_proxy_pool": "http://kakao-refill.example:8080"},
     )
     with Session(db_module.engine) as session:
         account = AccountModel(
@@ -1271,10 +1362,52 @@ def test_subscription_401_fails_without_refreshing_at(monkeypatch):
     assert refresh_calls == []
 
 
+def test_session_refresh_deletes_explicitly_deactivated_account(monkeypatch):
+    from services.legacy_engine_bridge import LegacyBridgeError
+
+    with Session(db_module.engine) as session:
+        account = AccountModel(
+            platform="chatgpt",
+            email="deleted-refresh@example.com",
+            password="password",
+        )
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        account_id = int(account.id)
+
+    monkeypatch.setattr(
+        "application.workbench_pipeline._refresh_chatgpt_session_headless",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            LegacyBridgeError(
+                "RuntimeError: Email OTP validation failed: HTTP 403 "
+                "You do not have an account because it has been deleted or deactivated."
+            )
+        ),
+    )
+
+    result = WorkbenchesService().run_account_session_refresh_task(
+        account_id,
+        action_id="refresh_session_deleted_test",
+    )
+
+    assert result["ok"] is False
+    assert result["deleted"] is True
+    with Session(db_module.engine) as session:
+        assert session.get(AccountModel, account_id) is None
+
+
 def test_manual_session_refresh_returns_safe_metadata(monkeypatch):
     WorkbenchesRepository().save_profile(
+        "register",
+        {
+            "registration_proxy_pool": "http://auto-register.example:8080",
+            "local_proxy": "http://127.0.0.1:7897",
+        },
+    )
+    WorkbenchesRepository().save_profile(
         "kakao",
-        {"registration_proxy_pool": "http://register.example:8080"},
+        {"registration_proxy_pool": "http://kakao-refill.example:8080"},
     )
     with Session(db_module.engine) as session:
         account = AccountModel(
@@ -1287,9 +1420,11 @@ def test_manual_session_refresh_returns_safe_metadata(monkeypatch):
         session.refresh(account)
         account_id = int(account.id)
 
-    monkeypatch.setattr(
-        "application.workbench_pipeline._refresh_chatgpt_session_headless",
-        lambda **_kwargs: {
+    refresh_calls = []
+
+    def fake_refresh(**kwargs):
+        refresh_calls.append(kwargs)
+        return {
             "access_token": "secret-at",
             "session": "secret-session",
             "session_token": "secret-session-token",
@@ -1297,17 +1432,74 @@ def test_manual_session_refresh_returns_safe_metadata(monkeypatch):
             "driver": "headless_low_traffic",
             "refreshed_at": "2026-08-01T00:00:00Z",
             "token_changed": True,
-        },
+        }
+
+    monkeypatch.setattr(
+        "application.workbench_pipeline._refresh_chatgpt_session_headless",
+        fake_refresh,
+    )
+    verification_calls = []
+
+    def fake_verify(_self, verified_account_id):
+        verification_calls.append(int(verified_account_id))
+        return {
+            "ok": True,
+            "account_id": int(verified_account_id),
+            "email": "manual-refresh@example.com",
+            "plan": "plus",
+            "plan_name": "Plus",
+            "checked_at": "2026-08-01T00:00:01Z",
+        }
+
+    monkeypatch.setattr(
+        WorkbenchesService,
+        "verify_account_subscription",
+        fake_verify,
     )
 
     service = WorkbenchesService()
     response = service.queue_account_session_refresh(account_id)
+    from application.tasks import execute_task, get_task
+
+    execute_task(response["task_id"])
+    task = get_task(response["task_id"])
 
     assert response["ok"] is True
     assert response["accepted"] is True
     assert response["account_id"] == account_id
     assert response["email"] == "manual-refresh@example.com"
     assert response["status"] == "started"
+    assert task is not None
+    assert task["status"] == "succeeded"
+    assert task["progress_detail"] == {"current": 1, "total": 1, "label": "1/1"}
+    assert len(refresh_calls) == 1
+    assert refresh_calls[0]["config"]["registration_proxy_pool"] == (
+        "http://auto-register.example:8080"
+    )
+    assert refresh_calls[0]["config"]["local_proxy"] == "http://127.0.0.1:7897"
+    assert verification_calls == [account_id]
+    assert task["data"]["items"] == [
+        {
+            "ok": True,
+            "account_id": account_id,
+            "email": "manual-refresh@example.com",
+            "action_id": response["action_id"],
+            "driver": "headless_low_traffic",
+            "refreshed_at": "2026-08-01T00:00:00Z",
+            "token_changed": True,
+            "subscription_verified": True,
+            "subscription_error": "",
+            "subscription_error_code": "",
+            "subscription_checked_at": "2026-08-01T00:00:01Z",
+            "plan": "plus",
+            "plan_name": "Plus",
+            "checked_at": "2026-08-01T00:00:01Z",
+            "deleted": False,
+        }
+    ]
+    assert task["data"]["subscription_success"] == 1
+    assert task["data"]["subscription_failed"] == 0
+    assert task["data"]["plans"] == {"free": 0, "plus": 1, "team": 0}
     status = service.get_account_session_refresh_status(account_id, response["action_id"])
     for _ in range(100):
         if status["status"] in {"succeeded", "failed"}:
@@ -1320,12 +1512,18 @@ def test_manual_session_refresh_returns_safe_metadata(monkeypatch):
         "email": "manual-refresh@example.com",
         "action_id": response["action_id"],
         "status": "succeeded",
-        "message": "Access token and session refreshed successfully",
+        "message": "Access token/session refreshed; subscription verified: Plus",
         "created_at": status["created_at"],
         "driver": "headless_low_traffic",
         "refreshed_at": "2026-08-01T00:00:00Z",
         "token_changed": True,
         "error_type": "",
+        "subscription_verified": True,
+        "subscription_error": "",
+        "subscription_error_code": "",
+        "subscription_checked_at": "2026-08-01T00:00:01Z",
+        "plan": "plus",
+        "plan_name": "Plus",
     }
     activity = WorkbenchesService().get_account_activity(account_id)
     session_actions = [
@@ -1334,30 +1532,88 @@ def test_manual_session_refresh_returns_safe_metadata(monkeypatch):
     assert [item["level"] for item in session_actions] == ["info", "success"]
 
 
+def test_session_refresh_keeps_new_at_when_subscription_verification_fails(monkeypatch):
+    with Session(db_module.engine) as session:
+        account = AccountModel(
+            platform="chatgpt",
+            email="refresh-subscription-failed@example.com",
+            password="password",
+        )
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        account_id = int(account.id)
+
+    monkeypatch.setattr(
+        "application.workbench_pipeline._refresh_chatgpt_session_headless",
+        lambda **_kwargs: {
+            "driver": "headless_low_traffic",
+            "refreshed_at": "2026-08-01T00:00:00Z",
+            "token_changed": True,
+        },
+    )
+    monkeypatch.setattr(
+        WorkbenchesService,
+        "verify_account_subscription",
+        lambda _self, _account_id: (_ for _ in ()).throw(
+            SubscriptionVerificationError(
+                "ChatGPT rejected the subscription query",
+                error_code="forbidden",
+            )
+        ),
+    )
+
+    service = WorkbenchesService()
+    response = service.queue_account_session_refresh(account_id)
+    from application.tasks import execute_task, get_task
+
+    execute_task(response["task_id"])
+    task = get_task(response["task_id"])
+
+    assert task is not None
+    assert task["status"] == "succeeded"
+    assert task["success"] == 1
+    assert task["error_count"] == 1
+    assert task["data"]["success"] == 1
+    assert task["data"]["failed"] == 0
+    assert task["data"]["subscription_success"] == 0
+    assert task["data"]["subscription_failed"] == 1
+    item = task["data"]["items"][0]
+    assert item["ok"] is True
+    assert item["subscription_verified"] is False
+    assert item["subscription_error_code"] == "forbidden"
+    assert "rejected the subscription query" in item["subscription_error"]
+
+    status = service.get_account_session_refresh_status(
+        account_id,
+        response["action_id"],
+    )
+    assert status["status"] == "succeeded"
+    assert status["subscription_verified"] is False
+    assert status["subscription_error_code"] == "forbidden"
+    assert status["message"] == (
+        "Access token/session refreshed; subscription verification failed"
+    )
+
+
 def test_manual_session_refresh_batch_deduplicates_and_preserves_failures(monkeypatch):
     service = WorkbenchesService()
+    with Session(db_module.engine) as session:
+        accounts = [
+            AccountModel(platform="chatgpt", email=f"batch-refresh-{index}@example.com", password="password")
+            for index in range(2)
+        ]
+        session.add_all(accounts)
+        session.commit()
+        account_ids = [int(account.id) for account in accounts]
 
-    def fake_queue(account_id):
-        if account_id == 12:
-            raise ValueError("Account does not exist")
-        return {
-            "ok": True,
-            "accepted": True,
-            "already_running": account_id == 11,
-            "status": "started",
-            "account_id": account_id,
-            "action_id": f"action-{account_id}",
-        }
-
-    monkeypatch.setattr(service, "queue_account_session_refresh", fake_queue)
-
-    response = service.queue_account_session_refresh_batch([10, 11, 10, 0, 12])
+    response = service.queue_account_session_refresh_batch([account_ids[0], account_ids[1], account_ids[0], 0, 999999])
 
     assert response["total"] == 3
-    assert response["accepted"] == 1
-    assert response["already_running"] == 1
+    assert response["accepted"] == 2
+    assert response["already_running"] == 0
     assert response["failed"] == 1
-    assert [item["account_id"] for item in response["items"]] == [10, 11, 12]
+    assert [item["account_id"] for item in response["items"]] == [*account_ids, 999999]
     assert response["items"][-1]["status"] == "failed"
 
 
@@ -1389,19 +1645,33 @@ def test_manual_session_refresh_runs_multiple_accounts_concurrently(monkeypatch)
         "application.workbench_pipeline._refresh_chatgpt_session_headless",
         fake_refresh,
     )
+    monkeypatch.setattr(
+        WorkbenchesService,
+        "verify_account_subscription",
+        lambda _self, verified_account_id: {
+            "ok": True,
+            "account_id": int(verified_account_id),
+            "plan": "free",
+            "plan_name": "Free",
+            "checked_at": "2026-08-01T00:00:01Z",
+        },
+    )
 
     service = WorkbenchesService()
-    first = service.queue_account_session_refresh(account_ids[0])
+    first = service.queue_account_session_refresh_batch(account_ids)
+    first_items = {int(item["account_id"]): item for item in first["items"]}
     duplicate = service.queue_account_session_refresh(account_ids[0])
-    second = service.queue_account_session_refresh(account_ids[1])
 
     assert duplicate["already_running"] is True
-    assert duplicate["action_id"] == first["action_id"]
+    assert duplicate["action_id"] == first_items[account_ids[0]]["action_id"]
+    from application.tasks import execute_task
+
+    execute_task(first_items[account_ids[0]]["task_id"])
     terminal = {}
     for _ in range(200):
         terminal = {
-            account_id: service.get_account_session_refresh_status(account_id, response["action_id"])
-            for account_id, response in zip(account_ids, (first, second))
+            account_id: service.get_account_session_refresh_status(account_id, first_items[account_id]["action_id"])
+            for account_id in account_ids
         }
         if all(item["status"] in {"succeeded", "failed"} for item in terminal.values()):
             break
