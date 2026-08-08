@@ -7,6 +7,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import requests
+import pytest
 
 from infrastructure.workbench_proxy_cursors import ProxyPoolReservation
 from vendor.turb_gpt_free_register.core.gcash_source import core as gcash_core
@@ -48,6 +49,19 @@ class FakeResponse:
 
     def json(self):
         return self._payload
+
+
+def _gcash_checkout_state(*, can_confirm=False, amount=0):
+    return {
+        "checkout_state": {
+            "canConfirm": can_confirm,
+            "total": {
+                "total": {
+                    "minorUnitsAmount": amount,
+                }
+            },
+        }
+    }
 
 
 def _load_gcash_browser_checkout_module(monkeypatch):
@@ -1071,6 +1085,75 @@ def test_gcash_qr_resolver_does_not_accept_adyen_intermediate_as_final_link():
     assert result["provider_http_status"] == 200
 
 
+def test_gcash_amount_parser_reads_nested_checkout_state_total():
+    amount, source = gcash_core.opll_gcash_checkout_amount_info(
+        _gcash_checkout_state(amount=110000)
+    )
+    assert amount == "110000"
+    assert source.endswith("checkout_state.total.total.minorUnitsAmount")
+
+    amount, source = gcash_core.opll_gcash_checkout_amount_info(
+        {"checkout_session": _gcash_checkout_state()}
+    )
+    assert amount == "0"
+    assert source.startswith("checkout_session.")
+
+    amount, source = gcash_core.opll_gcash_checkout_amount_info(
+        {"checkout_state": {"total": {"minorUnitsAmount": 0}}}
+    )
+    assert amount == "0"
+    assert source.endswith("checkout_state.total.minorUnitsAmount")
+
+
+def test_gcash_action_stops_when_latest_checkout_amount_is_nonzero():
+    session = MagicMock()
+    session.get.side_effect = [
+        FakeResponse(status_code=200, payload=_gcash_checkout_state(amount=110000)),
+        FakeResponse(status_code=200, text="<html>checkout</html>"),
+    ]
+    checkout = {
+        "checkout_id": "oaics_test",
+        "cs_id": "oaics_test",
+        "processor_entity": "openai_llc",
+        "raw_checkout": {
+            "custom_payment_methods": [{"id": "cpmt_gcash_test", "display_name": "GCash"}],
+        },
+        "_gcash_promotion_response": _gcash_checkout_state(amount=0),
+    }
+    with (
+        patch.object(gcash_core, "opll_access_token_with_cookie", return_value="token"),
+        patch.object(gcash_core, "opll_build_chatgpt_session", return_value=session),
+        patch.object(gcash_core, "opll_build_stripe_session", return_value=MagicMock()),
+        patch.object(gcash_core, "opll_stripe_init", return_value={}),
+    ):
+        with pytest.raises(RuntimeError, match="优惠未保持"):
+            gcash_core.opll_submit_gcash_action("token", checkout)
+
+    assert session.post.call_count == 0
+
+
+def test_gcash_action_does_not_fall_back_to_stale_promotion_when_state_read_fails():
+    session = MagicMock()
+    session.get.return_value = FakeResponse(status_code=503, payload={})
+    checkout = {
+        "checkout_id": "oaics_test",
+        "cs_id": "oaics_test",
+        "processor_entity": "openai_llc",
+        "raw_checkout": {
+            "custom_payment_methods": [{"id": "cpmt_gcash_test", "display_name": "GCash"}],
+        },
+        "_gcash_promotion_response": _gcash_checkout_state(amount=0),
+    }
+    with (
+        patch.object(gcash_core, "opll_access_token_with_cookie", return_value="token"),
+        patch.object(gcash_core, "opll_build_chatgpt_session", return_value=session),
+    ):
+        with pytest.raises(RuntimeError, match="最新 checkout 状态读取失败"):
+            gcash_core.opll_submit_gcash_action("token", checkout)
+
+    assert session.post.call_count == 0
+
+
 def test_gcash_can_confirm_false_continues_confirm_approve_and_provider_start():
     session = MagicMock()
     merchant_auth = (
@@ -1080,7 +1163,7 @@ def test_gcash_can_confirm_false_continues_confirm_approve_and_provider_start():
 
     def get(url, **_kwargs):
         if "/backend-api/payments/checkout/" in url:
-            return FakeResponse(payload={"checkout_state": {"canConfirm": False}})
+            return FakeResponse(payload=_gcash_checkout_state())
         return FakeResponse(text="<html>checkout</html>")
 
     confirm_calls = 0
@@ -1148,6 +1231,7 @@ def test_gcash_can_confirm_false_continues_confirm_approve_and_provider_start():
         "/checkout/[processorEntity]/[checkoutSessionId]"
     )
     assert [item["name"] for item in result["trace"]] == [
+        "checkout_amount_verify",
         "checkout_preflight",
         "confirm",
         "approve",
@@ -1161,7 +1245,7 @@ def test_gcash_confirm_200_non_approval_result_starts_provider_directly():
 
     def get(url, **_kwargs):
         if "/backend-api/payments/checkout/" in url:
-            return FakeResponse(payload={"checkout_state": {"canConfirm": False}})
+            return FakeResponse(payload=_gcash_checkout_state())
         return FakeResponse(text="<html>checkout</html>")
 
     def post(url, **_kwargs):
@@ -1211,6 +1295,7 @@ def test_gcash_confirm_200_non_approval_result_starts_provider_directly():
 
     assert result["qr_link"] == merchant_auth
     assert [item["name"] for item in result["trace"]] == [
+        "checkout_amount_verify",
         "checkout_preflight",
         "confirm",
         "custom_payment_method_start",
@@ -1291,6 +1376,7 @@ def test_gcash_source_applies_generated_ph_billing_after_checkout_creation():
         "requires_browser_confirm": False,
         "trace": [],
     }
+    progress = []
 
     with (
         patch.object(gcash_core, "opll_generate_ph_profile", return_value=billing),
@@ -1303,7 +1389,7 @@ def test_gcash_source_applies_generated_ph_billing_after_checkout_creation():
         patch.object(
             gcash_core,
             "opll_chatgpt_checkout_sync_billing",
-            return_value={"success": True},
+            side_effect=AssertionError("GCash must not write billing after promotion"),
         ) as sync_billing,
         patch.object(gcash_core, "opll_submit_gcash_action", return_value=action),
         patch.object(gcash_core, "opll_checkout_expires_at", return_value=(0, "")),
@@ -1314,18 +1400,57 @@ def test_gcash_source_applies_generated_ph_billing_after_checkout_creation():
             "http://promo.example:8080",
             chatgpt_cookie="oai-sc=session",
             billing_email="gcash@example.com",
+            progress_callback=progress.append,
         )
 
     assert create.call_args.args[1:3] == ("PH", "PHP")
     assert "billing_profile" not in create.call_args.kwargs
     assert promote.call_args.kwargs["billing_profile"] is billing
     assert promote.call_args.kwargs["include_full_profile"] is True
-    assert sync_billing.call_args.kwargs["billing_profile"] is billing
-    assert sync_billing.call_args.args[2] == "http://ph.example:8080"
+    sync_billing.assert_not_called()
     assert result["long_url"] == merchant_auth
     assert result["gcash_qr_link"] == merchant_auth
     assert result["billing_profile"] == billing
     assert result["local_payment_version"] == "gcash-qr-protocol-v2"
+    billing_stage = next(
+        event for event in progress if event.get("stage_key") == "gcash_billing"
+    )
+    assert billing_stage["skipped"] is True
+
+
+def test_gcash_source_stops_before_action_when_promotion_amount_is_nonzero():
+    checkout = {
+        "checkout_id": "oaics_test",
+        "cs_id": "oaics_test",
+        "processor_entity": "openai_llc",
+        "billing_country": "PH",
+        "currency": "PHP",
+        "raw_checkout": {},
+    }
+    promotion = {
+        "checkout_session": {
+            "checkout_session_id": "oaics_test",
+            **_gcash_checkout_state(amount=110000),
+        }
+    }
+    with (
+        patch.object(gcash_core, "opll_generate_ph_profile", return_value={"country": "PH"}),
+        patch.object(gcash_core, "opll_create_checkout", return_value=dict(checkout)),
+        patch.object(
+            gcash_core,
+            "opll_chatgpt_checkout_update_promotion",
+            return_value=promotion,
+        ),
+        patch.object(gcash_core, "opll_submit_gcash_action") as submit,
+    ):
+        with pytest.raises(RuntimeError, match="金额不是 0"):
+            gcash_core.generate_opll_ph_gcash_link(
+                "token",
+                "http://ph.example:8080",
+                "http://promo.example:8080",
+            )
+
+    submit.assert_not_called()
 
 
 def test_gcash_missing_api_method_preserves_browser_checkout_handoff():
@@ -1511,7 +1636,7 @@ def test_gcash_results_include_module_specific_pool_state():
 def test_local_gcash_eligibility_probe_stops_before_provider_start():
     session = MagicMock()
     session.get.side_effect = [
-        FakeResponse(status_code=200, payload={"checkout_state": {"canConfirm": False}}),
+        FakeResponse(status_code=200, payload=_gcash_checkout_state()),
         FakeResponse(status_code=200, text="<html>gcash</html>"),
     ]
     session.post.return_value = FakeResponse(
@@ -1535,7 +1660,7 @@ def test_local_gcash_eligibility_probe_stops_before_provider_start():
         patch.object(
             gcash_core,
             "opll_chatgpt_checkout_sync_billing",
-            return_value={"amount_total": 0},
+            side_effect=AssertionError("eligibility must not write billing after promotion"),
         ),
         patch.object(gcash_core, "opll_access_token_with_cookie", return_value="token"),
         patch.object(gcash_core, "opll_build_chatgpt_session", return_value=session),
@@ -1599,7 +1724,7 @@ def test_local_gcash_eligibility_probe_rejects_incompatible_billing_currency():
         patch.object(
             gcash_core,
             "opll_chatgpt_checkout_sync_billing",
-            return_value={"amount_total": 0},
+            side_effect=AssertionError("eligibility must not write billing after promotion"),
         ),
         patch.object(gcash_core, "opll_access_token_with_cookie", return_value="token"),
         patch.object(gcash_core, "opll_build_chatgpt_session", return_value=session),

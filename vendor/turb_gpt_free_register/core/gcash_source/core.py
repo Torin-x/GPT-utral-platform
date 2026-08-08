@@ -1756,6 +1756,49 @@ def opll_stripe_amount_info(init_payload) -> tuple[str, str]:
     return "0", "fallback_zero"
 
 
+def opll_gcash_checkout_amount_info(payload) -> tuple[str, str]:
+    """Read the authoritative amount from ChatGPT custom-checkout payloads."""
+    if not isinstance(payload, dict):
+        return "0", "missing_payload"
+
+    roots = [
+        (payload, ""),
+        (payload.get("checkout_session"), "checkout_session"),
+        (payload.get("checkoutSession"), "checkoutSession"),
+    ]
+    for root, prefix in roots:
+        if not isinstance(root, dict):
+            continue
+        checkout_state = root.get("checkout_state")
+        state_key = "checkout_state"
+        if not isinstance(checkout_state, dict):
+            checkout_state = root.get("checkoutState")
+            state_key = "checkoutState"
+        if not isinstance(checkout_state, dict):
+            continue
+        total = checkout_state.get("total")
+        if not isinstance(total, dict):
+            continue
+        final_total = total.get("total")
+        amount_path = f"{state_key}.total.total"
+        if not isinstance(final_total, dict):
+            final_total = total
+            amount_path = f"{state_key}.total"
+        for amount_key in ("minorUnitsAmount", "minor_units_amount"):
+            if final_total.get(amount_key) is not None:
+                source_prefix = f"{prefix}." if prefix else ""
+                return (
+                    str(final_total.get(amount_key)),
+                    f"{source_prefix}{amount_path}.{amount_key}",
+                )
+
+    for amount_key in ("amount_total", "amountTotal"):
+        if payload.get(amount_key) is not None:
+            return str(payload.get(amount_key)), amount_key
+
+    return opll_stripe_amount_info(payload)
+
+
 def opll_find_first_value(value, keys: set[str]):
     if isinstance(value, dict):
         for key, item in value.items():
@@ -8948,8 +8991,13 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
         headers=route_headers,
         timeout=PAY_LONG_LINK_TIMEOUT,
     )
-    if state_response.status_code < 400:
-        state_payload = decode(state_response)
+    if state_response.status_code >= 400:
+        raise RuntimeError(
+            "菲律宾 GCash 最新 checkout 状态读取失败，已停止生成支付二维码: "
+            f"state_http={state_response.status_code}"
+        )
+    state_payload = decode(state_response)
+    trace: list[dict] = []
 
     page_text = ""
     page_status = 0
@@ -9036,11 +9084,30 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
             f"stripe_init={stripe_init_error or 'ok'}"
         )
 
+    checkout_amount, checkout_amount_source = opll_gcash_checkout_amount_info(
+        state_payload
+    )
+    if checkout_amount_source in {"missing_payload", "fallback_zero"}:
+        raise RuntimeError(
+            "菲律宾 GCash 最新 checkout 金额未确认，已停止生成支付二维码: "
+            f"state_http={state_response.status_code}"
+        )
+    if not opll_amount_is_zero(checkout_amount):
+        raise RuntimeError(
+            "菲律宾 GCash checkout 优惠未保持，已停止生成支付二维码: "
+            f"amount={checkout_amount}, source={checkout_amount_source}"
+        )
+    trace.append({
+        "name": "checkout_amount_verify",
+        "status": int(state_response.status_code),
+        "result": "zero_amount_confirmed",
+        "amount": str(checkout_amount),
+        "amount_source": checkout_amount_source,
+    })
     checkout_state = (
         state_payload.get("checkout_state")
         if isinstance(state_payload, dict) else None
     )
-    trace: list[dict] = []
     if isinstance(checkout_state, dict) and checkout_state.get("canConfirm") is False:
         trace.append({
             "name": "checkout_preflight",
@@ -9292,15 +9359,6 @@ def check_opll_ph_gcash_eligibility(
         }
     )
 
-    billing_update = opll_chatgpt_checkout_sync_billing(
-        access_token,
-        checkout,
-        checkout_proxy_url,
-        billing_profile=billing,
-        chatgpt_cookie=str(chatgpt_cookie or ""),
-    )
-    checkout["_gcash_billing_response"] = billing_update
-
     token = opll_access_token_with_cookie(
         access_token,
         chatgpt_cookie,
@@ -9363,10 +9421,10 @@ def check_opll_ph_gcash_eligibility(
     except Exception as exc:
         stripe_init_error = opll_short_error(str(exc), 220)
 
-    amount, amount_source = opll_stripe_amount_info(stripe_init_payload)
+    amount, amount_source = opll_gcash_checkout_amount_info(state_payload)
     if amount_source in {"missing_payload", "fallback_zero"}:
-        for candidate in (billing_update, promotion):
-            candidate_amount, candidate_source = opll_stripe_amount_info(candidate)
+        for candidate in (promotion, stripe_init_payload):
+            candidate_amount, candidate_source = opll_gcash_checkout_amount_info(candidate)
             if candidate_source not in {"missing_payload", "fallback_zero"}:
                 amount, amount_source = candidate_amount, candidate_source
                 break
@@ -9375,7 +9433,6 @@ def check_opll_ph_gcash_eligibility(
     method_id = opll_find_gcash_custom_payment_method_id(
         checkout.get("raw_checkout"),
         promotion,
-        billing_update,
         state_payload,
         stripe_init_payload,
         page_text,
@@ -9490,7 +9547,7 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
     )
 
     _emit_payment_stage(progress_callback, "gcash_promo",
-                        "GCash：优惠代理提交 checkout/update", 2, total)
+                        "GCash：优惠代理提交菲律宾账单资料与优惠", 2, total)
     promotion = opll_chatgpt_checkout_update_promotion(
         access_token,
         checkout,
@@ -9521,36 +9578,38 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
     checkout["processor_entity"] = entity
     checkout["_gcash_promotion_response"] = promotion
 
-    promotion_amount, promotion_amount_source = opll_stripe_amount_info(promotion)
+    promotion_amount, promotion_amount_source = opll_gcash_checkout_amount_info(
+        promotion
+    )
     promotion_amount_observed = promotion_amount_source not in {"missing_payload", "fallback_zero"}
     promotion_zero_verified = bool(
         promotion_amount_observed and opll_amount_is_zero(promotion_amount)
     )
-
-    _emit_payment_stage(progress_callback, "gcash_billing",
-                        "GCash：使用 Checkout 代理同步菲律宾账单资料", 3, total)
-    billing_update = opll_chatgpt_checkout_sync_billing(
-        access_token,
-        checkout,
-        checkout_proxy_url,
-        billing_profile=billing,
-        chatgpt_cookie=str(chatgpt_cookie or ""),
-    )
-    checkout["_gcash_billing_response"] = billing_update
-    billing_amount, billing_amount_source = opll_stripe_amount_info(billing_update)
-    billing_amount_observed = billing_amount_source not in {
-        "missing_payload",
-        "fallback_zero",
-    }
-    if (
-        promotion_zero_verified
-        and billing_amount_observed
-        and not opll_amount_is_zero(billing_amount)
-    ):
+    if not promotion_amount_observed:
         raise RuntimeError(
-            "菲律宾 GCash 账单同步后优惠金额发生变化: "
-            f"amount={billing_amount}, source={billing_amount_source}"
+            "菲律宾 GCash 优惠更新后金额未确认，已停止生成支付二维码"
         )
+    if not promotion_zero_verified:
+        raise RuntimeError(
+            "菲律宾 GCash 优惠更新后金额不是 0，已停止生成支付二维码: "
+            f"amount={promotion_amount}, source={promotion_amount_source}"
+        )
+    billing_update = {
+        "skipped": True,
+        "reason": "billing_included_in_promotion_update",
+    }
+    billing_amount = promotion_amount
+    billing_amount_source = f"promotion.{promotion_amount_source}"
+    billing_amount_observed = True
+    _emit_payment_stage(
+        progress_callback,
+        "gcash_billing",
+        "GCash：账单资料已随优惠请求提交，跳过二次账单同步",
+        3,
+        total,
+        skipped=True,
+        reason="billing_included_in_promotion_update",
+    )
 
     _emit_payment_stage(progress_callback, "gcash_action",
                         "GCash：选择并提交支付方式", 4, total)
@@ -9568,7 +9627,7 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
             else ""
         ).strip()
         raise RuntimeError(
-            "菲律宾账单已同步，但 GCash 方法未出现在协议响应中"
+            "菲律宾账单资料已随优惠提交，但 GCash 方法未出现在协议响应中"
             + (f": {reason}" if reason else "")
         )
     action_url = str(action.get("action_url") or "").strip()
