@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -240,79 +241,38 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
 
     repository, run, stored = _seed_run("gcash", "manual_token", 1)
     operations = []
-    scheduled = []
 
-    monkeypatch.setattr(
-        pipeline_module,
-        "check_gcash_eligibility",
-        lambda *_args, **_kwargs: {
+    def check_eligibility(*_args, **_kwargs):
+        operations.append("gcash.eligibility")
+        return {
             "status": "eligible",
             "eligible": True,
             "checkout_amount_is_zero": True,
             "payment_method_available": True,
-        },
-    )
+        }
+
+    monkeypatch.setattr(pipeline_module, "check_gcash_eligibility", check_eligibility)
 
     def fake_bridge(operation, *, config, input_data=None, on_event=None, **_kwargs):
         operations.append(operation)
         assert on_event is not None
-        if operation == "gcash.browser_login":
-            on_event(
-                {
-                    "type": "progress",
-                    "stage": "gcash_browser_authenticated",
-                    "message": "login ready",
-                    "detail": {"login_confirmed": True},
-                }
-            )
+        if operation == "upi.subscription":
+            assert input_data["access_token"] == "TOKEN_1"
+            assert config["upi_inout_proxy_pool"] == "http://register.example:8080"
             return {
                 "ok": True,
-                "gcash_browser_login": {
-                    "roxy_profile_id": "profile-1",
-                    "session_material": {
-                        "access_token": "LOGIN_AT",
-                        "cookies": "__Secure-next-auth.session-token=login-cookie",
-                    }
+                "subscription": {
+                    "status": "free",
+                    "source": "account_check",
+                    "active": True,
                 },
             }
-        if operation == "gcash.browser_checkout":
-            assert input_data["profile_id"] == "profile-1"
-            assert config.get("gcash_browser_headless", True) is True
-            Path(input_data["screenshot_path"]).parent.mkdir(parents=True, exist_ok=True)
-            Path(input_data["screenshot_path"]).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 12_000)
-            on_event(
-                {
-                    "type": "progress",
-                    "stage": "gcash_qr_captured",
-                    "message": "qr ready",
-                    "detail": {"width": 913, "height": 734},
-                }
-            )
-            on_event(
-                {
-                    "type": "progress",
-                    "stage": "gcash_browser_done",
-                    "message": "plus confirmed",
-                    "detail": {"plan": "plus"},
-                }
-            )
-            return {
-                "ok": True,
-                "gcash_browser": {
-                    "qr_image": {"width": 913, "height": 734},
-                    "qr_page": {"title": "GCash"},
-                    "old_token": {"invalidated": True},
-                    "subscription": {"plan": "plus"},
-                    "session_material": {"access_token": "NEW_SECRET_AT"},
-                },
-            }
+        assert operation == "gcash.extract"
         assert config["gcash_checkout_proxy_pool"] == "http://ph.example:8080"
         assert config["gcash_promotion_proxy_pool"] == "http://promo.example:8080"
         assert "chatgpt_cookie" in dict(input_data or {})
-        assert input_data["access_token"] == "LOGIN_AT"
-        assert input_data["chatgpt_cookie"] == (
-            "__Secure-next-auth.session-token=login-cookie"
-        )
+        assert input_data["access_token"] == "TOKEN_1"
+        assert input_data["chatgpt_cookie"] == ""
         for stage, attempt in (
             ("preflight", 1),
             ("gcash_checkout", 1),
@@ -343,37 +303,23 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
         }
 
     monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
-    def fake_browser_material(account_id, email, config):
-        assert email == "item1@example.com"
-        assert config["gcash_checkout_proxy_pool"] == "http://ph.example:8080"
-        return {
-            "email": "item1@example.com",
-            "password": "secret",
-            "old_access_token": "TOKEN_1",
-            "registration_proxy": "http://register.example:8080",
-            "mailbox": {"provider": "icloud"},
-            "config": {},
-        }
-
+    browser_material = MagicMock()
+    persist_browser_session = MagicMock()
+    schedule_codex = MagicMock()
     monkeypatch.setattr(
         pipeline_module,
         "_gcash_browser_account_material",
-        fake_browser_material,
+        browser_material,
     )
     monkeypatch.setattr(
         pipeline_module,
         "_persist_gcash_browser_session",
-        lambda *_args, **_kwargs: {
-            "token_changed": True,
-            "plan": "plus",
-            "checked_at": "2026-08-07T00:00:00Z",
-        },
+        persist_browser_session,
     )
     monkeypatch.setattr(
         pipeline_module,
         "_schedule_codex_oauth_followup",
-        lambda config, account_id, logger, **_kwargs: scheduled.append(account_id)
-        or {"queued": True, "task_id": "gcash-codex-task"},
+        schedule_codex,
     )
     monkeypatch.setattr(
         gcash_proxy_allocator,
@@ -403,6 +349,7 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
             "concurrency": 1,
             "profile_id": 1,
             "config_snapshot": {
+                "registration_proxy_pool": "http://register.example:8080",
                 "gcash_checkout_proxy_pool": "http://ph.example:8080",
                 "gcash_promotion_proxy_pool": "http://promo.example:8080",
                 "codex_followup": {"enabled": True},
@@ -420,27 +367,38 @@ def test_gcash_pipeline_dispatches_source_flow_and_saves_link(monkeypatch):
     )
 
     assert operations == [
-        "gcash.browser_login",
+        "upi.subscription",
+        "gcash.eligibility",
         "gcash.extract",
-        "gcash.browser_checkout",
     ], logger.errors
+    browser_material.assert_not_called()
+    persist_browser_session.assert_not_called()
+    schedule_codex.assert_not_called()
     assert logger.success == 1
     assert logger.finished == "succeeded"
     saved = repository.list_items(run.id, include_secret=True)[0]
     assert saved["result"]["checkout_id"] == "oaics_test"
-    assert saved["result"]["last_stage"] == "gcash_browser_done"
-    assert saved["result"]["payment"]["plus_confirmed"] is True
+    assert saved["result"]["preflight_plan"] == "free"
+    assert saved["result"]["gcash_subscription_check"]["status"] == "succeeded"
+    assert saved["result"]["last_stage"] == "gcash_done"
+    assert "payment" not in saved["result"]
+    assert "gcash_login" not in saved["result"]
+    assert "gcash_browser" not in saved["result"]
+    assert "gcash_browser_control" not in saved["result"]
+    assert "codex_followup" not in saved["result"]
     assert saved["result"]["gcash_qr_image"]["available"] is True
-    assert saved["result"]["gcash_qr_image"]["width"] == 913
-    assert "session_material" not in saved["result"]["gcash_browser"]
-    assert "NEW_SECRET_AT" not in str(saved["result"])
+    assert saved["result"]["gcash_qr_image"]["source"] == "link"
+    assert saved["result"]["gcash_qr_image"]["width"] > 0
+    assert saved["result"]["gcash_qr_image"]["height"] > 0
     assert saved["result"]["link"] == "https://payments.gcash.com/qr/test"
     assert saved["result"]["gcash_qr_link"] == "https://payments.gcash.com/qr/test"
-    assert saved["result"]["codex_followup"] == {
-        "queued": True,
-        "task_id": "gcash-codex-task",
-    }
-    assert scheduled == [saved["account_id"]]
+    qr_path = (
+        Path(os.environ["APP_DATA_DIR"])
+        / "runtime-artifacts"
+        / str(saved["id"])
+        / "gcash-qr.png"
+    )
+    assert qr_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
 def test_gcash_old_at_waits_through_transient_error_until_unauthorized(monkeypatch):
@@ -1057,7 +1015,16 @@ def test_gcash_pipeline_marks_definitive_ineligible_account_and_skips_link(monke
             "message": "GCash checkout is not zero-price",
         },
     )
-    bridge_run = MagicMock()
+    bridge_run = MagicMock(
+        return_value={
+            "ok": True,
+            "subscription": {
+                "status": "free",
+                "source": "account_check",
+                "active": True,
+            },
+        }
+    )
     monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", bridge_run)
     monkeypatch.setattr(
         gcash_proxy_allocator,
@@ -1102,13 +1069,291 @@ def test_gcash_pipeline_marks_definitive_ineligible_account_and_skips_link(monke
         logger,
     )
 
-    bridge_run.assert_not_called()
+    bridge_run.assert_called_once()
+    assert bridge_run.call_args.args[0] == "upi.subscription"
     saved = repository.list_items(run.id, include_secret=True)[0]
     assert saved["status"] == "failed"
     assert saved["error_code"] == "gcash_ineligible"
     assert "GCash 无资格，已跳过提链" in saved["error_message"]
     assert saved["result"]["failed_stage"] == "gcash_eligibility"
     assert saved["result"]["gcash_eligibility"]["status"] == "ineligible"
+
+
+@pytest.mark.parametrize(
+    ("plan", "error_code"),
+    (("plus", "at_not_free"), ("team", "at_not_free"), ("unknown", "at_plan_unknown")),
+)
+def test_gcash_pipeline_requires_explicit_free_before_eligibility(
+    monkeypatch,
+    plan,
+    error_code,
+):
+    import application.workbench_pipeline as pipeline_module
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import workbench_backup
+    from tests.test_workbench_pipeline import FakeLogger, _seed_run
+    from workbenches import gcash_proxy_allocator
+
+    repository, run, stored = _seed_run("gcash", "manual_token", 1)
+    eligibility_check = MagicMock()
+    monkeypatch.setattr(pipeline_module, "check_gcash_eligibility", eligibility_check)
+    monkeypatch.setattr(
+        pipeline_module,
+        "_verify_upi_subscription",
+        lambda **_kwargs: {
+            "plan": plan,
+            "source": "account_check",
+            "active": plan != "unknown",
+            "checked_at": "2026-08-08T00:00:00Z",
+        },
+    )
+    monkeypatch.setattr(
+        gcash_proxy_allocator,
+        "reserve_gcash_proxy_assignments",
+        lambda *_args, **_kwargs: (
+            [
+                {
+                    "gcash_checkout_proxy_pool": "http://ph.example:8080",
+                    "gcash_promotion_proxy_pool": "http://promo.example:8080",
+                }
+            ],
+            {"channel": {}, "promotion": {}},
+        ),
+    )
+    monkeypatch.setattr(
+        workbench_backup.workbench_backup,
+        "request_snapshot",
+        lambda *_args, **_kwargs: None,
+    )
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "gcash",
+            "entry_mode": "manual_token",
+            "concurrency": 1,
+            "profile_id": 1,
+            "config_snapshot": {
+                "gcash_checkout_proxy_pool": "http://ph.example:8080",
+                "gcash_promotion_proxy_pool": "http://promo.example:8080",
+            },
+            "items": [
+                {
+                    "run_item_id": stored[0]["id"],
+                    "sequence": stored[0]["sequence"],
+                    "email": stored[0]["email"],
+                    "access_token": stored[0]["credential"]["access_token"],
+                }
+            ],
+        },
+        logger,
+    )
+
+    eligibility_check.assert_not_called()
+    saved = repository.list_items(run.id, include_secret=True)[0]
+    assert saved["status"] == "failed"
+    assert saved["error_code"] == error_code
+    assert saved["result"]["failed_stage"] == "gcash_subscription_check"
+    assert saved["result"]["preflight_plan"] == plan
+    assert saved["result"]["gcash_subscription_check"]["plan"] == plan
+
+
+def test_gcash_pipeline_stops_on_expired_at_before_eligibility(monkeypatch):
+    import application.workbench_pipeline as pipeline_module
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from services import workbench_backup
+    from services.legacy_engine_bridge import LegacyBridgeError
+    from tests.test_workbench_pipeline import FakeLogger, _seed_run
+    from workbenches import gcash_proxy_allocator
+
+    repository, run, stored = _seed_run("gcash", "manual_token", 1)
+    eligibility_check = MagicMock()
+    monkeypatch.setattr(pipeline_module, "check_gcash_eligibility", eligibility_check)
+
+    def expired_subscription(operation, *, on_event, **_kwargs):
+        assert operation == "upi.subscription"
+        on_event(
+            {
+                "type": "error",
+                "stage": "subscription_check",
+                "error_type": "SubscriptionStatusError",
+                "error_code": "token_expired",
+                "message": "账号 Access Token 已过期",
+            }
+        )
+        raise LegacyBridgeError("账号 Access Token 已过期")
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", expired_subscription)
+    monkeypatch.setattr(
+        gcash_proxy_allocator,
+        "reserve_gcash_proxy_assignments",
+        lambda *_args, **_kwargs: (
+            [
+                {
+                    "gcash_checkout_proxy_pool": "http://ph.example:8080",
+                    "gcash_promotion_proxy_pool": "http://promo.example:8080",
+                }
+            ],
+            {"channel": {}, "promotion": {}},
+        ),
+    )
+    monkeypatch.setattr(
+        workbench_backup.workbench_backup,
+        "request_snapshot",
+        lambda *_args, **_kwargs: None,
+    )
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "gcash",
+            "entry_mode": "manual_token",
+            "concurrency": 1,
+            "profile_id": 1,
+            "config_snapshot": {
+                "gcash_checkout_proxy_pool": "http://ph.example:8080",
+                "gcash_promotion_proxy_pool": "http://promo.example:8080",
+            },
+            "items": [
+                {
+                    "run_item_id": stored[0]["id"],
+                    "sequence": stored[0]["sequence"],
+                    "email": stored[0]["email"],
+                    "access_token": stored[0]["credential"]["access_token"],
+                }
+            ],
+        },
+        logger,
+    )
+
+    eligibility_check.assert_not_called()
+    saved = repository.list_items(run.id, include_secret=True)[0]
+    assert saved["status"] == "failed"
+    assert saved["error_code"] == "token_expired"
+    assert saved["result"]["failed_stage"] == "gcash_subscription_check"
+    assert saved["result"]["bridge_error"]["error_code"] == "token_expired"
+
+
+@pytest.mark.parametrize(
+    ("subscription_results", "expected_attempts", "expected_error"),
+    (
+        (("http_403", "http_403", "free"), 3, "gcash_ineligible"),
+        (("http_403",) * 5, 5, "http_403"),
+    ),
+)
+def test_gcash_account_pool_rotates_up_to_five_proxies_on_subscription_403(
+    monkeypatch,
+    subscription_results,
+    expected_attempts,
+    expected_error,
+):
+    import application.workbench_pipeline as pipeline_module
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import legacy_engine_bridge as bridge_module
+    from services import workbench_backup
+    from services.legacy_engine_bridge import LegacyBridgeError
+    from tests.test_workbench_pipeline import FakeLogger, _seed_run
+    from workbenches import gcash_proxy_allocator
+
+    repository, run, stored = _seed_run("gcash", "existing_accounts", 1)
+    proxies = [f"http://proxy-{index}.example:8080" for index in range(1, 7)]
+    used_proxies = []
+    eligibility_check = MagicMock(
+        return_value={
+            "status": "ineligible",
+            "eligible": False,
+            "reason": "fixture_stop_after_subscription",
+        }
+    )
+    monkeypatch.setattr(pipeline_module, "check_gcash_eligibility", eligibility_check)
+
+    def subscription_bridge(operation, *, config, on_event, **_kwargs):
+        assert operation == "upi.subscription"
+        attempt = len(used_proxies)
+        used_proxies.append(config["upi_inout_proxy_pool"])
+        result = subscription_results[attempt]
+        if result == "http_403":
+            on_event(
+                {
+                    "type": "error",
+                    "stage": "subscription_check",
+                    "error_type": "SubscriptionStatusError",
+                    "error_code": "http_403",
+                    "status_code": 403,
+                    "message": "ChatGPT 拒绝订阅查询（HTTP 403）",
+                }
+            )
+            raise LegacyBridgeError("ChatGPT 拒绝订阅查询（HTTP 403）")
+        return {
+            "ok": True,
+            "subscription": {
+                "status": "free",
+                "source": "account_check",
+                "active": True,
+            },
+        }
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", subscription_bridge)
+    monkeypatch.setattr(
+        gcash_proxy_allocator,
+        "reserve_gcash_proxy_assignments",
+        lambda *_args, **_kwargs: (
+            [
+                {
+                    "registration_proxy_pool": "\n".join(proxies),
+                    "gcash_checkout_proxy_pool": "http://ph.example:8080",
+                    "gcash_promotion_proxy_pool": "http://promo.example:8080",
+                }
+            ],
+            {"registration": {}, "channel": {}, "promotion": {}},
+        ),
+    )
+    monkeypatch.setattr(
+        workbench_backup.workbench_backup,
+        "request_snapshot",
+        lambda *_args, **_kwargs: None,
+    )
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "gcash",
+            "entry_mode": "existing_accounts",
+            "concurrency": 1,
+            "profile_id": 1,
+            "config_snapshot": {
+                "registration_proxy_pool": "\n".join(proxies),
+                "gcash_checkout_proxy_pool": "http://ph.example:8080",
+                "gcash_promotion_proxy_pool": "http://promo.example:8080",
+            },
+            "items": [
+                {
+                    "run_item_id": stored[0]["id"],
+                    "sequence": stored[0]["sequence"],
+                    "email": stored[0]["email"],
+                    "access_token": stored[0]["credential"]["access_token"],
+                }
+            ],
+        },
+        logger,
+    )
+
+    assert used_proxies == proxies[:expected_attempts]
+    saved = repository.list_items(run.id, include_secret=True)[0]
+    assert saved["status"] == "failed"
+    assert saved["error_code"] == expected_error
+    attempts = saved["result"]["gcash_subscription_check"]["attempts"]
+    assert len(attempts) == expected_attempts
+    if expected_error == "http_403":
+        eligibility_check.assert_not_called()
+        assert all(item["error_code"] == "http_403" for item in attempts)
+    else:
+        eligibility_check.assert_called_once()
+        assert attempts[-1]["status"] == "succeeded"
 
 
 def test_gcash_bridge_chains_global_proxy_before_both_stage_proxies(monkeypatch):

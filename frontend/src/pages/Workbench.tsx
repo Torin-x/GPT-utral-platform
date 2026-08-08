@@ -51,7 +51,7 @@ import { UpiAccountResults } from '@/components/upi/UpiAccountResults'
 import { useI18n } from '@/lib/i18n-context'
 import { KAKAO_PROGRESS_STAGES, buildKakaoProgress } from '@/lib/kakao-progress'
 import { GCASH_PROGRESS_STAGES, buildGcashProgress } from '@/lib/gcash-progress'
-import { MAX_CODEX_OAUTH_CONCURRENCY } from '@/lib/task-limits'
+import { MAX_CODEX_OAUTH_CONCURRENCY, MAX_WORKBENCH_CONCURRENCY } from '@/lib/task-limits'
 import { UPI_PROGRESS_STAGES, buildUpiProgress } from '@/lib/upi-progress'
 import { API_BASE, apiDownload, apiFetch, cn, getAuthToken, triggerBrowserDownload } from '@/lib/utils'
 import {
@@ -804,6 +804,7 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   kakao_codex_followup: ['Codex 补跑', 'Codex follow-up'],
   kakao_complete: ['完成', 'Complete'],
   gcash_account_setup: ['账号准备', 'Account setup'],
+  gcash_subscription_check: ['验证 AT 与 Free', 'Verify AT and Free'],
   gcash_eligibility: ['GCash 资格检测', 'GCash eligibility'],
   gcash_preflight: ['代理与预检', 'Proxy and preflight'],
   gcash_checkout: ['创建 PH Checkout', 'Create PH checkout'],
@@ -866,6 +867,8 @@ function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
       credential_ready: 'gcash_account_setup',
       parse_credentials: 'gcash_account_setup',
       select_accounts: 'gcash_account_setup',
+      gcash_subscription_check: 'gcash_preflight',
+      subscription_check: 'gcash_preflight',
       gcash_eligibility: 'gcash_preflight',
       preflight: 'gcash_preflight',
       retrying: 'gcash_preflight',
@@ -1985,7 +1988,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   allowSubscriptionCancel?: boolean
   selectable?: boolean
   showSort?: boolean
-  defaultSortBy?: 'created_at' | 'recent_activity'
+  defaultSortBy?: 'created_at' | 'recent_activity' | 'recent_plus'
   activityModule?: WorkbenchKey
   codexFollowup?: Record<string, any>
 }) {
@@ -1998,10 +2001,11 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   const [statusFilter, setStatusFilter] = useState('')
   const [workflowStatusFilter, setWorkflowStatusFilter] = useState('')
   const [codexStatusFilter, setCodexStatusFilter] = useState('')
-  const [sortBy, setSortBy] = useState<'created_at' | 'recent_activity'>(defaultSortBy)
+  const [sortBy, setSortBy] = useState<'created_at' | 'recent_activity' | 'recent_plus'>(defaultSortBy)
   const [loading, setLoading] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [codexRunning, setCodexRunning] = useState(false)
+  const [accountAction, setAccountAction] = useState('')
   const [copyingAccessTokens, setCopyingAccessTokens] = useState(false)
   const [verifyingSubscriptions, setVerifyingSubscriptions] = useState(false)
   const [subscriptionResults, setSubscriptionResults] = useState<Record<string, Record<string, any>>>({})
@@ -2051,6 +2055,14 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
     const timer = window.setTimeout(load, 250)
     return () => window.clearTimeout(timer)
   }, [load])
+
+  const hasActiveDirectoryCodex = allowCodexFollowup && items.some((item) => ['queued', 'running'].includes(getCodexFollowupStatus(item?.latest_codex?.status).value))
+
+  useEffect(() => {
+    if (!hasActiveDirectoryCodex) return undefined
+    const timer = window.setInterval(() => { void load() }, 2500)
+    return () => window.clearInterval(timer)
+  }, [hasActiveDirectoryCodex, load])
 
   const visibleIds = items.map((item) => String(item.id))
   const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id))
@@ -2199,6 +2211,46 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
     }
   }
 
+  const verifyAccountSubscription = async (item: any) => {
+    const id = Number(item?.id || 0)
+    if (!id) return
+    const actionKey = `verify-${id}`
+    setAccountAction(actionKey)
+    setActionMessage('')
+    setSubscriptionResults((current) => ({ ...current, [String(id)]: { checking: true } }))
+    try {
+      const response = await apiFetch(`/workbenches/accounts/${id}/subscription/verify`, { method: 'POST' })
+      const plan = String(response?.plan || response?.plan_name || 'unknown').trim().toLowerCase()
+      setSubscriptionResults((current) => ({ ...current, [String(id)]: { ...response, account_id: id, ok: true, plan } }))
+      setItems((current) => current.map((account) => Number(account?.id || 0) === id
+        ? {
+            ...account,
+            validity_status: 'valid',
+            plan_state: plan === 'plus' ? 'subscribed' : plan,
+            plan_name: plan === 'plus' ? 'Plus' : plan === 'free' ? 'Free' : response?.plan_name || account.plan_name,
+            checked_at: response?.checked_at || account.checked_at,
+          }
+        : account))
+      setActionMessage(text(language, `${item?.email || id} 验证结果：${plan === 'plus' ? 'Plus' : plan === 'free' ? 'Free' : plan}`, `${item?.email || id} verified as ${plan}.`))
+    } catch (caught) {
+      const message = caught instanceof Error ? caught.message : String(caught)
+      const unauthorized = /(?:401|unauthorized|access token.*(?:invalid|expired)|token.*(?:失效|过期))/i.test(message)
+      setSubscriptionResults((current) => ({
+        ...current,
+        [String(id)]: { ok: false, error: message, error_code: unauthorized ? 'unauthorized' : 'subscription_verify_failed', checked_at: new Date().toISOString() },
+      }))
+      if (unauthorized) {
+        setItems((current) => current.map((account) => Number(account?.id || 0) === id
+          ? { ...account, validity_status: 'invalid', lifecycle_status: 'invalid', display_status: 'invalid' }
+          : account))
+      }
+      setActionMessage(message)
+    } finally {
+      setAccountAction('')
+      await load()
+    }
+  }
+
   const refreshPlans = async () => {
     const ids = (selected.size ? Array.from(selected) : visibleIds).map(Number).filter(Number.isFinite)
     if (ids.length === 0) return
@@ -2212,10 +2264,28 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       const success = Number(response?.success ?? response?.updated ?? 0)
       const failed = Number(response?.failed ?? Math.max(0, ids.length - success))
       const unauthorized = Number(response?.unauthorized ?? 0)
+      const refreshedItems = Array.isArray(response?.items) ? response.items : []
+      const plans = response?.plans && typeof response.plans === 'object' ? response.plans : {}
+      if (refreshedItems.length > 0) {
+        setSubscriptionResults((current) => {
+          const next = { ...current }
+          refreshedItems.forEach((item: any) => {
+            const accountId = String(item?.account_id || '')
+            if (accountId) next[accountId] = item
+          })
+          return next
+        })
+        setItems((current) => refreshedItems.reduce((accounts: any[], item: any) => {
+          const accountId = String(item?.account_id || '')
+          return accounts.map((account) => String(account?.id || '') === accountId
+            ? { ...account, validity_status: item.validity_status ?? account.validity_status, plan_state: item.plan_state ?? account.plan_state, plan_name: item.plan_name ?? account.plan_name, checked_at: item.checked_at ?? account.checked_at, subscription_check: item.subscription_check ?? account.subscription_check }
+            : account)
+        }, current))
+      }
       setActionMessage(text(
         language,
-        `套餐刷新完成：成功 ${success}/${ids.length}${failed ? `，失败 ${failed}` : ''}${unauthorized ? `，Token 失效 ${unauthorized}` : ''}`,
-        `Plan refresh finished: ${success}/${ids.length} succeeded${failed ? `, ${failed} failed` : ''}${unauthorized ? `, ${unauthorized} unauthorized` : ''}`,
+        `套餐刷新完成：Free ${Number(plans.free || 0)}，Plus ${Number(plans.plus || 0)}，Team ${Number(plans.team || 0)}${unauthorized ? `，AT 失效 ${unauthorized}` : ''}${failed && failed !== unauthorized ? `，其他失败 ${Math.max(0, failed - unauthorized)}` : ''}`,
+        `Plan refresh finished: Free ${Number(plans.free || 0)}, Plus ${Number(plans.plus || 0)}, Team ${Number(plans.team || 0)}${unauthorized ? `, ${unauthorized} AT invalid` : ''}${failed && failed !== unauthorized ? `, ${Math.max(0, failed - unauthorized)} other failures` : ''}`,
       ))
       await load()
     } catch (caught) {
@@ -2354,8 +2424,8 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
           <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-24 flex-1">
             <option value="">{text(language, '全部账号状态', 'All account status')}</option><option value="plus">Plus</option><option value="subscribed">Subscribed</option><option value="trial">Trial</option><option value="free">Free</option><option value="registered">Registered</option><option value="active">Active</option><option value="invalid">Invalid</option><option value="expired">Expired</option><option value="unknown">Unknown</option>
           </select>
-          {showSort ? <select value={sortBy} onChange={(event) => setSortBy(event.target.value as 'created_at' | 'recent_activity')} className="control-surface control-surface-compact min-w-32 flex-1" aria-label={text(language, '账号排序', 'Account sorting')}>
-            <option value="recent_activity">{activityModule === 'kakao' ? text(language, '最近韩国提链优先', 'Latest Kakao run first') : text(language, '最近活动优先', 'Recent activity first')}</option><option value="created_at">{text(language, '最近注册优先', 'Newest registration first')}</option>
+          {showSort ? <select value={sortBy} onChange={(event) => setSortBy(event.target.value as 'created_at' | 'recent_activity' | 'recent_plus')} className="control-surface control-surface-compact min-w-32 flex-1" aria-label={text(language, '账号排序', 'Account sorting')}>
+            <option value="recent_activity">{activityModule === 'kakao' ? text(language, '最近韩国提链优先', 'Latest Kakao run first') : text(language, '最近活动优先', 'Recent activity first')}</option><option value="created_at">{text(language, '最近注册优先', 'Newest registration first')}</option><option value="recent_plus">{text(language, '最近生成 Plus 优先', 'Recently generated Plus first')}</option>
           </select> : null}
           {showUpiWorkflow ? <select value={workflowStatusFilter} onChange={(event) => setWorkflowStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-32 flex-1">
             <option value="">{text(language, '全部 UPI 进度', 'All UPI progress')}</option>
@@ -2454,13 +2524,28 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 {allowCodexFollowup ? <th className="min-w-56 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, 'Codex 补跑', 'Codex follow-up')}</th> : null}
                 {showUpiWorkflow ? <th className="min-w-52 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '最近 UPI 自动化', 'Latest UPI workflow')}</th> : null}
                 <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{enhanced ? text(language, '汇总', 'Summary') : 'Token'}</th>
+                {enhanced && selectable ? <th className="sticky right-0 min-w-20 bg-[var(--bg-pane)] px-3 py-2 text-right font-medium text-[var(--text-muted)]">{text(language, '操作', 'Actions')}</th> : null}
                 {allowSubscriptionCancel ? <th className="min-w-40 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '订阅操作', 'Subscription action')}</th> : null}
               </tr>
             </thead>
             <tbody>
               {items.map((item) => {
                 const id = String(item.id)
-                const subscriptionResult = subscriptionResults[id] || {}
+                const persistedSubscriptionResult = item.subscription_check && typeof item.subscription_check === 'object'
+                  ? { ...item.subscription_check, ok: item.subscription_check.ok ?? item.subscription_check.status === 'succeeded' }
+                  : {}
+                const subscriptionResult = subscriptionResults[id] || persistedSubscriptionResult
+                const subscriptionErrorCode = String(subscriptionResult.error_code || subscriptionResult.subscription_check?.error_code || '').trim().toLowerCase()
+                const subscriptionAtInvalid = subscriptionErrorCode === 'unauthorized' || item.validity_status === 'invalid'
+                const subscriptionPlanRaw = String(subscriptionResult.plan || item.plan_name || item.plan_state || '').trim().toLowerCase()
+                const subscriptionPlanLabel = subscriptionPlanRaw === 'plus' || subscriptionPlanRaw === 'subscribed'
+                  ? 'Plus'
+                  : ['team', 'business', 'enterprise'].includes(subscriptionPlanRaw)
+                    ? 'Team'
+                    : subscriptionPlanRaw === 'free' || subscriptionPlanRaw === 'trial'
+                      ? 'Free'
+                      : String(subscriptionResult.plan || item.plan_name || item.plan_state || 'unknown')
+                const subscriptionSucceeded = subscriptionResult.ok === true || subscriptionResult.status === 'succeeded'
                 const latestWorkflow = item.latest_workflow && typeof item.latest_workflow === 'object' ? item.latest_workflow : {}
                 const workflowStatus = getUpiWorkflowStatus(latestWorkflow.status)
                 const workflowLabel = latestWorkflow.label || text(language, workflowStatus.zh, workflowStatus.en)
@@ -2469,6 +2554,9 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const codexStatus = getCodexFollowupStatus(latestCodex.status)
                 const codexMessage = String(latestCodex.error || latestCodex.message || '')
                 const codexUpdatedAt = latestCodex.finished_at || latestCodex.updated_at || latestCodex.started_at || latestCodex.queued_at
+                const accountCodexActive = ['queued', 'running'].includes(codexStatus.value)
+                const accountCodexRetry = ['failed', 'cancelled', 'interrupted'].includes(codexStatus.value)
+                const accountActionBusy = accountAction.endsWith(`-${id}`) || (codexRunning && accountCodexActive)
                 const cancellation = item.subscription_cancellation && typeof item.subscription_cancellation === 'object' ? item.subscription_cancellation : {}
                 const subscriptionCancelled = cancellation.status === 'cancelled' || cancellation.will_renew === false
                 const workbenchFailures = item.link_workbench_failures && typeof item.link_workbench_failures === 'object' ? item.link_workbench_failures : {}
@@ -2519,7 +2607,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                       <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{shortId(id)}</div>
                     </td>
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'success' : 'secondary'}>{String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'Plus' : String(item.plan_state || 'Unknown')}</Badge></td> : null}
-                    {enhanced ? <td className="px-3 py-2.5 align-top"><Badge variant={subscriptionResult.checking ? 'warning' : subscriptionResult.ok ? 'success' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionResult.ok ? String(subscriptionResult.plan || item.plan_state || 'Unknown') : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge>{subscriptionResult.checked_at ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}{subscriptionResult.error ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}</td> : null}
+                    {enhanced ? <td className="px-3 py-2.5 align-top"><Badge variant={subscriptionResult.checking ? 'warning' : subscriptionAtInvalid ? 'danger' : subscriptionSucceeded ? subscriptionPlanLabel === 'Plus' || subscriptionPlanLabel === 'Team' ? 'success' : 'default' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionAtInvalid ? text(language, 'AT 失效', 'AT invalid') : subscriptionSucceeded ? subscriptionPlanLabel : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge>{subscriptionResult.checked_at ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}{subscriptionResult.error ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}</td> : null}
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge></td> : null}
                     <td className="px-3 py-2.5"><Badge variant={selectionBlocked ? 'danger' : 'secondary'}>{selectionBlocked ? upiPoolLabel || text(language, '提链失败', 'Link failed') : item.display_status || item.plan_state || '-'}</Badge>{selectionBlocked ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={selectionReason}>{selectionReason || text(language, '当前不可选择', 'Selection disabled')}</div> : null}</td>
                     {allowCodexFollowup ? (
@@ -2546,6 +2634,22 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                     <td className="px-3 py-2.5">
                       {enhanced ? <div><div className="text-[11px] text-[var(--text-secondary)]">{item.plan_name || '-'} · {item.has_token ? 'Token OK' : 'No token'}</div><div className="mt-0.5 text-[10px] text-[var(--text-muted)]">{showSort ? text(language, `${activityModule === 'kakao' ? '最近韩国提链' : '最近活动'} ${formatTime(item.last_activity_at || item.updated_at || item.created_at)}`, `${activityModule === 'kakao' ? 'Kakao' : 'Active'} ${formatTime(item.last_activity_at || item.updated_at || item.created_at)}`) : item.checked_at ? formatTime(item.checked_at) : text(language, '未检查套餐', 'Not checked')}</div></div> : item.has_token ? <CheckCircle2 className="h-4 w-4 text-emerald-500" /> : <XCircle className="h-4 w-4 text-red-500" />}
                     </td>
+                    {enhanced && selectable ? <td className="sticky right-0 bg-[var(--bg-card)] px-3 py-2.5 text-right">
+                      <DropdownMenu.Root>
+                        <DropdownMenu.Trigger asChild>
+                          <button type="button" className="table-action-btn h-8 w-8" aria-label={text(language, '打开账号操作', 'Open account actions')} title={text(language, '账号操作', 'Account actions')}>
+                            {accountActionBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Ellipsis className="h-4 w-4" />}
+                          </button>
+                        </DropdownMenu.Trigger>
+                        <DropdownMenu.Portal>
+                          <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
+                            <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
+                            <ResultActionMenuItem icon={accountAction === `verify-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />} title={text(language, '验证订阅', 'Verify subscription')} description={text(language, '实时显示 AT 失效、Free、Plus 或 Team', 'Show AT invalid, Free, Plus, or Team in real time')} tone="sky" disabled={!item.has_token || Boolean(accountAction) || codexRunning} onSelect={() => { void verifyAccountSubscription(item) }} />
+                            {allowCodexFollowup ? <ResultActionMenuItem icon={accountCodexActive || codexRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : accountCodexRetry ? <RotateCcw className="h-4 w-4" /> : <FileKey2 className="h-4 w-4" />} title={accountCodexActive ? text(language, 'Codex 补跑中', 'Codex follow-up running') : accountCodexRetry ? text(language, '重新补跑 Codex', 'Retry Codex follow-up') : text(language, '补跑 Codex', 'Run Codex follow-up')} description={accountCodexActive ? text(language, '状态会自动刷新', 'Status refreshes automatically') : text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!item.has_token || Boolean(accountAction) || codexRunning || accountCodexActive} onSelect={() => { void submitCodex([Number(id)], accountCodexRetry) }} /> : null}
+                          </DropdownMenu.Content>
+                        </DropdownMenu.Portal>
+                      </DropdownMenu.Root>
+                    </td> : null}
                     {allowSubscriptionCancel ? (
                       <td className="px-3 py-2.5 align-top">
                         {subscriptionCancelled ? (
@@ -2985,31 +3089,63 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
   }, [append, taskId, runId, terminal])
 
   const loadAccountHistory = useCallback(async () => {
-    const historyKey = selectedRunItemId
-      ? `run-item:${selectedRunItemId}`
-      : selectedAccountId
-        ? `account:${selectedAccountId}`
+    // Once an account has been linked, use the account-level activity feed.
+    // It includes the workbench run, persisted subscription verification
+    // actions, and the independent Codex follow-up task.  The run-item feed
+    // only knows about the parent workbench task, so using it here makes the
+    // latter two stages disappear after a row is selected.
+    const historyKey = selectedAccountId
+      ? `account:${selectedAccountId}`
+      : selectedRunItemId
+        ? `run-item:${selectedRunItemId}`
         : ''
     if (!historyKey) return
     try {
-      const response = await apiFetch(selectedRunItemId
-        ? `/workbenches/run-items/${encodeURIComponent(selectedRunItemId)}/activity?limit=3000`
-        : `/workbenches/accounts/${encodeURIComponent(selectedAccountId)}/activity?limit=3000`)
-      const next = normalizeList(response).map(structuredLogFromPayload).filter(Boolean) as StructuredLog[]
+      const result = runItemResult(selectedItem)
+      const followup = result?.codex_followup && typeof result.codex_followup === 'object' ? result.codex_followup : {}
+      const followupTaskIds = Array.from(new Set([
+        followup.task_id,
+        followup.taskId,
+        result?.codex_task_id,
+      ].map((value) => String(value || '').trim()).filter(Boolean)))
+      const requests: Promise<any>[] = [
+        apiFetch(selectedAccountId
+          ? `/workbenches/accounts/${encodeURIComponent(selectedAccountId)}/activity?limit=5000`
+          : `/workbenches/run-items/${encodeURIComponent(selectedRunItemId)}/activity?limit=5000`),
+      ]
+      if (selectedRunItemId && selectedAccountId) {
+        requests.push(apiFetch(`/workbenches/run-items/${encodeURIComponent(selectedRunItemId)}/activity?limit=5000`))
+      }
+      followupTaskIds.forEach((taskId) => {
+        requests.push(apiFetch(`/tasks/${encodeURIComponent(taskId)}/events?since=0&limit=5000`))
+      })
+      const responses = await Promise.allSettled(requests)
+      const merged = new Map<string, StructuredLog>()
+      responses.forEach((response) => {
+        if (response.status !== 'fulfilled') return
+        normalizeList(response.value).map(structuredLogFromPayload).filter(Boolean).forEach((entry: StructuredLog) => {
+          const log = entry as StructuredLog
+          merged.set(structuredLogIdentity(log), log)
+        })
+      })
+      const next = Array.from(merged.values()).sort((left, right) => String(left.time).localeCompare(String(right.time)))
       setAccountHistoryLogs(next)
-      setAccountHistoryKey(historyKey)
+      setAccountHistoryKey(`${historyKey}:${followupTaskIds.join(',')}`)
       setAccountHistoryLoaded(true)
     } catch {
       setAccountHistoryLoaded(false)
     }
-  }, [selectedAccountId, selectedRunItemId])
+  }, [selectedAccountId, selectedItem, selectedRunItemId])
 
   useEffect(() => {
     if (accountScope !== 'selected' || (!selectedRunItemId && !selectedAccountId)) return undefined
     const initial = window.setTimeout(() => {
       void loadAccountHistory()
     }, 0)
-    const timer = terminal ? null : window.setInterval(() => {
+    // Codex follow-up and manual subscription verification run as independent
+    // tasks after the parent workbench is terminal, so keep refreshing the
+    // selected account feed even when the parent run has finished.
+    const timer = terminal && !selectedAccountId ? null : window.setInterval(() => {
       void loadAccountHistory()
     }, 2500)
     return () => {
@@ -3026,12 +3162,16 @@ function StructuredLogPanel({ taskId, runId, terminal = false, language, selecte
       || (selectedAccountId && log.accountId === selectedAccountId)
       || (normalizedLabel && log.item.trim().toLowerCase() === normalizedLabel)
     ))
-    const expectedHistoryKey = selectedRunItemId
-      ? `run-item:${selectedRunItemId}`
-      : selectedAccountId
-        ? `account:${selectedAccountId}`
+    const result = runItemResult(selectedItem)
+    const followup = result?.codex_followup && typeof result.codex_followup === 'object' ? result.codex_followup : {}
+    const followupTaskIds = Array.from(new Set([followup.task_id, followup.taskId, result?.codex_task_id].map((value) => String(value || '').trim()).filter(Boolean)))
+    const expectedHistoryKey = selectedAccountId
+      ? `account:${selectedAccountId}`
+      : selectedRunItemId
+        ? `run-item:${selectedRunItemId}`
         : ''
-    if (!accountHistoryLoaded || accountHistoryKey !== expectedHistoryKey) return live
+    const expectedLoadedKey = `${expectedHistoryKey}:${followupTaskIds.join(',')}`
+    if (!accountHistoryLoaded || accountHistoryKey !== expectedLoadedKey) return live
     const merged = new Map<string, StructuredLog>()
     accountHistoryLogs.forEach((log) => merged.set(structuredLogIdentity(log), log))
     live.forEach((log) => merged.set(structuredLogIdentity(log), log))
@@ -3179,7 +3319,7 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
   const codexAccountIdsKey = codexAccountIds.join(',')
   const loadCodexStatuses = useCallback(async () => {
     const requestedIds = codexAccountIdsKey.split(',').map(Number).filter((id) => Number.isFinite(id) && id > 0)
-    if (moduleKey !== 'kakao' || requestedIds.length === 0) return
+    if (!['kakao', 'paypal'].includes(moduleKey) || requestedIds.length === 0) return
     try {
       const response = await apiFetch('/workbenches/accounts/codex-status', {
         method: 'POST',
@@ -3216,7 +3356,7 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
   })
 
   useEffect(() => {
-    if (moduleKey !== 'kakao' || (!hasActiveCodex && !hasPendingFollowup)) return undefined
+    if (!['kakao', 'paypal'].includes(moduleKey) || (!hasActiveCodex && !hasPendingFollowup)) return undefined
     const timer = window.setInterval(() => {
       void loadCodexStatuses()
     }, 2500)
@@ -3299,6 +3439,7 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
   const verifyRunItemSubscription = async (item: any) => {
     const accountId = String(item?.account_id || runItemResult(item).account_id || '')
     if (!accountId) return
+    onSelectItem?.(item)
     setVerifyingAccountId(accountId)
     setSubscriptionMessage('')
     try {
@@ -3315,6 +3456,7 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
   const rerunCodex = async (item: any) => {
     const accountId = String(item?.account_id || runItemResult(item).account_id || '')
     if (!accountId) return
+    onSelectItem?.(item)
     const previous = codexByAccount[accountId]
     setCodexAccountId(accountId)
     setSubscriptionMessage('')
@@ -3496,10 +3638,10 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
                       <DropdownMenu.Portal>
                         <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
                           <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
-                          {moduleKey === 'kakao' ? <>
+                          {['kakao', 'paypal'].includes(moduleKey) ? <>
                             <ResultActionMenuItem icon={<ShieldCheck className="h-4 w-4" />} title={text(language, '验证订阅', 'Verify subscription')} description={text(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!accountId || Boolean(verifyingAccountId)} onSelect={() => { void verifyRunItemSubscription(item) }} />
                             <ResultActionMenuItem icon={codexActive ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? text(language, 'Codex 补跑中', 'Codex follow-up running') : text(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? text(language, '页面会自动刷新成功或失败结果', 'The page will refresh the success or failure result automatically') : text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!accountId || Boolean(codexAccountId) || codexActive} onSelect={() => { void rerunCodex(item) }} />
-                            <ResultActionMenuItem icon={cancellingAccountId === accountId ? <Loader2 className="h-4 w-4 animate-spin" /> : subscriptionCancelled ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={subscriptionCancelled ? text(language, '已取消续订', 'Renewal cancelled') : text(language, '取消订阅', 'Cancel subscription')} description={subscriptionCancelled ? text(language, '取消结果已持久化，无需重复操作', 'The cancellation is persisted; no further action is needed') : text(language, '韩国提链专属：使用注册代理关闭自动续订', 'Kakao only: disable auto-renewal through the registration proxy')} tone={subscriptionCancelled ? 'emerald' : 'red'} disabled={!accountId || Boolean(cancellingAccountId) || subscriptionCancelled} onSelect={() => { void cancelRunItemSubscription(item) }} />
+                            {moduleKey === 'kakao' ? <ResultActionMenuItem icon={cancellingAccountId === accountId ? <Loader2 className="h-4 w-4 animate-spin" /> : subscriptionCancelled ? <Check className="h-4 w-4" /> : <CircleStop className="h-4 w-4" />} title={subscriptionCancelled ? text(language, '已取消续订', 'Renewal cancelled') : text(language, '取消订阅', 'Cancel subscription')} description={subscriptionCancelled ? text(language, '取消结果已持久化，无需重复操作', 'The cancellation is persisted; no further action is needed') : text(language, '韩国提链专属：使用注册代理关闭自动续订', 'Kakao only: disable auto-renewal through the registration proxy')} tone={subscriptionCancelled ? 'emerald' : 'red'} disabled={!accountId || Boolean(cancellingAccountId) || subscriptionCancelled} onSelect={() => { void cancelRunItemSubscription(item) }} /> : null}
                           </> : null}
                           <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
                           <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '复制与打开', 'Copy and open')}</DropdownMenu.Label>
@@ -3889,13 +4031,19 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     }
   }, [accountScanLimit, isInventoryWorkbench, moduleKey])
 
+  const workbenchConcurrencyLimit = moduleKey === 'paypal' ? MAX_WORKBENCH_CONCURRENCY : 10
+
   const updateConfig = (key: string, value: any) => {
-    setConfig((current) => ({ ...current, [key]: value }))
+    const nextValue = key === 'concurrency'
+      ? Math.max(1, Math.min(workbenchConcurrencyLimit, Number(value || 1)))
+      : value
+    setConfig((current) => ({ ...current, [key]: nextValue }))
     setSaveState('dirty')
   }
 
   const updateInventoryConcurrency = (value: number) => {
-    setConfig((current) => ({ ...current, concurrency: value, account_inventory_target: value }))
+    const nextValue = Math.max(1, Math.min(workbenchConcurrencyLimit, Number(value || 1)))
+    setConfig((current) => ({ ...current, concurrency: nextValue, account_inventory_target: nextValue }))
     setSaveState('dirty')
   }
 
@@ -4524,7 +4672,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     <div className="flex flex-wrap items-center gap-1.5"><Badge variant="success">{text(language, '最新优先', 'Newest first')}</Badge>{['kakao', 'gcash'].includes(moduleKey) && selectedAccounts.size > 0 ? <Badge variant="default">{text(language, `历史优先 ${selectedAccounts.size}`, `${selectedAccounts.size} history first`)}</Badge> : null}<Badge variant="secondary">{text(language, `最多检查 ${accountScanLimit}`, `Scan at most ${accountScanLimit}`)}</Badge><Badge variant={eligibleAccountTotal > 0 ? 'default' : 'warning'}>{text(language, `范围内候选 ${eligibleAccountTotal}`, `${eligibleAccountTotal} in window`)}</Badge><Badge variant={smartAccountRefill ? 'default' : 'secondary'}>{smartAccountRefill ? text(language, '不足时动态补号', 'Refill shortages') : text(language, '不补号', 'No refill')}</Badge></div>
                     <div className="mt-1 text-[11px] text-[var(--text-muted)]">{text(language, `已查看最新 ${scannedAccountTotal} 个：可用 ${eligibleAccountTotal}；失效标记 ${Number(workbenchInventory?.accounts?.invalid_in_window || 0)}（其中 Free ${Number(workbenchInventory?.accounts?.invalid_free_in_window || 0)}）；Plus/订阅标记 ${Number(workbenchInventory?.accounts?.subscribed_in_window || 0)}`, `Newest ${scannedAccountTotal}: ${eligibleAccountTotal} eligible; ${Number(workbenchInventory?.accounts?.invalid_in_window || 0)} marked invalid (${Number(workbenchInventory?.accounts?.invalid_free_in_window || 0)} Free); ${Number(workbenchInventory?.accounts?.subscribed_in_window || 0)} marked Plus/subscribed`)}</div>
                   </div>
-                  <div><FieldLabel>{text(language, '并发', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={config.concurrency || 1} disabled={runActive} onChange={(event) => updateInventoryConcurrency(Number(event.target.value))} className="control-surface" /></div>
+                  <div><FieldLabel>{text(language, '并发', 'Concurrency')}</FieldLabel><input type="number" min="1" max={workbenchConcurrencyLimit} value={Math.max(1, Math.min(workbenchConcurrencyLimit, Number(config.concurrency || 1)))} disabled={runActive} onChange={(event) => updateInventoryConcurrency(Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '本次 Free 目标', 'Free target')}</FieldLabel><input type="number" min="1" max="1000" value={config.account_batch_target || 10} disabled={runActive} onChange={(event) => updateConfig('account_batch_target', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '最新账号检查上限', 'Newest scan limit')}</FieldLabel><input type="number" min="1" max="1000000" value={accountScanLimit} disabled={runActive} onChange={(event) => updateConfig('account_scan_limit', Math.max(1, Number(event.target.value)))} className="control-surface" /></div>
                   <button type="button" role="switch" aria-checked={smartAccountRefill} disabled={runActive} onClick={() => updateConfig('smart_account_refill', !smartAccountRefill)} className="flex h-10 items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 text-left disabled:opacity-60"><span className="min-w-0 flex-1"><span className="block text-xs font-semibold text-[var(--text-primary)]">{text(language, '智能补号', 'Smart refill')}</span><span className="block truncate text-[11px] text-[var(--text-muted)]">{smartAccountRefill ? text(language, '库存不足时注册', 'Register when short') : text(language, '仅现有库存', 'Existing only')}</span></span><span className={cn('relative h-6 w-11 shrink-0 rounded-full', smartAccountRefill ? 'bg-[var(--accent)]' : 'bg-[var(--border)]')}><span className={cn('absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform', smartAccountRefill ? 'translate-x-5' : 'translate-x-0.5')} /></span></button>
@@ -4629,7 +4777,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
             </div>
 
             {mode !== 'auto_register' ? (
-              <div className="mb-4 max-w-48"><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max="10" value={config.concurrency || 1} disabled={runActive} onChange={(event) => updateConfig('concurrency', Number(event.target.value))} className="control-surface" /></div>
+              <div className="mb-4 max-w-48"><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max={workbenchConcurrencyLimit} value={Math.max(1, Math.min(workbenchConcurrencyLimit, Number(config.concurrency || 1)))} disabled={runActive} onChange={(event) => updateConfig('concurrency', Number(event.target.value))} className="control-surface" /></div>
             ) : null}
 
             {mode === 'auto_register' ? (
@@ -5061,6 +5209,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               language={language}
               enhanced
               selectable={['pix', 'ideal', 'gcash', 'paypal'].includes(moduleKey)}
+              showSort={['pix', 'ideal', 'gcash', 'paypal'].includes(moduleKey)}
+              activityModule={moduleKey}
+              allowCodexFollowup={moduleKey === 'paypal'}
+              codexFollowup={config.codex_followup || {}}
             />
           </div>
         </Card>

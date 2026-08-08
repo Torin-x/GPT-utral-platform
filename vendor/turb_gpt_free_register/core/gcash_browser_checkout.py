@@ -646,6 +646,49 @@ def _session_material(driver, session: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _verify_proxy_exit_with_retry(
+    driver,
+    expected_exit: dict[str, Any] | None,
+    *,
+    progress: ProgressCallback | None = None,
+    should_cancel: CancelCallback | None = None,
+    max_attempts: int = 3,
+) -> dict[str, Any] | None:
+    """Verify the browser exit without tearing down Roxy on the first mismatch.
+
+    Roxy can briefly report the entry/proxy-chain IP while the profile is still
+    warming up.  Keep the same browser alive and re-check before surfacing the
+    error so a transient exit mismatch does not immediately close the profile.
+    """
+    if not expected_exit:
+        return None
+    attempts = max(1, min(int(max_attempts or 3), 6))
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        if should_cancel and should_cancel():
+            raise RuntimeError("GCash Roxy login cancelled")
+        try:
+            return roxy_registration._verify_roxy_proxy_exit(
+                driver,
+                expected_exit,
+                allow_rotating_network=True,
+            )
+        except Exception as exc:
+            last_error = exc
+            if attempt >= attempts:
+                raise
+            _emit(
+                progress,
+                "gcash_proxy_exit_retry",
+                "Roxy 出口 IP 校验未通过，保留当前环境并重试",
+                attempt=attempt,
+                max_attempts=attempts,
+                error=str(exc)[:240],
+            )
+            _wait_interruptibly(1.5 * attempt, should_cancel)
+    raise last_error or RuntimeError("GCash Roxy proxy exit verification failed")
+
+
 def run_gcash_browser_login(
     *,
     email: str,
@@ -711,10 +754,11 @@ def run_gcash_browser_login(
         driver = roxy_registration._build_driver(opened)
         roxy_registration._center_browser_window(driver)
         driver.set_page_load_timeout(120)
-        roxy_registration._verify_roxy_proxy_exit(
+        _verify_proxy_exit_with_retry(
             driver,
             expected_exit,
-            allow_rotating_network=True,
+            progress=progress,
+            should_cancel=should_cancel,
         )
         login_session: dict[str, Any] = {}
         restored = False
@@ -879,10 +923,11 @@ def run_gcash_browser_checkout(
         driver = roxy_registration._build_driver(opened)
         roxy_registration._center_browser_window(driver)
         driver.set_page_load_timeout(120)
-        roxy_registration._verify_roxy_proxy_exit(
+        _verify_proxy_exit_with_retry(
             driver,
             expected_exit,
-            allow_rotating_network=True,
+            progress=progress,
+            should_cancel=should_cancel,
         )
         if profile_id:
             login_session = _show_logged_in_chatgpt(

@@ -110,6 +110,14 @@ def test_cloak_free_registration_is_forced_to_serial(monkeypatch):
     ) == 5
 
 
+def test_paypal_workbench_concurrency_allows_thirty_workers():
+    from application.workbench_pipeline import _effective_pipeline_concurrency
+
+    assert _effective_pipeline_concurrency("paypal", {}, 30) == 30
+    assert _effective_pipeline_concurrency("paypal", {}, 500) == 50
+    assert _effective_pipeline_concurrency("pix", {}, 30) == 10
+
+
 def test_concurrency_slot_covers_complete_account_flow(monkeypatch):
     from application.workbench_pipeline import execute_workbench_pipeline
     from services import workbench_backup

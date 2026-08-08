@@ -68,6 +68,7 @@ type FilterValue =
   | 'attention'
 
 type StateTone = 'success' | 'active' | 'error' | 'warning' | 'neutral'
+type BadgeVariant = 'default' | 'success' | 'warning' | 'danger' | 'secondary'
 
 type StageState = {
   key: string
@@ -103,6 +104,8 @@ type AccountMeta = {
     filename: string
     width: number
     height: number
+    copied: boolean
+    copiedAt: string
   }
   gcashBrowserControl: {
     headless: boolean
@@ -418,6 +421,8 @@ function buildAccountMeta(
     filename: String(qrImage.filename || `gcash-qr-${id}.png`),
     width: Math.max(1, Number(qrImage.width || 913)),
     height: Math.max(1, Number(qrImage.height || 734)),
+    copied: Boolean(qrImage.copied || qrImage.copy_status === 'success'),
+    copiedAt: String(qrImage.copied_at || ''),
   }
   const browserControl = result.gcash_browser_control && typeof result.gcash_browser_control === 'object' ? result.gcash_browser_control : {}
   const gcashBrowserControl = {
@@ -561,7 +566,7 @@ function buildAccountMeta(
     { key: 'codex_followup', zh: 'Codex 补跑', en: 'Codex follow-up', valueZh: codexState.valueZh, valueEn: codexState.valueEn, tone: stageTone(progressModel.stageStates.kakao_codex_followup), elapsed: codexDuration !== '—' ? codexDuration : stageElapsed(result, ['codex_followup'], now, codexActive), timingKeys: ['codex_followup'], active: codexActive },
   ]
   const gcashStages: StageState[] = gcashProgress
-    ? GCASH_PROGRESS_STAGES.filter((stage) => stage !== 'gcash_complete').map((stage) => {
+    ? GCASH_PROGRESS_STAGES.filter((stage) => !['gcash_codex_followup', 'gcash_complete'].includes(stage)).map((stage) => {
         const state = gcashProgress.stageStates[stage]
         const meta = GCASH_STAGE_META[stage]
         const activeStage = state === 'active'
@@ -712,7 +717,7 @@ async function writeClipboard(value: string) {
   document.body.removeChild(element)
 }
 
-function GcashQrPanel({ meta, language, onMessage }: { meta: AccountMeta; language: string; onMessage: (message: string) => void }) {
+function GcashQrPanel({ meta, language, onMessage, onCopied }: { meta: AccountMeta; language: string; onMessage: (message: string) => void; onCopied?: () => void }) {
   const [blob, setBlob] = useState<Blob | null>(null)
   const [objectUrl, setObjectUrl] = useState('')
   const [loading, setLoading] = useState(false)
@@ -756,6 +761,8 @@ function GcashQrPanel({ meta, language, onMessage }: { meta: AccountMeta; langua
     setCopying(true)
     try {
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+      await apiFetch(`/workbenches/gcash/items/${encodeURIComponent(meta.id)}/qr-image/copied`, { method: 'POST' })
+      onCopied?.()
       onMessage(t(language, `${meta.email} 的完整二维码图片已复制。`, `The complete QR image for ${meta.email} was copied.`))
     } catch (caught) {
       onMessage(caught instanceof Error ? caught.message : String(caught))
@@ -767,7 +774,7 @@ function GcashQrPanel({ meta, language, onMessage }: { meta: AccountMeta; langua
   if (!image.available) {
     return (
       <div className="flex min-h-48 items-center justify-center border-t border-[var(--border)] px-4 pt-3 text-center text-xs text-[var(--text-muted)] xl:border-l xl:border-t-0 xl:pt-0">
-        <div><ImageIcon className="mx-auto mb-2 h-5 w-5" />{t(language, '登录态二维码生成后显示在这里', 'The signed-in QR image will appear here')}</div>
+        <div><ImageIcon className="mx-auto mb-2 h-5 w-5" />{t(language, '二维码生成后显示在这里', 'The QR image will appear here')}</div>
       </div>
     )
   }
@@ -777,7 +784,7 @@ function GcashQrPanel({ meta, language, onMessage }: { meta: AccountMeta; langua
       <div className="mb-2 flex items-center justify-between gap-2">
         <div className="min-w-0"><div className="text-xs font-semibold text-[var(--text-primary)]">{t(language, '完整 GCash 二维码', 'Complete GCash QR image')}</div><div className="text-[10px] text-[var(--text-muted)]">{image.width} x {image.height} PNG</div></div>
         <div className="flex shrink-0 gap-1">
-          <button type="button" className="table-action-btn h-8 w-8" disabled={!blob || copying} onClick={() => { void copyImage() }} title={t(language, '复制二维码图片', 'Copy QR image')}>{copying ? <Loader2 className="h-4 w-4 animate-spin" /> : <Clipboard className="h-4 w-4" />}</button>
+          <button type="button" className="table-action-btn h-8 w-8" disabled={!blob || copying || image.copied} onClick={() => { void copyImage() }} title={image.copied ? t(language, '二维码图片已复制', 'QR image already copied') : t(language, '复制二维码图片', 'Copy QR image')}>{copying ? <Loader2 className="h-4 w-4 animate-spin" /> : image.copied ? <Check className="h-4 w-4 text-emerald-500" /> : <Clipboard className="h-4 w-4" />}</button>
           <button type="button" className="table-action-btn h-8 w-8" disabled={!blob} onClick={() => { if (blob) triggerBrowserDownload(blob, image.filename) }} title={t(language, '下载二维码 PNG', 'Download QR PNG')}><Download className="h-4 w-4" /></button>
         </div>
       </div>
@@ -854,6 +861,8 @@ export function KakaoAccountResults({
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState('')
   const [copied, setCopied] = useState('')
+  const [copyingImageIds, setCopyingImageIds] = useState<Set<string>>(new Set())
+  const [copiedImageIds, setCopiedImageIds] = useState<Set<string>>(new Set())
   const [refreshing, setRefreshing] = useState(false)
   const [clearingFailed, setClearingFailed] = useState(false)
   const [cancellingAccountId, setCancellingAccountId] = useState('')
@@ -1080,6 +1089,32 @@ export function KakaoAccountResults({
     setCopied(key)
     setMessage(successMessage)
     window.setTimeout(() => setCopied(''), 1200)
+  }
+
+  const copyGcashImage = async (meta: AccountMeta) => {
+    if (!linkOnly || !meta.gcashQrImage.available || meta.gcashQrImage.copied || copiedImageIds.has(meta.id)) return
+    if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+      setMessage(t(language, '当前浏览器不支持复制图片，请展开详情使用下载按钮保存 PNG。', 'This browser cannot copy images; expand details and use the download button to save the PNG.'))
+      return
+    }
+    setCopyingImageIds((current) => new Set(current).add(meta.id))
+    try {
+      const path = meta.gcashQrImage.url.replace(/^\/api(?=\/)/, '')
+      const { blob } = await apiDownload(path)
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
+      await apiFetch(`/workbenches/gcash/items/${encodeURIComponent(meta.id)}/qr-image/copied`, { method: 'POST' })
+      setCopiedImageIds((current) => new Set(current).add(meta.id))
+      setMessage(t(language, `${meta.email} 的二维码图片已复制，并已标记为复制成功。`, `The QR image for ${meta.email} was copied and marked as successful.`))
+      await reloadVisibleResults()
+    } catch (caught) {
+      setMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setCopyingImageIds((current) => {
+        const next = new Set(current)
+        next.delete(meta.id)
+        return next
+      })
+    }
   }
 
   const copyAccountMaterial = async (meta: AccountMeta, kind: 'email' | 'token' | 'line') => {
@@ -1352,6 +1387,8 @@ export function KakaoAccountResults({
               const busy = accountActionBusy || retryingItemId === meta.id
               const codexStatus = normalizeCodexStatus(meta.codex?.status)
               const codexActive = CODEX_ACTIVE_STATUSES.has(codexStatus)
+              const gcashCodexStatus = meta.progressModel.codexStatus
+              const gcashCodexVariant: BadgeVariant = gcashCodexStatus === 'succeeded' ? 'success' : ['failed', 'interrupted', 'deactivated'].includes(gcashCodexStatus) ? 'danger' : ['cancelled'].includes(gcashCodexStatus) ? 'warning' : ['queued', 'running'].includes(gcashCodexStatus) ? 'default' : 'secondary'
               return (
                 <Fragment key={meta.id}>
                   <tr
@@ -1366,7 +1403,7 @@ export function KakaoAccountResults({
                     </td>
                     <td className="px-4 py-3"><Badge variant={meta.planLabel === 'Plus' ? 'success' : meta.planLabel === 'Free' ? 'secondary' : 'warning'}>{meta.planLabel}</Badge></td>
                     <td className="px-4 py-3">
-                      <div className="flex items-center gap-1.5"><Badge variant={toneVariant(meta.mainTone)}><StateIcon tone={meta.mainTone} className="mr-1 h-3 w-3" />{t(language, meta.mainLabelZh, meta.mainLabelEn)}</Badge><span className="font-mono text-[10px] text-[var(--text-muted)]">{meta.progress}%</span></div>
+                      <div className="flex flex-wrap items-center gap-1.5"><Badge variant={toneVariant(meta.mainTone)}><StateIcon tone={meta.mainTone} className="mr-1 h-3 w-3" />{t(language, meta.mainLabelZh, meta.mainLabelEn)}</Badge>{linkOnly && meta.progressModel.codexEnabled ? <Badge variant={gcashCodexVariant}><StateIcon tone={gcashCodexStatus === 'succeeded' ? 'success' : ['failed', 'interrupted', 'deactivated'].includes(gcashCodexStatus) ? 'error' : ['cancelled'].includes(gcashCodexStatus) ? 'warning' : ['queued', 'running'].includes(gcashCodexStatus) ? 'active' : 'neutral'} className="mr-1 h-3 w-3" />{t(language, gcashCodexStatus === 'succeeded' ? 'Codex 补跑成功' : ['failed', 'interrupted', 'deactivated'].includes(gcashCodexStatus) ? 'Codex 补跑失败' : gcashCodexStatus === 'cancelled' ? 'Codex 补跑已取消' : gcashCodexStatus === 'queued' ? 'Codex 等待补跑' : gcashCodexStatus === 'running' ? 'Codex 补跑中' : 'Codex 未补跑', gcashCodexStatus === 'succeeded' ? 'Codex succeeded' : ['failed', 'interrupted', 'deactivated'].includes(gcashCodexStatus) ? 'Codex failed' : gcashCodexStatus === 'cancelled' ? 'Codex cancelled' : gcashCodexStatus === 'queued' ? 'Codex queued' : gcashCodexStatus === 'running' ? 'Codex running' : 'Codex not run')}</Badge> : null}{linkOnly && (meta.gcashQrImage.copied || copiedImageIds.has(meta.id)) ? <Badge variant="success"><Check className="mr-1 h-3 w-3" />{t(language, '图片已复制', 'Image copied')}</Badge> : null}<span className="font-mono text-[10px] text-[var(--text-muted)]">{meta.progress}%</span></div>
                       <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-[var(--bg-input)]"><div className={cn('h-full rounded-full transition-all', meta.mainTone === 'error' ? 'bg-red-500' : meta.mainTone === 'success' ? 'bg-emerald-500' : 'bg-[var(--accent)]')} style={{ width: `${meta.progress}%` }} /></div>
                       <div className="mt-1 text-[10px] text-[var(--text-muted)]"><LiveElapsed startedAt={meta.item?.started_at} finishedAt={meta.item?.finished_at || (TERMINAL_STATUSES.has(meta.rawStatus) ? meta.item?.updated_at : null)} active={meta.active} /></div>
                     </td>
@@ -1378,7 +1415,7 @@ export function KakaoAccountResults({
                     <td className="whitespace-nowrap px-4 py-3 text-[var(--text-muted)]">{meta.activity}</td>
                     <td onClick={(event) => event.stopPropagation()} className={cn('sticky right-0 px-4 py-3', rowSelected ? 'bg-[var(--accent-soft)]' : 'bg-[var(--bg-card)]')}>
                       <div className="flex items-center justify-end gap-1.5">
-                        {meta.url ? <button type="button" className="table-action-btn h-8 w-8" onClick={() => { void copyValue(meta.url, `${meta.id}-link`, t(language, `${meta.email} 的${linkOnly ? '扫码' : '提链'}链接已复制。`, `${meta.email} ${linkOnly ? 'QR' : 'payment'} link copied.`)) }} title={linkOnly ? t(language, '复制扫码链接', 'Copy QR link') : t(language, '复制提链链接', 'Copy payment link')}>{copied === `${meta.id}-link` ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}</button> : null}
+                        {linkOnly ? (meta.gcashQrImage.available ? <button type="button" className="table-action-btn h-8 w-8" disabled={meta.gcashQrImage.copied || copiedImageIds.has(meta.id) || copyingImageIds.has(meta.id)} onClick={() => { void copyGcashImage(meta) }} title={meta.gcashQrImage.copied || copiedImageIds.has(meta.id) ? t(language, '二维码图片已复制', 'QR image already copied') : t(language, '复制二维码图片', 'Copy QR image')}>{copyingImageIds.has(meta.id) ? <Loader2 className="h-4 w-4 animate-spin" /> : meta.gcashQrImage.copied || copiedImageIds.has(meta.id) ? <Check className="h-4 w-4 text-emerald-500" /> : <ImageIcon className="h-4 w-4" />}</button> : null) : (meta.url ? <button type="button" className="table-action-btn h-8 w-8" onClick={() => { void copyValue(meta.url, `${meta.id}-link`, t(language, `${meta.email} 的提链链接已复制。`, `${meta.email} payment link copied.`)) }} title={t(language, '复制提链链接', 'Copy payment link')}>{copied === `${meta.id}-link` ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}</button> : null)}
                         {meta.url ? <button type="button" className="table-action-btn h-8 w-8" onClick={() => window.open(meta.url, '_blank', 'noopener,noreferrer')} title={linkOnly ? t(language, '打开扫码链接', 'Open QR link') : t(language, '打开提链链接', 'Open payment link')}><ExternalLink className="h-4 w-4" /></button> : null}
                         {linkOnly && meta.active && meta.gcashBrowserControl.canShow ? <button type="button" className="table-action-btn h-8 w-8" disabled={openingBrowserItemId === meta.id || meta.gcashBrowserControl.requested} onClick={() => { void showGcashBrowser(meta) }} title={t(language, '查看当前账号窗口', 'View this account window')}>{openingBrowserItemId === meta.id || meta.gcashBrowserControl.requested ? <Loader2 className="h-4 w-4 animate-spin" /> : <MonitorUp className="h-4 w-4" />}</button> : null}
                         <button type="button" className="table-action-btn h-8 px-2" onClick={() => toggleDetails(meta)}>{expanded ? t(language, '收起', 'Collapse') : t(language, '详情', 'Details')}<ChevronDown className={cn('ml-1 h-3.5 w-3.5 transition-transform', expanded && 'rotate-180')} /></button>
@@ -1435,7 +1472,7 @@ export function KakaoAccountResults({
                                 </div>
                               ))}
                             </div>
-                            {linkOnly ? <GcashQrPanel meta={meta} language={language} onMessage={setMessage} /> : null}
+                            {linkOnly ? <GcashQrPanel meta={meta} language={language} onMessage={setMessage} onCopied={() => { setCopiedImageIds((current) => new Set(current).add(meta.id)); void reloadVisibleResults() }} /> : null}
                           </div>
                         </div>
                       </td>
