@@ -3,8 +3,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
   Archive,
   CheckCircle2,
+  ChevronsUpDown,
   ChevronLeft,
   ChevronRight,
   Clipboard,
@@ -43,7 +46,14 @@ import { apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
 export type AccountToolMode = 'filter' | 'import' | 'codex'
 
 type BadgeVariant = 'default' | 'success' | 'warning' | 'danger' | 'secondary'
-type AccountSortBy = 'recent_plus' | 'created_at'
+type AccountSortBy =
+  | 'id'
+  | 'plan'
+  | 'validity_status'
+  | 'subscription_checked_at'
+  | 'codex_exported_at'
+  | 'updated_at'
+type AccountSortOrder = 'asc' | 'desc'
 type AccountFilters = {
   search: string
   plan: string
@@ -51,6 +61,7 @@ type AccountFilters = {
   subscriptionStatus: string
   codexStatus: string
   sortBy: AccountSortBy
+  sortOrder: AccountSortOrder
 }
 type ActivityItem = {
   id: number
@@ -86,7 +97,8 @@ type MailPoolSource = 'all' | 'outlook' | 'generic_api' | 'icloud'
 type CodexExportStatus = 'all' | 'exported' | 'unexported'
 
 const PAGE_SIZE = 100
-const ACCOUNT_SORT_STORAGE_KEY = 'account-tools-sort-by'
+const ACCOUNT_SORT_STORAGE_KEY = 'account-tools-sort'
+const LEGACY_ACCOUNT_SORT_STORAGE_KEY = 'account-tools-sort-by'
 const SESSION_REFRESH_STORAGE_KEY = 'account-tools-session-refresh-tasks'
 
 function mailboxItemKey(item: any): string {
@@ -99,13 +111,30 @@ const EMPTY_FILTERS: AccountFilters = {
   validity: '',
   subscriptionStatus: '',
   codexStatus: '',
-  sortBy: 'recent_plus',
+  sortBy: 'id',
+  sortOrder: 'desc',
 }
 
-function savedAccountSort(): AccountSortBy {
-  return localStorage.getItem(ACCOUNT_SORT_STORAGE_KEY) === 'created_at'
-    ? 'created_at'
-    : 'recent_plus'
+function savedAccountSort(): Pick<AccountFilters, 'sortBy' | 'sortOrder'> {
+  const knownSorts = new Set<AccountSortBy>([
+    'id',
+    'plan',
+    'validity_status',
+    'subscription_checked_at',
+    'codex_exported_at',
+    'updated_at',
+  ])
+  try {
+    const stored = JSON.parse(localStorage.getItem(ACCOUNT_SORT_STORAGE_KEY) || '')
+    if (stored && knownSorts.has(stored.sortBy) && (stored.sortOrder === 'asc' || stored.sortOrder === 'desc')) {
+      return { sortBy: stored.sortBy, sortOrder: stored.sortOrder }
+    }
+  } catch {
+    // Fall through to the legacy value/default below.
+  }
+  const legacy = localStorage.getItem(LEGACY_ACCOUNT_SORT_STORAGE_KEY)
+  if (legacy === 'created_at') return { sortBy: 'id', sortOrder: 'desc' }
+  return { sortBy: 'id', sortOrder: 'desc' }
 }
 
 const CODEX_STATUS_OPTIONS = [
@@ -428,9 +457,12 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const { language } = useI18n()
   const meta = MODE_META[mode]
   const HeaderIcon = meta.icon
-  const [filters, setFilters] = useState<AccountFilters>(() => mode === 'codex'
-    ? { ...EMPTY_FILTERS, codexStatus: 'succeeded', sortBy: savedAccountSort() }
-    : { ...EMPTY_FILTERS, sortBy: savedAccountSort() })
+  const [filters, setFilters] = useState<AccountFilters>(() => {
+    const savedSort = savedAccountSort()
+    return mode === 'codex'
+      ? { ...EMPTY_FILTERS, codexStatus: 'succeeded', ...savedSort }
+      : { ...EMPTY_FILTERS, ...savedSort }
+  })
   const [page, setPage] = useState(1)
   const [items, setItems] = useState<any[]>([])
   const [total, setTotal] = useState(0)
@@ -491,8 +523,8 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
 
   useEffect(() => {
     setFilters((current) => mode === 'codex'
-      ? { ...EMPTY_FILTERS, codexStatus: 'succeeded', sortBy: current.sortBy }
-      : { ...EMPTY_FILTERS, sortBy: current.sortBy })
+      ? { ...EMPTY_FILTERS, codexStatus: 'succeeded', sortBy: current.sortBy, sortOrder: current.sortOrder }
+      : { ...EMPTY_FILTERS, sortBy: current.sortBy, sortOrder: current.sortOrder })
     setReadiness('all')
     setCodexExportStatus('all')
     setMailStatus('available')
@@ -556,21 +588,12 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       if (filters.subscriptionStatus) params.set('subscription_status', filters.subscriptionStatus)
       if (filters.codexStatus) params.set('codex_status', filters.codexStatus)
       params.set('sort_by', filters.sortBy)
+      params.set('sort_order', filters.sortOrder)
       if (codexExportStatus !== 'all') params.set('codex_export_status', codexExportStatus)
-      let clientRecentPlusFallback = false
-      let response
-      try {
-        response = await apiFetch(`/workbenches/accounts?${params}`)
-      } catch (error) {
-        if (mode !== 'filter' || filters.sortBy !== 'recent_plus') throw error
-        clientRecentPlusFallback = true
-        params.set('sort_by', 'created_at')
-        params.set('page', '1')
-        response = await apiFetch(`/workbenches/accounts?${params}`)
-      }
+      const response = await apiFetch(`/workbenches/accounts?${params}`)
       let nextItems = Array.isArray(response?.items) ? response.items : Array.isArray(response) ? response : []
       const responseTotal = countValue(response?.total ?? nextItems.length)
-      if ((mode === 'codex' || clientRecentPlusFallback) && nextItems.length < responseTotal) {
+      if (mode === 'codex' && nextItems.length < responseTotal) {
         const collected = [...nextItems]
         let sourcePage = 2
         while (collected.length < responseTotal) {
@@ -582,33 +605,6 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           sourcePage += 1
         }
         nextItems = collected
-      }
-      if (clientRecentPlusFallback) {
-        const [kakaoResults, upiResults] = await Promise.all([
-          apiFetch('/workbenches/kakao/results?page=1&page_size=1000'),
-          apiFetch('/workbenches/upi/results?page=1&page_size=1000'),
-        ])
-        const plusTimeByAccount = new Map<string, string>()
-        const rememberPlusTime = (entry: any) => {
-          const result = entry?.result && typeof entry.result === 'object' ? entry.result : {}
-          const payment = result.payment && typeof result.payment === 'object' ? result.payment : {}
-          const reconciliation = result.reconciliation && typeof result.reconciliation === 'object' ? result.reconciliation : {}
-          const upiState = result.upi_state && typeof result.upi_state === 'object' ? result.upi_state : {}
-          const postcheck = reconciliation.postcheck && typeof reconciliation.postcheck === 'object'
-            ? reconciliation.postcheck
-            : upiState.postcheck && typeof upiState.postcheck === 'object'
-              ? upiState.postcheck
-              : {}
-          const confirmed = payment.plus_confirmed === true || reconciliation.terminal === 'plus_confirmed' || upiState.terminal === 'plus_confirmed'
-          const confirmedAt = String(payment?.at_verification?.checked_at || postcheck.checked_at || '')
-          const accountId = String(entry?.account_id || result.account_id || '')
-          if (confirmed && confirmedAt && accountId && confirmedAt > (plusTimeByAccount.get(accountId) || '')) plusTimeByAccount.set(accountId, confirmedAt)
-        }
-        ;[...(kakaoResults?.items || []), ...(upiResults?.items || [])].forEach(rememberPlusTime)
-        nextItems = nextItems
-          .map((item: any) => ({ ...item, plus_confirmed_at: plusTimeByAccount.get(String(item?.id || '')) || null }))
-          .sort((left: any, right: any) => String(right?.plus_confirmed_at || '').localeCompare(String(left?.plus_confirmed_at || '')) || Number(right?.id || 0) - Number(left?.id || 0))
-          .slice((requestPage - 1) * PAGE_SIZE, requestPage * PAGE_SIZE)
       }
       if (requestId !== loadRequestRef.current) return
       nextItems.forEach((item: any) => {
@@ -650,8 +646,28 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
 
   const updateFilter = <K extends keyof AccountFilters>(key: K, value: AccountFilters[K]) => {
     setPage(1)
-    if (key === 'sortBy') localStorage.setItem(ACCOUNT_SORT_STORAGE_KEY, String(value))
-    setFilters((current) => ({ ...current, [key]: value }))
+    setFilters((current) => {
+      const next = { ...current, [key]: value }
+      if (key === 'sortBy' || key === 'sortOrder') {
+        localStorage.setItem(ACCOUNT_SORT_STORAGE_KEY, JSON.stringify({
+          sortBy: next.sortBy,
+          sortOrder: next.sortOrder,
+        }))
+      }
+      return next
+    })
+  }
+
+  const toggleAccountSort = (sortBy: AccountSortBy) => {
+    setPage(1)
+    setFilters((current) => {
+      const sortOrder: AccountSortOrder = current.sortBy === sortBy
+        ? current.sortOrder === 'desc' ? 'asc' : 'desc'
+        : 'desc'
+      const next = { ...current, sortBy, sortOrder }
+      localStorage.setItem(ACCOUNT_SORT_STORAGE_KEY, JSON.stringify({ sortBy, sortOrder }))
+      return next
+    })
   }
 
   const displayItems = useMemo(() => items.filter((item) => {
@@ -1465,8 +1481,32 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     }
   }
 
+  const renderSortableHeader = (
+    sortBy: AccountSortBy,
+    label: string,
+    className = '',
+  ) => {
+    const active = filters.sortBy === sortBy
+    const SortIcon = active
+      ? filters.sortOrder === 'asc' ? ArrowUp : ArrowDown
+      : ChevronsUpDown
+    return (
+      <th className={cn('px-4 py-3', className)} aria-sort={active ? filters.sortOrder === 'asc' ? 'ascending' : 'descending' : 'none'}>
+        <button
+          type="button"
+          onClick={() => toggleAccountSort(sortBy)}
+          className="inline-flex cursor-pointer items-center gap-1.5 text-left font-semibold text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+          aria-label={text(language, `${label}排序`, `Sort by ${label}`)}
+        >
+          <span>{label}</span>
+          <SortIcon className={cn('h-3.5 w-3.5', active ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]')} aria-hidden="true" />
+        </button>
+      </th>
+    )
+  }
+
   const renderFilterControls = (compact = false) => (
-    <div className={cn('grid gap-3', compact ? 'md:grid-cols-2 xl:grid-cols-4' : 'md:grid-cols-2 xl:grid-cols-6')}>
+    <div className={cn('grid gap-3', compact ? 'md:grid-cols-2 xl:grid-cols-4' : 'md:grid-cols-2 xl:grid-cols-5')}>
       <label className={cn('relative', compact ? 'xl:col-span-2' : 'xl:col-span-2')}>
         <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
         <input value={filters.search} onChange={(event) => updateFilter('search', event.target.value)} className="control-surface h-11 pl-10 text-[15px]" placeholder={text(language, '搜索邮箱或账号 ID', 'Search email or account ID')} />
@@ -1484,10 +1524,6 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         <option value="succeeded">{text(language, '成功', 'Succeeded')}</option>
         <option value="failed">{text(language, '失败', 'Failed')}</option>
         <option value="unverified">{text(language, '未验证', 'Unverified')}</option>
-      </select> : null}
-      {!compact ? <select value={filters.sortBy} onChange={(event) => updateFilter('sortBy', event.target.value as AccountSortBy)} className="control-surface h-11 text-[15px]" aria-label={text(language, '账号排序', 'Account sorting')}>
-        <option value="recent_plus">{text(language, '最近生成 Plus 优先', 'Newest Plus first')}</option>
-        <option value="created_at">{text(language, '最近注册优先', 'Newest registration first')}</option>
       </select> : null}
     </div>
   )
@@ -1530,13 +1566,13 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
             <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
               <tr className="border-b border-[var(--border)] text-left">
                 <th className="w-12 px-4 py-3"><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisible} className="checkbox-accent h-4 w-4" aria-label={text(language, '选择当前页', 'Select current page')} /></th>
-                <th className="px-4 py-3">{text(language, '账号', 'Account')}</th>
-                <th className="min-w-28 px-4 py-3">{text(language, '套餐', 'Plan')}</th>
-                <th className="min-w-28 px-4 py-3">{text(language, 'AT 有效性', 'AT validity')}</th>
-                <th className="min-w-52 px-4 py-3">{text(language, '订阅验证', 'Subscription check')}</th>
-                <th className="min-w-64 px-4 py-3">Codex</th>
+                {renderSortableHeader('id', text(language, '账号', 'Account'))}
+                {renderSortableHeader('plan', text(language, '套餐', 'Plan'), 'min-w-28')}
+                {renderSortableHeader('validity_status', text(language, 'AT 有效性', 'AT validity'), 'min-w-28')}
+                {renderSortableHeader('subscription_checked_at', text(language, '订阅验证', 'Subscription check'), 'min-w-52')}
+                {renderSortableHeader('codex_exported_at', 'Codex', 'min-w-64')}
                 <th className="min-w-48 px-4 py-3">{text(language, '凭证 / 导出', 'Credentials / export')}</th>
-                <th className="px-4 py-3">{filters.sortBy === 'recent_plus' ? text(language, 'Plus 生成时间', 'Plus created') : text(language, '更新时间', 'Updated')}</th>
+                {renderSortableHeader('updated_at', text(language, '更新时间', 'Updated'))}
                 <th className="sticky right-0 bg-[var(--bg-pane)] px-4 py-3 text-right">{text(language, '操作', 'Action')}</th>
               </tr>
             </thead>
@@ -1549,7 +1585,12 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 const subscriptionResult = subscriptionResults[id] || persistedSubscriptionResult
                 const codex = item.latest_codex && typeof item.latest_codex === 'object' ? item.latest_codex : {}
                 const codexState = codexMeta(codex.status)
-                const planIsPlus = String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus'
+                const planName = String(item.plan_name || '').trim()
+                const normalizedPlanName = planName.toLowerCase()
+                const normalizedPlanState = String(item.plan_state || '').trim().toLowerCase()
+                const planIsTeam = ['team', 'business', 'enterprise'].some((value) => normalizedPlanName.includes(value) || normalizedPlanState === value)
+                const planIsPlus = !planIsTeam && (['subscribed', 'plus'].includes(normalizedPlanState) || normalizedPlanName.includes('plus'))
+                const planLabel = planIsTeam ? 'Team' : planIsPlus ? 'Plus' : planName || normalizedPlanState || 'unknown'
                 const codexTime = codex.finished_at || codex.updated_at || codex.started_at || codex.queued_at
                 const codexActive = ['queued', 'running'].includes(codexState.value)
                 const sessionBusy = refreshingSessionIds.has(id)
@@ -1566,7 +1607,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                       <div className="mt-1 font-mono text-xs text-[var(--text-muted)]">ID {id}</div>
                     </td>
                     <td className="px-4 py-3.5">
-                      <Badge variant={planIsPlus ? 'success' : 'secondary'}>{planIsPlus ? 'Plus' : String(item.plan_state || 'unknown')}</Badge>
+                      <Badge variant={planIsPlus || planIsTeam ? 'success' : 'secondary'}>{planLabel}</Badge>
                       <div className="mt-1.5 text-xs text-[var(--text-muted)]">{item.plan_name || '-'}</div>
                     </td>
                     <td className="px-4 py-3.5">
@@ -1583,7 +1624,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                       {countValue(codex.exported_count) > 0 ? <div className="mt-1.5 text-xs text-[var(--text-muted)]">{text(language, `累计导出 ${countValue(codex.exported_count)} 次`, `Exported ${countValue(codex.exported_count)} times`)}</div> : null}
                       {codex.exported_at ? <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(codex.exported_at)}</div> : null}
                     </td>
-                    <td className="px-4 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(filters.sortBy === 'recent_plus' ? item.plus_confirmed_at : item.updated_at || item.checked_at)}</td>
+                    <td className="px-4 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(item.updated_at || item.checked_at)}</td>
                     <td className="sticky right-0 bg-[var(--bg-card)] px-4 py-3.5 text-right">
                       <DropdownMenu.Root>
                         <DropdownMenu.Trigger asChild>

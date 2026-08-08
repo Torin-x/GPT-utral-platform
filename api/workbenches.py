@@ -121,6 +121,7 @@ def list_workbench_accounts(
     codex_status: str = "",
     codex_export_status: str = "",
     sort_by: str = "created_at",
+    sort_order: str = "desc",
     activity_module: str = "",
 ):
     try:
@@ -137,6 +138,7 @@ def list_workbench_accounts(
             codex_status=codex_status,
             codex_export_status=codex_export_status,
             sort_by=sort_by,
+            sort_order=sort_order,
             activity_module=activity_module,
         )
     except ValueError as exc:

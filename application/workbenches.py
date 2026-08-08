@@ -16,6 +16,7 @@ from sqlmodel import Session, func, select
 from application.account_exports import AccountExportsService, ExportArtifact
 from core.account_graph import normalize_codex_status
 from core.db import AccountCredentialModel, AccountModel, AccountOverviewModel, ProviderAccountModel, TaskEventModel, TaskModel, WorkbenchRunItemModel, WorkbenchRunModel, engine
+from core.datetime_utils import ensure_utc_datetime
 from core.platform_accounts import build_platform_account
 from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY
 from domain.accounts import AccountExportSelection
@@ -363,6 +364,40 @@ def reconcile_workbench_runs_after_restart() -> None:
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _effective_account_updated_at(
+    model: AccountModel,
+    overview: AccountOverviewModel | None,
+    summary: dict[str, Any],
+) -> datetime | None:
+    """Return the latest meaningful account activity timestamp.
+
+    ``AccountOverviewModel.updated_at`` is a persistence timestamp and is
+    rewritten by startup graph reconciliation. It must not drive the account
+    directory's user-facing Updated column. Use the domain timestamps written
+    by account/AT/subscription/Codex operations instead.
+    """
+    codex = summary.get("codex_oauth")
+    codex = codex if isinstance(codex, dict) else {}
+    subscription = summary.get("subscription_check")
+    subscription = subscription if isinstance(subscription, dict) else {}
+    candidates = (
+        model.updated_at,
+        getattr(overview, "checked_at", None),
+        summary.get("checked_at"),
+        subscription.get("checked_at"),
+        summary.get("subscription_checked_at"),
+        summary.get("plus_confirmed_at"),
+        codex.get("updated_at"),
+        codex.get("exported_at"),
+    )
+    normalized = [
+        parsed
+        for value in candidates
+        if (parsed := ensure_utc_datetime(value)) is not None
+    ]
+    return max(normalized) if normalized else None
 
 
 def _run_id(module_key: str) -> str:
@@ -2534,6 +2569,7 @@ class WorkbenchesService:
         codex_status: str = "",
         codex_export_status: str = "",
         sort_by: str = "created_at",
+        sort_order: str = "desc",
         activity_module: str = "",
     ) -> dict:
         normalized_upi_status = str(workflow_status or upi_status or "").strip().lower()
@@ -2565,6 +2601,7 @@ class WorkbenchesService:
                 "" if normalized_upi_status else normalized_export_status
             ),
             sort_by=sort_by,
+            sort_order=sort_order,
             activity_module=activity_module,
         )
 
@@ -2583,6 +2620,7 @@ class WorkbenchesService:
                     display_status=display_status,
                     codex_status=normalized_codex_status,
                     sort_by=sort_by,
+                    sort_order=sort_order,
                     activity_module=activity_module,
                 )
                 if not page_models:
@@ -2738,6 +2776,11 @@ class WorkbenchesService:
                 model = detached
                 overview = overview_by_id.get(int(model.id or 0))
                 overview_summary = overview.get_summary() if overview else {}
+                effective_updated_at = _effective_account_updated_at(
+                    model,
+                    overview,
+                    overview_summary,
+                )
                 legacy_extra = dict(overview_summary.get("legacy_extra") or {})
                 plus_confirmed_at = str(
                     overview_summary.get("plus_confirmed_at")
@@ -2786,10 +2829,10 @@ class WorkbenchesService:
                         ),
                         "subscription_cancellation": dict(cancellation),
                         "last_activity_at": latest_activity_by_id.get(int(model.id or 0))
-                        or model.updated_at
+                        or effective_updated_at
                         or model.created_at,
                         "created_at": model.created_at,
-                        "updated_at": model.updated_at,
+                        "updated_at": effective_updated_at,
                     }
                 )
         return {"total": total, "page": max(1, int(page or 1)), "summary": summary, "items": items}

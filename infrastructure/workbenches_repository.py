@@ -4,7 +4,7 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 
-from sqlalchemy import Integer, and_, case, cast, or_, update
+from sqlalchemy import Integer, String, and_, case, cast, or_, update
 from sqlmodel import Session, func, select
 
 from core.db import (
@@ -1909,13 +1909,55 @@ class WorkbenchesRepository:
         codex_status: str = "",
         codex_export_status: str = "",
         sort_by: str = "created_at",
+        sort_order: str = "desc",
         activity_module: str = "",
     ) -> tuple[int, list[AccountModel]]:
         page = max(1, int(page or 1))
         page_size = max(1, min(int(page_size or 50), 200))
-        normalized_sort = str(sort_by or "created_at").strip().lower()
-        if normalized_sort not in {"created_at", "recent_activity", "recent_plus"}:
+        sort_aliases = {
+            "account": "id",
+            "account_id": "id",
+            "id": "id",
+            "plan": "plan",
+            "plan_name": "plan",
+            "plan_state": "plan",
+            "validity": "validity_status",
+            "validity_status": "validity_status",
+            "at_validity": "validity_status",
+            "subscription": "subscription_checked_at",
+            "subscription_checked_at": "subscription_checked_at",
+            "subscription_check": "subscription_checked_at",
+            "checked_at": "subscription_checked_at",
+            "codex": "codex_exported_at",
+            "codex_export": "codex_exported_at",
+            "codex_exported": "codex_exported_at",
+            "codex_exported_at": "codex_exported_at",
+            "updated": "updated_at",
+            "updated_at": "updated_at",
+            # Keep the historical query values working for bookmarked URLs
+            # and older clients.
+            "created_at": "created_at",
+            "recent_activity": "recent_activity",
+            "recent_plus": "recent_plus",
+        }
+        raw_sort = str(sort_by or "created_at").strip().lower()
+        normalized_sort = sort_aliases.get(raw_sort, raw_sort)
+        if normalized_sort not in {
+            "id",
+            "plan",
+            "validity_status",
+            "subscription_checked_at",
+            "codex_exported_at",
+            "updated_at",
+            "created_at",
+            "recent_activity",
+            "recent_plus",
+        }:
             raise ValueError(f"unsupported account sort: {normalized_sort}")
+        normalized_order = str(sort_order or "desc").strip().lower()
+        if normalized_order not in {"asc", "desc"}:
+            raise ValueError(f"unsupported account sort order: {normalized_order}")
+        descending = normalized_order == "desc"
         normalized_activity_module = str(activity_module or "").strip().lower()
         if normalized_activity_module not in {
             "", "register", "pix", "upi", "kakao", "ideal", "gcash", "paypal"
@@ -2050,7 +2092,169 @@ class WorkbenchesRepository:
                 query = query.where(export_condition)
                 total_query = total_query.where(export_condition)
             total = int(session.exec(total_query).one() or 0)
-            if normalized_sort == "recent_plus":
+            id_direction = AccountModel.id.desc() if descending else AccountModel.id.asc()
+
+            def _ordered_value(expression, *, nulls_last: bool = True):
+                direction = expression.desc() if descending else expression.asc()
+                if nulls_last:
+                    return (expression.is_(None), direction, id_direction)
+                return (direction, id_direction)
+
+            def _timestamp_text(expression):
+                # JSON timestamps are ISO strings while SQLite serializes
+                # DateTime columns with a space separator. Normalize both to
+                # the same lexical form before comparing them.
+                return func.nullif(
+                    func.replace(cast(expression, String), " ", "T"),
+                    "",
+                )
+
+            def _latest_timestamp(expressions):
+                normalized = [func.coalesce(expression, "") for expression in expressions]
+                if getattr(engine.dialect, "name", "") == "sqlite":
+                    # SQLite exposes a scalar multi-argument max(), whereas
+                    # PostgreSQL/MySQL use GREATEST for the same operation.
+                    return func.nullif(func.max(*normalized), "")
+                return func.nullif(func.greatest(*normalized), "")
+
+            if normalized_sort == "id":
+                order_by = (id_direction,)
+            elif normalized_sort == "plan":
+                plan_state_value = func.lower(
+                    func.trim(func.coalesce(AccountOverviewModel.plan_state, ""))
+                )
+                plan_name_value = func.lower(
+                    func.trim(func.coalesce(AccountOverviewModel.plan_name, ""))
+                )
+                # Keep the order explicit instead of relying on plan labels
+                # being alphabetically comparable. Team may also use the
+                # generic ``subscribed`` state, so its explicit name wins.
+                plan_rank = case(
+                    (
+                        or_(
+                            plan_state_value.in_(["team", "business", "enterprise"]),
+                            plan_name_value.in_(["team", "business", "enterprise"]),
+                            plan_name_value.like("%team%"),
+                            plan_name_value.like("%business%"),
+                            plan_name_value.like("%enterprise%"),
+                        ),
+                        3,
+                    ),
+                    (
+                        or_(
+                            plan_state_value.in_(["subscribed", "plus"]),
+                            plan_name_value == "plus",
+                        ),
+                        4,
+                    ),
+                    (
+                        or_(
+                            plan_state_value.in_(["free", "trial"]),
+                            plan_name_value.in_(["free", "trial"]),
+                        ),
+                        2,
+                    ),
+                    (
+                        or_(
+                            plan_state_value == "expired",
+                            plan_name_value == "expired",
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+                order_by = (plan_rank.desc() if descending else plan_rank.asc(), id_direction)
+            elif normalized_sort == "validity_status":
+                validity_value = func.lower(
+                    func.trim(func.coalesce(AccountOverviewModel.validity_status, ""))
+                )
+                validity_rank = case(
+                    (validity_value == "valid", 2),
+                    (validity_value == "invalid", 1),
+                    else_=0,
+                )
+                order_by = (
+                    validity_rank.desc() if descending else validity_rank.asc(),
+                    id_direction,
+                )
+            elif normalized_sort == "subscription_checked_at":
+                subscription_checked_at = func.nullif(
+                    func.coalesce(
+                        func.json_extract(
+                            AccountOverviewModel.summary_json,
+                            "$.subscription_check.checked_at",
+                        ),
+                        func.json_extract(
+                            AccountOverviewModel.summary_json,
+                            "$.subscription_checked_at",
+                        ),
+                    ),
+                    "",
+                )
+                order_by = _ordered_value(subscription_checked_at)
+            elif normalized_sort == "codex_exported_at":
+                codex_exported_at = func.nullif(
+                    func.coalesce(
+                        func.json_extract(
+                            AccountOverviewModel.summary_json,
+                            "$.codex_oauth.exported_at",
+                        ),
+                        func.json_extract(
+                            AccountOverviewModel.summary_json,
+                            "$.exported_at",
+                        ),
+                    ),
+                    "",
+                )
+                order_by = _ordered_value(codex_exported_at)
+            elif normalized_sort == "updated_at":
+                # ``account_overviews.updated_at`` is also touched by the
+                # startup graph reconciliation, so it is not a user-visible
+                # activity time. Use persisted domain timestamps instead.
+                updated_value = _latest_timestamp(
+                    [
+                        _timestamp_text(AccountModel.updated_at),
+                        _timestamp_text(AccountOverviewModel.checked_at),
+                        _timestamp_text(
+                            func.json_extract(
+                                AccountOverviewModel.summary_json,
+                                "$.checked_at",
+                            )
+                        ),
+                        _timestamp_text(
+                            func.json_extract(
+                                AccountOverviewModel.summary_json,
+                                "$.subscription_check.checked_at",
+                            )
+                        ),
+                        _timestamp_text(
+                            func.json_extract(
+                                AccountOverviewModel.summary_json,
+                                "$.subscription_checked_at",
+                            )
+                        ),
+                        _timestamp_text(
+                            func.json_extract(
+                                AccountOverviewModel.summary_json,
+                                "$.plus_confirmed_at",
+                            )
+                        ),
+                        _timestamp_text(
+                            func.json_extract(
+                                AccountOverviewModel.summary_json,
+                                "$.codex_oauth.updated_at",
+                            )
+                        ),
+                        _timestamp_text(
+                            func.json_extract(
+                                AccountOverviewModel.summary_json,
+                                "$.codex_oauth.exported_at",
+                            )
+                        ),
+                    ]
+                )
+                order_by = _ordered_value(updated_value)
+            elif normalized_sort == "recent_plus":
                 kakao_plus_time = func.json_extract(
                     WorkbenchRunItemModel.result_json,
                     "$.payment.at_verification.checked_at",
@@ -2125,11 +2329,7 @@ class WorkbenchesRepository:
                     plus_activity.c.plus_confirmed_at,
                     legacy_plus_time,
                 )
-                order_by = (
-                    effective_plus_time.is_(None),
-                    effective_plus_time.desc(),
-                    AccountModel.id.desc(),
-                )
+                order_by = _ordered_value(effective_plus_time)
             elif normalized_sort == "recent_activity":
                 activity_query = (
                     select(
@@ -2151,22 +2351,18 @@ class WorkbenchesRepository:
                     isouter=True,
                 )
                 if normalized_activity_module:
-                    order_by = (
-                        activity.c.last_activity_at.is_(None),
-                        activity.c.last_activity_at.desc(),
-                        AccountModel.id.desc(),
-                    )
+                    order_by = _ordered_value(activity.c.last_activity_at)
                 else:
-                    order_by = (
+                    order_by = _ordered_value(
                         func.coalesce(
                             activity.c.last_activity_at,
                             AccountModel.updated_at,
                             AccountModel.created_at,
-                        ).desc(),
-                        AccountModel.id.desc(),
+                        ),
+                        nulls_last=False,
                     )
             else:
-                order_by = (AccountModel.created_at.desc(), AccountModel.id.desc())
+                order_by = _ordered_value(AccountModel.created_at, nulls_last=False)
             items = session.exec(
                 query.order_by(*order_by)
                 .offset((page - 1) * page_size)

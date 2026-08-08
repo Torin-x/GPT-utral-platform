@@ -712,6 +712,7 @@ def _persist_account_graph(
     platform_credentials: list[dict[str, Any]],
     provider_accounts: list[dict[str, Any]],
     provider_resources: list[dict[str, Any]],
+    touch_updated_at: bool = True,
 ) -> None:
     normalized_summary = _normalize_overview_summary(
         platform=platform,
@@ -739,7 +740,8 @@ def _persist_account_graph(
         codex.get("updated_at") or normalized_summary.get("codex_updated_at")
     )
     overview.set_summary(normalized_summary)
-    overview.updated_at = _utcnow()
+    if touch_updated_at:
+        overview.updated_at = _utcnow()
     session.add(overview)
 
     session.exec(delete(AccountCredentialModel).where(AccountCredentialModel.account_id == account_id))
@@ -860,7 +862,12 @@ def sync_legacy_account_graph(
     )
 
 
-def sync_account_graph(session: Session, model: AccountModel) -> None:
+def sync_account_graph(
+    session: Session,
+    model: AccountModel,
+    *,
+    touch_updated_at: bool = True,
+) -> None:
     account_id = int(model.id or 0)
     if account_id <= 0:
         return
@@ -883,6 +890,7 @@ def sync_account_graph(session: Session, model: AccountModel) -> None:
         platform_credentials=credentials,
         provider_accounts=provider_accounts,
         provider_resources=provider_resources,
+        touch_updated_at=touch_updated_at,
     )
 
 
@@ -1055,7 +1063,9 @@ def sync_all_account_graphs(session: Session) -> None:
     for model in accounts:
         if model.id is None:
             continue
-        sync_account_graph(session, model)
+        # Startup reconciliation should rebuild missing/legacy graph data
+        # without making every account look freshly updated.
+        sync_account_graph(session, model, touch_updated_at=False)
 
 
 def purge_account_graph(session: Session, account_id: int) -> None:

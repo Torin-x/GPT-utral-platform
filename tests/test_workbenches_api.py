@@ -1207,6 +1207,119 @@ def test_account_list_can_sort_by_plus_confirmation_time():
     assert newer_item["plus_confirmed_at"] == "2026-07-27T02:00:00Z"
 
 
+def test_account_list_supports_directory_column_sorting():
+    accounts = {
+        "plus": _save_chatgpt_account("column-sort-plus@example.com"),
+        "team": _save_chatgpt_account("column-sort-team@example.com"),
+        "free": _save_chatgpt_account("column-sort-free@example.com"),
+        "unknown": _save_chatgpt_account("column-sort-unknown@example.com"),
+    }
+    subscription_times = {
+        "plus": "2026-08-02T04:00:00Z",
+        "team": "2026-08-02T03:00:00Z",
+        "free": "2026-08-02T02:00:00Z",
+        "unknown": "",
+    }
+    codex_export_times = {
+        "plus": "2026-08-03T04:00:00Z",
+        "team": "2026-08-03T03:00:00Z",
+        "free": "2026-08-03T02:00:00Z",
+        "unknown": "",
+    }
+    plan_values = {
+        "plus": ("subscribed", "Plus"),
+        "team": ("subscribed", "chatgptteamplan"),
+        "free": ("free", "Free"),
+        "unknown": ("unknown", ""),
+    }
+    validity_values = {"plus": "valid", "team": "invalid", "free": "unknown", "unknown": "unknown"}
+    with Session(engine) as session:
+        for key, account in accounts.items():
+            overview = session.get(AccountOverviewModel, int(account["id"]))
+            assert overview is not None
+            overview.plan_state, overview.plan_name = plan_values[key]
+            overview.validity_status = validity_values[key]
+            # Startup graph reconciliation gives every overview a similar
+            # persistence timestamp; it must not determine Updated sorting.
+            overview.updated_at = datetime(2026, 8, 8, 2, 17, 30, tzinfo=timezone.utc)
+            overview.set_summary(
+                {
+                    "subscription_check": {
+                        "status": "succeeded" if subscription_times[key] else "",
+                        "checked_at": subscription_times[key],
+                    },
+                    "codex_oauth": {"exported_at": codex_export_times[key]},
+                }
+            )
+            model = session.get(AccountModel, int(account["id"]))
+            assert model is not None
+            model.updated_at = datetime(2026, 8, 1, 0, 0, tzinfo=timezone.utc)
+            session.add(model)
+            session.add(overview)
+        session.commit()
+
+    service = WorkbenchesService()
+
+    def ids_for(sort_by: str, sort_order: str = "desc") -> list[int]:
+        return [
+            item["id"]
+            for item in service.list_accounts(
+                page=1,
+                page_size=20,
+                sort_by=sort_by,
+                sort_order=sort_order,
+            )["items"]
+            if item["id"] in {entry["id"] for entry in accounts.values()}
+        ]
+
+    assert ids_for("id") == [accounts[key]["id"] for key in ("unknown", "free", "team", "plus")]
+    assert ids_for("plan") == [accounts[key]["id"] for key in ("plus", "team", "free", "unknown")]
+    assert ids_for("validity_status") == [accounts[key]["id"] for key in ("plus", "team", "unknown", "free")]
+    assert ids_for("subscription_checked_at") == [accounts[key]["id"] for key in ("plus", "team", "free", "unknown")]
+    assert ids_for("codex_exported_at") == [accounts[key]["id"] for key in ("plus", "team", "free", "unknown")]
+    assert ids_for("updated_at") == [accounts[key]["id"] for key in ("plus", "team", "free", "unknown")]
+    assert ids_for("plan", "asc") == [accounts[key]["id"] for key in ("unknown", "free", "team", "plus")]
+    assert ids_for("subscription_checked_at", "asc") == [accounts[key]["id"] for key in ("free", "team", "plus", "unknown")]
+    with pytest.raises(ValueError, match="sort order"):
+        service.list_accounts(sort_by="id", sort_order="sideways")
+
+
+def test_account_list_endpoint_applies_sort_order(client):
+    first = _save_chatgpt_account("api-sort-first@example.com")
+    second = _save_chatgpt_account("api-sort-second@example.com")
+
+    response = client.get(
+        "/api/workbenches/accounts",
+        params={"sort_by": "id", "sort_order": "asc", "page_size": 20},
+    )
+
+    assert response.status_code == 200
+    ids = [item["id"] for item in response.json()["items"]]
+    assert ids[:2] == [first["id"], second["id"]]
+
+
+def test_startup_graph_sync_does_not_touch_overview_updated_at():
+    account = _save_chatgpt_account("graph-sync-timestamp@example.com")
+    original = datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc)
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, int(account["id"]))
+        assert overview is not None
+        overview.updated_at = original
+        session.add(overview)
+        session.commit()
+
+    from core.account_graph import sync_all_account_graphs
+
+    with Session(engine) as session:
+        sync_all_account_graphs(session)
+        session.commit()
+
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, int(account["id"]))
+        assert overview is not None
+        assert overview.updated_at.replace(tzinfo=timezone.utc) == original
+
+
 def test_account_list_page_does_not_reload_every_matching_account(monkeypatch):
     with Session(engine) as session:
         session.add_all(
