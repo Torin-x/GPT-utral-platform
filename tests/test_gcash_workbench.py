@@ -491,6 +491,126 @@ def test_gcash_old_at_waits_through_transient_error_until_unauthorized(monkeypat
     assert events[0][2]["error_code"] == "http_403"
 
 
+def test_gcash_new_at_401_refreshes_browser_session_until_plus(monkeypatch):
+    gcash_browser_checkout, SubscriptionStatusError = (
+        _load_gcash_browser_checkout_module(monkeypatch)
+    )
+    sessions = iter(
+        [
+            {"accessToken": "new-at-intermediate"},
+            {"accessToken": "new-at-final"},
+        ]
+    )
+    checked_tokens = []
+    events = []
+
+    class FakeDriver:
+        def __init__(self):
+            self.urls = []
+
+        def get(self, url):
+            self.urls.append(url)
+
+    driver = FakeDriver()
+    gcash_browser_checkout.roxy_registration._fetch_chatgpt_session = (
+        lambda *_args, **_kwargs: next(sessions)
+    )
+
+    def fake_verify(token, **_kwargs):
+        checked_tokens.append(token)
+        if token == "new-at-intermediate":
+            raise SubscriptionStatusError(
+                "unauthorized",
+                error_code="unauthorized",
+                status_code=401,
+            )
+        return {"plan": "plus"}
+
+    monkeypatch.setattr(gcash_browser_checkout, "verify_subscription", fake_verify)
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "is_plus_subscription",
+        lambda result: result.get("plan") == "plus",
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout, "_wait_interruptibly", lambda *_args, **_kwargs: None
+    )
+
+    session, subscription = gcash_browser_checkout._wait_for_fresh_plus_session(
+        driver,
+        "old-at",
+        proxy="http://register.example:8080",
+        session_timeout=60,
+        plus_timeout=60,
+        progress=lambda stage, message, detail: events.append(
+            (stage, message, detail)
+        ),
+        should_cancel=None,
+    )
+
+    assert session == {"accessToken": "new-at-final"}
+    assert subscription == {"plan": "plus"}
+    assert checked_tokens == ["new-at-intermediate", "new-at-final"]
+    assert driver.urls == ["https://chatgpt.com/", "https://chatgpt.com/"]
+    assert [event[0] for event in events] == [
+        "gcash_plus_verify",
+        "gcash_session_refresh",
+        "gcash_plus_verify",
+    ]
+    assert events[1][2]["error_code"] == "unauthorized"
+
+
+def test_gcash_new_at_401_retries_same_token_until_it_becomes_active(monkeypatch):
+    gcash_browser_checkout, SubscriptionStatusError = (
+        _load_gcash_browser_checkout_module(monkeypatch)
+    )
+    checked_tokens = []
+    sessions = iter(
+        [
+            {"accessToken": "new-at", "marker": "initial"},
+            {"accessToken": "new-at", "marker": "settled"},
+        ]
+    )
+    gcash_browser_checkout.roxy_registration._fetch_chatgpt_session = (
+        lambda *_args, **_kwargs: next(sessions)
+    )
+
+    def fake_verify(token, **_kwargs):
+        checked_tokens.append(token)
+        if len(checked_tokens) == 1:
+            raise SubscriptionStatusError(
+                "unauthorized",
+                error_code="unauthorized",
+                status_code=401,
+            )
+        return {"plan": "plus"}
+
+    monkeypatch.setattr(gcash_browser_checkout, "verify_subscription", fake_verify)
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "is_plus_subscription",
+        lambda result: result.get("plan") == "plus",
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout, "_wait_interruptibly", lambda *_args, **_kwargs: None
+    )
+    driver = SimpleNamespace(get=lambda _url: None)
+
+    session, subscription = gcash_browser_checkout._wait_for_fresh_plus_session(
+        driver,
+        "old-at",
+        proxy="http://register.example:8080",
+        session_timeout=60,
+        plus_timeout=60,
+        progress=None,
+        should_cancel=None,
+    )
+
+    assert session == {"accessToken": "new-at", "marker": "settled"}
+    assert subscription == {"plan": "plus"}
+    assert checked_tokens == ["new-at", "new-at"]
+
+
 def test_gcash_qr_capture_uses_complete_reference_dimensions(monkeypatch, tmp_path):
     gcash_browser_checkout, _ = _load_gcash_browser_checkout_module(monkeypatch)
     import base64
@@ -674,20 +794,17 @@ def test_gcash_checkout_attaches_to_preserved_browser_without_reopening_profile(
     )
     monkeypatch.setattr(
         gcash_browser_checkout,
-        "_read_fresh_session",
-        lambda *_args, **_kwargs: {"accessToken": "new-at"},
+        "_wait_for_fresh_plus_session",
+        lambda *_args, **_kwargs: (
+            {"accessToken": "new-at"},
+            {"plan": "plus"},
+        ),
     )
     monkeypatch.setattr(
         gcash_browser_checkout,
         "_session_material",
         lambda *_args: {"access_token": "new-at", "cookies": "session=new"},
     )
-    monkeypatch.setattr(
-        gcash_browser_checkout,
-        "_wait_for_plus",
-        lambda *_args, **_kwargs: {"plan": "plus"},
-    )
-
     result = gcash_browser_checkout.run_gcash_browser_checkout(
         email="member@example.com",
         old_access_token="old-at",

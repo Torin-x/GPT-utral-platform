@@ -367,6 +367,119 @@ def _wait_for_plus(
     )
 
 
+def _wait_for_fresh_plus_session(
+    driver,
+    old_token: str,
+    *,
+    proxy: str,
+    session_timeout: float,
+    plus_timeout: float,
+    progress: ProgressCallback | None,
+    should_cancel: CancelCallback | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Wait for a browser-issued token that is actually accepted as Plus.
+
+    Payment can invalidate the old AT before the browser session finishes its
+    token rotation.  During that short window ``/api/auth/session`` may expose
+    a token different from the old one that still returns 401, or may rotate
+    once more shortly afterwards.  Keep reading the live browser session and
+    probing the latest candidate instead of treating the first 401 as final.
+    """
+    session_deadline = time.monotonic() + max(30.0, float(session_timeout))
+    plus_deadline: float | None = None
+    latest_session: dict[str, Any] = {}
+    latest_token = ""
+    latest_subscription: dict[str, Any] = {}
+    latest_error: SubscriptionStatusError | None = None
+    refresh_attempts = 0
+    verify_attempts = 0
+
+    retryable_errors = {
+        "unauthorized",
+        "network_error",
+        "http_403",
+        "rate_limited",
+        "http_500",
+        "http_502",
+        "http_503",
+        "http_504",
+    }
+
+    while True:
+        if _cancelled(should_cancel):
+            raise GcashBrowserCheckoutError("GCash browser checkout cancelled")
+        now = time.monotonic()
+        deadline = plus_deadline if plus_deadline is not None else session_deadline
+        if now >= deadline:
+            break
+
+        driver.get("https://chatgpt.com/")
+        session = roxy_registration._fetch_chatgpt_session(
+            driver,
+            timeout=min(30, max(5, int(deadline - now))),
+            auto_jump_wait=3,
+        )
+        candidate = str(session.get("accessToken") or "").strip()
+        if candidate and candidate != old_token:
+            if plus_deadline is None:
+                plus_deadline = time.monotonic() + max(15.0, float(plus_timeout))
+            latest_session = session
+            if candidate != latest_token:
+                latest_token = candidate
+                refresh_attempts += 1
+                _emit(
+                    progress,
+                    "gcash_plus_verify",
+                    "已取得新 AT，正在确认 Plus",
+                    session_refresh_attempt=refresh_attempts,
+                )
+            verify_attempts += 1
+            try:
+                latest_subscription = verify_subscription(
+                    candidate,
+                    proxy=proxy,
+                    timeout=min(
+                        25.0,
+                        max(5.0, plus_deadline - time.monotonic()),
+                    ),
+                )
+                latest_error = None
+                if is_plus_subscription(latest_subscription):
+                    return latest_session, latest_subscription
+            except SubscriptionStatusError as exc:
+                latest_error = exc
+                if exc.error_code not in retryable_errors and exc.status_code != 401:
+                    raise
+                _emit(
+                    progress,
+                    "gcash_session_refresh",
+                    (
+                        "新 AT 暂未生效，正在重新读取浏览器 session"
+                        if exc.error_code == "unauthorized" or exc.status_code == 401
+                        else "新 AT 校验遇到临时错误，正在重试"
+                    ),
+                    error_code=exc.error_code,
+                    session_refresh_attempt=refresh_attempts,
+                    verify_attempt=verify_attempts,
+                )
+        _wait_interruptibly(5, should_cancel)
+
+    if not latest_token:
+        raise GcashBrowserCheckoutError(
+            "旧 AT 已失效，但浏览器 session 尚未签发新的 Access Token"
+        )
+    if latest_error and (
+        latest_error.error_code == "unauthorized" or latest_error.status_code == 401
+    ):
+        raise GcashBrowserCheckoutError(
+            "浏览器已轮换新 AT，但新 AT 在等待时限内持续返回 401"
+        )
+    raise GcashBrowserCheckoutError(
+        "新 AT 已取得，但 Plus 状态未在时限内确认: "
+        + json.dumps(latest_subscription, ensure_ascii=False)[:600]
+    )
+
+
 def _session_material(driver, session: dict[str, Any]) -> dict[str, Any]:
     cookies = [dict(item) for item in driver.get_cookies() if isinstance(item, dict)]
     session_token = next(
@@ -645,20 +758,16 @@ def run_gcash_browser_checkout(
             "旧 AT 已失效，正在从当前登录浏览器读取新 session",
             **invalidation,
         )
-        fresh_session = _read_fresh_session(
+        fresh_session, subscription = _wait_for_fresh_plus_session(
             driver,
             old_access_token,
-            timeout=session_timeout,
+            proxy=request_proxy,
+            session_timeout=session_timeout,
+            plus_timeout=plus_timeout,
+            progress=progress,
             should_cancel=should_cancel,
         )
         material = _session_material(driver, fresh_session)
-        _emit(progress, "gcash_plus_verify", "已取得新 AT，正在确认 Plus")
-        subscription = _wait_for_plus(
-            material["access_token"],
-            proxy=request_proxy,
-            timeout=plus_timeout,
-            should_cancel=should_cancel,
-        )
         _emit(progress, "gcash_browser_done", "Plus 已确认，正在保存新 AT/Session")
         return {
             "ok": True,
