@@ -7,7 +7,7 @@ import re
 import threading
 import time
 import uuid
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
@@ -41,6 +41,7 @@ TASK_TYPE_REGISTER = "register"
 TASK_TYPE_ACCOUNT_CHECK = "account_check"
 TASK_TYPE_ACCOUNT_CHECK_ALL = "account_check_all"
 TASK_TYPE_SUBSCRIPTION_VERIFY = "subscription_verify"
+TASK_TYPE_SESSION_REFRESH = "session_refresh"
 TASK_TYPE_PLATFORM_ACTION = "platform_action"
 TASK_TYPE_PHONE_BIND = "phone_bind"
 TASK_TYPE_CODEX_OAUTH = "codex_oauth"
@@ -154,6 +155,7 @@ def _task_account_keys(task_type: str, payload: dict[str, Any]) -> list[str]:
         TASK_TYPE_PHONE_BIND,
         TASK_TYPE_CODEX_OAUTH,
         TASK_TYPE_SUBSCRIPTION_VERIFY,
+        TASK_TYPE_SESSION_REFRESH,
     }:
         ids = [int(item) for item in payload.get("ids") or [] if int(item or 0) > 0]
         if not ids and int(payload.get("account_id") or 0) > 0:
@@ -257,6 +259,16 @@ def task_runtime_lane(
             "lane": "codex_oauth",
             "capacity": lane_capacity,
             "weight": min(account_count, payload_concurrency),
+        }
+    if task_type == TASK_TYPE_SESSION_REFRESH:
+        try:
+            concurrency = max(1, min(int(payload.get("concurrency") or 4), 8))
+        except (TypeError, ValueError):
+            concurrency = 4
+        return {
+            "lane": "session_refresh",
+            "capacity": 8,
+            "weight": concurrency,
         }
     if task_type == TASK_TYPE_WORKBENCH_PIPELINE and str(
         payload.get("module_key") or ""
@@ -405,6 +417,35 @@ def create_subscription_verify_task(
         task_type=TASK_TYPE_SUBSCRIPTION_VERIFY,
         platform="chatgpt",
         payload={"ids": ids, "concurrency": worker_count},
+        progress_total=len(ids),
+    )
+
+
+def create_session_refresh_task(
+    account_ids: list[int],
+    action_ids: dict[int, str],
+    *,
+    concurrency: int = 4,
+) -> dict[str, Any]:
+    ids = list(
+        dict.fromkeys(
+            int(account_id)
+            for account_id in account_ids
+            if int(account_id or 0) > 0
+        )
+    )
+    worker_count = max(1, min(int(concurrency or 4), 8))
+    return create_task(
+        task_type=TASK_TYPE_SESSION_REFRESH,
+        platform="chatgpt",
+        payload={
+            "ids": ids,
+            "action_ids": {
+                str(account_id): str(action_ids.get(account_id) or "")
+                for account_id in ids
+            },
+            "concurrency": worker_count,
+        },
         progress_total=len(ids),
     )
 
@@ -1031,6 +1072,7 @@ def execute_task(task_id: str) -> None:
         TASK_TYPE_ACCOUNT_CHECK: _execute_account_check_task,
         TASK_TYPE_ACCOUNT_CHECK_ALL: _execute_account_check_all_task,
         TASK_TYPE_SUBSCRIPTION_VERIFY: _execute_subscription_verify_task,
+        TASK_TYPE_SESSION_REFRESH: _execute_session_refresh_task,
         TASK_TYPE_PLATFORM_ACTION: _execute_platform_action_task,
         TASK_TYPE_PHONE_BIND: _execute_phone_bind_task,
         TASK_TYPE_CODEX_OAUTH: _execute_codex_oauth_task,
@@ -2477,5 +2519,111 @@ def _execute_subscription_verify_task(payload: dict[str, Any], logger: TaskLogge
         final_result = {}
     if not isinstance(final_result.get("items"), list):
         final_result["items"] = list(progress_items.values())
+    logger.clear_current_email()
     logger.set_result_data(final_result or {})
+    logger.finish(TASK_STATUS_SUCCEEDED)
+
+
+def _execute_session_refresh_task(payload: dict[str, Any], logger: TaskLogger) -> None:
+    account_ids = list(
+        dict.fromkeys(
+            int(account_id)
+            for account_id in payload.get("ids") or []
+            if int(account_id or 0) > 0
+        )
+    )
+    if not account_ids:
+        logger.finish(TASK_STATUS_FAILED, error="Missing accounts to refresh")
+        return
+    action_ids = {
+        int(account_id): str(action_id or "")
+        for account_id, action_id in dict(payload.get("action_ids") or {}).items()
+        if int(account_id or 0) > 0
+    }
+    worker_count = max(1, min(int(payload.get("concurrency") or 4), 8))
+    logger.set_progress(0, len(account_ids))
+    from application.workbenches import WorkbenchesService
+
+    def refresh_one(account_id: int) -> dict[str, Any]:
+        action_id = (
+            action_ids.get(account_id)
+            or f"refresh_session_{uuid.uuid4().hex[:12]}"
+        )
+        try:
+            return WorkbenchesService().run_account_session_refresh_task(
+                account_id,
+                action_id=action_id,
+                task_logger=logger,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "account_id": account_id,
+                "action_id": action_id,
+                "error": str(exc)[:1000],
+                "error_type": type(exc).__name__,
+            }
+
+    def result_data(entries: list[dict[str, Any]], *, total: int) -> dict[str, Any]:
+        plans = {
+            plan: sum(
+                bool(entry.get("subscription_verified"))
+                and str(entry.get("plan") or "").strip().lower() == plan
+                for entry in entries
+            )
+            for plan in ("free", "plus", "team")
+        }
+        return {
+            "total": total,
+            "success": sum(bool(entry.get("ok")) for entry in entries),
+            "failed": sum(not bool(entry.get("ok")) for entry in entries),
+            "subscription_success": sum(
+                entry.get("subscription_verified") is True for entry in entries
+            ),
+            "subscription_failed": sum(
+                entry.get("subscription_verified") is False for entry in entries
+            ),
+            "plans": plans,
+            "items": list(entries),
+        }
+
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+        futures = {
+            pool.submit(refresh_one, account_id): account_id
+            for account_id in account_ids
+        }
+        for completed, future in enumerate(as_completed(futures), start=1):
+            item = future.result()
+            results.append(item)
+            if item.get("ok"):
+                logger.record_success()
+                if item.get("subscription_verified") is False:
+                    logger.record_error(
+                        f"账号 {item.get('account_id')} AT/Session 已刷新，但订阅验证失败: "
+                        f"{item.get('subscription_error') or 'subscription verification failed'}"
+                    )
+                    logger.log(
+                        f"账号 {item.get('account_id')} AT/Session 已刷新，订阅验证失败",
+                        level="warning",
+                    )
+                else:
+                    logger.log(
+                        f"账号 {item.get('account_id')} AT/Session 刷新完成，订阅: "
+                        f"{item.get('plan_name') or item.get('plan') or 'unknown'}",
+                        level="success",
+                    )
+            else:
+                logger.record_error(
+                    f"账号 {item.get('account_id')}: "
+                    f"{item.get('error') or 'session refresh failed'}"
+                )
+                logger.log(
+                    f"账号 {item.get('account_id')} AT/Session 刷新失败",
+                    level="error",
+                )
+            logger.set_progress(completed, len(account_ids))
+            logger.set_result_data(result_data(results, total=len(account_ids)))
+    results.sort(key=lambda item: account_ids.index(int(item.get("account_id") or 0)))
+    logger.set_result_data(result_data(results, total=len(results)))
     logger.finish(TASK_STATUS_SUCCEEDED)

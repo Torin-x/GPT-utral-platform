@@ -6,7 +6,6 @@ import random
 import threading
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from queue import Queue
@@ -99,18 +98,7 @@ _WORKBENCH_INVENTORY_CREATE_LOCK = threading.Lock()
 _WORKBENCH_MAILBOX_INVENTORY_LOCK = threading.Lock()
 _WORKBENCH_MAILBOX_INVENTORY_TTL_SECONDS = 15.0
 _WORKBENCH_MAILBOX_INVENTORY_CACHE: tuple[float, dict[str, Any]] | None = None
-_SESSION_REFRESH_LOCK = threading.RLock()
-_SESSION_REFRESH_FUTURES: dict[int, tuple[str, Future]] = {}
-try:
-    _SESSION_REFRESH_MAX_WORKERS = int(
-        os.getenv("ACCOUNT_SESSION_REFRESH_CONCURRENCY", "4") or 4
-    )
-except ValueError:
-    _SESSION_REFRESH_MAX_WORKERS = 4
-_SESSION_REFRESH_EXECUTOR = ThreadPoolExecutor(
-    max_workers=max(2, min(16, _SESSION_REFRESH_MAX_WORKERS)),
-    thread_name_prefix="account-session-refresh",
-)
+_SESSION_REFRESH_CREATE_LOCK = threading.RLock()
 _ACTIVE_WORKBENCH_STATUSES = {"pending", "claimed", "running", "cancel_requested"}
 _TASK_TO_WORKBENCH_TERMINAL = {
     "succeeded": "succeeded",
@@ -225,6 +213,17 @@ def _is_explicitly_deleted_account_error(error: Exception | str) -> bool:
             "账号已封禁",
         )
     )
+
+
+def _delete_account_after_terminal_session_refresh(
+    account_id: int,
+    error: Exception | str,
+) -> bool:
+    if not _is_explicitly_deleted_account_error(error):
+        return False
+    from infrastructure.accounts_repository import AccountsRepository
+
+    return bool(AccountsRepository().delete(int(account_id or 0)))
 
 
 def _subscription_proxy_candidates(
@@ -1140,8 +1139,8 @@ class WorkbenchesService:
             status="started",
             message="已提交省流无头重新登录，正在获取新的 AT 和 Session",
         )
-        profile = self.repository.get_profile("kakao")
-        config = canonical_kakao_config(dict((profile or {}).get("config") or {}))
+        profile = self.repository.get_profile("register")
+        config = dict((profile or {}).get("config") or {})
 
         class ActionLogger:
             @staticmethod
@@ -1163,21 +1162,39 @@ class WorkbenchesService:
                 logger=ActionLogger(),
             )
         except Exception as exc:
+            deleted = _delete_account_after_terminal_session_refresh(
+                normalized_account_id,
+                exc,
+            )
             self._record_account_action(
                 normalized_account_id,
                 action_id=action_id,
                 action="session_refresh",
                 status="failed",
                 message=f"重新获取 AT/Session 失败：{exc}",
-                details={"error_type": type(exc).__name__},
+                details={"error_type": type(exc).__name__, "deleted": deleted},
             )
             raise ValueError(f"重新获取 AT/Session 失败：{exc}") from exc
 
+        subscription_result = self._verify_subscription_after_session_refresh(
+            normalized_account_id,
+        )
         details = {
             "driver": str(refreshed.get("driver") or "headless_low_traffic"),
             "refreshed_at": str(refreshed.get("refreshed_at") or ""),
             "token_changed": bool(refreshed.get("token_changed")),
+            **subscription_result,
         }
+        if details.get("deleted"):
+            return {
+                "ok": False,
+                "account_id": normalized_account_id,
+                "email": email,
+                "error": str(details.get("subscription_error") or "账号已删除"),
+                "error_type": "SubscriptionVerificationError",
+                "at_refreshed": True,
+                **details,
+            }
         self._record_account_action(
             normalized_account_id,
             action_id=action_id,
@@ -1193,70 +1210,83 @@ class WorkbenchesService:
             **details,
         }
 
-    def _run_account_session_refresh(
+    def _verify_subscription_after_session_refresh(
         self,
+        account_id: int,
         *,
-        account_id: int,
-        email: str,
-        action_id: str,
-        config: dict[str, Any],
-    ) -> None:
-        class ActionLogger:
-            @staticmethod
-            def log(*_args, **_kwargs):
-                return None
-
-            @staticmethod
-            def is_cancel_requested() -> bool:
-                return False
-
+        task_logger: Any = None,
+    ) -> dict[str, Any]:
+        normalized_account_id = int(account_id or 0)
+        if task_logger:
+            task_logger.log(
+                "新的 AT 已入库，正在继续验证 Free / Plus / Team 订阅",
+                event_type="state",
+                detail={
+                    "stage": "session_refresh_subscription_verify",
+                    "account_id": normalized_account_id,
+                },
+            )
         try:
-            from application.workbench_pipeline import _refresh_chatgpt_session_headless
-
-            refreshed = _refresh_chatgpt_session_headless(
-                account_id=account_id,
-                email=email,
-                config=config,
-                run_item_id=0,
-                logger=ActionLogger(),
-            )
+            verified = self.verify_account_subscription(normalized_account_id)
         except Exception as exc:
-            self._record_account_action(
-                account_id,
-                action_id=action_id,
-                action="session_refresh",
-                status="failed",
-                message=f"Refresh AT/Session failed: {exc}",
-                details={"error_type": type(exc).__name__},
+            error_code = str(
+                getattr(exc, "error_code", "") or "subscription_verify_failed"
             )
-            return
+            error_text = str(exc)[:1000]
+            if task_logger:
+                task_logger.log(
+                    f"新 AT 已获取，但订阅验证失败：{error_text}",
+                    level="warning",
+                    event_type="state",
+                    detail={
+                        "stage": "session_refresh_subscription_failed",
+                        "account_id": normalized_account_id,
+                        "error_code": error_code,
+                    },
+                )
+            return {
+                "subscription_verified": False,
+                "subscription_error": error_text,
+                "subscription_error_code": error_code,
+                "subscription_checked_at": "",
+                "plan": "",
+                "plan_name": "",
+                "deleted": error_code == "account_deleted",
+            }
 
-        details = {
-            "driver": str(refreshed.get("driver") or "headless_low_traffic"),
-            "refreshed_at": str(refreshed.get("refreshed_at") or ""),
-            "token_changed": bool(refreshed.get("token_changed")),
+        plan = str(verified.get("plan") or "").strip().lower()
+        plan_name = str(verified.get("plan_name") or plan.title()).strip()
+        checked_at = str(verified.get("checked_at") or "")
+        if task_logger:
+            task_logger.log(
+                f"新 AT 订阅验证完成：{plan_name or plan or 'Unknown'}",
+                level="success",
+                event_type="state",
+                detail={
+                    "stage": "session_refresh_subscription_ready",
+                    "account_id": normalized_account_id,
+                    "plan": plan,
+                    "checked_at": checked_at,
+                },
+            )
+        return {
+            "subscription_verified": True,
+            "subscription_error": "",
+            "subscription_error_code": "",
+            "subscription_checked_at": checked_at,
+            "plan": plan,
+            "plan_name": plan_name,
+            "checked_at": checked_at,
+            "deleted": False,
         }
-        self._record_account_action(
-            account_id,
-            action_id=action_id,
-            action="session_refresh",
-            status="succeeded",
-            message="Access token and session refreshed successfully",
-            details=details,
-        )
 
-    @staticmethod
-    def _clear_account_session_refresh(
+    def run_account_session_refresh_task(
+        self,
         account_id: int,
+        *,
         action_id: str,
-        future: Future,
-    ) -> None:
-        with _SESSION_REFRESH_LOCK:
-            current = _SESSION_REFRESH_FUTURES.get(account_id)
-            if current and current[0] == action_id and current[1] is future:
-                _SESSION_REFRESH_FUTURES.pop(account_id, None)
-
-    def queue_account_session_refresh(self, account_id: int) -> dict[str, Any]:
+        task_logger: Any = None,
+    ) -> dict[str, Any]:
         normalized_account_id = int(account_id or 0)
         if normalized_account_id <= 0:
             raise ValueError("Invalid account ID")
@@ -1268,57 +1298,123 @@ class WorkbenchesService:
                 raise ValueError("Only ChatGPT accounts support session refresh")
             email = str(model.email or "").strip()
 
-        profile = self.repository.get_profile("kakao")
-        config = canonical_kakao_config(dict((profile or {}).get("config") or {}))
-        with _SESSION_REFRESH_LOCK:
-            current = _SESSION_REFRESH_FUTURES.get(normalized_account_id)
-            if current and not current[1].done():
-                return {
-                    "ok": True,
-                    "accepted": True,
-                    "already_running": True,
-                    "status": "started",
-                    "account_id": normalized_account_id,
-                    "email": email,
-                    "action_id": current[0],
-                }
-            if current:
-                _SESSION_REFRESH_FUTURES.pop(normalized_account_id, None)
+        profile = self.repository.get_profile("register")
+        config = dict((profile or {}).get("config") or {})
+        if task_logger:
+            task_logger.set_subtask(f"account_{normalized_account_id}", email)
+            task_logger.set_current_email(email)
 
-            action_id = f"refresh_session_{uuid.uuid4().hex[:12]}"
+        class ActionLogger:
+            @staticmethod
+            def log(message: str, *args, **kwargs):
+                if task_logger:
+                    task_logger.log(str(message), *args, **kwargs)
+
+            @staticmethod
+            def is_cancel_requested() -> bool:
+                return bool(task_logger and task_logger.is_cancel_requested())
+
+        try:
+            from application.workbench_pipeline import _refresh_chatgpt_session_headless
+
+            refreshed = _refresh_chatgpt_session_headless(
+                account_id=normalized_account_id,
+                email=email,
+                config=config,
+                run_item_id=0,
+                logger=ActionLogger(),
+            )
+        except Exception as exc:
+            deleted = _delete_account_after_terminal_session_refresh(
+                normalized_account_id,
+                exc,
+            )
             self._record_account_action(
                 normalized_account_id,
                 action_id=action_id,
                 action="session_refresh",
-                status="started",
-                message="Refresh AT/Session queued and running in background",
+                status="failed",
+                message=f"Refresh AT/Session failed: {exc}",
+                details={
+                    "error_type": type(exc).__name__,
+                    "deleted": deleted,
+                },
             )
-            future = _SESSION_REFRESH_EXECUTOR.submit(
-                self._run_account_session_refresh,
-                account_id=normalized_account_id,
-                email=email,
-                action_id=action_id,
-                config=config,
-            )
-            _SESSION_REFRESH_FUTURES[normalized_account_id] = (action_id, future)
-            future.add_done_callback(
-                lambda done, queued_account_id=normalized_account_id, queued_action_id=action_id: self._clear_account_session_refresh(
-                    queued_account_id,
-                    queued_action_id,
-                    done,
-                )
-            )
+            result = {
+                "ok": False,
+                "account_id": normalized_account_id,
+                "email": email,
+                "action_id": action_id,
+                "error": str(exc)[:1000],
+                "error_type": type(exc).__name__,
+                "deleted": deleted,
+            }
+            if task_logger:
+                task_logger.clear_current_email()
+                task_logger.clear_subtask()
+            return result
+
+        subscription_result = self._verify_subscription_after_session_refresh(
+            normalized_account_id,
+            task_logger=task_logger,
+        )
+        if task_logger:
+            task_logger.clear_current_email()
+            task_logger.clear_subtask()
+        details = {
+            "driver": str(refreshed.get("driver") or "headless_low_traffic"),
+            "refreshed_at": str(refreshed.get("refreshed_at") or ""),
+            "token_changed": bool(refreshed.get("token_changed")),
+            **subscription_result,
+        }
+        if details.get("deleted"):
+            return {
+                "ok": False,
+                "account_id": normalized_account_id,
+                "email": email,
+                "action_id": action_id,
+                "error": str(details.get("subscription_error") or "Account deleted"),
+                "error_type": "SubscriptionVerificationError",
+                "at_refreshed": True,
+                **details,
+            }
+        action_message = (
+            "Access token/session refreshed; subscription verified: "
+            f"{details.get('plan_name') or details.get('plan')}"
+            if details.get("subscription_verified")
+            else "Access token/session refreshed; subscription verification failed"
+        )
+        self._record_account_action(
+            normalized_account_id,
+            action_id=action_id,
+            action="session_refresh",
+            status="succeeded",
+            message=action_message,
+            details=details,
+        )
         return {
             "ok": True,
-            "accepted": True,
-            "already_running": False,
-            "status": "started",
             "account_id": normalized_account_id,
             "email": email,
             "action_id": action_id,
+            **details,
         }
 
+    def queue_account_session_refresh(self, account_id: int) -> dict[str, Any]:
+        result = self.queue_account_session_refresh_batch([account_id])
+        items = list(result.get("items") or [])
+        if not items:
+            raise ValueError("Invalid account ID")
+        item = items[0]
+        if not item.get("ok"):
+            raise ValueError(str(item.get("error") or "Unable to queue session refresh"))
+        return item
+
     def queue_account_session_refresh_batch(self, account_ids: list[int]) -> dict[str, Any]:
+        with _SESSION_REFRESH_CREATE_LOCK:
+            return self._queue_account_session_refresh_batch(account_ids)
+
+    def _queue_account_session_refresh_batch(self, account_ids: list[int]) -> dict[str, Any]:
         """Queue headless AT/session refreshes for a deduplicated account list."""
         normalized_ids: list[int] = []
         seen: set[int] = set()
@@ -1332,20 +1428,112 @@ class WorkbenchesService:
                 normalized_ids.append(account_id)
 
         items: list[dict[str, Any]] = []
+        valid_emails: dict[int, str] = {}
+        active_by_account: dict[int, tuple[str, str]] = {}
+        with Session(engine) as session:
+            for account_id in normalized_ids:
+                model = session.get(AccountModel, account_id)
+                if model and str(model.platform or "").strip().lower() == "chatgpt":
+                    valid_emails[account_id] = str(model.email or "").strip()
+            active_tasks = session.exec(
+                select(TaskModel).where(
+                    TaskModel.type == "session_refresh",
+                    TaskModel.status.in_(
+                        ["pending", "claimed", "running", "cancel_requested"]
+                    ),
+                )
+            ).all()
+            for task in active_tasks:
+                payload = task.get_payload()
+                payload_ids = [
+                    int(value)
+                    for value in payload.get("ids") or []
+                    if int(value or 0) > 0
+                ]
+                action_map = dict(payload.get("action_ids") or {})
+                for account_id in payload_ids:
+                    action_id = str(
+                        action_map.get(str(account_id))
+                        or action_map.get(account_id)
+                        or ""
+                    )
+                    if account_id in normalized_ids and action_id:
+                        active_by_account[account_id] = (
+                            action_id,
+                            str(task.id or ""),
+                        )
+
+        queued_ids: list[int] = []
+        action_ids: dict[int, str] = {}
+        task_id = ""
         for account_id in normalized_ids:
-            try:
-                items.append(self.queue_account_session_refresh(account_id))
-            except ValueError as exc:
+            email = valid_emails.get(account_id)
+            if not email:
+                message = "Account does not exist or is not a ChatGPT account"
                 items.append(
                     {
                         "ok": False,
                         "accepted": False,
                         "account_id": account_id,
                         "status": "failed",
-                        "message": str(exc),
-                        "error": str(exc),
+                        "message": message,
+                        "error": message,
                     }
                 )
+                continue
+            if account_id in active_by_account:
+                active_action_id, active_task_id = active_by_account[account_id]
+                items.append(
+                    {
+                        "ok": True,
+                        "accepted": True,
+                        "already_running": True,
+                        "status": "started",
+                        "account_id": account_id,
+                        "email": email,
+                        "action_id": active_action_id,
+                        "task_id": active_task_id,
+                    }
+                )
+                continue
+            action_id = f"refresh_session_{uuid.uuid4().hex[:12]}"
+            queued_ids.append(account_id)
+            action_ids[account_id] = action_id
+            self._record_account_action(
+                account_id,
+                action_id=action_id,
+                action="session_refresh",
+                status="started",
+                message="Refresh AT/Session queued as a persistent background task",
+            )
+
+        if queued_ids:
+            from application.tasks import create_session_refresh_task
+            from services.task_runtime import task_runtime
+
+            task = create_session_refresh_task(queued_ids, action_ids, concurrency=4)
+            task_id = str(task.get("task_id") or task.get("id") or "")
+            for account_id in queued_ids:
+                items.append(
+                    {
+                        "ok": True,
+                        "accepted": True,
+                        "already_running": False,
+                        "status": "started",
+                        "account_id": account_id,
+                        "email": valid_emails[account_id],
+                        "action_id": action_ids[account_id],
+                        "task_id": task_id,
+                    }
+                )
+            task_runtime.wake_up()
+
+        order = {account_id: index for index, account_id in enumerate(normalized_ids)}
+        items.sort(
+            key=lambda item: order.get(
+                int(item.get("account_id") or 0), len(order)
+            )
+        )
 
         return {
             "ok": True,
@@ -1395,6 +1583,16 @@ class WorkbenchesService:
             "refreshed_at": str(details.get("refreshed_at") or ""),
             "token_changed": bool(details.get("token_changed")),
             "error_type": str(details.get("error_type") or ""),
+            "subscription_verified": details.get("subscription_verified"),
+            "subscription_error": str(details.get("subscription_error") or ""),
+            "subscription_error_code": str(
+                details.get("subscription_error_code") or ""
+            ),
+            "subscription_checked_at": str(
+                details.get("subscription_checked_at") or ""
+            ),
+            "plan": str(details.get("plan") or ""),
+            "plan_name": str(details.get("plan_name") or ""),
         }
 
     @staticmethod
@@ -1485,8 +1683,8 @@ class WorkbenchesService:
                 error_code="missing_access_token",
             )
 
-        profile = self.repository.get_profile("kakao")
-        config = canonical_kakao_config(dict((profile or {}).get("config") or {}))
+        profile = self.repository.get_profile("register")
+        config = dict((profile or {}).get("config") or {})
         from application.workbench_pipeline import _mark_account_subscription, _resolve_local_proxy
 
         account_overview = (

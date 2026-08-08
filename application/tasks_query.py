@@ -43,12 +43,16 @@ class TasksQueryService:
     @staticmethod
     def _serialize(item) -> dict:
         current_emails = list(item.result.get("current_emails") or [])
+        terminal_statuses = {"succeeded", "failed", "interrupted", "cancelled"}
+        active_statuses = {"pending", "claimed", "running", "cancel_requested"}
         return {
             "id": item.id,
             "task_id": item.id,
             "type": item.type,
             "platform": item.platform,
             "status": item.status,
+            "terminal": item.status in terminal_statuses,
+            "cancellable": item.status in active_statuses,
             "progress": item.progress.label,
             "progress_detail": {
                 "current": item.progress.current,
@@ -66,5 +70,6 @@ class TasksQueryService:
             "updated_at": serialize_datetime(item.updated_at),
             "current_email": str(item.result.get("current_email") or (current_emails[0].get("email") if current_emails else "")),
             "current_emails": current_emails,
+            "data": item.result.get("data"),
             "result": item.result,
         }

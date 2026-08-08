@@ -124,6 +124,7 @@ def test_refresh_account_session_endpoint_uses_headless_refresh_service(client, 
             "accepted": True,
             "status": "started",
             "action_id": "refresh_session_test",
+            "task_id": "task_session_refresh_test",
             "account_id": account_id,
             "email": "refresh@example.com",
         },
@@ -134,6 +135,7 @@ def test_refresh_account_session_endpoint_uses_headless_refresh_service(client, 
     assert response.status_code == 202
     assert response.json()["account_id"] == 42
     assert response.json()["action_id"] == "refresh_session_test"
+    assert response.json()["task_id"] == "task_session_refresh_test"
     assert "access_token" not in response.json()
 
 
@@ -180,6 +182,7 @@ def test_refresh_account_session_batch_endpoint_forwards_ids(client, monkeypatch
                     "account_id": value,
                     "status": "started",
                     "action_id": f"action-{value}",
+                    "task_id": "task-session-refresh-batch",
                 }
                 for value in ids
             ],
@@ -194,6 +197,7 @@ def test_refresh_account_session_batch_endpoint_forwards_ids(client, monkeypatch
     assert response.status_code == 202
     assert response.json()["total"] == 2
     assert [item["account_id"] for item in response.json()["items"]] == [42, 43]
+    assert all(item["task_id"] == "task-session-refresh-batch" for item in response.json()["items"])
 
 
 def test_repository_creates_run_parent_before_items_with_foreign_keys(monkeypatch, tmp_path):

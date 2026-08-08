@@ -57,6 +57,7 @@ type ActivityItem = {
   level: BadgeVariant
   message: string
   time: string
+  details?: string[]
 }
 type SubscriptionScanState = {
   running: boolean
@@ -75,6 +76,9 @@ type SessionRefreshScanState = {
   total: number
   succeeded: number
   failed: number
+  subscriptionSucceeded: number
+  subscriptionFailed: number
+  plans: { free: number; plus: number; team: number }
   currentEmail: string
 }
 type MailStatus = 'all' | 'available' | 'used' | 'failed' | 'disabled'
@@ -83,6 +87,7 @@ type CodexExportStatus = 'all' | 'exported' | 'unexported'
 
 const PAGE_SIZE = 100
 const ACCOUNT_SORT_STORAGE_KEY = 'account-tools-sort-by'
+const SESSION_REFRESH_STORAGE_KEY = 'account-tools-session-refresh-tasks'
 
 function mailboxItemKey(item: any): string {
   return `${String(item?.source || '')}:${String(item?.id || '')}:${String(item?.email || '').toLowerCase()}`
@@ -120,8 +125,8 @@ const MODE_META = {
     icon: ListFilter,
     titleZh: '账号筛选',
     titleEn: 'Account filters',
-    descriptionZh: '独立查看套餐、有效性、订阅验证和 Codex 补跑状态。',
-    descriptionEn: 'Review plan, validity, subscription verification, and Codex follow-up state in one directory.',
+    descriptionZh: '独立查看套餐、AT 有效性、订阅验证和 Codex 补跑状态。',
+    descriptionEn: 'Review plan, AT validity, subscription verification, and Codex follow-up state in one directory.',
   },
   import: {
     icon: MailPlus,
@@ -209,6 +214,41 @@ function errorMessage(error: unknown) {
   }
 }
 
+function sanitizeActivityDetail(value: unknown) {
+  return String(value || '')
+    .replace(/(https?:\/\/)[^/@\s]+@/gi, '$1***@')
+    .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer ***')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 800)
+}
+
+function failedTaskDetails(items: any[], language: string, extraErrors: unknown[] = []) {
+  const seen = new Set<string>()
+  const details = items
+    .filter((item) => item?.ok === false || item?.subscription_verified === false || String(item?.status || '').toLowerCase() === 'failed')
+    .map((item) => {
+      const account = String(item?.email || (item?.account_id ? `#${item.account_id}` : '') || text(language, '未知账号', 'Unknown account'))
+      const subscriptionFailure = item?.subscription_verified === false && item?.ok !== false
+      const reason = sanitizeActivityDetail(item?.subscription_error || item?.error || item?.message || item?.subscription_error_code || item?.error_code || item?.error_type || text(language, '未返回失败原因', 'No failure reason returned'))
+      const prefix = subscriptionFailure ? text(language, '订阅验证失败：', 'Subscription verification failed: ') : ''
+      return `${account}：${prefix}${reason}`
+    })
+    .filter((detail) => {
+      if (seen.has(detail)) return false
+      seen.add(detail)
+      return true
+    })
+  if (details.length > 0) return details
+  extraErrors.forEach((value) => {
+    const reason = sanitizeActivityDetail(value)
+    if (!reason || seen.has(reason) || details.some((detail) => detail.includes(reason))) return
+    seen.add(reason)
+    details.push(`${text(language, '任务', 'Task')}：${reason}`)
+  })
+  return details
+}
+
 function ActionLog({ items, language }: { items: ActivityItem[]; language: string }) {
   return (
     <Card className="p-0">
@@ -228,7 +268,19 @@ function ActionLog({ items, language }: { items: ActivityItem[]; language: strin
         ) : items.slice(0, 6).map((item) => (
           <div key={item.id} className="flex items-start gap-3 px-5 py-3 text-sm">
             {item.level === 'success' ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" /> : item.level === 'danger' ? <XCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-500" /> : item.level === 'warning' ? <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" /> : <Clock3 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" />}
-            <div className="min-w-0 flex-1 text-[var(--text-secondary)]">{item.message}</div>
+            <div className="min-w-0 flex-1 text-[var(--text-secondary)]">
+              <div>{item.message}</div>
+              {item.details?.length ? (
+                <details className="mt-2 rounded-lg border border-amber-500/20 bg-amber-500/10 px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
+                  <summary className="cursor-pointer select-none font-medium">
+                    {text(language, `失败明细（${item.details.length}）`, `Failure details (${item.details.length})`)}
+                  </summary>
+                  <div className="mt-2 max-h-40 space-y-1.5 overflow-auto pr-1 font-mono">
+                    {item.details.map((detail, index) => <div key={`${index}-${detail}`} className="break-words">{index + 1}. {detail}</div>)}
+                  </div>
+                </details>
+              ) : null}
+            </div>
             <div className="shrink-0 font-mono text-xs text-[var(--text-muted)]">{item.time}</div>
           </div>
         ))}
@@ -393,6 +445,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const [subscriptionCheckCount, setSubscriptionCheckCount] = useState(50)
   const [subscriptionScan, setSubscriptionScan] = useState<SubscriptionScanState | null>(null)
   const [sessionRefreshScan, setSessionRefreshScan] = useState<SessionRefreshScanState | null>(null)
+  const [refreshingSessionIds, setRefreshingSessionIds] = useState<Set<string>>(() => new Set())
   const [subscriptionResults, setSubscriptionResults] = useState<Record<string, Record<string, any>>>({})
   const [exportFormat, setExportFormat] = useState<'cpa' | 'sub2api' | 'json'>('cpa')
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -432,6 +485,8 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const codexStatusById = useRef(new Map<string, string>())
   const exportableById = useRef(new Map<string, boolean>())
   const subscriptionMonitorTaskRef = useRef('')
+  const sessionMonitorTaskIdsRef = useRef<Set<string>>(new Set())
+  const sessionMonitorRunningRef = useRef(false)
   const requestPage = mode === 'codex' ? 1 : page
 
   useEffect(() => {
@@ -449,23 +504,25 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     setLoadError('')
   }, [mode])
 
-  const addActivity = useCallback((message: string, level: BadgeVariant = 'default') => {
+  const addActivity = useCallback((message: string, level: BadgeVariant = 'default', details: string[] = []) => {
     const id = Date.now() + Math.random()
     setActivity((current) => [{
       id,
       level,
       message,
       time: new Date().toLocaleTimeString(undefined, { hour12: false }),
+      details,
     }, ...current].slice(0, 20))
     return id
   }, [])
 
-  const updateActivity = useCallback((id: number, message: string, level: BadgeVariant = 'default') => {
+  const updateActivity = useCallback((id: number, message: string, level: BadgeVariant = 'default', details: string[] = []) => {
     setActivity((current) => current.map((item) => item.id === id ? {
       ...item,
       level,
       message,
       time: new Date().toLocaleTimeString(undefined, { hour12: false }),
+      details,
     } : item))
   }, [])
 
@@ -648,6 +705,102 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       : (selected.size ? Array.from(selected) : visibleIds).map(Number).filter(Number.isFinite)
   }
 
+  const persistSessionRefreshTasks = (taskIds: string[], total: number, accountIds: Array<string | number>) => {
+    let stored: any = {}
+    try {
+      const parsed = JSON.parse(localStorage.getItem(SESSION_REFRESH_STORAGE_KEY) || '{}')
+      stored = Array.isArray(parsed) ? { taskIds: parsed, total: 0, accountIds: [] } : parsed || {}
+    } catch {
+      stored = {}
+    }
+    const storedTaskIds = Array.isArray(stored.taskIds) ? stored.taskIds.map(String).filter(Boolean) : []
+    const storedAccountIds = Array.isArray(stored.accountIds) ? stored.accountIds.map(String).filter(Boolean) : []
+    const nextTaskIds = Array.from(new Set([...storedTaskIds, ...taskIds.map(String).filter(Boolean)]))
+    const nextAccountIds = Array.from(new Set([...storedAccountIds, ...accountIds.map(String).filter(Boolean)]))
+    const unknownStoredAccounts = Math.max(0, countValue(stored.total) - storedAccountIds.length)
+    const nextTotal = Math.max(countValue(total), unknownStoredAccounts + nextAccountIds.length)
+    localStorage.setItem(SESSION_REFRESH_STORAGE_KEY, JSON.stringify({ taskIds: nextTaskIds, total: nextTotal, accountIds: nextAccountIds }))
+    return { taskIds: nextTaskIds, total: nextTotal }
+  }
+
+  const monitorSessionRefreshTasks = async (taskIds: string[], activityId: number, expectedTotal: number, initialResults: any[] = []) => {
+    const normalizedTaskIds = Array.from(new Set(taskIds.filter(Boolean)))
+    if (!normalizedTaskIds.length) return
+    normalizedTaskIds.forEach((taskId) => sessionMonitorTaskIdsRef.current.add(taskId))
+    if (sessionMonitorRunningRef.current) return
+    sessionMonitorRunningRef.current = true
+    try {
+      const resultsById = new Map<string, any>()
+      initialResults.forEach((item: any, index: number) => {
+        const accountId = String(item?.account_id || `initial-${index}`)
+        resultsById.set(accountId, item)
+      })
+      while (true) {
+        const polledTaskIds = Array.from(sessionMonitorTaskIdsRef.current)
+        const tasks = await Promise.all(polledTaskIds.map(async (taskId) => {
+          try { return await apiFetch(`/tasks/${encodeURIComponent(taskId)}`) }
+          catch (error) { return { task_id: taskId, terminal: true, status: 'failed', error: errorMessage(error), data: { items: [] } } }
+        }))
+        tasks.forEach((task: any) => {
+          const data = task?.data && typeof task.data === 'object' ? task.data : task?.result?.data && typeof task.result.data === 'object' ? task.result.data : {}
+          for (const item of Array.isArray(data.items) ? data.items : []) {
+            const accountId = String(item?.account_id || '')
+            if (accountId) resultsById.set(accountId, item)
+          }
+        })
+        const resultCount = resultsById.size
+        const succeeded = Array.from(resultsById.values()).filter((item) => item?.ok).length
+        const failedItems = Array.from(resultsById.values()).filter((item) => item?.ok === false)
+        const subscriptionSucceeded = Array.from(resultsById.values()).filter((item) => item?.subscription_verified === true).length
+        const subscriptionFailedItems = Array.from(resultsById.values()).filter((item) => item?.subscription_verified === false)
+        const subscriptionFailed = subscriptionFailedItems.length
+        const plans = {
+          free: Array.from(resultsById.values()).filter((item) => item?.subscription_verified === true && String(item?.plan || '').toLowerCase() === 'free').length,
+          plus: Array.from(resultsById.values()).filter((item) => item?.subscription_verified === true && String(item?.plan || '').toLowerCase() === 'plus').length,
+          team: Array.from(resultsById.values()).filter((item) => item?.subscription_verified === true && String(item?.plan || '').toLowerCase() === 'team').length,
+        }
+        const taskTotal = tasks.reduce((sum: number, task: any) => sum + countValue(task?.progress_detail?.total), 0)
+        const total = Math.max(expectedTotal, taskTotal, resultCount)
+        const allPolledTerminal = tasks.every((task: any) => task?.terminal || ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(String(task?.status || '').toLowerCase()))
+        const completed = allPolledTerminal ? Math.max(resultCount, total) : resultCount
+        const failed = allPolledTerminal ? Math.max(failedItems.length, total - succeeded) : failedItems.length
+        const taskErrors = tasks.flatMap((task: any) => [
+          ...(Array.isArray(task?.errors) ? task.errors : []),
+          ...(task?.error ? [task.error] : []),
+        ])
+        const failureDetails = failedTaskDetails([...failedItems, ...subscriptionFailedItems], language, taskErrors)
+        const currentEmail = String(tasks.find((task: any) => task?.current_email)?.current_email || '')
+        setSessionRefreshScan({ running: tasks.some((task: any) => !task?.terminal && !['succeeded', 'failed', 'cancelled', 'interrupted'].includes(String(task?.status || '').toLowerCase())), completed, total, succeeded, failed, subscriptionSucceeded, subscriptionFailed, plans, currentEmail })
+        if (resultsById.size > 0) {
+          setRefreshingSessionIds((current) => {
+            const next = new Set(current)
+            resultsById.forEach((_item, accountId) => next.delete(accountId))
+            return next
+          })
+        }
+        setItems((current) => Array.from(resultsById.values()).reduce((accounts: any[], item: any) => {
+          const accountId = String(item?.account_id || '')
+          return accounts.map((account) => String(account?.id || '') === accountId ? { ...account, checked_at: item.checked_at ?? account.checked_at, validity_status: item.validity_status ?? account.validity_status, plan_state: item.plan_state ?? account.plan_state, plan_name: item.plan_name ?? account.plan_name } : account)
+        }, current))
+        updateActivity(activityId, text(language, `重新获取 AT：${completed}/${total}，AT 成功 ${succeeded}，AT 失败 ${failed}，订阅验证失败 ${subscriptionFailed}`, `Refreshing AT: ${completed}/${total}, ${succeeded} AT succeeded, ${failed} AT failed, ${subscriptionFailed} subscription checks failed`), 'default', failureDetails)
+        const allTrackedPolled = Array.from(sessionMonitorTaskIdsRef.current).every((taskId) => polledTaskIds.includes(taskId))
+        if (allPolledTerminal && allTrackedPolled) {
+          localStorage.removeItem(SESSION_REFRESH_STORAGE_KEY)
+          sessionMonitorTaskIdsRef.current.clear()
+          setRefreshingSessionIds(new Set())
+          updateActivity(activityId, text(language, `重新获取 AT 完成：AT 成功 ${succeeded}/${total}${failed ? `，AT 失败 ${failed}` : ''}；套餐 Free ${plans.free}、Plus ${plans.plus}、Team ${plans.team}${subscriptionFailed ? `，验证失败 ${subscriptionFailed}` : ''}`, `AT refresh finished: ${succeeded}/${total} AT succeeded${failed ? `, ${failed} AT failed` : ''}; plans Free ${plans.free}, Plus ${plans.plus}, Team ${plans.team}${subscriptionFailed ? `, ${subscriptionFailed} checks failed` : ''}`), failed || subscriptionFailed ? 'warning' : 'success', failureDetails)
+          await loadAccounts({ quiet: true })
+          return
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 1000))
+      }
+    } catch (error) {
+      updateActivity(activityId, errorMessage(error), 'danger')
+    } finally {
+      sessionMonitorRunningRef.current = false
+    }
+  }
+
   const refreshSessions = async (scope: 'selection' | 'page_prefix' = 'selection') => {
     const ids = Array.from(new Set(accountIdsForScope(scope).filter((id) => id > 0)))
     if (ids.length === 0) {
@@ -655,51 +808,33 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       return
     }
     const activityId = addActivity(text(language, `重新获取 AT：0/${ids.length}`, `Refreshing AT: 0/${ids.length}`), 'default')
-    const emailById = new Map(items.map((item) => [String(item?.id || ''), String(item?.email || item?.id || '')]))
-    setSessionRefreshScan({ running: true, completed: 0, total: ids.length, succeeded: 0, failed: 0, currentEmail: '' })
-    setBusyAction('refresh-session')
+    setRefreshingSessionIds((current) => new Set([...current, ...ids.map(String)]))
+    setSessionRefreshScan({ running: true, completed: 0, total: ids.length, succeeded: 0, failed: 0, subscriptionSucceeded: 0, subscriptionFailed: 0, plans: { free: 0, plus: 0, team: 0 }, currentEmail: '' })
     try {
-      const response = await apiFetch('/workbenches/accounts/session/refresh-batch', {
-        method: 'POST',
-        body: JSON.stringify({ ids }),
-      })
+      const response = await apiFetch('/workbenches/accounts/session/refresh-batch', { method: 'POST', body: JSON.stringify({ ids }) })
       const entries = Array.isArray(response?.items) ? response.items : []
-      const pending = entries.filter((item: any) => item?.action_id && !['succeeded', 'failed'].includes(String(item?.status || '').toLowerCase()))
-      let completed = entries.length - pending.length
-      let succeeded = entries.filter((item: any) => String(item?.status || '').toLowerCase() === 'succeeded').length
-      let failed = entries.filter((item: any) => String(item?.status || '').toLowerCase() === 'failed').length
-      const updateProgress = (currentEmail = '') => {
-        setSessionRefreshScan({ running: pending.length > 0, completed, total: ids.length, succeeded, failed, currentEmail })
-        updateActivity(activityId, text(language, `重新获取 AT：${completed}/${ids.length}，成功 ${succeeded}，失败 ${failed}`, `Refreshing AT: ${completed}/${ids.length}, ${succeeded} succeeded, ${failed} failed`), pending.length ? 'default' : failed ? 'warning' : 'success')
+      const taskIds = entries.map((item: any) => String(item?.task_id || '')).filter(Boolean)
+      const immediateFailed = entries.filter((item: any) => item?.status === 'failed')
+      if (immediateFailed.length) setSessionRefreshScan((current) => current ? { ...current, completed: immediateFailed.length, failed: immediateFailed.length } : current)
+      if (!taskIds.length) {
+        setRefreshingSessionIds((current) => {
+          const next = new Set(current)
+          ids.forEach((id) => next.delete(String(id)))
+          return next
+        })
+        updateActivity(activityId, text(language, `重新获取 AT 完成：失败 ${immediateFailed.length}`, `AT refresh finished: ${immediateFailed.length} failed`), immediateFailed.length ? 'warning' : 'success', failedTaskDetails(immediateFailed, language))
+        return
       }
-      updateProgress()
-      while (pending.length > 0) {
-        const results = await Promise.all(pending.map(async (item: any) => {
-          try {
-            return await apiFetch(`/workbenches/accounts/${encodeURIComponent(item.account_id)}/session/refresh/${encodeURIComponent(item.action_id)}`)
-          } catch (error) {
-            return { status: 'failed', message: errorMessage(error), account_id: item.account_id }
-          }
-        }))
-        for (let index = pending.length - 1; index >= 0; index -= 1) {
-          const result = results[index]
-          if (!['succeeded', 'failed'].includes(String(result?.status || '').toLowerCase())) continue
-          const [item] = pending.splice(index, 1)
-          completed += 1
-          if (String(result.status).toLowerCase() === 'succeeded') succeeded += 1
-          else failed += 1
-          updateProgress(emailById.get(String(item.account_id)) || String(item.account_id))
-        }
-        if (pending.length > 0) await new Promise((resolve) => window.setTimeout(resolve, 1000))
-      }
-      setSessionRefreshScan((current) => current ? { ...current, running: false, completed: ids.length, currentEmail: '' } : current)
-      await loadAccounts({ quiet: true })
+      persistSessionRefreshTasks(taskIds, ids.length, ids)
+      await monitorSessionRefreshTasks(taskIds, activityId, ids.length, immediateFailed)
     } catch (error) {
-      const message = errorMessage(error)
-      setSessionRefreshScan((current) => current ? { ...current, running: false, failed: current.failed + 1 } : current)
-      updateActivity(activityId, message, 'danger')
-    } finally {
-      setBusyAction('')
+      setRefreshingSessionIds((current) => {
+        const next = new Set(current)
+        ids.forEach((id) => next.delete(String(id)))
+        return next
+      })
+      updateActivity(activityId, errorMessage(error), 'danger')
+      setSessionRefreshScan((current) => current ? { ...current, running: false } : current)
     }
   }
 
@@ -721,6 +856,12 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       plus: countValue(data.plans?.plus),
       team: countValue(data.plans?.team),
     }
+    const failureDetails = failedTaskDetails(taskItems, language, [
+      ...(Array.isArray(task?.errors) ? task.errors : []),
+      ...(task?.error ? [task.error] : []),
+    ])
+    const taskTerminal = Boolean(task?.terminal) || ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(String(task?.status || '').toLowerCase())
+    const progressComplete = total > 0 && completed >= total
     if (taskItems.length > 0) {
       setSubscriptionResults((current) => {
         const next = { ...current }
@@ -740,10 +881,10 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     }
     if (mode === 'filter') {
       const bannedEmails = taskItems.filter((item: any) => item?.error_code === 'unauthorized' && item?.email).map((item: any) => String(item.email))
-      setSubscriptionScan({ running: !Boolean(task?.terminal), completed, total, success, failed, unauthorized, plans, currentEmail: String(task?.current_email || ''), bannedEmails })
+      setSubscriptionScan({ running: !(taskTerminal || progressComplete), completed, total, success, failed, unauthorized, plans, currentEmail: taskTerminal || progressComplete ? '' : String(task?.current_email || ''), bannedEmails })
     }
-    updateActivity(activityId, text(language, `套餐刷新中：${completed}/${total}，成功 ${success}，失败 ${failed}`, `Plan refresh in progress: ${completed}/${total}, ${success} succeeded, ${failed} failed`), 'default')
-    return { total, completed, success, failed, unauthorized, plans, items: taskItems }
+    updateActivity(activityId, text(language, `套餐刷新中：${completed}/${total}，成功 ${success}，失败 ${failed}`, `Plan refresh in progress: ${completed}/${total}, ${success} succeeded, ${failed} failed`), 'default', failureDetails)
+    return { total, completed, success, failed, unauthorized, plans, items: taskItems, failureDetails, terminal: taskTerminal || progressComplete }
   }
 
   const monitorSubscriptionTask = async (taskId: string, activityId: number, expectedTotal: number) => {
@@ -754,10 +895,10 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       while (true) {
         const task = await apiFetch(`/tasks/${encodeURIComponent(taskId)}`)
         const summary = applySubscriptionTask(task, activityId, expectedTotal)
-        if (task?.terminal || ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(String(task?.status || '').toLowerCase())) {
+        if (summary.terminal) {
           localStorage.removeItem('account-tools-subscription-task')
           const failed = summary.failed || Math.max(0, summary.total - summary.success)
-          updateActivity(activityId, text(language, `套餐刷新完成：成功 ${summary.success}/${summary.total}${failed ? `，失败 ${failed}` : ''}${summary.unauthorized ? `，401 封禁并剔除 ${summary.unauthorized}` : ''}`, `Plan refresh finished: ${summary.success}/${summary.total} succeeded${failed ? `, ${failed} failed` : ''}${summary.unauthorized ? `, ${summary.unauthorized} banned and excluded` : ''}`), failed ? 'warning' : 'success')
+          updateActivity(activityId, text(language, `套餐刷新完成：成功 ${summary.success}/${summary.total}${failed ? `，失败 ${failed}` : ''}${summary.unauthorized ? `，401 封禁并剔除 ${summary.unauthorized}` : ''}`, `Plan refresh finished: ${summary.success}/${summary.total} succeeded${failed ? `, ${failed} failed` : ''}${summary.unauthorized ? `, ${summary.unauthorized} banned and excluded` : ''}`), failed ? 'warning' : 'success', summary.failureDetails)
           await loadAccounts({ quiet: true })
           return
         }
@@ -807,6 +948,24 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     void monitorSubscriptionTask(taskId, activityId, 0)
   }, [mode])
 
+  useEffect(() => {
+    if (mode !== 'filter') return
+    let taskIds: string[] = []
+    try {
+      const parsed = JSON.parse(localStorage.getItem(SESSION_REFRESH_STORAGE_KEY) || '[]')
+      taskIds = (Array.isArray(parsed) ? parsed : parsed?.taskIds || []).map((value: unknown) => String(value || '')).filter(Boolean)
+      const expectedTotal = countValue(Array.isArray(parsed) ? 0 : parsed?.total)
+      const restoredAccountIds = Array.isArray(parsed) ? [] : parsed?.accountIds || []
+      if (restoredAccountIds.length) setRefreshingSessionIds(new Set(restoredAccountIds.map((value: unknown) => String(value || '')).filter(Boolean)))
+      if (!taskIds.length) return
+      const activityId = addActivity(text(language, '恢复后台 AT 刷新进度…', 'Resuming background AT refresh…'), 'default')
+      void monitorSessionRefreshTasks(taskIds, activityId, expectedTotal)
+      return
+    } catch {
+      taskIds = []
+    }
+  }, [mode])
+
   const copySelectedAccessTokens = async () => {
     const ids = Array.from(selected).map(Number).filter(Number.isFinite)
     if (ids.length === 0) return
@@ -854,11 +1013,21 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const refreshAccountSession = async (item: any) => {
     const id = Number(item?.id || 0)
     if (!id) return
-    setBusyAction(`refresh-session-${id}`)
+    const accountKey = String(id)
+    setRefreshingSessionIds((current) => new Set(current).add(accountKey))
+    let persistentTask = false
     try {
       let response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(id)}/session/refresh`, { method: 'POST' })
       const actionId = String(response?.action_id || '')
       if (!actionId) throw new Error(text(language, '重新获取 AT 未返回任务编号。', 'The AT refresh did not return an action ID.'))
+      const taskId = String(response?.task_id || '')
+      if (taskId) {
+        persistentTask = true
+        const activityId = addActivity(text(language, `${item?.email || id} 正在重新获取 AT…`, `${item?.email || id} is refreshing its AT…`), 'default')
+        persistSessionRefreshTasks([taskId], 1, [id])
+        await monitorSessionRefreshTasks([taskId], activityId, 1)
+        return
+      }
       while (!['succeeded', 'failed'].includes(String(response?.status || '').toLowerCase())) {
         await new Promise((resolve) => window.setTimeout(resolve, 1000))
         response = await apiFetch(`/workbenches/accounts/${encodeURIComponent(id)}/session/refresh/${encodeURIComponent(actionId)}`)
@@ -871,7 +1040,13 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     } catch (error) {
       addActivity(errorMessage(error), 'danger')
     } finally {
-      setBusyAction('')
+      if (!persistentTask) {
+        setRefreshingSessionIds((current) => {
+          const next = new Set(current)
+          next.delete(accountKey)
+          return next
+        })
+      }
     }
   }
 
@@ -1301,7 +1476,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         <option value="plus">Plus</option><option value="free">Free</option><option value="unknown">Unknown</option>
       </select>
       <select value={filters.validity} onChange={(event) => updateFilter('validity', event.target.value)} className="control-surface h-11 text-[15px]">
-        <option value="">{text(language, '全部有效性', 'All validity')}</option>
+        <option value="">{text(language, '全部 AT 有效性', 'All AT validity')}</option>
         <option value="valid">{text(language, '有效', 'Valid')}</option><option value="invalid">{text(language, '失效', 'Invalid')}</option><option value="unknown">Unknown</option>
       </select>
       {!compact ? <select value={filters.subscriptionStatus} onChange={(event) => updateFilter('subscriptionStatus', event.target.value)} className="control-surface h-11 text-[15px]">
@@ -1351,12 +1526,13 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       </div>
       <div className="max-h-[620px] overflow-auto">
         {loadError ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-red-500"><AlertCircle className="h-4 w-4" />{loadError}</div> : loading && items.length === 0 ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Loader2 className="h-4 w-4 animate-spin" />{text(language, '正在读取账号库…', 'Loading account library…')}</div> : directoryItems.length === 0 ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Inbox className="h-4 w-4" />{text(language, '没有符合当前筛选的账号。', 'No accounts match the current filters.')}</div> : (
-          <table className="w-full min-w-[1280px] text-sm">
+          <table className="w-full min-w-[1360px] text-sm">
             <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
               <tr className="border-b border-[var(--border)] text-left">
                 <th className="w-12 px-4 py-3"><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisible} className="checkbox-accent h-4 w-4" aria-label={text(language, '选择当前页', 'Select current page')} /></th>
                 <th className="px-4 py-3">{text(language, '账号', 'Account')}</th>
-                <th className="px-4 py-3">{text(language, '套餐 / 有效性', 'Plan / validity')}</th>
+                <th className="min-w-28 px-4 py-3">{text(language, '套餐', 'Plan')}</th>
+                <th className="min-w-28 px-4 py-3">{text(language, 'AT 有效性', 'AT validity')}</th>
                 <th className="min-w-52 px-4 py-3">{text(language, '订阅验证', 'Subscription check')}</th>
                 <th className="min-w-64 px-4 py-3">Codex</th>
                 <th className="min-w-48 px-4 py-3">{text(language, '凭证 / 导出', 'Credentials / export')}</th>
@@ -1376,7 +1552,8 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 const planIsPlus = String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus'
                 const codexTime = codex.finished_at || codex.updated_at || codex.started_at || codex.queued_at
                 const codexActive = ['queued', 'running'].includes(codexState.value)
-                const rowBusy = busyAction.endsWith(`-${id}`)
+                const sessionBusy = refreshingSessionIds.has(id)
+                const rowBusy = busyAction.endsWith(`-${id}`) || sessionBusy
                 const retryLabel = ['failed', 'cancelled', 'interrupted'].includes(codexState.value)
                 const accountExported = codex.export_status === 'exported' || countValue(codex.exported_count) > 0
                 const mailboxSource = String(item.mailbox_source || '').toLowerCase()
@@ -1389,8 +1566,11 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                       <div className="mt-1 font-mono text-xs text-[var(--text-muted)]">ID {id}</div>
                     </td>
                     <td className="px-4 py-3.5">
-                      <div className="flex flex-wrap gap-1.5"><Badge variant={planIsPlus ? 'success' : 'secondary'}>{planIsPlus ? 'Plus' : String(item.plan_state || 'unknown')}</Badge><Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge></div>
+                      <Badge variant={planIsPlus ? 'success' : 'secondary'}>{planIsPlus ? 'Plus' : String(item.plan_state || 'unknown')}</Badge>
                       <div className="mt-1.5 text-xs text-[var(--text-muted)]">{item.plan_name || '-'}</div>
+                    </td>
+                    <td className="px-4 py-3.5">
+                      <Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge>
                     </td>
                     <td className="px-4 py-3.5"><div className="flex items-center gap-1.5">{subscriptionResult.checking ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> : null}<Badge variant={subscriptionResult.checking ? 'warning' : subscriptionResult.ok ? String(subscriptionResult.plan || '').toLowerCase() === 'plus' ? 'success' : 'default' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionResult.ok ? String(subscriptionResult.plan || 'unknown') : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge></div>{subscriptionResult.checked_at ? <div className="mt-1.5 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}{subscriptionResult.error ? <div className="mt-1.5 max-w-64 whitespace-normal text-xs leading-5 text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}</td>
                     <td className="px-4 py-3.5">
@@ -1415,7 +1595,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                           <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
                             <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
                             <AccountActionMenuItem icon={busyAction === `verify-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />} title={text(language, '验证订阅', 'Verify subscription')} description={text(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!item.has_token || Boolean(busyAction)} onSelect={() => { void verifySubscription(item) }} />
-                            <AccountActionMenuItem icon={busyAction === `refresh-session-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} title={text(language, '重新获取 AT（无头登录）', 'Refresh AT (headless login)')} description={text(language, '无头登录并更新 AT、Session 与 Cookie', 'Headless sign-in updates the AT, session, and cookies')} tone="emerald" disabled={Boolean(busyAction)} onSelect={() => { void refreshAccountSession(item) }} />
+                            <AccountActionMenuItem icon={sessionBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} title={text(language, '重新获取 AT（无头登录）', 'Refresh AT (headless login)')} description={text(language, '无头登录并更新 AT、Session 与 Cookie', 'Headless sign-in updates the AT, session, and cookies')} tone="emerald" disabled={sessionBusy || Boolean(busyAction)} onSelect={() => { void refreshAccountSession(item) }} />
                             <AccountActionMenuItem icon={codexActive || busyAction === `codex-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : retryLabel ? <RotateCcw className="h-4 w-4" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? text(language, 'Codex 补跑中', 'Codex follow-up running') : retryLabel ? text(language, '重新补跑 Codex', 'Retry Codex follow-up') : text(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? text(language, '页面会自动刷新成功或失败结果', 'The page will refresh the result automatically') : text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={codexActive || Boolean(busyAction)} onSelect={() => { void submitCodex([Number(id)], retryLabel, `codex-${id}`) }} />
                             <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
                             <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '复制与导出', 'Copy and export')}</DropdownMenu.Label>
@@ -1514,7 +1694,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 <input type="checkbox" checked={asRegistered} onChange={(event) => setAsRegistered(event.target.checked)} className="mt-1 h-4 w-4 shrink-0 accent-[var(--accent)]" />
                 <span className="min-w-0">
                   <span className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">{text(language, '导入后默认视为“注册成功账号”', 'Import as registered accounts')}{asRegistered ? <CheckCircle2 className="h-4 w-4 text-emerald-500" /> : null}</span>
-                  <span className="mt-2 block text-sm leading-5 text-[var(--text-muted)]">{asRegistered ? text(language, '邮箱池标记为已用，导入后自动验证订阅并更新账号有效性。', 'Mailboxes are marked used, then subscription and account validity are verified automatically.') : text(language, '未勾选时导入未使用邮箱池，由注册工作台按顺序领取。', 'When unchecked, mailboxes enter the unused pool for registration jobs.')}</span>
+                  <span className="mt-2 block text-sm leading-5 text-[var(--text-muted)]">{asRegistered ? text(language, '邮箱池标记为已用，导入后自动验证订阅并更新 AT 有效性。', 'Mailboxes are marked used, then subscription and AT validity are verified automatically.') : text(language, '未勾选时导入未使用邮箱池，由注册工作台按顺序领取。', 'When unchecked, mailboxes enter the unused pool for registration jobs.')}</span>
                 </span>
               </div>
             </label>
@@ -1563,8 +1743,8 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
               ) : null}
               <Button type="button" variant="outline" onClick={() => { void refreshPlans('selection') }} disabled={Boolean(busyAction)}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '刷新套餐', 'Refresh plans')}</Button>
               {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshPlans('page_prefix') }} disabled={Boolean(busyAction) || visibleIds.length === 0}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '刷新当前页前 N 个', 'Refresh current page first N')}</Button> : null}
-              {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshSessions('selection') }} disabled={Boolean(busyAction)}>{busyAction === 'refresh-session' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '重新获取 AT（无头登录）', 'Refresh AT (headless login)')}</Button> : null}
-              {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshSessions('page_prefix') }} disabled={Boolean(busyAction) || visibleIds.length === 0}>{busyAction === 'refresh-session' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '重新获取当前页前 N 个 AT', 'Refresh AT for current page first N')}</Button> : null}
+              {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshSessions('selection') }} disabled={Boolean(busyAction) || Boolean(sessionRefreshScan?.running)}>{sessionRefreshScan?.running ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '重新获取 AT（无头登录）', 'Refresh AT (headless login)')}</Button> : null}
+              {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshSessions('page_prefix') }} disabled={Boolean(busyAction) || Boolean(sessionRefreshScan?.running) || visibleIds.length === 0}>{sessionRefreshScan?.running ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '重新获取当前页前 N 个 AT', 'Refresh AT for current page first N')}</Button> : null}
               {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void copySelectedAccessTokens() }} disabled={Boolean(busyAction) || selected.size === 0}>{busyAction === 'copy-selected-at' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Copy className="mr-2 h-4 w-4" />}{text(language, `复制已选 AT (${selected.size})`, `Copy selected AT (${selected.size})`)}</Button> : null}
             </div>
           </div>
@@ -1581,7 +1761,14 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
               <div className="h-2 overflow-hidden rounded-full bg-[var(--bg-input)]" role="progressbar" aria-valuemin={0} aria-valuemax={Math.max(1, sessionRefreshScan.total)} aria-valuenow={sessionRefreshScan.completed}>
                 <div className="h-full bg-[var(--accent)] transition-[width] duration-300" style={{ width: `${sessionRefreshScan.total ? Math.min(100, sessionRefreshScan.completed / sessionRefreshScan.total * 100) : 0}%` }} />
               </div>
-              <div className="flex flex-wrap gap-2"><Badge variant="success">{text(language, `成功 ${sessionRefreshScan.succeeded}`, `Succeeded ${sessionRefreshScan.succeeded}`)}</Badge><Badge variant={sessionRefreshScan.failed ? 'warning' : 'secondary'}>{text(language, `失败 ${sessionRefreshScan.failed}`, `Failed ${sessionRefreshScan.failed}`)}</Badge></div>
+              <div className="flex flex-wrap gap-2">
+                <Badge variant="success">{text(language, `AT 成功 ${sessionRefreshScan.succeeded}`, `AT succeeded ${sessionRefreshScan.succeeded}`)}</Badge>
+                <Badge variant={sessionRefreshScan.failed ? 'warning' : 'secondary'}>{text(language, `AT 失败 ${sessionRefreshScan.failed}`, `AT failed ${sessionRefreshScan.failed}`)}</Badge>
+                <Badge variant="secondary">Free {sessionRefreshScan.plans.free}</Badge>
+                <Badge variant="success">Plus {sessionRefreshScan.plans.plus}</Badge>
+                <Badge variant="default">Team {sessionRefreshScan.plans.team}</Badge>
+                <Badge variant={sessionRefreshScan.subscriptionFailed ? 'warning' : 'secondary'}>{text(language, `订阅验证失败 ${sessionRefreshScan.subscriptionFailed}`, `Subscription failed ${sessionRefreshScan.subscriptionFailed}`)}</Badge>
+              </div>
             </div>
           ) : null}
           {mode === 'filter' && subscriptionScan ? (

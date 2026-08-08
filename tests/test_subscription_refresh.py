@@ -71,7 +71,7 @@ def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
     stale_proxy = "http://stale.example:8080"
     pool_proxy = "http://pool.example:8080"
     WorkbenchesRepository().save_profile(
-        "kakao",
+        "register",
         {
             "registration_proxy_pool": f"{pool_proxy}\nhttp://pool-two.example:8080",
             "subscription_proxy_attempts": 3,
@@ -169,7 +169,7 @@ def test_account_list_filters_by_subscription_verification_state():
 def test_subscription_401_fails_without_refreshing_session(monkeypatch):
     account_id = _create_account("expired-token@example.com")
     WorkbenchesRepository().save_profile(
-        "kakao",
+        "register",
         {"registration_proxy_pool": "http://pool.example:8080"},
     )
     bridge_calls: list[str] = []
@@ -218,7 +218,7 @@ def test_subscription_401_fails_without_refreshing_session(monkeypatch):
 def test_explicitly_deactivated_subscription_check_deletes_account(monkeypatch):
     account_id = _create_account("deactivated@example.com")
     WorkbenchesRepository().save_profile(
-        "kakao",
+        "register",
         {"registration_proxy_pool": "http://pool.example:8080"},
     )
 
@@ -275,7 +275,7 @@ def test_free_subscription_refresh_recovers_invalid_lifecycle(monkeypatch):
         lambda _config: "http://127.0.0.1:7890",
     )
     WorkbenchesRepository().save_profile(
-        "kakao",
+        "register",
         {"registration_proxy_pool": "http://pool.example:8080"},
     )
 
@@ -316,7 +316,7 @@ def test_plus_subscription_refresh_recovers_invalid_lifecycle(monkeypatch):
         lambda _config: "http://127.0.0.1:7890",
     )
     WorkbenchesRepository().save_profile(
-        "kakao",
+        "register",
         {"registration_proxy_pool": "http://pool.example:8080"},
     )
 
@@ -365,7 +365,7 @@ def test_subscription_proxy_fallbacks_are_sampled_from_pool(monkeypatch):
 
 def test_subscription_route_failures_preserve_last_known_state(monkeypatch):
     WorkbenchesRepository().save_profile(
-        "kakao",
+        "register",
         {"registration_proxy_pool": "http://pool.example:8080"},
     )
     account_id = _create_account("preserve@example.com", plan="plus", validity="valid")
@@ -508,6 +508,8 @@ def test_import_subscription_verification_task_runs_with_ten_workers(monkeypatch
         assert stored.success_count == len(account_ids)
         assert stored.get_result()["data"]["success"] == len(account_ids)
         assert [item["account_id"] for item in stored.get_result()["data"]["items"]] == account_ids
+        assert stored.get_result()["current_email"] == ""
+        assert stored.get_result()["current_emails"] == []
 
 
 def test_bulk_subscription_refresh_streams_cumulative_progress(monkeypatch):

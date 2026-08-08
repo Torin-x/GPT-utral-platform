@@ -23,7 +23,10 @@ def test_task_logger_tracks_active_emails_per_registration_worker():
         "second@icloud.com",
     ]
     assert active["current_email"] == "first@icloud.com"
-    assert TasksQueryService().get_task(task_id)["current_emails"] == active["current_emails"]
+    queried = TasksQueryService().get_task(task_id)
+    assert queried["current_emails"] == active["current_emails"]
+    assert queried["terminal"] is False
+    assert queried["cancellable"] is True
 
     logger.clear_current_email()
     remaining = get_task(task_id)
@@ -36,3 +39,15 @@ def test_task_logger_tracks_active_emails_per_registration_worker():
     finished = get_task(task_id)
     assert finished["current_email"] == ""
     assert finished["current_emails"] == []
+
+    with Session(engine) as session:
+        task = session.get(TaskModel, task_id)
+        task.status = "succeeded"
+        task.set_result({"data": {"done": True}})
+        session.add(task)
+        session.commit()
+
+    terminal = TasksQueryService().get_task(task_id)
+    assert terminal["terminal"] is True
+    assert terminal["cancellable"] is False
+    assert terminal["data"] == {"done": True}
