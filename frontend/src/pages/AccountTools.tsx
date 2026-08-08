@@ -48,6 +48,8 @@ export type AccountToolMode = 'filter' | 'import' | 'codex'
 type BadgeVariant = 'default' | 'success' | 'warning' | 'danger' | 'secondary'
 type AccountSortBy =
   | 'id'
+  | 'created_at'
+  | 'recent_plus'
   | 'plan'
   | 'validity_status'
   | 'subscription_checked_at'
@@ -118,6 +120,8 @@ const EMPTY_FILTERS: AccountFilters = {
 function savedAccountSort(): Pick<AccountFilters, 'sortBy' | 'sortOrder'> {
   const knownSorts = new Set<AccountSortBy>([
     'id',
+    'created_at',
+    'recent_plus',
     'plan',
     'validity_status',
     'subscription_checked_at',
@@ -670,6 +674,16 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     })
   }
 
+  const setSortPreset = (sortBy: AccountSortBy) => {
+    const normalizedSortBy = (sortBy || 'id') as AccountSortBy
+    setPage(1)
+    setFilters((current) => {
+      const next = { ...current, sortBy: normalizedSortBy, sortOrder: 'desc' as AccountSortOrder }
+      localStorage.setItem(ACCOUNT_SORT_STORAGE_KEY, JSON.stringify({ sortBy: normalizedSortBy, sortOrder: next.sortOrder }))
+      return next
+    })
+  }
+
   const displayItems = useMemo(() => items.filter((item) => {
     if (mode === 'import') {
       const query = filters.search.trim().toLowerCase()
@@ -914,7 +928,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         if (summary.terminal) {
           localStorage.removeItem('account-tools-subscription-task')
           const failed = summary.failed || Math.max(0, summary.total - summary.success)
-          updateActivity(activityId, text(language, `套餐刷新完成：成功 ${summary.success}/${summary.total}${failed ? `，失败 ${failed}` : ''}${summary.unauthorized ? `，401 封禁并剔除 ${summary.unauthorized}` : ''}`, `Plan refresh finished: ${summary.success}/${summary.total} succeeded${failed ? `, ${failed} failed` : ''}${summary.unauthorized ? `, ${summary.unauthorized} banned and excluded` : ''}`), failed ? 'warning' : 'success', summary.failureDetails)
+          updateActivity(activityId, text(language, `套餐刷新完成：Free ${summary.plans.free}，Plus ${summary.plans.plus}，Team ${summary.plans.team}${summary.unauthorized ? `，AT 失效 ${summary.unauthorized}` : ''}${failed && failed !== summary.unauthorized ? `，其他失败 ${Math.max(0, failed - summary.unauthorized)}` : ''}`, `Plan refresh finished: Free ${summary.plans.free}, Plus ${summary.plans.plus}, Team ${summary.plans.team}${summary.unauthorized ? `, ${summary.unauthorized} AT invalid` : ''}${failed && failed !== summary.unauthorized ? `, ${Math.max(0, failed - summary.unauthorized)} other failures` : ''}`), failed ? 'warning' : 'success', summary.failureDetails)
           await loadAccounts({ quiet: true })
           return
         }
@@ -1506,7 +1520,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   }
 
   const renderFilterControls = (compact = false) => (
-    <div className={cn('grid gap-3', compact ? 'md:grid-cols-2 xl:grid-cols-4' : 'md:grid-cols-2 xl:grid-cols-5')}>
+    <div className={cn('grid gap-3', compact ? 'md:grid-cols-2 xl:grid-cols-4' : 'md:grid-cols-2 xl:grid-cols-6')}>
       <label className={cn('relative', compact ? 'xl:col-span-2' : 'xl:col-span-2')}>
         <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
         <input value={filters.search} onChange={(event) => updateFilter('search', event.target.value)} className="control-surface h-11 pl-10 text-[15px]" placeholder={text(language, '搜索邮箱或账号 ID', 'Search email or account ID')} />
@@ -1524,6 +1538,11 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         <option value="succeeded">{text(language, '成功', 'Succeeded')}</option>
         <option value="failed">{text(language, '失败', 'Failed')}</option>
         <option value="unverified">{text(language, '未验证', 'Unverified')}</option>
+      </select> : null}
+      {!compact ? <select value={filters.sortBy === 'recent_plus' ? 'recent_plus' : filters.sortBy === 'created_at' ? 'created_at' : ''} onChange={(event) => setSortPreset(event.target.value as AccountSortBy)} className="control-surface h-11 text-[15px]" aria-label={text(language, '账号排序', 'Account sorting')}>
+        <option value="">{text(language, '默认排序', 'Default sorting')}</option>
+        <option value="created_at">{text(language, '最近注册优先', 'Newest registration first')}</option>
+        <option value="recent_plus">{text(language, '最近生成 Plus 优先', 'Recently generated Plus first')}</option>
       </select> : null}
     </div>
   )
@@ -1583,6 +1602,17 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                   ? { ...item.subscription_check, ok: item.subscription_check.ok ?? item.subscription_check.status === 'succeeded' }
                   : {}
                 const subscriptionResult = subscriptionResults[id] || persistedSubscriptionResult
+                const subscriptionErrorCode = String(subscriptionResult.error_code || subscriptionResult.subscription_check?.error_code || '').trim().toLowerCase()
+                const subscriptionAtInvalid = subscriptionErrorCode === 'unauthorized' || item.validity_status === 'invalid'
+                const subscriptionPlanRaw = String(subscriptionResult.plan || item.plan_name || item.plan_state || '').trim().toLowerCase()
+                const subscriptionPlanLabel = subscriptionPlanRaw === 'plus' || subscriptionPlanRaw === 'subscribed'
+                  ? 'Plus'
+                  : ['team', 'business', 'enterprise'].includes(subscriptionPlanRaw)
+                    ? 'Team'
+                    : subscriptionPlanRaw === 'free' || subscriptionPlanRaw === 'trial'
+                      ? 'Free'
+                      : String(subscriptionResult.plan || item.plan_name || item.plan_state || 'unknown')
+                const subscriptionSucceeded = subscriptionResult.ok === true || subscriptionResult.status === 'succeeded'
                 const codex = item.latest_codex && typeof item.latest_codex === 'object' ? item.latest_codex : {}
                 const codexState = codexMeta(codex.status)
                 const planName = String(item.plan_name || '').trim()
@@ -1613,7 +1643,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                     <td className="px-4 py-3.5">
                       <Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge>
                     </td>
-                    <td className="px-4 py-3.5"><div className="flex items-center gap-1.5">{subscriptionResult.checking ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> : null}<Badge variant={subscriptionResult.checking ? 'warning' : subscriptionResult.ok ? String(subscriptionResult.plan || '').toLowerCase() === 'plus' ? 'success' : 'default' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionResult.ok ? String(subscriptionResult.plan || 'unknown') : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge></div>{subscriptionResult.checked_at ? <div className="mt-1.5 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}{subscriptionResult.error ? <div className="mt-1.5 max-w-64 whitespace-normal text-xs leading-5 text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}</td>
+                    <td className="px-4 py-3.5"><div className="flex items-center gap-1.5">{subscriptionResult.checking ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> : null}<Badge variant={subscriptionResult.checking ? 'warning' : subscriptionAtInvalid ? 'danger' : subscriptionSucceeded ? subscriptionPlanLabel === 'Plus' || subscriptionPlanLabel === 'Team' ? 'success' : 'default' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionAtInvalid ? text(language, 'AT 失效', 'AT invalid') : subscriptionSucceeded ? subscriptionPlanLabel : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge></div>{subscriptionResult.checked_at ? <div className="mt-1.5 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}{subscriptionResult.error ? <div className="mt-1.5 max-w-64 whitespace-normal text-xs leading-5 text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}</td>
                     <td className="px-4 py-3.5">
                       <div className="flex flex-wrap items-center gap-1.5"><Badge variant={codexState.variant}>{text(language, codexState.zh, codexState.en)}</Badge>{codex.exportable ? <Badge variant="success">{text(language, '凭证完整', 'Complete')}</Badge> : codexState.value === 'succeeded' ? <Badge variant="warning">{text(language, '凭证不完整', 'Incomplete')}</Badge> : null}</div>
                       <div className={cn('mt-1.5 max-w-80 whitespace-normal text-xs leading-5', codexState.value === 'failed' ? 'text-red-500' : 'text-[var(--text-secondary)]')}>{codex.error || codex.message || '-'}</div>
@@ -1830,7 +1860,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 <Badge variant="success">Plus {subscriptionScan.plans.plus}</Badge>
                 <Badge variant="default">Team {subscriptionScan.plans.team}</Badge>
                 <Badge variant={subscriptionScan.failed ? 'warning' : 'secondary'}>{text(language, `失败 ${subscriptionScan.failed}`, `Failed ${subscriptionScan.failed}`)}</Badge>
-                <Badge variant={subscriptionScan.unauthorized ? 'danger' : 'secondary'}>{text(language, `401 封禁 ${subscriptionScan.unauthorized}`, `401 banned ${subscriptionScan.unauthorized}`)}</Badge>
+                <Badge variant={subscriptionScan.unauthorized ? 'danger' : 'secondary'}>{text(language, `AT 失效 ${subscriptionScan.unauthorized}`, `AT invalid ${subscriptionScan.unauthorized}`)}</Badge>
               </div>
               {subscriptionScan.bannedEmails.length ? <div className="break-words text-xs leading-5 text-red-500">{text(language, '已封禁并从全部工作台剔除：', 'Banned and excluded from all workbenches: ')}{subscriptionScan.bannedEmails.join('、')}</div> : null}
             </div>

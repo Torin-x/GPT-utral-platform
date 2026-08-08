@@ -18,7 +18,7 @@ from core.account_graph import normalize_codex_status
 from core.db import AccountCredentialModel, AccountModel, AccountOverviewModel, ProviderAccountModel, TaskEventModel, TaskModel, WorkbenchRunItemModel, WorkbenchRunModel, engine
 from core.datetime_utils import ensure_utc_datetime
 from core.platform_accounts import build_platform_account
-from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY
+from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY, MAX_WORKBENCH_CONCURRENCY
 from domain.accounts import AccountExportSelection
 from infrastructure.workbenches_repository import (
     WorkbenchesRepository,
@@ -4097,7 +4097,13 @@ class WorkbenchesService:
         total = len(prepared)
         if total <= 0:
             raise ValueError("运行输入为空")
-        normalized_concurrency = max(1, min(int(concurrency or 1), total, 10))
+        concurrency_limit = (
+            MAX_WORKBENCH_CONCURRENCY if module_key == "paypal" else 10
+        )
+        normalized_concurrency = max(
+            1,
+            min(int(concurrency or 1), total, concurrency_limit),
+        )
         run_id = _run_id(module_key)
         run_model = WorkbenchRunModel(
             id=run_id,

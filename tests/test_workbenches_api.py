@@ -2083,6 +2083,34 @@ def test_create_manual_run_is_idempotent_and_cancel_pending():
     assert cancelled["run"]["status"] == "cancelled"
 
 
+def test_prepared_paypal_run_preserves_thirty_concurrency():
+    service = WorkbenchesService()
+    prepared = [
+        {
+            "email": f"paypal-concurrency-{index}@example.com",
+            "credential": {"access_token": _token(f"paypal-concurrency-{index}@example.com")},
+        }
+        for index in range(30)
+    ]
+
+    created = service._create_prepared_run(
+        module_key="paypal",
+        entry_mode="manual_token",
+        profile=None,
+        config_snapshot={},
+        prepared=prepared,
+        concurrency=30,
+        client_request_id=None,
+    )
+
+    assert created["run"]["total"] == 30
+    assert created["run"]["concurrency"] == 30
+    with Session(engine) as session:
+        task = session.get(TaskModel, created["task"]["id"])
+        assert task is not None
+        assert task.get_payload()["concurrency"] == 30
+
+
 def test_cancel_run_reconciles_an_already_failed_task():
     service = WorkbenchesService()
     created = service.create_run(

@@ -16,7 +16,7 @@ from sqlmodel import Session, select
 
 from core.base_platform import Account, AccountStatus
 from core.db import AccountModel, AccountOverviewModel, TaskModel, engine, save_account
-from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY
+from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY, MAX_WORKBENCH_CONCURRENCY
 from infrastructure.config_repository import ConfigRepository
 from infrastructure.workbenches_repository import (
     WorkbenchesRepository,
@@ -113,7 +113,12 @@ def _effective_pipeline_concurrency(
     config: dict[str, Any],
     requested: Any,
 ) -> int:
-    concurrency = max(1, min(int(requested or 1), 10))
+    limit = (
+        MAX_WORKBENCH_CONCURRENCY
+        if str(module_key or "").strip().lower() == "paypal"
+        else 10
+    )
+    concurrency = max(1, min(int(requested or 1), limit))
     if (
         str(module_key or "").strip().lower() == "register"
         and _registration_operation(config) == "register.cloak"
@@ -2913,7 +2918,13 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         logger.finish("failed", error="没有可运行的账号或凭证")
         return
 
-    requested_concurrency = max(1, min(int(payload.get("concurrency") or 1), 10))
+    concurrency_limit = (
+        MAX_WORKBENCH_CONCURRENCY if module_key == "paypal" else 10
+    )
+    requested_concurrency = max(
+        1,
+        min(int(payload.get("concurrency") or 1), concurrency_limit),
+    )
     concurrency = _effective_pipeline_concurrency(module_key, config, requested_concurrency)
     if concurrency != requested_concurrency:
         repository.update_run(run_id, concurrency=concurrency)
