@@ -2017,6 +2017,57 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
     results: list[dict[str, Any] | None] = [None] * total
     completed = 0
 
+    def verify_subscription_after_codex(account_id: int) -> dict[str, Any]:
+        """Refresh subscription once after a terminal Codex follow-up.
+
+        Codex OAuth runs independently from the parent workbench, so its
+        completion can make the stored subscription snapshot stale. This is
+        best-effort: verification errors are logged without failing Codex.
+        """
+        logger.log(
+            f"Codex OAuth finished for {account_id}; verifying subscription",
+            event_type="state",
+            detail={
+                "stage": "codex_subscription_verify",
+                "account_id": account_id,
+            },
+        )
+        try:
+            from application.workbenches import WorkbenchesService
+
+            verified = WorkbenchesService().verify_account_subscription(account_id)
+            plan = str(verified.get("plan_name") or verified.get("plan") or "unknown")
+            logger.log(
+                f"Subscription verification completed for {account_id}: {plan}",
+                level="success",
+                event_type="state",
+                detail={
+                    "stage": "codex_subscription_ready",
+                    "account_id": account_id,
+                    "plan": str(verified.get("plan") or "unknown"),
+                    "checked_at": verified.get("checked_at"),
+                },
+            )
+            return {
+                "ok": True,
+                "plan": str(verified.get("plan") or "unknown"),
+                "plan_name": plan,
+                "checked_at": verified.get("checked_at"),
+            }
+        except Exception as exc:
+            message = str(exc)[:1000]
+            logger.log(
+                f"Subscription verification failed for {account_id}: {message}",
+                level="warning",
+                event_type="state",
+                detail={
+                    "stage": "codex_subscription_failed",
+                    "account_id": account_id,
+                    "error": message,
+                },
+            )
+            return {"ok": False, "error": message}
+
     def run_one(index: int, account_id: int) -> dict[str, Any]:
         logger.set_subtask(f"worker_{index + 1}", f"账号 {account_id}")
         try:
@@ -2082,6 +2133,7 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
                         f"[{index + 1}/{total}] Codex OAuth 失败 {account_id}: {error}",
                         level="error",
                     )
+                    verify_subscription_after_codex(account_id)
                     return {"ok": False, "account_id": account_id, "error": error}
                 public_result = _public_codex_result(result, account_id)
                 _update_codex_oauth_graph(
@@ -2093,6 +2145,7 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
                     f"[{index + 1}/{total}] Codex OAuth 成功: "
                     f"{public_result.get('email') or account_id}"
                 )
+                verify_subscription_after_codex(account_id)
                 return public_result
             raise AssertionError("Codex OAuth retry loop exhausted without a result")
         finally:

@@ -471,6 +471,34 @@ def test_codex_task_deduplicates_ids_updates_graph_and_redacts_result(monkeypatc
     assert overview.codex_status == "succeeded"
 
 
+def test_codex_task_verifies_subscription_once_after_success(monkeypatch):
+    account_id = _create_account("codex-subscription-refresh@example.com")
+    verification_calls = []
+
+    class Service:
+        def run_codex_oauth_browser(self, **kwargs):
+            return {
+                "ok": True,
+                "account_id": kwargs["account_id"],
+                "email": "codex-subscription-refresh@example.com",
+            }
+
+    class SubscriptionService:
+        def verify_account_subscription(self, value):
+            verification_calls.append(value)
+            return {"ok": True, "plan": "plus", "plan_name": "Plus", "checked_at": "now"}
+
+    monkeypatch.setattr(tasks_module, "CtfPlusAccountsService", Service)
+    monkeypatch.setattr("application.workbenches.WorkbenchesService", SubscriptionService)
+    logger = FakeLogger("task-codex-subscription-refresh")
+
+    tasks_module._execute_codex_oauth_task({"ids": [account_id]}, logger)
+
+    assert verification_calls == [account_id]
+    stages = [entry[2].get("detail", {}).get("stage") for entry in logger.events if entry[0] == "log"]
+    assert stages[-2:] == ["codex_subscription_verify", "codex_subscription_ready"]
+
+
 def test_codex_task_falls_back_to_global_local_proxy(monkeypatch):
     account_id = _create_account("global-proxy@example.com")
     calls = []
