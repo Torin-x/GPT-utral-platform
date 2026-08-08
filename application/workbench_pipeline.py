@@ -870,6 +870,26 @@ def _gcash_browser_account_material(
             or credentials.get("legacy_token")
             or ""
         ).strip()
+        saved_session = str(
+            credentials.get("session")
+            or credentials.get("session_json")
+            or ""
+        ).strip()
+        saved_session_token = str(
+            credentials.get("session_token")
+            or credentials.get("sessionToken")
+            or ""
+        ).strip()
+        saved_cookies = str(credentials.get("cookies") or "").strip()
+        saved_storage_state = (
+            legacy_extra.get("storage_state")
+            or credentials.get("storage_state")
+            or {}
+        )
+        expected_account_id = ""
+        parsed_old_token = parse_credentials(old_token)
+        if parsed_old_token:
+            expected_account_id = str(parsed_old_token[0].account_id or "").strip()
 
     if not resolved_email or not old_token:
         raise RuntimeError("GCash Roxy 登录账号缺少邮箱或旧 AT")
@@ -907,6 +927,11 @@ def _gcash_browser_account_material(
         "email": resolved_email,
         "password": password,
         "old_access_token": old_token,
+        "session": saved_session,
+        "session_token": saved_session_token,
+        "cookies": saved_cookies,
+        "storage_state": saved_storage_state,
+        "expected_account_id": expected_account_id,
         "mailbox": mailbox,
         "registration_proxy": proxy_candidates[0],
         "config": browser_config,
@@ -932,6 +957,10 @@ def _persist_gcash_browser_session(
         raise RuntimeError(f"GCash 新 AT 未确认 Plus: {plan or 'unknown'}")
 
     from core.account_graph import patch_account_graph
+    try:
+        from core.account_graph import load_account_graphs
+    except ImportError:
+        load_account_graphs = None
 
     checked_at = _utcnow().isoformat().replace("+00:00", "Z")
     with Session(engine) as session:
@@ -943,6 +972,16 @@ def _persist_gcash_browser_session(
         if claims:
             model.user_id = claims.account_id or claims.subject or model.user_id
         model.updated_at = _utcnow()
+        graph = (
+            load_account_graphs(session, [int(account_id)]).get(int(account_id), {})
+            if load_account_graphs is not None
+            else {}
+        )
+        overview = dict(graph.get("overview") or {})
+        legacy_extra = dict(overview.get("legacy_extra") or {})
+        storage_state = material.get("storage_state")
+        if isinstance(storage_state, dict) and storage_state.get("cookies"):
+            legacy_extra["storage_state"] = storage_state
         patch_account_graph(
             session,
             model,
@@ -964,6 +1003,7 @@ def _persist_gcash_browser_session(
                 "checked_at": checked_at,
                 "plus_confirmed_at": checked_at,
                 "gcash_paid_at": checked_at,
+                "legacy_extra": legacy_extra,
             },
         )
         session.add(model)
@@ -3525,6 +3565,17 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         "account_id": account_id,
                         "email": gcash_browser_material["email"],
                         "access_token": gcash_browser_material["old_access_token"],
+                        "session": gcash_browser_material.get("session") or "",
+                        "session_token": (
+                            gcash_browser_material.get("session_token") or ""
+                        ),
+                        "cookies": gcash_browser_material.get("cookies") or "",
+                        "storage_state": (
+                            gcash_browser_material.get("storage_state") or {}
+                        ),
+                        "expected_account_id": (
+                            gcash_browser_material.get("expected_account_id") or ""
+                        ),
                         "headless": _bool_from_payload(
                             browser_config.get("gcash_browser_headless"),
                             default=True,

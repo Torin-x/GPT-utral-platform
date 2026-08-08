@@ -1873,6 +1873,14 @@ def run_gcash_browser_login(request: dict[str, Any]) -> dict[str, Any]:
             old_access_token=old_token,
             registration_proxy=registration_proxy,
             request_proxy=request_proxy,
+            saved_session=str(data.get("session") or ""),
+            saved_session_token=str(data.get("session_token") or ""),
+            saved_cookies=str(data.get("cookies") or ""),
+            saved_storage_state=data.get("storage_state") or {},
+            expected_account_id=str(data.get("expected_account_id") or ""),
+            saved_session_timeout=float(
+                config.get("gcash_saved_session_restore_timeout") or 25
+            ),
             session_timeout=float(config.get("gcash_session_refresh_timeout") or 180),
             headless=_config_bool(
                 data.get("headless", config.get("gcash_browser_headless", True))

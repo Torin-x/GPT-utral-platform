@@ -70,6 +70,157 @@ def _login_existing_account(
     )
 
 
+def _decode_access_token_identity(access_token: str) -> dict[str, str]:
+    try:
+        segment = str(access_token or "").split(".")[1]
+        segment += "=" * ((4 - len(segment) % 4) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(segment).decode("utf-8"))
+    except Exception:
+        return {"email": "", "account_id": ""}
+    profile = claims.get("https://api.openai.com/profile")
+    auth = claims.get("https://api.openai.com/auth")
+    profile = profile if isinstance(profile, dict) else {}
+    auth = auth if isinstance(auth, dict) else {}
+    return {
+        "email": str(profile.get("email") or "").strip(),
+        "account_id": str(auth.get("chatgpt_account_id") or "").strip(),
+    }
+
+
+def _saved_auth_cookies(
+    storage_state: dict[str, Any] | str | None,
+    cookie_header: str,
+    session_token: str,
+) -> list[dict[str, Any]]:
+    decoded_state: Any = storage_state
+    if isinstance(decoded_state, str) and decoded_state.strip():
+        try:
+            decoded_state = json.loads(decoded_state)
+        except (TypeError, ValueError):
+            decoded_state = {}
+    raw_cookies = (
+        decoded_state.get("cookies") or []
+        if isinstance(decoded_state, dict)
+        else decoded_state if isinstance(decoded_state, list) else []
+    )
+    cookies: list[dict[str, Any]] = [
+        dict(item) for item in raw_cookies if isinstance(item, dict)
+    ]
+    if not cookies and str(cookie_header or "").strip():
+        raw_header = str(cookie_header or "").strip()
+        if raw_header[:1] in {"{", "["}:
+            try:
+                decoded = json.loads(raw_header)
+                if isinstance(decoded, dict):
+                    decoded = decoded.get("cookies") or []
+                if isinstance(decoded, list):
+                    cookies = [dict(item) for item in decoded if isinstance(item, dict)]
+            except (TypeError, ValueError):
+                cookies = []
+        if not cookies:
+            for part in raw_header.split(";"):
+                name, separator, value = part.strip().partition("=")
+                if separator and name and value:
+                    cookies.append({"name": name, "value": value})
+
+    token_cookie_names = {
+        "__Secure-next-auth.session-token",
+        "__Secure-authjs.session-token",
+    }
+    normalized_session_token = str(session_token or "").strip()
+    if normalized_session_token:
+        cookies = [
+            item
+            for item in cookies
+            if str(item.get("name") or "") not in token_cookie_names
+            and not str(item.get("name") or "").startswith(
+                "__Secure-next-auth.session-token."
+            )
+            and not str(item.get("name") or "").startswith(
+                "__Secure-authjs.session-token."
+            )
+        ]
+        cookies.append(
+            {
+                "name": "__Secure-next-auth.session-token",
+                "value": normalized_session_token,
+            }
+        )
+
+    normalized: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for raw in cookies:
+        name = str(raw.get("name") or "").strip()
+        value = str(raw.get("value") or "")
+        if not name or not value:
+            continue
+        domain = str(raw.get("domain") or "").strip()
+        path = str(raw.get("path") or "/")
+        key = (name, domain or "chatgpt.com", path)
+        if key in seen:
+            continue
+        seen.add(key)
+        item: dict[str, Any] = {
+            "name": name,
+            "value": value,
+            "path": path,
+            "secure": bool(raw.get("secure", True)),
+            "httpOnly": bool(raw.get("httpOnly")),
+        }
+        if domain:
+            item["domain"] = domain
+        else:
+            item["url"] = "https://chatgpt.com/"
+            item.pop("path", None)
+        expires = raw.get("expires", raw.get("expiry"))
+        try:
+            expires_value = float(expires)
+        except (TypeError, ValueError):
+            expires_value = -1
+        if expires_value > 0:
+            item["expires"] = expires_value
+        same_site = str(raw.get("sameSite") or "").strip().title()
+        if same_site in {"Strict", "Lax", "None"}:
+            item["sameSite"] = same_site
+        normalized.append(item)
+    return normalized
+
+
+def _restore_saved_session(
+    driver,
+    email: str,
+    *,
+    expected_account_id: str,
+    storage_state: dict[str, Any] | str | None,
+    cookie_header: str,
+    session_token: str,
+    timeout: float,
+) -> dict[str, Any]:
+    cookies = _saved_auth_cookies(storage_state, cookie_header, session_token)
+    if not cookies:
+        raise GcashBrowserCheckoutError("No saved GCash browser session cookies")
+    driver.execute_cdp_cmd("Network.enable", {})
+    driver.execute_cdp_cmd("Network.setCookies", {"cookies": cookies})
+    driver.get("https://chatgpt.com/")
+    session = roxy_registration._fetch_chatgpt_session(
+        driver,
+        timeout=max(10, min(45, int(timeout))),
+        auto_jump_wait=1,
+    )
+    access_token = str(session.get("accessToken") or "").strip()
+    if not access_token:
+        raise GcashBrowserCheckoutError("Saved GCash browser session returned no Access Token")
+    identity = _decode_access_token_identity(access_token)
+    user = session.get("user") if isinstance(session.get("user"), dict) else {}
+    actual_email = str(user.get("email") or identity.get("email") or "").strip()
+    actual_account_id = str(identity.get("account_id") or "").strip()
+    if email and actual_email.lower() != str(email).strip().lower():
+        raise GcashBrowserCheckoutError("Saved GCash browser session belongs to another email")
+    if expected_account_id and actual_account_id != str(expected_account_id).strip():
+        raise GcashBrowserCheckoutError("Saved GCash browser session belongs to another account")
+    return session
+
+
 def _open_checkout_in_new_tab(driver) -> str:
     """Keep the authenticated ChatGPT page open while loading GCash."""
     chatgpt_handle = str(driver.current_window_handle or "")
@@ -271,6 +422,7 @@ def _wait_for_old_token_invalidation(
     attempts = 0
     last_plan = ""
     while time.monotonic() < deadline:
+        attempt_started = time.monotonic()
         attempts += 1
         try:
             checked = verify_subscription(
@@ -300,7 +452,10 @@ def _wait_for_old_token_invalidation(
                 poll_attempt=attempts,
                 error_code=exc.error_code,
             )
-        _wait_interruptibly(interval, should_cancel)
+        _wait_interruptibly(
+            max(0.0, float(interval) - (time.monotonic() - attempt_started)),
+            should_cancel,
+        )
     raise GcashBrowserCheckoutError(
         f"等待旧 AT 失效超时，最后套餐={last_plan or 'unknown'}，轮询次数={attempts}"
     )
@@ -481,24 +636,13 @@ def _wait_for_fresh_plus_session(
 
 
 def _session_material(driver, session: dict[str, Any]) -> dict[str, Any]:
-    cookies = [dict(item) for item in driver.get_cookies() if isinstance(item, dict)]
-    session_token = next(
-        (
-            str(item.get("value") or "")
-            for item in cookies
-            if str(item.get("name") or "") == "__Secure-next-auth.session-token"
-        ),
-        "",
-    )
+    stored = roxy_registration._chatgpt_session_material(driver)
     return {
         "access_token": str(session.get("accessToken") or ""),
         "session": json.dumps(session, ensure_ascii=False, separators=(",", ":")),
-        "session_token": session_token,
-        "cookies": "; ".join(
-            f"{item.get('name')}={item.get('value')}"
-            for item in cookies
-            if item.get("name") and item.get("value")
-        ),
+        "session_token": str(stored.get("session_token") or ""),
+        "cookies": str(stored.get("cookies") or ""),
+        "storage_state": dict(stored.get("storage_state") or {}),
     }
 
 
@@ -508,6 +652,12 @@ def run_gcash_browser_login(
     old_access_token: str,
     registration_proxy: str,
     request_proxy: str,
+    saved_session: str = "",
+    saved_session_token: str = "",
+    saved_cookies: str = "",
+    saved_storage_state: dict[str, Any] | str | None = None,
+    expected_account_id: str = "",
+    saved_session_timeout: float = 25,
     session_timeout: float = 180,
     headless: bool = True,
     otp_provider=None,
@@ -566,12 +716,49 @@ def run_gcash_browser_login(
             expected_exit,
             allow_rotating_network=True,
         )
-        login_session = _login_existing_account(
-            driver,
-            email,
-            otp_provider=otp_provider,
-            session_timeout=max(30, int(session_timeout)),
-        )
+        login_session: dict[str, Any] = {}
+        restored = False
+        if saved_session_token or saved_cookies or saved_storage_state:
+            restore_timeout = max(10.0, min(45.0, float(saved_session_timeout)))
+            try:
+                driver.set_page_load_timeout(restore_timeout)
+                login_session = _restore_saved_session(
+                    driver,
+                    email,
+                    expected_account_id=expected_account_id,
+                    storage_state=saved_storage_state,
+                    cookie_header=saved_cookies,
+                    session_token=saved_session_token,
+                    timeout=restore_timeout,
+                )
+                restored = True
+                _emit(
+                    progress,
+                    "gcash_browser_session_restored",
+                    "旧 ChatGPT Session 恢复成功，已跳过 OTP 登录",
+                    roxy_profile_id=str(opened.profile_id or ""),
+                    login_confirmed=True,
+                )
+            except Exception as exc:
+                _emit(
+                    progress,
+                    "gcash_browser_session_fallback",
+                    "旧 ChatGPT Session 已失效，正在回退 OTP 登录",
+                    error_type=type(exc).__name__,
+                )
+                try:
+                    driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
+                except Exception:
+                    pass
+            finally:
+                driver.set_page_load_timeout(120)
+        if not restored:
+            login_session = _login_existing_account(
+                driver,
+                email,
+                otp_provider=otp_provider,
+                session_timeout=max(30, int(session_timeout)),
+            )
         material = _session_material(driver, login_session)
         if not material["access_token"]:
             raise GcashBrowserCheckoutError("GCash 登录完成但没有取得 Access Token")
@@ -582,6 +769,7 @@ def run_gcash_browser_login(
             roxy_profile_id=str(opened.profile_id or ""),
             login_confirmed=True,
             login_token_matches_old=(material["access_token"] == old_access_token),
+            session_restored=restored,
         )
         preserve_profile = True
         return {

@@ -9168,6 +9168,8 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
         approved = False
         last_approve_payload: dict = {}
         last_approve_status = 0
+        repeated_failure_signature = ""
+        repeated_failure_count = 0
         approval_attempts = 12
         for attempt in range(1, approval_attempts + 1):
             # Keep the checkout-page route context used by the PayPal/local
@@ -9202,6 +9204,21 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
                 "status": last_approve_status,
                 "result": approve_result,
             })
+            failure_signature = json.dumps(
+                {
+                    "status": last_approve_status,
+                    "result": approve_result,
+                    "payload": last_approve_payload,
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            )
+            if failure_signature == repeated_failure_signature:
+                repeated_failure_count += 1
+            else:
+                repeated_failure_signature = failure_signature
+                repeated_failure_count = 1
             _emit_payment_stage(
                 progress_callback,
                 "gcash_action",
@@ -9217,6 +9234,23 @@ def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str =
                 approved = True
                 break
             if approve.status_code in {401, 403}:
+                break
+            if (
+                confirm_state == "blocked"
+                and last_approve_status == 500
+                and repeated_failure_count >= 3
+            ):
+                _emit_payment_stage(
+                    progress_callback,
+                    "gcash_action",
+                    "GCash：审批状态连续未变化，提前切换下一组代理",
+                    4,
+                    6,
+                    approval_attempt=attempt,
+                    approval_attempts=approval_attempts,
+                    approval_fail_fast=True,
+                    repeated_failure_count=repeated_failure_count,
+                )
                 break
             time.sleep(0.25)
         if not approved:

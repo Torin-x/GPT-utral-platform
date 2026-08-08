@@ -491,6 +491,48 @@ def test_gcash_old_at_waits_through_transient_error_until_unauthorized(monkeypat
     assert events[0][2]["error_code"] == "http_403"
 
 
+def test_gcash_old_at_poll_interval_is_measured_from_attempt_start(monkeypatch):
+    gcash_browser_checkout, SubscriptionStatusError = (
+        _load_gcash_browser_checkout_module(monkeypatch)
+    )
+    clock = iter([100.0, 100.0, 100.0, 102.5, 110.0, 110.0])
+    waits = []
+    checks = iter(
+        [
+            {"plan": "free"},
+            SubscriptionStatusError(
+                "unauthorized", error_code="unauthorized", status_code=401
+            ),
+        ]
+    )
+
+    def fake_verify(*_args, **_kwargs):
+        result = next(checks)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(gcash_browser_checkout.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(gcash_browser_checkout, "verify_subscription", fake_verify)
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_wait_interruptibly",
+        lambda seconds, _cancel: waits.append(seconds),
+    )
+
+    result = gcash_browser_checkout._wait_for_old_token_invalidation(
+        "old-at",
+        proxy="http://register.example:8080",
+        interval=10,
+        timeout=60,
+        progress=None,
+        should_cancel=None,
+    )
+
+    assert result["poll_attempts"] == 2
+    assert waits == [pytest.approx(7.5)]
+
+
 def test_gcash_new_at_401_refreshes_browser_session_until_plus(monkeypatch):
     gcash_browser_checkout, SubscriptionStatusError = (
         _load_gcash_browser_checkout_module(monkeypatch)
@@ -673,6 +715,176 @@ def test_gcash_existing_login_reuses_codex_browser_flow(monkeypatch):
 
     assert result is expected
     assert calls == [(driver, "member@example.com", otp_provider, 180)]
+
+
+def test_gcash_browser_login_restores_saved_session_before_otp(monkeypatch):
+    gcash_browser_checkout, _ = _load_gcash_browser_checkout_module(monkeypatch)
+    events = []
+
+    class FakeClient:
+        def open_profile(self, **_kwargs):
+            return SimpleNamespace(
+                profile_id="profile-1",
+                debugger_address="127.0.0.1:9222",
+                webdriver_url="",
+                ws_endpoint="",
+                created_by_run=True,
+            )
+
+        def close_profile(self, _profile_id):
+            raise AssertionError("successful login profile must be preserved")
+
+        def delete_profile(self, _profile_id):
+            raise AssertionError("successful login profile must be preserved")
+
+    class FakeDriver:
+        def set_page_load_timeout(self, _timeout):
+            return None
+
+        def execute_cdp_cmd(self, command, payload):
+            assert command == "Network.clearBrowserCookies"
+            assert payload == {}
+
+    driver = FakeDriver()
+    monkeypatch.setattr(gcash_browser_checkout, "RoxyBrowserClient", FakeClient)
+    monkeypatch.setattr(
+        gcash_browser_checkout.roxy_registration,
+        "_preflight_proxy_exit",
+        lambda _proxy: "1.2.3.4",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout.roxy_registration,
+        "_build_driver",
+        lambda _opened: driver,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout.roxy_registration,
+        "_center_browser_window",
+        lambda _driver: None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout.roxy_registration,
+        "_verify_roxy_proxy_exit",
+        lambda *_args, **_kwargs: None,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_restore_saved_session",
+        lambda *_args, **_kwargs: {
+            "accessToken": "restored-at",
+            "user": {"email": "member@example.com"},
+        },
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_login_existing_account",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("OTP login must be skipped")
+        ),
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_session_material",
+        lambda _driver, session: {
+            "access_token": session["accessToken"],
+            "session": "{}",
+            "session_token": "saved-session-token",
+            "cookies": "cookie=value",
+            "storage_state": {"cookies": [{"name": "cookie", "value": "value"}]},
+        },
+    )
+
+    result = gcash_browser_checkout.run_gcash_browser_login(
+        email="member@example.com",
+        old_access_token="old-at",
+        registration_proxy="http://register.example:8080",
+        request_proxy="http://127.0.0.1:41000",
+        saved_session_token="saved-session-token",
+        saved_storage_state={"cookies": [{"name": "cookie", "value": "value"}]},
+        progress=lambda stage, message, detail: events.append((stage, message, detail)),
+    )
+
+    assert result["session_material"]["access_token"] == "restored-at"
+    authenticated = next(event for event in events if event[0] == "gcash_browser_authenticated")
+    assert authenticated[2]["session_restored"] is True
+
+    otp_calls = []
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_restore_saved_session",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("expired")),
+    )
+    monkeypatch.setattr(
+        gcash_browser_checkout,
+        "_login_existing_account",
+        lambda _driver, email, **_kwargs: otp_calls.append(email)
+        or {"accessToken": "otp-at", "user": {"email": email}},
+    )
+
+    fallback_result = gcash_browser_checkout.run_gcash_browser_login(
+        email="member@example.com",
+        old_access_token="old-at",
+        registration_proxy="http://register.example:8080",
+        request_proxy="http://127.0.0.1:41000",
+        saved_session_token="expired-session-token",
+        progress=lambda stage, message, detail: events.append((stage, message, detail)),
+    )
+
+    assert fallback_result["session_material"]["access_token"] == "otp-at"
+    assert otp_calls == ["member@example.com"]
+    assert any(event[0] == "gcash_browser_session_fallback" for event in events)
+
+
+def test_gcash_saved_session_identity_mismatch_is_rejected(monkeypatch):
+    gcash_browser_checkout, _ = _load_gcash_browser_checkout_module(monkeypatch)
+    commands = []
+
+    class Driver:
+        def execute_cdp_cmd(self, command, payload):
+            commands.append((command, payload))
+
+        def get(self, _url):
+            return None
+
+    driver = Driver()
+    gcash_browser_checkout.roxy_registration._fetch_chatgpt_session = (
+        lambda *_args, **_kwargs: {
+            "accessToken": "not-a-jwt",
+            "user": {"email": "other@example.com"},
+        }
+    )
+
+    with pytest.raises(gcash_browser_checkout.GcashBrowserCheckoutError, match="another email"):
+        gcash_browser_checkout._restore_saved_session(
+            driver,
+            "member@example.com",
+            expected_account_id="",
+            storage_state={
+                "cookies": [
+                    {
+                        "name": "__Secure-next-auth.session-token",
+                        "value": "saved",
+                        "domain": ".chatgpt.com",
+                    }
+                ]
+            },
+            cookie_header="",
+            session_token="fresh-session-token",
+            timeout=20,
+        )
+
+    assert commands[0][0] == "Network.enable"
+    assert commands[1][0] == "Network.setCookies"
+    token_cookie = next(
+        item
+        for item in commands[1][1]["cookies"]
+        if item["name"] == "__Secure-next-auth.session-token"
+    )
+    assert token_cookie["value"] == "fresh-session-token"
 
 
 def test_gcash_checkout_preserves_and_refocuses_authenticated_chatgpt_tab(monkeypatch):
@@ -1417,6 +1629,60 @@ def test_gcash_confirm_200_non_approval_result_starts_provider_directly():
         "confirm",
         "custom_payment_method_start",
     ]
+
+
+def test_gcash_blocked_approve_500_fails_fast_after_three_identical_responses():
+    session = MagicMock()
+    events = []
+
+    def get(url, **_kwargs):
+        if "/backend-api/payments/checkout/" in url:
+            return FakeResponse(payload=_gcash_checkout_state())
+        return FakeResponse(text="<html>checkout</html>")
+
+    def post(url, **_kwargs):
+        if url.endswith("/checkout/confirm"):
+            return FakeResponse(status_code=409, payload={"result": "blocked"})
+        if url.endswith("/sentinel/ping"):
+            return FakeResponse(payload={"ok": True})
+        if url.endswith("/checkout/approve"):
+            return FakeResponse(status_code=500, payload={"status": "error", "code": "same"})
+        raise AssertionError(url)
+
+    session.get.side_effect = get
+    session.post.side_effect = post
+    checkout = {
+        "checkout_id": "oaics_test",
+        "cs_id": "oaics_test",
+        "processor_entity": "openai_llc",
+        "raw_checkout": {
+            "custom_payment_methods": [{
+                "id": "cpmt_gcash_test",
+                "display_name": "GCash",
+            }],
+        },
+    }
+    with (
+        patch.object(gcash_core, "opll_access_token_with_cookie", return_value="token"),
+        patch.object(gcash_core, "opll_build_chatgpt_session", return_value=session),
+        patch.object(gcash_core, "opll_build_stripe_session", return_value=MagicMock()),
+        patch.object(gcash_core, "opll_stripe_init", return_value={}),
+        patch.object(gcash_core, "opll_gcash_checkout_approval_headers", return_value={}),
+        patch.object(gcash_core.time, "sleep"),
+    ):
+        with pytest.raises(RuntimeError, match="approve"):
+            gcash_core.opll_submit_gcash_action(
+                "token",
+                checkout,
+                progress_callback=lambda event: events.append(event),
+            )
+
+    approve_calls = [
+        call for call in session.post.call_args_list
+        if call.args[0].endswith("/checkout/approve")
+    ]
+    assert len(approve_calls) == 3
+    assert any(event.get("approval_fail_fast") is True for event in events)
 
 
 def test_gcash_cookie_session_refresh_reuses_checkout_proxy():
