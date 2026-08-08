@@ -523,6 +523,74 @@ def test_codex_task_records_sanitized_failed_status(monkeypatch):
     assert overview.codex_status == "failed"
 
 
+def test_codex_task_retries_proxy_startup_failure_with_next_proxy(monkeypatch):
+    account_id = _create_account("proxy-retry@example.com")
+    calls = []
+
+    class Service:
+        def run_codex_oauth_browser(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise RuntimeError(
+                    "CloakProxyGeoMismatchError: "
+                    "Cloak 代理出口国家不匹配: expected=US actual=GB"
+                )
+            return {
+                "ok": True,
+                "account_id": kwargs["account_id"],
+                "email": "proxy-retry@example.com",
+            }
+
+    monkeypatch.setattr(tasks_module, "CtfPlusAccountsService", Service)
+    logger = FakeLogger("task-codex-proxy-retry")
+
+    tasks_module._execute_codex_oauth_task(
+        {"ids": [account_id], "max_attempts": 3},
+        logger,
+    )
+
+    assert len(calls) == 2
+    assert logger.finished == (tasks_module.TASK_STATUS_SUCCEEDED, "")
+    assert logger.result_data["results"] == [
+        {
+            "ok": True,
+            "account_id": account_id,
+            "email": "proxy-retry@example.com",
+        }
+    ]
+    assert any(
+        "正在换下一代理重试（1/3）" in event[1]
+        for event in logger.events
+        if event[0] == "log"
+    )
+    with Session(engine) as session:
+        graph = load_account_graphs(session, [account_id])[account_id]
+    assert graph["overview"]["codex_oauth"]["attempt_count"] == 2
+    assert graph["overview"]["codex_oauth"]["status"] == "success"
+
+
+def test_codex_task_does_not_retry_mailbox_or_sms_failure(monkeypatch):
+    account_id = _create_account("no-message-retry@example.com")
+    calls = []
+
+    class Service:
+        def run_codex_oauth_browser(self, **kwargs):
+            calls.append(kwargs)
+            raise RuntimeError("等待 iCloud 验证码超时")
+
+    monkeypatch.setattr(tasks_module, "CtfPlusAccountsService", Service)
+    logger = FakeLogger("task-codex-no-message-retry")
+
+    tasks_module._execute_codex_oauth_task(
+        {"ids": [account_id], "max_attempts": 3},
+        logger,
+    )
+
+    assert len(calls) == 1
+    assert logger.finished == (tasks_module.TASK_STATUS_FAILED, "")
+    assert logger.result_data["failure_count"] == 1
+
+
 def test_codex_task_request_accepts_sms_overrides():
     from api.task_commands import CodexOAuthTaskRequest
 

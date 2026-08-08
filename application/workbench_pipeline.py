@@ -2868,6 +2868,10 @@ def _schedule_codex_oauth_followup(
                         MAX_CODEX_OAUTH_CONCURRENCY,
                     ),
                 ),
+                "max_attempts": max(
+                    1,
+                    min(int(followup.get("max_attempts") or 3), 5),
+                ),
             }
         )
         task_runtime.wake_up()

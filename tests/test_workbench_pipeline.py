@@ -1543,6 +1543,7 @@ def test_auto_register_followup_queues_codex_oauth_not_phone_bind(monkeypatch):
         "local_proxy": "http://127.0.0.1:7890",
         "concurrency": 20,
         "queue_concurrency": 20,
+        "max_attempts": 3,
     }
     assert queued["woke"] is True
     assert followup == {"queued": True, "task_id": "oauth-1", "reused": False}

@@ -1877,6 +1877,23 @@ def _safe_codex_text(value: Any) -> str:
     return text
 
 
+def _is_retryable_codex_proxy_error(value: Any) -> bool:
+    text = f"{type(value).__name__}: {value}".lower()
+    return any(
+        marker in text
+        for marker in (
+            "cloakproxygeomismatcherror",
+            "代理出口国家不匹配",
+            "proxychainerror",
+            "proxy chain",
+            "代理链",
+            "proxyerror",
+            "unable to connect to proxy",
+            "tunnel connection failed",
+        )
+    )
+
+
 def _codex_account_ids(payload: dict[str, Any]) -> list[int]:
     ids: list[int] = []
     seen: set[int] = set()
@@ -1978,6 +1995,7 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
     sms_service = str(payload.get("sms_service") or "").strip()
     sms_country = str(payload.get("sms_country") or "").strip()
     local_proxy = str(payload.get("local_proxy") or "").strip()
+    max_attempts = max(1, min(int(payload.get("max_attempts") or 1), 5))
     if not local_proxy:
         from application.workbench_pipeline import _resolve_local_proxy
 
@@ -2010,45 +2028,73 @@ def _execute_codex_oauth_task(payload: dict[str, Any], logger: TaskLogger) -> No
                     message="任务已取消",
                 )
                 return {"ok": False, "account_id": account_id, "error": "任务已取消"}
-            _update_codex_oauth_graph(
-                account_id,
-                status="retrying",
-                task_id=task_id,
-            )
-            logger.log(f"[{index + 1}/{total}] 开始 Codex OAuth: {account_id}")
-            result = CtfPlusAccountsService().run_codex_oauth_browser(
-                account_id=account_id,
-                browser_mode=browser_mode,
-                cloak_headed=cloak_headed,
-                bit_profile_id=bit_profile_id,
-                local_proxy=local_proxy,
-                sms_provider=sms_provider,
-                sms_service=sms_service,
-                sms_country=sms_country,
-                log_fn=logger.log,
-                should_cancel=logger.is_cancel_requested,
-            )
-            public_result = _public_codex_result(result, account_id)
-            _update_codex_oauth_graph(
-                account_id,
-                status="success",
-                task_id=task_id,
-            )
-            logger.log(
-                f"[{index + 1}/{total}] Codex OAuth 成功: "
-                f"{public_result.get('email') or account_id}"
-            )
-            return public_result
-        except Exception as exc:
-            error = _safe_codex_text(exc)
-            _update_codex_oauth_graph(
-                account_id,
-                status="failed",
-                task_id=task_id,
-                message=error,
-            )
-            logger.log(f"[{index + 1}/{total}] Codex OAuth 失败 {account_id}: {error}", level="error")
-            return {"ok": False, "account_id": account_id, "error": error}
+            for attempt in range(1, max_attempts + 1):
+                if logger.is_cancel_requested():
+                    _update_codex_oauth_graph(
+                        account_id,
+                        status="cancelled",
+                        task_id=task_id,
+                        message="任务已取消",
+                    )
+                    return {
+                        "ok": False,
+                        "account_id": account_id,
+                        "error": "任务已取消",
+                    }
+                _update_codex_oauth_graph(
+                    account_id,
+                    status="retrying",
+                    task_id=task_id,
+                )
+                logger.log(
+                    f"[{index + 1}/{total}] 开始 Codex OAuth: {account_id}"
+                    + (f"（尝试 {attempt}/{max_attempts}）" if max_attempts > 1 else "")
+                )
+                try:
+                    result = CtfPlusAccountsService().run_codex_oauth_browser(
+                        account_id=account_id,
+                        browser_mode=browser_mode,
+                        cloak_headed=cloak_headed,
+                        bit_profile_id=bit_profile_id,
+                        local_proxy=local_proxy,
+                        sms_provider=sms_provider,
+                        sms_service=sms_service,
+                        sms_country=sms_country,
+                        log_fn=logger.log,
+                        should_cancel=logger.is_cancel_requested,
+                    )
+                except Exception as exc:
+                    error = _safe_codex_text(exc)
+                    if attempt < max_attempts and _is_retryable_codex_proxy_error(exc):
+                        logger.log(
+                            f"[{index + 1}/{total}] Codex OAuth 代理启动失败，"
+                            f"正在换下一代理重试（{attempt}/{max_attempts}）: {error}",
+                            level="warning",
+                        )
+                        continue
+                    _update_codex_oauth_graph(
+                        account_id,
+                        status="failed",
+                        task_id=task_id,
+                        message=error,
+                    )
+                    logger.log(
+                        f"[{index + 1}/{total}] Codex OAuth 失败 {account_id}: {error}",
+                        level="error",
+                    )
+                    return {"ok": False, "account_id": account_id, "error": error}
+                public_result = _public_codex_result(result, account_id)
+                _update_codex_oauth_graph(
+                    account_id,
+                    status="success",
+                    task_id=task_id,
+                )
+                logger.log(
+                    f"[{index + 1}/{total}] Codex OAuth 成功: "
+                    f"{public_result.get('email') or account_id}"
+                )
+                return public_result
+            raise AssertionError("Codex OAuth retry loop exhausted without a result")
         finally:
             logger.clear_subtask()
 
