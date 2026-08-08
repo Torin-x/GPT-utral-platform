@@ -1874,7 +1874,9 @@ def run_gcash_browser_login(request: dict[str, Any]) -> dict[str, Any]:
             registration_proxy=registration_proxy,
             request_proxy=request_proxy,
             session_timeout=float(config.get("gcash_session_refresh_timeout") or 180),
-            headless=_config_bool(config.get("gcash_browser_headless", True)),
+            headless=_config_bool(
+                data.get("headless", config.get("gcash_browser_headless", True))
+            ),
             otp_provider=otp_provider,
             progress=progress,
             should_cancel=_CANCEL_REQUESTED.is_set,
@@ -1936,7 +1938,9 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
             qr_timeout=float(config.get("gcash_qr_page_timeout") or 120),
             session_timeout=float(config.get("gcash_session_refresh_timeout") or 180),
             plus_timeout=float(config.get("gcash_plus_verify_timeout") or 180),
-            headless=_config_bool(config.get("gcash_browser_headless", True)),
+            headless=_config_bool(
+                data.get("headless", config.get("gcash_browser_headless", True))
+            ),
             otp_provider=otp_provider,
             progress=progress,
             should_cancel=_CANCEL_REQUESTED.is_set,
@@ -2420,7 +2424,14 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
     create_payload = config.get("roxy_profile_create_payload")
     if isinstance(create_payload, dict):
         roxy_config.ROXY_PROFILE_CREATE_PAYLOAD = dict(create_payload)
-    roxy_config.ROXY_OPEN_HEADLESS = _config_bool(config.get("headless", False))
+    # GCash has its own browser visibility switch.  The generic ``headless``
+    # setting is also present in the shared workbench defaults, so reading it
+    # unconditionally here used to override ``gcash_browser_headless=False``
+    # before the Roxy helpers (window centering and fallback opens) ran.
+    headless_value = config.get("headless", False)
+    if "gcash_browser_headless" in config:
+        headless_value = config.get("gcash_browser_headless")
+    roxy_config.ROXY_OPEN_HEADLESS = _config_bool(headless_value)
     local_proxy = str(config.get("local_proxy") or "").strip()
     if local_proxy:
         roxy_config.ROXY_PROXY_CHAIN_CLASH_URL = local_proxy

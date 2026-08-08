@@ -3525,6 +3525,10 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         "account_id": account_id,
                         "email": gcash_browser_material["email"],
                         "access_token": gcash_browser_material["old_access_token"],
+                        "headless": _bool_from_payload(
+                            browser_config.get("gcash_browser_headless"),
+                            default=True,
+                        ),
                         "registration_proxy": gcash_browser_material["registration_proxy"],
                         "mailbox": gcash_browser_material["mailbox"],
                     },
@@ -3700,10 +3704,13 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                             / str(item_id)
                             / "gcash-qr.png"
                         )
-                        browser_headless = bool(browser_config.get("gcash_browser_headless", True))
+                        browser_headless = _bool_from_payload(
+                            browser_config.get("gcash_browser_headless"),
+                            default=True,
+                        )
                         final_result["gcash_browser_control"] = {
                             "headless": browser_headless,
-                            "visible": False,
+                            "visible": not browser_headless,
                             "can_show": False,
                             "requested": False,
                         }
@@ -3786,6 +3793,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                 "browser_connection": dict(
                                     material.get("browser_connection") or {}
                                 ),
+                                "headless": browser_headless,
                                 "registration_proxy": material["registration_proxy"],
                                 "mailbox": material["mailbox"],
                                 "screenshot_path": str(qr_path),
@@ -3819,7 +3827,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         }
                         final_result["gcash_browser_control"] = {
                             "headless": browser_headless,
-                            "visible": False,
+                            "visible": not browser_headless,
                             "can_show": False,
                             "requested": False,
                         }
