@@ -9554,19 +9554,16 @@ def check_opll_ph_gcash_eligibility(
     }
 
 
-def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
-                                promotion_proxy_url: str, progress_callback=None,
-                                chatgpt_cookie: str = "",
-                                processor_entity: str = "openai_llc",
-                                billing_email: str = "") -> dict:
-    """PH billing -> checkout -> promotion -> GCash -> QR/deep link."""
+def opll_prepare_ph_gcash_checkout(access_token: str, checkout_proxy_url: str,
+                                   progress_callback=None,
+                                   processor_entity: str = "openai_llc",
+                                   billing_email: str = "") -> dict:
+    """Create the PH/PHP checkout once and return retryable flow state."""
     checkout_proxy_url = str(checkout_proxy_url or "").strip()
-    promotion_proxy_url = str(promotion_proxy_url or "").strip()
-    if not checkout_proxy_url or not promotion_proxy_url:
-        raise RuntimeError("菲律宾 GCash 提链必须填写 Checkout 代理和优惠代理")
+    if not checkout_proxy_url:
+        raise RuntimeError("菲律宾 GCash 提链必须填写 Checkout 代理")
     total = 6
     billing = opll_generate_ph_profile(str(billing_email or "").strip())
-
     _emit_payment_stage(progress_callback, "gcash_checkout",
                         "GCash：生成菲律宾资料并创建 PH/PHP custom checkout", 1, total)
     checkout = opll_create_checkout(
@@ -9579,6 +9576,27 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
         preferred_processor_entity=processor_entity,
         promo_campaign_id=None,
     )
+    return {
+        "billing": billing,
+        "checkout": checkout,
+        "processor_entity": str(processor_entity or "openai_llc"),
+    }
+
+
+def opll_apply_ph_gcash_promotion(access_token: str, prepared: dict,
+                                  promotion_proxy_url: str,
+                                  progress_callback=None,
+                                  chatgpt_cookie: str = "") -> dict:
+    """Apply billing and promotion without recreating the prepared checkout."""
+    promotion_proxy_url = str(promotion_proxy_url or "").strip()
+    if not promotion_proxy_url:
+        raise RuntimeError("菲律宾 GCash 提链必须填写优惠代理")
+    state = dict(prepared or {})
+    billing = state.get("billing")
+    checkout = dict(state.get("checkout") or {})
+    if not isinstance(billing, dict) or not checkout:
+        raise RuntimeError("菲律宾 GCash checkout 状态不完整")
+    total = 6
 
     _emit_payment_stage(progress_callback, "gcash_promo",
                         "GCash：优惠代理提交菲律宾账单资料与优惠", 2, total)
@@ -9602,7 +9620,7 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
     entity = str(
         opll_extract_processor_entity(promotion)
         or checkout.get("processor_entity")
-        or processor_entity
+        or state.get("processor_entity")
         or "openai_llc"
     ).strip()
     if not checkout_id:
@@ -9644,6 +9662,49 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
         skipped=True,
         reason="billing_included_in_promotion_update",
     )
+
+    return {
+        **state,
+        "checkout": checkout,
+        "promotion": promotion,
+        "checkout_id": checkout_id,
+        "processor_entity": entity,
+        "promotion_amount": promotion_amount,
+        "promotion_amount_source": promotion_amount_source,
+        "promotion_amount_observed": promotion_amount_observed,
+        "promotion_zero_verified": promotion_zero_verified,
+        "billing_update": billing_update,
+        "billing_amount": billing_amount,
+        "billing_amount_source": billing_amount_source,
+        "billing_amount_observed": billing_amount_observed,
+    }
+
+
+def opll_finalize_ph_gcash_link(access_token: str, promoted: dict,
+                                checkout_proxy_url: str,
+                                progress_callback=None,
+                                chatgpt_cookie: str = "") -> dict:
+    """Submit the GCash action and assemble the final result from saved state."""
+    checkout_proxy_url = str(checkout_proxy_url or "").strip()
+    if not checkout_proxy_url:
+        raise RuntimeError("菲律宾 GCash 提链必须填写 Checkout 代理")
+    state = dict(promoted or {})
+    checkout = dict(state.get("checkout") or {})
+    promotion = state.get("promotion")
+    billing = state.get("billing")
+    if not checkout or not isinstance(promotion, dict) or not isinstance(billing, dict):
+        raise RuntimeError("菲律宾 GCash 优惠状态不完整")
+    checkout_id = str(state.get("checkout_id") or "").strip()
+    entity = str(state.get("processor_entity") or "openai_llc").strip()
+    promotion_amount = state.get("promotion_amount")
+    promotion_amount_source = str(state.get("promotion_amount_source") or "")
+    promotion_amount_observed = bool(state.get("promotion_amount_observed"))
+    promotion_zero_verified = bool(state.get("promotion_zero_verified"))
+    billing_update = dict(state.get("billing_update") or {})
+    billing_amount = state.get("billing_amount")
+    billing_amount_source = str(state.get("billing_amount_source") or "")
+    billing_amount_observed = bool(state.get("billing_amount_observed"))
+    total = 6
 
     _emit_payment_stage(progress_callback, "gcash_action",
                         "GCash：选择并提交支付方式", 4, total)
@@ -9725,6 +9786,39 @@ def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
         "gcash_requires_browser_confirm": bool(action.get("requires_browser_confirm")),
         "gcash_confirm_trace": action.get("trace") or [],
     }
+
+
+def generate_opll_ph_gcash_link(access_token: str, checkout_proxy_url: str,
+                                promotion_proxy_url: str, progress_callback=None,
+                                chatgpt_cookie: str = "",
+                                processor_entity: str = "openai_llc",
+                                billing_email: str = "") -> dict:
+    """PH billing -> checkout -> promotion -> GCash -> QR/deep link."""
+    checkout_proxy_url = str(checkout_proxy_url or "").strip()
+    promotion_proxy_url = str(promotion_proxy_url or "").strip()
+    if not checkout_proxy_url or not promotion_proxy_url:
+        raise RuntimeError("菲律宾 GCash 提链必须填写 Checkout 代理和优惠代理")
+    prepared = opll_prepare_ph_gcash_checkout(
+        access_token,
+        checkout_proxy_url,
+        progress_callback=progress_callback,
+        processor_entity=processor_entity,
+        billing_email=billing_email,
+    )
+    promoted = opll_apply_ph_gcash_promotion(
+        access_token,
+        prepared,
+        promotion_proxy_url,
+        progress_callback=progress_callback,
+        chatgpt_cookie=chatgpt_cookie,
+    )
+    return opll_finalize_ph_gcash_link(
+        access_token,
+        promoted,
+        checkout_proxy_url,
+        progress_callback=progress_callback,
+        chatgpt_cookie=chatgpt_cookie,
+    )
 
 
 def generate_opll_hosted_long_link(access_token: str, country: str, currency: str,

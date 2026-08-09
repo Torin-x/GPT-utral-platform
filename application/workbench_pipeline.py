@@ -807,20 +807,13 @@ def _gcash_registration_proxy_candidates(
 ) -> list[str]:
     candidates: list[str] = []
     seen: set[str] = set()
+    configured = normalize_proxy_lines(configured_pool)
+    source_name = "registration pool" if configured else "account history"
+    source_values = configured or normalize_proxy_lines(account_proxy)
     sources = [
-        ("registration pool", index, value)
-        for index, value in enumerate(
-            normalize_proxy_lines(configured_pool),
-            start=1,
-        )
+        (source_name, index, value)
+        for index, value in enumerate(source_values, start=1)
     ]
-    sources.extend(
-        ("account history", index, value)
-        for index, value in enumerate(
-            normalize_proxy_lines(account_proxy),
-            start=1,
-        )
-    )
     for source, index, value in sources:
         try:
             normalized = _normalize_gcash_registration_proxy(value)
@@ -940,6 +933,7 @@ def _gcash_browser_account_material(
         "expected_account_id": expected_account_id,
         "mailbox": mailbox,
         "registration_proxy": proxy_candidates[0],
+        "registration_proxies": proxy_candidates,
         "config": browser_config,
     }
 
@@ -2884,6 +2878,8 @@ def _schedule_codex_oauth_followup(
     logger,
     *,
     registration: dict[str, Any] | None = None,
+    queue_key: str = "",
+    source_run_id: str = "",
 ) -> dict[str, Any]:
     """Queue the source-equivalent fresh-browser Codex OAuth supplemental run."""
 
@@ -2989,6 +2985,14 @@ def _schedule_codex_oauth_followup(
                     1,
                     min(int(followup.get("max_attempts") or 3), 5),
                 ),
+                **(
+                    {
+                        "queue_key": str(queue_key),
+                        "source_run_id": str(source_run_id),
+                    }
+                    if queue_key and source_run_id
+                    else {}
+                ),
             }
         )
         task_runtime.wake_up()
@@ -3008,7 +3012,7 @@ def _schedule_codex_oauth_followup(
     return {
         "queued": True,
         "task_id": str(task.get("task_id") or task.get("id") or ""),
-        "reused": False,
+        "reused": bool(task.get("reused")),
     }
 
 
@@ -3839,6 +3843,18 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         or ""
                     ).strip()
                     gcash_browser_material["old_access_token"] = token
+                    for session_key in (
+                        "session",
+                        "session_token",
+                        "cookies",
+                        "storage_state",
+                    ):
+                        if session_key in login_session:
+                            gcash_browser_material[session_key] = login_session[session_key]
+                    gcash_browser_material["registration_proxy"] = str(
+                        login_payload.get("registration_proxy")
+                        or gcash_browser_material["registration_proxy"]
+                    ).strip()
                     gcash_browser_material["profile_id"] = gcash_browser_profile_id
                     gcash_browser_material["browser_connection"] = dict(
                         login_payload.get("browser_connection") or {}
@@ -4052,6 +4068,14 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                         for key in (
                                             "poll_attempt",
                                             "plan",
+                                            "session_reads",
+                                            "empty_session_reads",
+                                            "old_token_reads",
+                                            "last_session_state",
+                                            "last_session_keys",
+                                            "session_refresh_attempt",
+                                            "verify_attempt",
+                                            "error_code",
                                             "width",
                                             "height",
                                             "browser_visible",
@@ -4101,6 +4125,16 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                     ),
                                     "headless": browser_headless,
                                     "registration_proxy": material["registration_proxy"],
+                                    "registration_proxies": list(
+                                        material.get("registration_proxies") or []
+                                    ),
+                                    "session": material.get("session") or "",
+                                    "session_token": material.get("session_token") or "",
+                                    "cookies": material.get("cookies") or "",
+                                    "storage_state": material.get("storage_state") or {},
+                                    "expected_account_id": (
+                                        material.get("expected_account_id") or ""
+                                    ),
                                     "mailbox": material["mailbox"],
                                     "screenshot_path": str(qr_path),
                                 },
@@ -4166,6 +4200,8 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                     if isinstance(final_result.get("registration"), dict)
                                     else None
                                 ),
+                                queue_key=f"gcash:{run_id}:codex_oauth",
+                                source_run_id=run_id,
                             )
                             repository.update_item(item_id, result=final_result)
                     if module_key == "kakao":

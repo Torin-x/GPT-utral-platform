@@ -25,6 +25,23 @@ logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[str, str, dict[str, Any]], None]
 CancelCallback = Callable[[], bool]
+ProxyGetter = Callable[[], str]
+ProxyRotator = Callable[[], str | None]
+
+_ROTATABLE_SUBSCRIPTION_ERRORS = {
+    "network_error",
+    "http_502",
+    "http_503",
+    "http_504",
+}
+
+
+def _rotatable_subscription_error(exc: SubscriptionStatusError) -> bool:
+    return (
+        str(exc.error_code or "").strip().lower()
+        in _ROTATABLE_SUBSCRIPTION_ERRORS
+        or exc.status_code in {502, 503, 504}
+    )
 
 
 class GcashBrowserCheckoutError(RuntimeError):
@@ -412,7 +429,9 @@ def _capture_qr_screenshot(driver, target: Path) -> dict[str, Any]:
 def _wait_for_old_token_invalidation(
     access_token: str,
     *,
-    proxy: str,
+    proxy: str = "",
+    proxy_getter: ProxyGetter | None = None,
+    rotate_proxy: ProxyRotator | None = None,
     interval: float,
     timeout: float,
     progress: ProgressCallback | None,
@@ -421,15 +440,17 @@ def _wait_for_old_token_invalidation(
     deadline = time.monotonic() + max(interval, timeout)
     attempts = 0
     last_plan = ""
+    consecutive_proxy_errors = 0
     while time.monotonic() < deadline:
         attempt_started = time.monotonic()
         attempts += 1
         try:
             checked = verify_subscription(
                 access_token,
-                proxy=proxy,
+                proxy=(proxy_getter() if proxy_getter else proxy),
                 timeout=min(25.0, max(5.0, interval)),
             )
+            consecutive_proxy_errors = 0
             last_plan = str(checked.get("plan") or "").strip().lower()
             _emit(
                 progress,
@@ -445,6 +466,11 @@ def _wait_for_old_token_invalidation(
                     "poll_attempts": attempts,
                     "reason": "unauthorized",
                 }
+            error_code = str(exc.error_code or "").strip().lower()
+            if _rotatable_subscription_error(exc):
+                consecutive_proxy_errors += 1
+            else:
+                consecutive_proxy_errors = 0
             _emit(
                 progress,
                 "gcash_payment_wait",
@@ -452,6 +478,24 @@ def _wait_for_old_token_invalidation(
                 poll_attempt=attempts,
                 error_code=exc.error_code,
             )
+            if consecutive_proxy_errors >= 2 and rotate_proxy is not None:
+                next_proxy = str(rotate_proxy() or "").strip()
+                _emit(
+                    progress,
+                    (
+                        "gcash_detection_proxy_rotated"
+                        if next_proxy
+                        else "gcash_detection_proxy_exhausted"
+                    ),
+                    (
+                        "AT 检测代理已切换，继续轮询"
+                        if next_proxy
+                        else "AT 检测代理候选已用尽，继续使用当前代理"
+                    ),
+                    poll_attempt=attempts,
+                    trigger_error=error_code,
+                )
+                consecutive_proxy_errors = 0
         _wait_interruptibly(
             max(0.0, float(interval) - (time.monotonic() - attempt_started)),
             should_cancel,
@@ -459,6 +503,11 @@ def _wait_for_old_token_invalidation(
     raise GcashBrowserCheckoutError(
         f"等待旧 AT 失效超时，最后套餐={last_plan or 'unknown'}，轮询次数={attempts}"
     )
+
+
+def _chatgpt_session_refresh_url() -> str:
+    """Return a same-origin URL that cannot reuse a cached ChatGPT document."""
+    return f"https://chatgpt.com/?gcash_session_refresh={time.time_ns()}"
 
 
 def _read_fresh_session(
@@ -473,7 +522,7 @@ def _read_fresh_session(
     while time.monotonic() < deadline:
         if _cancelled(should_cancel):
             raise GcashBrowserCheckoutError("GCash browser checkout cancelled")
-        driver.get("https://chatgpt.com/")
+        driver.get(_chatgpt_session_refresh_url())
         session = roxy_registration._fetch_chatgpt_session(
             driver,
             timeout=min(30, max(5, int(deadline - time.monotonic()))),
@@ -526,7 +575,9 @@ def _wait_for_fresh_plus_session(
     driver,
     old_token: str,
     *,
-    proxy: str,
+    proxy: str = "",
+    proxy_getter: ProxyGetter | None = None,
+    rotate_proxy: ProxyRotator | None = None,
     session_timeout: float,
     plus_timeout: float,
     progress: ProgressCallback | None,
@@ -548,6 +599,12 @@ def _wait_for_fresh_plus_session(
     latest_error: SubscriptionStatusError | None = None
     refresh_attempts = 0
     verify_attempts = 0
+    consecutive_proxy_errors = 0
+    session_reads = 0
+    empty_session_reads = 0
+    old_token_reads = 0
+    last_session_state = "not_read"
+    last_session_keys: list[str] = []
 
     retryable_errors = {
         "unauthorized",
@@ -568,14 +625,23 @@ def _wait_for_fresh_plus_session(
         if now >= deadline:
             break
 
-        driver.get("https://chatgpt.com/")
+        driver.get(_chatgpt_session_refresh_url())
         session = roxy_registration._fetch_chatgpt_session(
             driver,
             timeout=min(30, max(5, int(deadline - now))),
             auto_jump_wait=3,
         )
+        session_reads += 1
+        last_session_keys = sorted(str(key) for key in session.keys())
         candidate = str(session.get("accessToken") or "").strip()
-        if candidate and candidate != old_token:
+        if not candidate:
+            empty_session_reads += 1
+            last_session_state = "empty_session"
+        elif candidate == old_token:
+            old_token_reads += 1
+            last_session_state = "old_access_token"
+        else:
+            last_session_state = "new_access_token"
             if plus_deadline is None:
                 plus_deadline = time.monotonic() + max(15.0, float(plus_timeout))
             latest_session = session
@@ -592,36 +658,80 @@ def _wait_for_fresh_plus_session(
             try:
                 latest_subscription = verify_subscription(
                     candidate,
-                    proxy=proxy,
+                    proxy=(proxy_getter() if proxy_getter else proxy),
                     timeout=min(
                         25.0,
                         max(5.0, plus_deadline - time.monotonic()),
                     ),
                 )
                 latest_error = None
+                consecutive_proxy_errors = 0
                 if is_plus_subscription(latest_subscription):
                     return latest_session, latest_subscription
             except SubscriptionStatusError as exc:
                 latest_error = exc
-                if exc.error_code not in retryable_errors and exc.status_code != 401:
+                if (
+                    exc.error_code not in retryable_errors
+                    and exc.status_code not in {401, 403, 429, 500, 502, 503, 504}
+                ):
                     raise
+                error_code = str(exc.error_code or "").strip().lower()
+                unauthorized = error_code == "unauthorized" or exc.status_code == 401
+                if unauthorized:
+                    consecutive_proxy_errors = 0
+                elif _rotatable_subscription_error(exc):
+                    consecutive_proxy_errors += 1
+                else:
+                    consecutive_proxy_errors = 0
                 _emit(
                     progress,
                     "gcash_session_refresh",
                     (
                         "新 AT 暂未生效，正在重新读取浏览器 session"
-                        if exc.error_code == "unauthorized" or exc.status_code == 401
+                        if unauthorized
                         else "新 AT 校验遇到临时错误，正在重试"
                     ),
                     error_code=exc.error_code,
                     session_refresh_attempt=refresh_attempts,
                     verify_attempt=verify_attempts,
                 )
+                if consecutive_proxy_errors >= 2 and rotate_proxy is not None:
+                    next_proxy = str(rotate_proxy() or "").strip()
+                    _emit(
+                        progress,
+                        (
+                            "gcash_detection_proxy_rotated"
+                            if next_proxy
+                            else "gcash_detection_proxy_exhausted"
+                        ),
+                        (
+                            "新 AT 检测代理已切换，继续验证 Plus"
+                            if next_proxy
+                            else "新 AT 检测代理候选已用尽，继续使用当前代理"
+                        ),
+                        verify_attempt=verify_attempts,
+                        trigger_error=error_code,
+                    )
+                    consecutive_proxy_errors = 0
         _wait_interruptibly(5, should_cancel)
 
     if not latest_token:
+        diagnostics = {
+            "session_reads": session_reads,
+            "empty_session_reads": empty_session_reads,
+            "old_token_reads": old_token_reads,
+            "last_session_state": last_session_state,
+            "last_session_keys": last_session_keys,
+        }
+        _emit(
+            progress,
+            "gcash_session_refresh_timeout",
+            "浏览器 session 刷新超时，未读取到新 AT",
+            **diagnostics,
+        )
         raise GcashBrowserCheckoutError(
-            "旧 AT 已失效，但浏览器 session 尚未签发新的 Access Token"
+            "旧 AT 已失效，但浏览器 session 尚未签发新的 Access Token: "
+            + json.dumps(diagnostics, ensure_ascii=False, separators=(",", ":"))
         )
     if latest_error and (
         latest_error.error_code == "unauthorized" or latest_error.status_code == 401
@@ -687,6 +797,94 @@ def _verify_proxy_exit_with_retry(
             )
             _wait_interruptibly(1.5 * attempt, should_cancel)
     raise last_error or RuntimeError("GCash Roxy proxy exit verification failed")
+
+
+def _load_complete_qr_page_with_reload(
+    driver,
+    checkout_url: str,
+    timeout: float,
+    should_cancel: CancelCallback | None,
+    progress: ProgressCallback | None,
+) -> dict[str, Any]:
+    """Load the same checkout twice in one profile before changing routes."""
+    attempt_timeout = max(10.0, float(timeout) / 2.0)
+    last_error: Exception | None = None
+    for load_attempt in (1, 2):
+        try:
+            driver.get(checkout_url)
+        except Exception as exc:
+            try:
+                state = _qr_page_state(driver)
+            except Exception:
+                state = {}
+            if "gcash" not in str(state.get("url") or "").lower():
+                last_error = GcashBrowserCheckoutError(
+                    f"打开 GCash 链接失败: {type(exc).__name__}: {exc}"
+                )
+                if load_attempt >= 2:
+                    raise last_error from exc
+                _emit(
+                    progress,
+                    "gcash_qr_reload",
+                    "GCash 页面打开失败，正在原浏览器环境重载",
+                    load_attempt=load_attempt,
+                    error_type=type(exc).__name__,
+                )
+                continue
+        try:
+            return _wait_for_complete_qr_page(
+                driver,
+                attempt_timeout,
+                should_cancel,
+            )
+        except Exception as exc:
+            if _cancelled(should_cancel):
+                raise
+            last_error = (
+                exc
+                if isinstance(exc, GcashBrowserCheckoutError)
+                else GcashBrowserCheckoutError(
+                    f"GCash 二维码页面状态读取失败: {type(exc).__name__}: {exc}"
+                )
+            )
+            if load_attempt >= 2:
+                if last_error is exc:
+                    raise
+                raise last_error from exc
+            _emit(
+                progress,
+                "gcash_qr_reload",
+                "GCash 二维码未完整加载，正在原浏览器环境重载",
+                load_attempt=load_attempt,
+                error_type=type(exc).__name__,
+            )
+    if last_error is not None:
+        raise last_error
+    raise GcashBrowserCheckoutError("GCash 二维码页面加载失败")
+
+
+def _dispose_checkout_profile(
+    client: RoxyBrowserClient,
+    opened,
+    driver,
+    *,
+    delete_profile: bool,
+) -> None:
+    if driver is not None:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+    if opened is not None:
+        try:
+            client.close_profile(opened.profile_id)
+        except Exception:
+            pass
+        if delete_profile or bool(getattr(opened, "created_by_run", False)):
+            try:
+                client.delete_profile(opened.profile_id)
+            except Exception:
+                pass
 
 
 def run_gcash_browser_login(
@@ -825,6 +1023,7 @@ def run_gcash_browser_login(
                 "webdriver_url": str(opened.webdriver_url or ""),
                 "ws_endpoint": str(opened.ws_endpoint or ""),
             },
+            "registration_proxy": registration_proxy,
             "profile_preserved": True,
         }
     finally:
@@ -848,10 +1047,20 @@ def run_gcash_browser_checkout(
     old_access_token: str,
     checkout_url: str,
     registration_proxy: str,
+    registration_proxies: list[str] | None = None,
     request_proxy: str,
+    request_proxy_getter: ProxyGetter | None = None,
+    rotate_request_proxy: ProxyRotator | None = None,
+    select_request_proxy: Callable[[str], str] | None = None,
     screenshot_path: str,
     profile_id: str = "",
     browser_connection: dict[str, Any] | None = None,
+    saved_session: str = "",
+    saved_session_token: str = "",
+    saved_cookies: str = "",
+    saved_storage_state: dict[str, Any] | str | None = None,
+    expected_account_id: str = "",
+    saved_session_timeout: float = 25,
     poll_interval: float = 10,
     payment_timeout: float = 3600,
     qr_timeout: float = 120,
@@ -867,27 +1076,37 @@ def run_gcash_browser_checkout(
     if not registration_proxy:
         raise ValueError("GCash browser checkout requires a registration proxy")
 
+    proxy_candidates: list[str] = []
+    for candidate in [registration_proxy, *(registration_proxies or [])]:
+        candidate = str(candidate or "").strip()
+        if candidate and candidate not in proxy_candidates:
+            proxy_candidates.append(candidate)
+
     client = RoxyBrowserClient()
     opened = None
     driver = None
+    active_registration_proxy = proxy_candidates[0]
+    active_request_proxy = str(request_proxy or "").strip()
     try:
         _emit(progress, "gcash_browser_login", "正在创建 Roxy 环境并登录当前账号")
-        expected_exit = None
-        for preflight_attempt in range(1, 4):
-            try:
-                expected_exit = roxy_registration._preflight_proxy_exit(request_proxy)
-                break
-            except Exception:
-                if preflight_attempt >= 3:
-                    raise
-                _emit(
-                    progress,
-                    "gcash_proxy_preflight_retry",
-                    "GCash proxy preflight failed temporarily; retrying",
-                    attempt=preflight_attempt,
-                    max_attempts=3,
-                )
-                _wait_interruptibly(1.5 * preflight_attempt, should_cancel)
+        def preflight_request_route(proxy_url: str):
+            for preflight_attempt in range(1, 4):
+                try:
+                    return roxy_registration._preflight_proxy_exit(proxy_url)
+                except Exception:
+                    if preflight_attempt >= 3:
+                        raise
+                    _emit(
+                        progress,
+                        "gcash_proxy_preflight_retry",
+                        "GCash proxy preflight failed temporarily; retrying",
+                        attempt=preflight_attempt,
+                        max_attempts=3,
+                    )
+                    _wait_interruptibly(1.5 * preflight_attempt, should_cancel)
+            return None
+
+        expected_exit = preflight_request_route(active_request_proxy)
         connection = dict(browser_connection or {})
         debugger_address = str(connection.get("debugger_address") or "").strip()
         webdriver_url = str(connection.get("webdriver_url") or "").strip()
@@ -899,14 +1118,14 @@ def run_gcash_browser_checkout(
                 webdriver_url=webdriver_url or None,
                 ws_endpoint=str(connection.get("ws_endpoint") or "").strip() or None,
                 created_by_run=False,
-                proxy_url=registration_proxy,
+                proxy_url=active_registration_proxy,
             )
         else:
             opened = (
                 client.reopen_profile(profile_id, headless=bool(headless))
                 if profile_id
                 else client.open_profile(
-                    proxy_url=registration_proxy,
+                    proxy_url=active_registration_proxy,
                     headless=bool(headless),
                 )
             )
@@ -953,16 +1172,139 @@ def run_gcash_browser_checkout(
                 str(login_session.get("accessToken") or "").strip() == old_access_token
             ),
         )
+        restore_session_token = str(saved_session_token or "").strip()
+        restore_cookies = str(saved_cookies or "").strip()
+        restore_storage_state = saved_storage_state or {}
+        if not restore_session_token and not restore_cookies and not restore_storage_state:
+            captured_material = _session_material(driver, login_session)
+            restore_session_token = str(
+                captured_material.get("session_token") or ""
+            ).strip()
+            restore_cookies = str(captured_material.get("cookies") or "").strip()
+            restore_storage_state = captured_material.get("storage_state") or {}
+
         chatgpt_handle = _open_checkout_in_new_tab(driver)
         try:
-            driver.get(checkout_url)
-        except Exception as exc:
-            state = _qr_page_state(driver)
-            if "gcash" not in str(state.get("url") or "").lower():
+            page = _load_complete_qr_page_with_reload(
+                driver,
+                checkout_url,
+                qr_timeout,
+                should_cancel,
+                progress,
+            )
+        except GcashBrowserCheckoutError as initial_qr_error:
+            if _cancelled(should_cancel) or len(proxy_candidates) <= 1:
+                raise
+            _emit(
+                progress,
+                "gcash_qr_profile_rebuild",
+                "原浏览器环境重载后二维码仍不完整，正在切换备用注册代理",
+                registration_proxy_index=0,
+                error_type=type(initial_qr_error).__name__,
+            )
+            _dispose_checkout_profile(
+                client,
+                opened,
+                driver,
+                delete_profile=True,
+            )
+            opened = None
+            driver = None
+            last_qr_error: Exception = initial_qr_error
+            page = {}
+            for proxy_index, backup_proxy in enumerate(proxy_candidates[1:], start=1):
+                try:
+                    active_registration_proxy = backup_proxy
+                    active_request_proxy = (
+                        select_request_proxy(backup_proxy)
+                        if select_request_proxy is not None
+                        else backup_proxy
+                    )
+                    expected_exit = preflight_request_route(active_request_proxy)
+                    _emit(
+                        progress,
+                        "gcash_qr_profile_rebuild",
+                        "正在备用注册代理上恢复登录 Session 和原 checkout",
+                        registration_proxy_index=proxy_index,
+                    )
+                    opened = client.open_profile(
+                        proxy_url=backup_proxy,
+                        headless=bool(headless),
+                    )
+                    driver = roxy_registration._build_driver(opened)
+                    roxy_registration._center_browser_window(driver)
+                    driver.set_page_load_timeout(120)
+                    roxy_registration._verify_roxy_proxy_exit(
+                        driver,
+                        expected_exit,
+                        allow_rotating_network=True,
+                    )
+                    try:
+                        login_session = _restore_saved_session(
+                            driver,
+                            email,
+                            expected_account_id=expected_account_id,
+                            storage_state=restore_storage_state,
+                            cookie_header=restore_cookies,
+                            session_token=restore_session_token,
+                            timeout=max(10.0, min(45.0, float(saved_session_timeout))),
+                        )
+                        session_restored = True
+                    except Exception as restore_error:
+                        _emit(
+                            progress,
+                            "gcash_browser_session_fallback",
+                            "备用浏览器环境恢复 Session 失败，正在重新确认登录",
+                            registration_proxy_index=proxy_index,
+                            error_type=type(restore_error).__name__,
+                        )
+                        login_session = _login_existing_account(
+                            driver,
+                            email,
+                            otp_provider=otp_provider,
+                            session_timeout=max(30, int(session_timeout)),
+                        )
+                        session_restored = False
+                    chatgpt_handle = _open_checkout_in_new_tab(driver)
+                    page = _load_complete_qr_page_with_reload(
+                        driver,
+                        checkout_url,
+                        qr_timeout,
+                        should_cancel,
+                        progress,
+                    )
+                    _emit(
+                        progress,
+                        "gcash_qr_profile_recovered",
+                        "备用注册代理已恢复原 checkout 的完整二维码",
+                        registration_proxy_index=proxy_index,
+                        session_restored=session_restored,
+                        roxy_profile_id=str(opened.profile_id or ""),
+                    )
+                    break
+                except Exception as backup_error:
+                    if _cancelled(should_cancel):
+                        raise
+                    last_qr_error = backup_error
+                    _emit(
+                        progress,
+                        "gcash_qr_profile_retry",
+                        "备用注册代理未恢复二维码，继续下一候选",
+                        registration_proxy_index=proxy_index,
+                        error_type=type(backup_error).__name__,
+                    )
+                    _dispose_checkout_profile(
+                        client,
+                        opened,
+                        driver,
+                        delete_profile=True,
+                    )
+                    opened = None
+                    driver = None
+            if driver is None or not page:
                 raise GcashBrowserCheckoutError(
-                    f"打开 GCash 链接失败: {type(exc).__name__}: {exc}"
-                ) from exc
-        page = _wait_for_complete_qr_page(driver, qr_timeout, should_cancel)
+                    "GCash 预留注册代理均未恢复完整二维码页面"
+                ) from last_qr_error
         image = _capture_qr_screenshot(driver, Path(screenshot_path))
         visible_session = _show_logged_in_chatgpt(driver, chatgpt_handle)
         _emit(
@@ -979,7 +1321,9 @@ def run_gcash_browser_checkout(
         )
         invalidation = _wait_for_old_token_invalidation(
             old_access_token,
-            proxy=request_proxy,
+            proxy=active_request_proxy,
+            proxy_getter=request_proxy_getter,
+            rotate_proxy=rotate_request_proxy,
             interval=max(1.0, float(poll_interval)),
             timeout=max(10.0, float(payment_timeout)),
             progress=progress,
@@ -994,7 +1338,9 @@ def run_gcash_browser_checkout(
         fresh_session, subscription = _wait_for_fresh_plus_session(
             driver,
             old_access_token,
-            proxy=request_proxy,
+            proxy=active_request_proxy,
+            proxy_getter=request_proxy_getter,
+            rotate_proxy=rotate_request_proxy,
             session_timeout=session_timeout,
             plus_timeout=plus_timeout,
             progress=progress,
@@ -1013,14 +1359,12 @@ def run_gcash_browser_checkout(
             "session_material": material,
             "subscription": subscription,
             "roxy_profile_id": str(opened.profile_id or ""),
+            "registration_proxy": active_registration_proxy,
         }
     finally:
-        if driver is not None:
-            try:
-                driver.quit()
-            except Exception:
-                pass
-        if opened is not None:
-            client.close_profile(opened.profile_id)
-            if profile_id or opened.created_by_run:
-                client.delete_profile(opened.profile_id)
+        _dispose_checkout_profile(
+            client,
+            opened,
+            driver,
+            delete_profile=bool(profile_id),
+        )
