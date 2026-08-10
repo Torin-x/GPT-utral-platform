@@ -166,3 +166,21 @@ def test_api_cancels_slow_task_and_reports_missing_tasks():
         assert client.post(
             "/api/gopay-link-extractor/tasks/missing/cancel"
         ).status_code == 404
+
+
+def test_api_validation_errors_do_not_echo_sensitive_inputs():
+    payload = {
+        "at": "fixture-sensitive-token-123456",
+        "indonesia_proxy": "ftp://alice:secret@id.example:21?country=ID",
+        "thailand_proxy": "http://bob:hidden@th.example:8080?country=TH",
+    }
+    with TestClient(_test_app()) as client:
+        response = client.post("/api/gopay-link-extractor/tasks", json=payload)
+
+    assert response.status_code == 422
+    serialized = response.text
+    assert payload["at"] not in serialized
+    assert payload["indonesia_proxy"] not in serialized
+    assert payload["thailand_proxy"] not in serialized
+    assert "alice" not in serialized
+    assert "secret" not in serialized

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from html import escape
+from json import JSONDecodeError
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import HTMLResponse
+from pydantic import ValidationError
 
 from extensions.gopay_link_extractor.models import ExtractionRequest, TaskSnapshot
 from extensions.gopay_link_extractor.service import gopay_link_extraction_service
@@ -14,8 +16,42 @@ demo_router = APIRouter(tags=["gopay-link-extractor-demo"])
 service = gopay_link_extraction_service
 
 
-@router.post("/tasks", response_model=TaskSnapshot, status_code=status.HTTP_202_ACCEPTED)
-async def create_task(body: ExtractionRequest):
+@router.post(
+    "/tasks",
+    response_model=TaskSnapshot,
+    status_code=status.HTTP_202_ACCEPTED,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {"schema": ExtractionRequest.model_json_schema()}
+            },
+        }
+    },
+)
+async def create_task(request: Request):
+    try:
+        payload = await request.json()
+    except (JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=[{"type": "json_invalid", "loc": ["body"], "msg": "请求体必须是有效 JSON"}],
+        ) from exc
+    try:
+        body = ExtractionRequest.model_validate(payload)
+    except ValidationError as exc:
+        detail = [
+            {
+                "type": item["type"],
+                "loc": ["body", *item["loc"]],
+                "msg": item["msg"],
+            }
+            for item in exc.errors(include_input=False, include_url=False)
+        ]
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=detail,
+        ) from exc
     return service.create_task(body)
 
 
@@ -45,4 +81,3 @@ async def fixture_provider(checkout_id: str):
         "<p>金额：0 IDR</p>"
         "</main>"
     )
-

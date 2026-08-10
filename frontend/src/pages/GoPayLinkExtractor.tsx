@@ -103,10 +103,16 @@ export default function GoPayLinkExtractor() {
     try {
       const next = await apiFetch(`/gopay-link-extractor/tasks/${id}`) as TaskSnapshot
       setSnapshot(next)
-      if (TERMINAL_STATUSES.has(next.status)) stopPolling()
+      const terminal = TERMINAL_STATUSES.has(next.status)
+      if (terminal) {
+        setCancelling(false)
+        stopPolling()
+      }
+      return terminal
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : String(requestError))
       stopPolling()
+      return true
     }
   }, [stopPolling])
 
@@ -134,8 +140,10 @@ export default function GoPayLinkExtractor() {
       setAt('')
       setIndonesiaProxy('')
       setThailandProxy('')
-      await poll(created.id)
-      pollRef.current = window.setInterval(() => void poll(created.id), 450)
+      const terminal = await poll(created.id)
+      if (!terminal) {
+        pollRef.current = window.setInterval(() => void poll(created.id), 450)
+      }
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : String(requestError))
     } finally {
