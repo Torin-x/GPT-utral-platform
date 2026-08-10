@@ -76,6 +76,10 @@ from api.auth import router as auth_router
 from api.bitbrowser_profiles import router as bitbrowser_profiles_router
 from api.config import router as config_router
 from api.direct_card import router as direct_card_router
+from api.gopay_link_extractor import (
+    demo_router as gopay_link_extractor_demo_router,
+    router as gopay_link_extractor_router,
+)
 from core.auth import AuthMiddleware
 from api.health import router as health_router
 from api.lifecycle import router as lifecycle_router
@@ -145,6 +149,8 @@ app.include_router(auth_router, prefix="/api")
 app.include_router(bitbrowser_profiles_router, prefix="/api")
 app.include_router(config_router, prefix="/api")
 app.include_router(direct_card_router, prefix="/api")
+app.include_router(gopay_link_extractor_router, prefix="/api")
+app.include_router(gopay_link_extractor_demo_router)
 app.include_router(health_router, prefix="/api")
 app.include_router(lifecycle_router, prefix="/api")
 app.include_router(platforms_router, prefix="/api")
