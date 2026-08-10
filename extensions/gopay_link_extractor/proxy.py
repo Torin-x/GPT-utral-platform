@@ -66,4 +66,3 @@ def redact_text(text: str, secrets: list[str | None]) -> str:
     for secret in sorted(values, key=len, reverse=True):
         result = result.replace(secret, "***")
     return result
-

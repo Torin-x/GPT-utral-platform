@@ -94,4 +94,3 @@ class LocalFixtureProvider:
         if attempt <= blocked_attempts:
             raise FinalReviewBlocked()
         return f"{self.result_path_prefix}/{checkout.id}"
-

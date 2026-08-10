@@ -14,4 +14,3 @@
 - 原始 AT 和代理仅存在于任务运行内存中，不写入数据库、日志或任务快照。
 - 任务结果只返回脱敏代理，例如 `http://***:***@host:port`。
 - 当前注入 `LocalFixtureProvider`，不访问外部支付服务；接入其他 Provider 时实现 `ProviderAdapter` 即可复用状态机和页面。
-

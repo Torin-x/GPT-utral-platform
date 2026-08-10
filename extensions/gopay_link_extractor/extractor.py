@@ -198,4 +198,3 @@ class Extractor:
             error_code=code,
             error_message=message,
         )
-

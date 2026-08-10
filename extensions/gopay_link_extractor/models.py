@@ -59,4 +59,3 @@ class TaskSnapshot(BaseModel):
     status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
     progress: list[ProgressEvent] = Field(default_factory=list)
     result: ExtractionResult | None = None
-
