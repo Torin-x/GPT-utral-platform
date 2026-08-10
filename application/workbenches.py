@@ -26,6 +26,7 @@ from infrastructure.workbenches_repository import (
 )
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 from workbenches.credential_parser import ParsedCredential, parse_credentials
+from workbenches.gopay_config import canonical_gopay_config
 from workbenches.icloud_mailbox import build_icloud_pickup_url
 from workbenches.ideal_config import canonical_ideal_config
 from workbenches.gcash_config import canonical_gcash_config
@@ -836,6 +837,8 @@ class WorkbenchesService:
             normalized_config["api_payment"] = payment
         elif key == "kakao":
             normalized_config = canonical_kakao_config(normalized_config)
+        elif key == "gopay":
+            normalized_config = canonical_gopay_config(normalized_config)
         elif key == "ideal":
             normalized_config = canonical_ideal_config(normalized_config)
         elif key == "gcash":
@@ -2293,6 +2296,8 @@ class WorkbenchesService:
             "kakao",
             "kakao_kr",
             "kakao_vn",
+            "gopay_id",
+            "gopay_th",
             "ideal_nl",
             "ideal_vn",
             "paypal_main",
@@ -2313,6 +2318,8 @@ class WorkbenchesService:
         if kind in {
             "kakao_kr",
             "kakao_vn",
+            "gopay_id",
+            "gopay_th",
             "ideal_nl",
             "ideal_vn",
             "paypal_main",
@@ -2332,6 +2339,8 @@ class WorkbenchesService:
                 if kind.startswith("paypal_")
                 else "kakao"
                 if kind.startswith("kakao_")
+                else "gopay"
+                if kind.startswith("gopay_")
                 else ""
             )
             profile = (self.repository.get_profile(module_key) or {}) if module_key else {}
@@ -2342,6 +2351,8 @@ class WorkbenchesService:
                 if module_key == "paypal"
                 else canonical_kakao_config(dict(profile.get("config") or {}))
                 if module_key == "kakao"
+                else canonical_gopay_config(dict(profile.get("config") or {}))
+                if module_key == "gopay"
                 else {}
             )
             outer_proxy = str(
@@ -2354,7 +2365,13 @@ class WorkbenchesService:
             access_token = ""
             token_account = ""
             access_tokens: list[tuple[str, str]] = []
-            if kind in {"kakao_kr", "ideal_nl", "paypal_main", "paypal_gb"}:
+            if kind in {
+                "kakao_kr",
+                "gopay_id",
+                "ideal_nl",
+                "paypal_main",
+                "paypal_gb",
+            }:
                 with Session(engine) as session:
                     credentials = session.exec(
                         select(AccountCredentialModel, AccountModel)
@@ -2388,6 +2405,10 @@ class WorkbenchesService:
                     target_label = (
                         "PayPal main proxy preflight"
                         if kind in {"paypal_main", "paypal_gb"}
+                        else "GoPay checkout proxy preflight"
+                        if kind == "gopay_id"
+                        else "GoPay promotion proxy preflight"
+                        if kind == "gopay_th"
                         else "checkout proxy preflight"
                     )
                     raise ValueError(
@@ -2402,7 +2423,14 @@ class WorkbenchesService:
             result = preflight_kakao_proxy_pool(
                 proxy_pool,
                 role="checkout"
-                if kind in {"kakao_kr", "ideal_nl", "paypal_main", "paypal_gb"}
+                if kind
+                in {
+                    "kakao_kr",
+                    "gopay_id",
+                    "ideal_nl",
+                    "paypal_main",
+                    "paypal_gb",
+                }
                 else "promotion",
                 access_token=access_token,
                 access_tokens=access_tokens,
@@ -2420,6 +2448,10 @@ class WorkbenchesService:
                     if kind in {"paypal_promotion", "paypal_jp"}
                     else "KR"
                     if kind == "kakao_kr"
+                    else "ID"
+                    if kind == "gopay_id"
+                    else "TH"
+                    if kind == "gopay_th"
                     else "US"
                     if kind == "direct_card_us"
                     else "PH"
@@ -3055,6 +3087,12 @@ class WorkbenchesService:
                 config_snapshot["api_payment"] = payment
         elif key == "kakao":
             config_snapshot = canonical_kakao_config(config_snapshot)
+        elif key == "gopay":
+            config_snapshot = canonical_gopay_config(config_snapshot)
+            if not str(config_snapshot.get("gopay_id_proxy_pool") or "").strip():
+                raise ValueError("GoPay Indonesia ID proxy pool is required")
+            if not str(config_snapshot.get("gopay_th_proxy_pool") or "").strip():
+                raise ValueError("GoPay Thailand TH proxy pool is required")
         elif key == "ideal":
             config_snapshot = canonical_ideal_config(config_snapshot)
             if not str(config_snapshot.get("ideal_nl_proxy_pool") or "").strip():
@@ -3656,13 +3694,23 @@ class WorkbenchesService:
             raise ValueError("The run item does not belong to the Kakao workbench")
         if str(item.status or "").strip().lower() not in {"failed", "interrupted", "cancelled"}:
             raise ValueError("Only failed, interrupted, or cancelled accounts can be retried")
+        item_result = item.get_result()
+        persisted_link = self.repository.get_item_link_url(normalized_item_id)
+        if persisted_link and not any(
+            item_result.get(key) for key in ("link", "url", "long_link")
+        ):
+            item_result = {**item_result, "link": persisted_link}
+        if any(
+            str(item_result.get(key) or "").strip()
+            for key in ("link", "url", "long_link")
+        ):
+            raise ValueError(
+                "The account has a generated link or payment side effect and cannot be retried: "
+                "holding_link (generated_link)"
+            )
         if item.account_id:
             pool_state = self.repository.get_kakao_account_pool_state(int(item.account_id))
         else:
-            item_result = item.get_result()
-            persisted_link = self.repository.get_item_link_url(normalized_item_id)
-            if persisted_link and not any(item_result.get(key) for key in ("link", "url", "long_link")):
-                item_result = {**item_result, "link": persisted_link}
             pool_state = classify_kakao_account_pool_state(
                 item_status=item.status,
                 item_stage=item.stage,

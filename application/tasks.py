@@ -272,7 +272,7 @@ def task_runtime_lane(
         }
     if task_type == TASK_TYPE_WORKBENCH_PIPELINE and str(
         payload.get("module_key") or ""
-    ).strip().lower() in {"pix", "upi", "kakao", "ideal", "gcash", "paypal"}:
+    ).strip().lower() in {"pix", "upi", "kakao", "gopay", "ideal", "gcash", "paypal"}:
         return {"lane": "link_payment", "capacity": 1, "weight": 1}
     normalized_platform = str(platform or payload.get("platform") or "default").strip()
     return {

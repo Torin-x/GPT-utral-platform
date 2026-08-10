@@ -24,6 +24,7 @@ from infrastructure.workbenches_repository import (
 )
 from services.legacy_engine_bridge import LegacyBridgeError, legacy_engine_bridge
 from workbenches.credential_parser import parse_credentials
+from workbenches.gopay_config import canonical_gopay_config
 from workbenches.ideal_config import canonical_ideal_config
 from workbenches.gcash_config import canonical_gcash_config
 from workbenches.gcash_eligibility import (
@@ -3025,7 +3026,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
     config["local_proxy"] = _resolve_local_proxy(config)
     raw_items = [dict(item) for item in payload.get("items") or [] if isinstance(item, dict)]
     if not run_id or module_key not in {
-        "register", "pix", "upi", "kakao", "ideal", "gcash", "paypal"
+        "register", "pix", "upi", "kakao", "gopay", "ideal", "gcash", "paypal"
     }:
         logger.finish("failed", error="工作台任务参数不完整")
         return
@@ -3155,6 +3156,26 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             assignment["local_proxy"] = config.get("local_proxy") or ""
         logger.log(
             "韩国提链 KR/VN 两池游标已原子领取",
+            detail={"run_id": run_id, "proxy_usage": proxy_usage},
+        )
+
+    elif module_key == "gopay":
+        from workbenches.gopay_proxy_allocator import reserve_gopay_proxy_assignments
+
+        canonical = canonical_gopay_config(config)
+        profile_id = int(payload.get("profile_id") or 1)
+        proxy_assignments, proxy_usage = reserve_gopay_proxy_assignments(
+            profile_id,
+            canonical,
+            len(raw_items),
+        )
+        for assignment in proxy_assignments:
+            assignment.update(
+                {key: value for key, value in config.items() if key not in assignment}
+            )
+            assignment["local_proxy"] = config.get("local_proxy") or ""
+        logger.log(
+            "GoPay ID/TH 两池游标已原子领取",
             detail={"run_id": run_id, "proxy_usage": proxy_usage},
         )
 
@@ -3447,7 +3468,13 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         sequence = int(item.get("sequence") or index + 1)
         label = str(item.get("email") or f"账号 #{sequence}")
         logger.set_subtask(f"workbench_item_{item_id}", label)
-        initial_stage = "preparing" if module_key == "upi" else "preflight"
+        initial_stage = (
+            "preparing"
+            if module_key == "upi"
+            else "gopay_account_setup"
+            if module_key == "gopay"
+            else "preflight"
+        )
         repository.update_item(item_id, status="running", stage=initial_stage, started_at=_utcnow())
         account_id = int(item.get("account_id") or 0) or None
         email = str(item.get("email") or "").strip()
@@ -3473,7 +3500,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
         gcash_browser_profile_id = ""
         item_config = dict(
             proxy_assignments[index]
-            if module_key in {"upi", "kakao", "ideal", "gcash", "paypal"}
+            if module_key in {"upi", "kakao", "gopay", "ideal", "gcash", "paypal"}
             else config
         )
         if module_key == "upi":
@@ -3913,11 +3940,44 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     "ideal": "ideal.extract",
                     "gcash": "gcash.extract",
                     "paypal": "paypal.extract",
-                }[module_key]
+                }.get(module_key, "")
                 extraction_result: dict[str, Any] = {}
                 bridge_error: Exception | None = None
 
                 def handle_extraction_event(event: dict[str, Any]) -> None:
+                    if module_key == "gopay":
+                        detail = (
+                            dict(event.get("detail") or {})
+                            if isinstance(event.get("detail"), dict)
+                            else {}
+                        )
+                        stage = str(event.get("stage") or "gopay_checkout")
+                        final_result["last_stage"] = stage
+                        final_result["gopay_progress"] = {
+                            "stage": stage,
+                            "step": str(event.get("step") or ""),
+                            "state": str(event.get("state") or "running"),
+                            "message": str(event.get("message") or "")[:500],
+                            "detail": detail,
+                        }
+                        repository.update_item(
+                            item_id,
+                            result=final_result,
+                            stage=stage,
+                        )
+                        logger.log(
+                            str(event.get("message") or stage),
+                            event_type="state",
+                            detail={
+                                **detail,
+                                "stage": stage,
+                                "run_item_id": item_id,
+                                "account_id": account_id,
+                                "email": email,
+                                "state": str(event.get("state") or "running"),
+                            },
+                        )
+                        return
                     if module_key == "gcash":
                         gcash_stage = str(event.get("stage") or "").strip()
                         if gcash_stage in {
@@ -3954,27 +4014,61 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     )
 
                 try:
-                    extraction_result = legacy_engine_bridge.run(
-                        operation,
-                        run_item_id=item_id,
-                        input_data={
-                            "account_id": account_id or 0,
-                            "email": email,
-                            "access_token": token,
-                            "chatgpt_cookie": session_credential,
-                        },
-                        config=item_config,
-                        on_event=handle_extraction_event,
-                        should_cancel=logger.is_cancel_requested,
-                        timeout=_bridge_timeout(item_config),
-                    )
+                    if module_key == "gopay":
+                        from workbenches.gopay_link_adapter import (
+                            run_gopay_link_extraction,
+                        )
+
+                        extraction_result = run_gopay_link_extraction(
+                            access_token=token,
+                            indonesia_proxy=str(
+                                item_config.get("gopay_id_proxy") or ""
+                            ),
+                            thailand_proxy=str(
+                                item_config.get("gopay_th_proxy") or ""
+                            ),
+                            max_retries=int(
+                                item_config.get("gopay_max_retries", 20)
+                            ),
+                            timeout=float(item_config.get("gopay_timeout") or 120),
+                            on_event=handle_extraction_event,
+                            should_cancel=logger.is_cancel_requested,
+                        )
+                    else:
+                        extraction_result = legacy_engine_bridge.run(
+                            operation,
+                            run_item_id=item_id,
+                            input_data={
+                                "account_id": account_id or 0,
+                                "email": email,
+                                "access_token": token,
+                                "chatgpt_cookie": session_credential,
+                            },
+                            config=item_config,
+                            on_event=handle_extraction_event,
+                            should_cancel=logger.is_cancel_requested,
+                            timeout=_bridge_timeout(item_config),
+                        )
                 except Exception as exc:
                     bridge_error = exc
 
-                if module_key in {"pix", "kakao", "ideal", "gcash", "paypal"}:
+                if module_key in {"pix", "kakao", "gopay", "ideal", "gcash", "paypal"}:
                     if bridge_error is not None:
                         raise bridge_error
                     final_result.update(extraction_result)
+                    if module_key == "gopay" and not bool(extraction_result.get("ok")):
+                        from workbenches.gopay_link_adapter import GoPayWorkbenchError
+
+                        raise GoPayWorkbenchError(
+                            str(
+                                extraction_result.get("error_code")
+                                or "GOPAY_EXTRACTION_FAILED"
+                            ),
+                            str(
+                                extraction_result.get("error_message")
+                                or "GoPay 提链失败"
+                            ),
+                        )
                     link = str(extraction_result.get("link") or "").strip()
                     if not link:
                         raise RuntimeError("提链完成但结果中没有链接")

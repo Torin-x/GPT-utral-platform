@@ -1745,7 +1745,7 @@ class WorkbenchesRepository:
                 )
             ]
             retained_items = 0
-            if normalized_module in {"upi", "kakao", "gcash"}:
+            if normalized_module in {"upi", "kakao", "gopay", "gcash"}:
                 failed_item_ids = [
                     int(item.id or 0) for item, _run in failed_rows if int(item.id or 0) > 0
                 ]
@@ -1759,7 +1759,8 @@ class WorkbenchesRepository:
                         ).all()
                         if int(value or 0) > 0
                     }
-                    if normalized_module in {"kakao", "gcash"} and failed_item_ids
+                    if normalized_module in {"kakao", "gopay", "gcash"}
+                    and failed_item_ids
                     else set()
                 )
                 deletable_rows: list[tuple[WorkbenchRunItemModel, WorkbenchRunModel]] = []
@@ -1785,11 +1786,14 @@ class WorkbenchesRepository:
                     link_present = int(item.id or 0) in linked_item_ids or any(
                         item_result.get(key) for key in ("link", "url", "long_link")
                     )
-                    if normalized_module in {"kakao", "gcash"} and link_present:
+                    if normalized_module in {"kakao", "gopay", "gcash"} and link_present:
                         # Returning the account to automatic inventory must not
                         # make a successfully extracted link eligible for the
                         # destructive "clear failed results" action.
                         retained_items += 1
+                        continue
+                    if normalized_module == "gopay":
+                        deletable_rows.append((item, run))
                         continue
                     pool_state = classifier(
                         item_status=effective_status,
@@ -1816,7 +1820,7 @@ class WorkbenchesRepository:
             affected_run_ids = {str(item.run_id) for item in failed_items}
             if not failed_ids:
                 result = {"deleted_items": 0, "deleted_runs": 0}
-                if normalized_module in {"upi", "kakao", "gcash"}:
+                if normalized_module in {"upi", "kakao", "gopay", "gcash"}:
                     result["retained_items"] = retained_items
                 return result
 
@@ -1960,7 +1964,7 @@ class WorkbenchesRepository:
         descending = normalized_order == "desc"
         normalized_activity_module = str(activity_module or "").strip().lower()
         if normalized_activity_module not in {
-            "", "register", "pix", "upi", "kakao", "ideal", "gcash", "paypal"
+            "", "register", "pix", "upi", "kakao", "gopay", "ideal", "gcash", "paypal"
         }:
             raise ValueError(f"unsupported activity module: {normalized_activity_module}")
         with Session(engine) as session:

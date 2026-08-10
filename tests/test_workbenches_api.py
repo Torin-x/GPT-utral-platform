@@ -1850,6 +1850,7 @@ def test_manifest_profile_and_credential_parse_api(client):
         "pix",
         "upi",
         "kakao",
+        "gopay",
         "ideal",
         "paypal",
         "gcash",

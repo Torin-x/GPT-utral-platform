@@ -103,6 +103,15 @@ const TERMINAL_RUN_STATUSES = new Set([
   'partially_succeeded',
 ])
 
+const GOPAY_PROGRESS_STAGES = [
+  'gopay_proxy',
+  'gopay_checkout',
+  'gopay_methods',
+  'gopay_promotion',
+  'gopay_confirm',
+  'gopay_complete',
+] as const
+
 const MODE_META: Array<{
   key: WorkbenchEntryMode
   icon: typeof UserRoundPlus
@@ -176,6 +185,14 @@ const MODULE_META: Record<WorkbenchKey, {
     descriptionEn: 'Extract through KR/VN, pay with the selected API, confirm Plus, and follow up with Codex',
     actionZh: '开始韩国支付流程',
     actionEn: 'Start Kakao payment flow',
+  },
+  gopay: {
+    titleZh: 'GoPay 提链工作台',
+    titleEn: 'GoPay link workbench',
+    descriptionZh: '参照韩国提链工作台操作，ID 用于 Checkout/Provider，TH 用于 Promotion，输出 GoPay 0 IDR 链接',
+    descriptionEn: 'Kakao-style GoPay extraction with Indonesia checkout/provider and Thailand promotion proxies',
+    actionZh: '开始 GoPay 提链',
+    actionEn: 'Extract GoPay links',
   },
   ideal: {
     titleZh: 'iDEAL 提链工作台',
@@ -321,6 +338,17 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
       concurrency: 1,
     },
   },
+  gopay: {
+    count: 1,
+    concurrency: 1,
+    low_traffic: true,
+    static_cache: true,
+    headless: true,
+    gopay_id_proxy_pool: '',
+    gopay_th_proxy_pool: '',
+    gopay_max_retries: 20,
+    gopay_timeout: 120,
+  },
   ideal: {
     count: 1,
     concurrency: 1,
@@ -415,6 +443,7 @@ function activityWorkbenchName(moduleKey: WorkbenchKey | undefined, language: st
     pix: ['PIX 提链', 'PIX runs'],
     upi: ['UPI 提链', 'UPI runs'],
     kakao: ['韩国提链', 'Kakao runs'],
+    gopay: ['GoPay 提链', 'GoPay runs'],
     ideal: ['iDEAL 提链', 'iDEAL runs'],
     gcash: ['GCash 提链', 'GCash runs'],
     paypal: ['PayPal 提链', 'PayPal runs'],
@@ -706,6 +735,56 @@ function kakaoItemProgressMeta(
   }
 }
 
+function gopayItemProgressMeta(item: any, language: string) {
+  const result = runItemResult(item)
+  const progress = result.gopay_progress && typeof result.gopay_progress === 'object'
+    ? result.gopay_progress
+    : {}
+  const status = String(item?.status || 'pending')
+  const stage = normalizeWorkbenchStage(
+    progress.stage || item?.stage || (status === 'succeeded' ? 'gopay_complete' : 'gopay_proxy'),
+    'gopay',
+  )
+  const stageIndex = Math.max(0, GOPAY_PROGRESS_STAGES.indexOf(stage as typeof GOPAY_PROGRESS_STAGES[number]))
+  const terminalSuccess = ['succeeded', 'partially_succeeded'].includes(status)
+  const eventState = String(progress.state || '').toLowerCase()
+  const detail = progress.detail && typeof progress.detail === 'object' ? progress.detail : {}
+  const link = String(result.link || result.provider_url || '').trim()
+  const amount = result.amount === undefined || result.amount === null ? '-' : `${result.amount} ${result.currency || 'IDR'}`
+  const retries = Number.isFinite(Number(result.retries)) ? String(result.retries) : '-'
+  const stageResults: Record<string, any> = {}
+  GOPAY_PROGRESS_STAGES.forEach((stageId, index) => {
+    const explicit = stageId === stage ? (
+      eventState === 'error' || status === 'failed' ? 'error' : eventState === 'done' || terminalSuccess ? 'completed' : 'active'
+    ) : ''
+    const state = explicit || (terminalSuccess || index < stageIndex ? 'completed' : index === stageIndex ? 'active' : 'pending')
+    stageResults[stageId] = {
+      state,
+      message: stageId === stage
+        ? String(progress.message || '')
+        : stageId === 'gopay_complete' && link
+          ? text(language, 'GoPay 0 IDR 链接已生成', 'GoPay 0 IDR link generated')
+          : '',
+    }
+  })
+  if (status === 'failed' && !progress.message) {
+    stageResults[stage] = { state: 'error', message: String(item?.error_message || item?.error || text(language, 'GoPay 提链失败', 'GoPay extraction failed')) }
+  }
+  return {
+    result,
+    progress,
+    detail,
+    stage,
+    stageResults,
+    percent: terminalSuccess ? 100 : Math.max(status === 'running' ? 3 : 0, Math.min(99, Math.round((stageIndex / Math.max(1, GOPAY_PROGRESS_STAGES.length - 1)) * 100))),
+    link,
+    amount,
+    retries,
+    protocol: String(result.protocol || '-'),
+    methods: Array.isArray(result.methods) ? result.methods.join(', ') : String(result.methods || '-'),
+  }
+}
+
 function statusVariant(status: string): 'default' | 'success' | 'warning' | 'danger' | 'secondary' {
   if (status === 'succeeded') return 'success'
   if (status === 'failed' || status === 'banned') return 'danger'
@@ -760,6 +839,9 @@ function getStages(moduleKey: WorkbenchKey, mode: WorkbenchEntryMode) {
   if (moduleKey === 'kakao') {
     return KAKAO_PROGRESS_STAGES.filter((stage) => stage !== 'kakao_subscription_cancel')
   }
+  if (moduleKey === 'gopay') {
+    return [...GOPAY_PROGRESS_STAGES]
+  }
   if (moduleKey === 'gcash') {
     return [...GCASH_PROGRESS_STAGES]
   }
@@ -803,6 +885,13 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   kakao_subscription_cancel: ['取消续订', 'Cancel renewal'],
   kakao_codex_followup: ['Codex 补跑', 'Codex follow-up'],
   kakao_complete: ['完成', 'Complete'],
+  gopay_account_setup: ['GoPay \u8d26\u53f7\u51c6\u5907', 'Account setup'],
+  gopay_proxy: ['\u5206\u914d ID/TH \u4ee3\u7406', 'Assign ID/TH proxies'],
+  gopay_checkout: ['\u521b\u5efa Checkout', 'Create checkout'],
+  gopay_methods: ['\u9a8c\u8bc1 GoPay \u65b9\u5f0f', 'Verify GoPay method'],
+  gopay_promotion: ['\u63d0\u4ea4 TH Promotion', 'Submit TH promotion'],
+  gopay_confirm: ['\u786e\u8ba4 0 IDR \u94fe\u63a5', 'Confirm 0 IDR link'],
+  gopay_complete: ['\u5b8c\u6210', 'Complete'],
   gcash_account_setup: ['账号准备', 'Account setup'],
   gcash_subscription_check: ['验证 AT 与 Free', 'Verify AT and Free'],
   gcash_eligibility: ['GCash 资格检测', 'GCash eligibility'],
@@ -911,6 +1000,30 @@ function normalizeWorkbenchStage(value: unknown, moduleKey: WorkbenchKey) {
       subscription_cancel: 'kakao_subscription_cancel',
       codex_followup: 'kakao_codex_followup',
       completed: 'kakao_complete',
+    }
+    return aliases[stage] || stage
+  }
+  if (moduleKey === 'gopay') {
+    const aliases: Record<string, string> = {
+      pending: 'gopay_proxy',
+      queued: 'gopay_proxy',
+      claimed: 'gopay_proxy',
+      preparing: 'gopay_proxy',
+      registering: 'gopay_proxy',
+      credential_ready: 'gopay_proxy',
+      parse_credentials: 'gopay_proxy',
+      select_accounts: 'gopay_proxy',
+      gopay_account_setup: 'gopay_proxy',
+      preflight: 'gopay_proxy',
+      proxy: 'gopay_proxy',
+      extracting: 'gopay_checkout',
+      checkout: 'gopay_checkout',
+      methods: 'gopay_methods',
+      promotion: 'gopay_promotion',
+      confirm: 'gopay_confirm',
+      saving: 'gopay_complete',
+      completed: 'gopay_complete',
+      complete: 'gopay_complete',
     }
     return aliases[stage] || stage
   }
@@ -1112,18 +1225,19 @@ function ModeSwitch({ mode, modes, onChange, disabled, language, moduleKey, upiL
   moduleKey?: WorkbenchKey
   upiLibraryMode?: WorkbenchEntryMode
 }) {
-  if (['upi', 'kakao', 'ideal', 'gcash', 'paypal'].includes(moduleKey || '')) {
+  if (['upi', 'kakao', 'gopay', 'ideal', 'gcash', 'paypal'].includes(moduleKey || '')) {
     const accountLibraryActive = mode !== 'manual_token'
+    const existingAccountsOnly = moduleKey === 'gopay'
     return (
       <div className="grid gap-1 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-1 sm:grid-cols-2">
         <button
           type="button"
           disabled={disabled}
-          onClick={() => onChange(upiLibraryMode || 'auto_register')}
+          onClick={() => onChange(upiLibraryMode || (existingAccountsOnly ? 'existing_accounts' : 'auto_register'))}
           className={cn('flex items-center gap-3 rounded-lg px-4 py-3 text-left transition-colors', accountLibraryActive ? 'bg-[var(--accent)] text-white shadow-sm' : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]')}
         >
           <Users className="h-4 w-4 shrink-0" />
-          <span><span className="block text-sm font-semibold">{text(language, '账号库', 'Account library')}</span><span className={cn('mt-0.5 hidden text-xs xl:block', accountLibraryActive ? 'text-white/75' : 'text-[var(--text-muted)]')}>{text(language, '自动注册或选择已有账号', 'Register automatically or select stored accounts')}</span></span>
+          <span><span className="block text-sm font-semibold">{text(language, existingAccountsOnly ? '已有账号' : '账号库', existingAccountsOnly ? 'Existing accounts' : 'Account library')}</span><span className={cn('mt-0.5 hidden text-xs xl:block', accountLibraryActive ? 'text-white/75' : 'text-[var(--text-muted)]')}>{text(language, existingAccountsOnly ? '从账号库选择一个或多个账号' : '自动注册或选择已有账号', existingAccountsOnly ? 'Select one or more stored accounts' : 'Register automatically or select stored accounts')}</span></span>
         </button>
         <button
           type="button"
@@ -1252,7 +1366,7 @@ export function CompactProxyPoolRow({
   const draftStats = proxyLineStats(draft)
   const configured = stats.unique > 0
   const needsAttention = stats.invalid > 0
-  const supportsBulkPreflight = ['kakao_kr', 'kakao_vn', 'ideal_nl', 'ideal_vn', 'paypal_main', 'paypal_promotion', 'paypal_gb', 'paypal_jp', 'direct_card_us', 'direct_card_ph'].includes(testKind)
+  const supportsBulkPreflight = ['kakao_kr', 'kakao_vn', 'gopay_id', 'gopay_th', 'ideal_nl', 'ideal_vn', 'paypal_main', 'paypal_promotion', 'paypal_gb', 'paypal_jp', 'direct_card_us', 'direct_card_ph'].includes(testKind)
 
   const handleOpenChange = (next: boolean) => {
     if (saving || testing || cleaning) return
@@ -2425,7 +2539,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             <option value="">{text(language, '全部账号状态', 'All account status')}</option><option value="plus">Plus</option><option value="subscribed">Subscribed</option><option value="trial">Trial</option><option value="free">Free</option><option value="registered">Registered</option><option value="active">Active</option><option value="invalid">Invalid</option><option value="expired">Expired</option><option value="unknown">Unknown</option>
           </select>
           {showSort ? <select value={sortBy} onChange={(event) => setSortBy(event.target.value as 'created_at' | 'recent_activity' | 'recent_plus')} className="control-surface control-surface-compact min-w-32 flex-1" aria-label={text(language, '账号排序', 'Account sorting')}>
-            <option value="recent_activity">{activityModule === 'kakao' ? text(language, '最近韩国提链优先', 'Latest Kakao run first') : text(language, '最近活动优先', 'Recent activity first')}</option><option value="created_at">{text(language, '最近注册优先', 'Newest registration first')}</option><option value="recent_plus">{text(language, '最近生成 Plus 优先', 'Recently generated Plus first')}</option>
+            <option value="recent_activity">{activityModule === 'kakao' ? text(language, '最近韩国提链优先', 'Latest Kakao run first') : activityModule === 'gopay' ? text(language, '最近 GoPay 提链优先', 'Latest GoPay run first') : text(language, '最近活动优先', 'Recent activity first')}</option><option value="created_at">{text(language, '最近注册优先', 'Newest registration first')}</option><option value="recent_plus">{text(language, '最近生成 Plus 优先', 'Recently generated Plus first')}</option>
           </select> : null}
           {showUpiWorkflow ? <select value={workflowStatusFilter} onChange={(event) => setWorkflowStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-32 flex-1">
             <option value="">{text(language, '全部 UPI 进度', 'All UPI progress')}</option>
@@ -2632,7 +2746,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                       </td>
                     ) : null}
                     <td className="px-3 py-2.5">
-                      {enhanced ? <div><div className="text-[11px] text-[var(--text-secondary)]">{item.plan_name || '-'} · {item.has_token ? 'Token OK' : 'No token'}</div><div className="mt-0.5 text-[10px] text-[var(--text-muted)]">{showSort ? text(language, `${activityModule === 'kakao' ? '最近韩国提链' : '最近活动'} ${formatTime(item.last_activity_at || item.updated_at || item.created_at)}`, `${activityModule === 'kakao' ? 'Kakao' : 'Active'} ${formatTime(item.last_activity_at || item.updated_at || item.created_at)}`) : item.checked_at ? formatTime(item.checked_at) : text(language, '未检查套餐', 'Not checked')}</div></div> : item.has_token ? <CheckCircle2 className="h-4 w-4 text-emerald-500" /> : <XCircle className="h-4 w-4 text-red-500" />}
+                      {enhanced ? <div><div className="text-[11px] text-[var(--text-secondary)]">{item.plan_name || '-'} · {item.has_token ? 'Token OK' : 'No token'}</div><div className="mt-0.5 text-[10px] text-[var(--text-muted)]">{showSort ? text(language, `${activityModule === 'kakao' ? '最近韩国提链' : activityModule === 'gopay' ? '最近 GoPay 提链' : '最近活动'} ${formatTime(item.last_activity_at || item.updated_at || item.created_at)}`, `${activityModule === 'kakao' ? 'Kakao' : activityModule === 'gopay' ? 'GoPay' : 'Active'} ${formatTime(item.last_activity_at || item.updated_at || item.created_at)}`) : item.checked_at ? formatTime(item.checked_at) : text(language, '未检查套餐', 'Not checked')}</div></div> : item.has_token ? <CheckCircle2 className="h-4 w-4 text-emerald-500" /> : <XCircle className="h-4 w-4 text-red-500" />}
                     </td>
                     {enhanced && selectable ? <td className="sticky right-0 bg-[var(--bg-card)] px-3 py-2.5 text-right">
                       <DropdownMenu.Root>
@@ -3305,7 +3419,7 @@ function ResultsTable(props: ResultsTableProps) {
 }
 
 function GenericResultsTable({ items, loading, language, moduleKey, entryMode, currentRunId = '', selectedItemId = '', onSelectItem, onHistoryChanged }: ResultsTableProps) {
-  const [filter, setFilter] = useState(moduleKey === 'kakao' ? 'linked' : 'all')
+  const [filter, setFilter] = useState(['kakao', 'gopay'].includes(moduleKey) ? 'linked' : 'all')
   const [copied, setCopied] = useState('')
   const [cancellingAccountId, setCancellingAccountId] = useState('')
   const [verifyingAccountId, setVerifyingAccountId] = useState('')
@@ -3370,11 +3484,13 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
       || item.long_link
       || item.checkout_url
       || item.result_url
+      || item.provider_url
       || result.url
       || result.link
       || result.long_link
       || result.checkout_url
       || result.result_url
+      || result.provider_url
       || '',
     )
   }
@@ -3535,9 +3651,9 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
           <h3 className="text-sm font-semibold text-[var(--text-primary)]">{text(language, '已持久化的提链账号', 'Persistent link history')}</h3>
           <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, `累计 ${items.length} 条 · 当前显示 ${filtered.length} 条`, `${items.length} total · ${filtered.length} visible`)}</p>
         </div>
-        {moduleKey === 'kakao' ? <Button type="button" variant="outline" size="sm" onClick={clearFailedHistory} disabled={clearingFailed || failedOrCancelledCount === 0} className="ml-auto border-red-500/25 text-red-500 hover:bg-red-500/10">{clearingFailed ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1.5 h-3.5 w-3.5" />}{text(language, `清空失败/取消 ${failedOrCancelledCount}`, `Clear failed/cancelled ${failedOrCancelledCount}`)}</Button> : null}
+        {['kakao', 'gopay'].includes(moduleKey) ? <Button type="button" variant="outline" size="sm" onClick={clearFailedHistory} disabled={clearingFailed || failedOrCancelledCount === 0} className="ml-auto border-red-500/25 text-red-500 hover:bg-red-500/10">{clearingFailed ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Trash2 className="mr-1.5 h-3.5 w-3.5" />}{text(language, `清空失败/取消 ${failedOrCancelledCount}`, `Clear failed/cancelled ${failedOrCancelledCount}`)}</Button> : null}
         <div className={cn('flex flex-wrap gap-1 rounded-lg bg-[var(--bg-input)] p-1', moduleKey !== 'kakao' && 'ml-auto')}>
-          {(moduleKey === 'kakao' ? [
+          {(['kakao', 'gopay'].includes(moduleKey) ? [
             ['linked', text(language, '已提链', 'Linked')],
             ['running', text(language, '运行中', 'Running')],
             ['failed', text(language, '失败/取消', 'Failed/cancelled')],
@@ -3625,7 +3741,9 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
                     </div>
                   </td>
                   <td className="px-4 py-3"><div className="flex flex-wrap items-center gap-1.5"><Badge variant={statusVariant(status)}>{statusLabel(status, language)}</Badge>{cancellingAccountId === accountId ? <Badge variant="warning"><Loader2 className="mr-1 h-3 w-3 animate-spin" />{text(language, '取消续订处理中', 'Cancelling renewal')}</Badge> : subscriptionCancelled ? <Badge variant="success"><Check className="mr-1 h-3 w-3" />{text(language, '已取消续订', 'Renewal cancelled')}</Badge> : null}</div>{item.error_message || item.error ? <div className="mt-1 max-w-60 truncate text-[10px] text-red-500" title={String(item.error_message || item.error)}>{String(item.error_message || item.error)}</div> : null}{moduleKey === 'kakao' && latestCodex ? <div className="mt-2 max-w-64 border-t border-[var(--border)]/60 pt-2"><div className="flex flex-wrap items-center gap-1.5"><Badge variant={codexStatus.variant}>Codex · {text(language, codexStatus.zh, codexStatus.en)}</Badge>{codexActive ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> : null}</div><div className={cn('mt-1 text-[10px] leading-4', codexStatus.value === 'failed' ? 'text-red-500' : 'text-[var(--text-muted)]')} title={String(latestCodex.error || latestCodex.message || '')}>{latestCodex.error || latestCodex.message || '-'}</div>{latestCodex.task_id ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]" title={String(latestCodex.task_id)}>Task {shortId(latestCodex.task_id)}</div> : null}</div> : null}</td>
-                  {moduleKey !== 'kakao' ? <td className="px-4 py-3 text-[var(--text-muted)]">{item.proxy_label || item.proxy_group || '-'}</td> : null}
+                  {moduleKey !== 'kakao' ? <td className="px-4 py-3 text-[var(--text-muted)]">{moduleKey === 'gopay'
+                     ? [runItemResult(item).payment_proxy, runItemResult(item).promo_proxy].filter(Boolean).join(' / ') || '-'
+                     : item.proxy_label || item.proxy_group || '-'}</td> : null}
                   <td className="px-4 py-3"><div className="max-w-72 truncate font-mono text-[10px] text-[var(--text-accent)]" title={url}>{url || item.result_summary || '-'}</div></td>
                   <td className="px-4 py-3 whitespace-nowrap text-[var(--text-muted)]">{item.elapsed || formatDuration(item.started_at, effectiveFinishedAt(status, item.finished_at, item.updated_at))}</td>
                   <td onClick={(event) => event.stopPropagation()} className={cn('sticky right-0 px-4 py-3 text-right', progressSelected ? 'bg-[var(--accent-soft)]' : 'bg-[var(--bg-card)]')}>
@@ -3648,8 +3766,8 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
                           <ResultActionMenuItem icon={<Mail className="h-4 w-4" />} title={text(language, '复制邮箱', 'Copy email')} description={text(language, '只复制账号邮箱地址', 'Copy only the account email')} tone="neutral" onSelect={() => { void copyAccountMaterial(item, 'email') }} />
                           <ResultActionMenuItem icon={<FileKey2 className="h-4 w-4" />} title={text(language, '复制 Token', 'Copy token')} description={text(language, '复制 ChatGPT Access Token', 'Copy the ChatGPT access token')} tone="amber" disabled={!accountId} onSelect={() => { void copyAccountMaterial(item, 'token') }} />
                           <ResultActionMenuItem icon={<Clipboard className="h-4 w-4" />} title={text(language, '复制整行', 'Copy full row')} description={text(language, '邮箱管理器五段格式：邮箱、密码、Client ID、Refresh Token、AT', 'Five-field mailbox-manager format')} tone="emerald" disabled={!accountId} onSelect={() => { void copyAccountMaterial(item, 'line') }} />
-                          <ResultActionMenuItem icon={copied === id ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />} title={text(language, '复制提链链接', 'Copy payment link')} description={text(language, '复制当前 Nicepay 提链结果', 'Copy the current Nicepay link')} tone="sky" disabled={!url} onSelect={() => { void copy(url, id) }} />
-                          <ResultActionMenuItem icon={<ExternalLink className="h-4 w-4" />} title={text(language, '打开提链链接', 'Open payment link')} description={text(language, '在系统浏览器中打开 Nicepay 页面', 'Open the Nicepay page in your browser')} tone="sky" disabled={!url} onSelect={() => { if (url) window.open(url, '_blank', 'noopener,noreferrer') }} />
+                          <ResultActionMenuItem icon={copied === id ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />} title={text(language, moduleKey === 'gopay' ? '复制 GoPay 0 IDR 链接' : '复制提链链接', moduleKey === 'gopay' ? 'Copy GoPay 0 IDR link' : 'Copy payment link')} description={text(language, moduleKey === 'gopay' ? '复制当前 GoPay 0 IDR 提链结果' : '复制当前 Nicepay 提链结果', moduleKey === 'gopay' ? 'Copy the current GoPay 0 IDR link' : 'Copy the current Nicepay link')} tone="sky" disabled={!url} onSelect={() => { void copy(url, id) }} />
+                          <ResultActionMenuItem icon={<ExternalLink className="h-4 w-4" />} title={text(language, moduleKey === 'gopay' ? '打开 GoPay 0 IDR 链接' : '打开提链链接', moduleKey === 'gopay' ? 'Open GoPay 0 IDR link' : 'Open payment link')} description={text(language, moduleKey === 'gopay' ? '在系统浏览器中打开 GoPay Provider 页面' : '在系统浏览器中打开 Nicepay 页面', moduleKey === 'gopay' ? 'Open the GoPay provider page in your browser' : 'Open the Nicepay page in your browser')} tone="sky" disabled={!url} onSelect={() => { if (url) window.open(url, '_blank', 'noopener,noreferrer') }} />
                         </DropdownMenu.Content>
                       </DropdownMenu.Portal>
                     </DropdownMenu.Root>
@@ -3854,14 +3972,14 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const manifest = FALLBACK_WORKBENCHES.find((item) => item.key === moduleKey)!
   const availableModes: WorkbenchEntryMode[] = moduleKey === 'register'
     ? ['auto_register', 'manual_token']
-    : ['upi', 'kakao', 'ideal', 'gcash', 'paypal'].includes(moduleKey)
+    : ['upi', 'kakao', 'gopay', 'ideal', 'gcash', 'paypal'].includes(moduleKey)
       ? ['existing_accounts', 'manual_token']
       : ['auto_register', 'existing_accounts', 'manual_token']
   const [mode, setMode] = useState<WorkbenchEntryMode>(() => {
     const stored = sessionStorage.getItem(`workbench:${moduleKey}:mode`)
     return availableModes.includes(stored as WorkbenchEntryMode)
       ? stored as WorkbenchEntryMode
-      : ['upi', 'kakao', 'ideal', 'gcash', 'paypal'].includes(moduleKey) ? 'existing_accounts' : 'auto_register'
+      : ['upi', 'kakao', 'gopay', 'ideal', 'gcash', 'paypal'].includes(moduleKey) ? 'existing_accounts' : 'auto_register'
   })
   const [profile, setProfile] = useState<any>(null)
   const [config, setConfig] = useState<Record<string, any>>(DEFAULT_CONFIG[moduleKey])
@@ -3987,6 +4105,24 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     return { ready: errors.length === 0, errors }
   }, [config.gcash_checkout_proxy_pool, config.gcash_promotion_proxy_pool, language, mode, moduleKey, selectedCredentials.size])
 
+  const gopayReadiness = useMemo(() => {
+    const errors: string[] = []
+    if (moduleKey !== 'gopay') return { ready: true, errors }
+    if (!String(config.gopay_id_proxy_pool || '').trim()) {
+      errors.push(text(language, 'Indonesia ID Checkout/Provider 代理池未配置', 'Indonesia ID checkout/provider proxy pool is not configured'))
+    }
+    if (!String(config.gopay_th_proxy_pool || '').trim()) {
+      errors.push(text(language, 'Thailand TH Promotion 代理池未配置', 'Thailand TH promotion proxy pool is not configured'))
+    }
+    if (mode === 'manual_token' && selectedCredentials.size === 0) {
+      errors.push(text(language, '尚未选择有效的手动凭证', 'No valid manual credential is selected'))
+    }
+    if (mode === 'existing_accounts' && selectedAccounts.size === 0) {
+      errors.push(text(language, '请至少选择一个已有账号', 'Select at least one existing account'))
+    }
+    return { ready: errors.length === 0, errors }
+  }, [config.gopay_id_proxy_pool, config.gopay_th_proxy_pool, language, mode, moduleKey, selectedAccounts.size, selectedCredentials.size])
+
   const paypalReadiness = useMemo(() => {
     const errors: string[] = []
     if (moduleKey !== 'paypal') return { ready: true, errors }
@@ -4010,6 +4146,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     || (moduleKey === 'upi' && !upiReadiness.ready)
     || (moduleKey === 'ideal' && !idealReadiness.ready)
     || (moduleKey === 'gcash' && !gcashReadiness.ready)
+    || (moduleKey === 'gopay' && !gopayReadiness.ready)
     || (moduleKey === 'paypal' && !paypalReadiness.ready)
 
   const loadEmailInventory = useCallback(async () => {
@@ -4155,6 +4292,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
           upi_promotion_proxy_pool: String(nextProfile.updated_at),
           kakao_kr_proxy_pool: String(nextProfile.updated_at),
           kakao_vn_proxy_pool: String(nextProfile.updated_at),
+          gopay_id_proxy_pool: String(nextProfile.updated_at),
+          gopay_th_proxy_pool: String(nextProfile.updated_at),
           ideal_nl_proxy_pool: String(nextProfile.updated_at),
           ideal_vn_proxy_pool: String(nextProfile.updated_at),
           gcash_checkout_proxy_pool: String(nextProfile.updated_at),
@@ -4274,6 +4413,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     }
     if (moduleKey === 'gcash' && !gcashReadiness.ready) {
       setPageError(gcashReadiness.errors.join('；'))
+      return
+    }
+    if (moduleKey === 'gopay' && !gopayReadiness.ready) {
+      setPageError(gopayReadiness.errors.join('；'))
       return
     }
     if (moduleKey === 'paypal' && !paypalReadiness.ready) {
@@ -4526,6 +4669,14 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   )
   const displayedAccountProgressItems = moduleKey === 'kakao'
     ? kakaoRunningProgressItems
+    : moduleKey === 'gopay'
+      ? activeProgressItems.length > 0
+        ? activeProgressItems
+        : selectedProgressItem
+          ? [selectedProgressItem]
+          : activeItem
+            ? [activeItem]
+            : []
     : selectedProgressItem
       ? [selectedProgressItem]
       : activeProgressItems.length > 0
@@ -4721,7 +4872,16 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               </div>
             ) : null}
 
-            {moduleKey === 'kakao' ? (
+            {moduleKey === 'gopay' ? (
+              <div className={cn('mt-3 rounded-lg border px-3 py-2.5', gopayReadiness.ready ? 'border-emerald-500/25 bg-emerald-500/[0.05]' : 'border-red-500/25 bg-red-500/[0.05]')}>
+                <div className="flex items-center gap-2">
+                  {gopayReadiness.ready ? <CheckCircle2 className="h-4 w-4 text-emerald-500" /> : <AlertCircle className="h-4 w-4 text-red-500" />}
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">{gopayReadiness.ready ? text(language, 'GoPay 配置已就绪', 'GoPay configuration is ready') : text(language, 'GoPay 配置尚未就绪', 'GoPay configuration is not ready')}</span>
+                  <Badge variant={gopayReadiness.ready ? 'success' : 'danger'} className="ml-auto">{gopayReadiness.ready ? text(language, '可以启动', 'Ready') : text(language, `${gopayReadiness.errors.length} 项缺失`, `${gopayReadiness.errors.length} missing`)}</Badge>
+                </div>
+                {gopayReadiness.errors.length > 0 ? <div className="mt-2 grid gap-1 text-[11px] text-red-400">{gopayReadiness.errors.map((message) => <div key={message}>• {message}</div>)}</div> : null}
+              </div>
+            ) : moduleKey === 'kakao' ? (
               <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2.5">
                 <div className="min-w-0 flex-1">
                   <div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, '订阅管理', 'Subscription management')}</div>
@@ -4918,6 +5078,46 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     <UpiServiceDialogRow kind="kakao" value={config.api_payment || {}} savedAt={proxySavedAt.api_payment || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('api_payment', value)} />
                     <UpiServiceDialogRow kind="codex" value={config.codex_followup || {}} savedAt={proxySavedAt.codex_followup || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('codex_followup', value)} />
                   </>
+                ) : moduleKey === 'gopay' ? (
+                  <>
+                    <CompactProxyPoolRow
+                      label={text(language, 'Indonesia ID 代理池', 'Indonesia ID proxy pool')}
+                      description={text(language, 'Checkout / Provider 共用；每个账号固定游标窗口', 'Shared by checkout and provider with a per-account cursor window')}
+                      routeLabel="ID Checkout / Provider"
+                      value={String(config.gopay_id_proxy_pool || '')}
+                      savedAt={proxySavedAt.gopay_id_proxy_pool || profile?.updated_at}
+                      disabled={runActive}
+                      placeholder="http://user:pass@id-host:port"
+                      language={language}
+                      testKind="gopay_id"
+                      onSave={(value) => saveProxyPool('gopay_id_proxy_pool', value)}
+                    />
+                    <CompactProxyPoolRow
+                      label={text(language, 'Thailand TH 代理池', 'Thailand TH proxy pool')}
+                      description={text(language, '仅用于 Promotion 阶段', 'Used only for the promotion stage')}
+                      routeLabel="TH Promotion"
+                      value={String(config.gopay_th_proxy_pool || '')}
+                      savedAt={proxySavedAt.gopay_th_proxy_pool || profile?.updated_at}
+                      disabled={runActive}
+                      placeholder="http://user:pass@th-host:port"
+                      language={language}
+                      testKind="gopay_th"
+                      onSave={(value) => saveProxyPool('gopay_th_proxy_pool', value)}
+                    />
+                    <div className="border-t border-[var(--border)] px-3 py-2.5 text-xs text-[var(--text-secondary)]">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Route className="h-3.5 w-3.5 text-[var(--accent)]" />
+                        <span className="font-semibold text-[var(--text-primary)]">{text(language, 'GoPay 流程', 'GoPay flow')}</span>
+                        <Badge variant="secondary">ID Checkout</Badge>
+                        <span>→</span>
+                        <Badge variant="secondary">ID Provider</Badge>
+                        <span>→</span>
+                        <Badge variant="secondary">TH Promotion</Badge>
+                        <span>→</span>
+                        <Badge variant="success">0 IDR</Badge>
+                      </div>
+                    </div>
+                  </>
                 ) : moduleKey === 'ideal' ? (
                   <>
                     <CompactProxyPoolRow
@@ -5042,6 +5242,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               <div className="grid gap-3 border-t border-[var(--border)] px-4 py-4 sm:grid-cols-2">
                 {moduleKey === 'register' ? <div><FieldLabel>{text(language, '最大重试次数', 'Max retries')}</FieldLabel><input type="number" min="0" max="10" value={config.max_retries || 0} disabled={runActive} onChange={(event) => updateConfig('max_retries', Number(event.target.value))} className="control-surface" /></div> : null}
                 {moduleKey === 'pix' ? <div><FieldLabel>{text(language, '单账号代理尝试次数', 'Proxy attempts per account')}</FieldLabel><input type="number" min="1" max="10" value={config.pix_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('pix_max_attempts', Number(event.target.value))} className="control-surface" /></div> : null}
+                {moduleKey === 'gopay' ? <>
+                  <div><FieldLabel>{text(language, '最大确认重试', 'Maximum confirmation retries')}</FieldLabel><input type="number" min="0" max="100" value={config.gopay_max_retries ?? 20} disabled={runActive} onChange={(event) => updateConfig('gopay_max_retries', Number(event.target.value))} className="control-surface" /></div>
+                  <div><FieldLabel>{text(language, '单账号超时（秒）', 'Per-account timeout (s)')}</FieldLabel><input type="number" min="5" max="900" value={config.gopay_timeout || 120} disabled={runActive} onChange={(event) => updateConfig('gopay_timeout', Number(event.target.value))} className="control-surface" /></div>
+                </> : null}
                 {['kakao', 'ideal', 'gcash'].includes(moduleKey) ? <>
                 {moduleKey === 'kakao' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="100" value={config.kakao_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('kakao_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '候选预检并发', 'Preflight workers')}</FieldLabel><input type="number" min="1" max="8" value={config.kakao_preflight_workers || 3} disabled={runActive} onChange={(event) => updateConfig('kakao_preflight_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 并发出口', 'Approve workers')}</FieldLabel><input type="number" min="1" max="12" value={config.kakao_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('kakao_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Nicepay 轮询秒数', 'Nicepay poll seconds')}</FieldLabel><input type="number" min="15" max="300" value={config.kakao_poll_timeout || 45} disabled={runActive} onChange={(event) => updateConfig('kakao_poll_timeout', Number(event.target.value))} className="control-surface" /></div></> : moduleKey === 'ideal' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="10" value={config.ideal_max_attempts || 3} disabled={runActive} onChange={(event) => updateConfig('ideal_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '单次提链超时（秒）', 'Extract timeout (s)')}</FieldLabel><input type="number" min="60" max="900" value={config.ideal_timeout || 240} disabled={runActive} onChange={(event) => updateConfig('ideal_timeout', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 出口数量', 'Approve exits')}</FieldLabel><input type="number" min="1" max="16" value={config.ideal_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('ideal_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 尝试数量', 'Approve attempts')}</FieldLabel><input type="number" min="1" max="32" value={config.ideal_approve_attempts || 8} disabled={runActive} onChange={(event) => updateConfig('ideal_approve_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Stripe 物化轮询秒数', 'Stripe materialization poll seconds')}</FieldLabel><input type="number" min="1" max="300" value={config.ideal_poll_seconds || 40} disabled={runActive} onChange={(event) => updateConfig('ideal_poll_seconds', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '外层出口代理', 'Outer proxy')}</FieldLabel><input type="text" value={config.ideal_outer_proxy || 'auto'} disabled={runActive} onChange={(event) => updateConfig('ideal_outer_proxy', event.target.value)} placeholder="auto / direct / http://127.0.0.1:7890" className="control-surface" /></div><div><FieldLabel>{text(language, 'VN 无优惠尝试', 'VN no-discount attempts')}</FieldLabel><input type="number" value={2} readOnly className="control-surface opacity-75" /></div></> : moduleKey === 'gcash' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="10" value={config.gcash_max_attempts || 3} disabled={runActive} onChange={(event) => updateConfig('gcash_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '等待扫码到账（秒）', 'Payment wait timeout (s)')}</FieldLabel><input type="number" min="60" max="7200" value={config.gcash_payment_timeout || 3600} disabled={runActive} onChange={(event) => updateConfig('gcash_payment_timeout', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '旧 AT 轮询间隔（秒）', 'Old AT poll interval (s)')}</FieldLabel><input type="number" value={10} readOnly className="control-surface opacity-75" /></div><Checkbox checked={Boolean(config.gcash_browser_headless)} disabled={runActive} onChange={(value) => updateConfig('gcash_browser_headless', value)} label={text(language, 'GCash 浏览器无头', 'Headless GCash browser')} description={text(language, '常规运行保持开启；需要观察真实测试时关闭。', 'Keep enabled normally; turn off when observing a real test.')} /></> : null}
                 </> : null}
@@ -5180,6 +5384,47 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               </div>
             ) : (
               <div className="mt-4 rounded-lg border border-dashed border-[var(--border)] px-3 py-4 text-center text-xs text-[var(--text-muted)]">{run ? text(language, '当前没有正在执行的账号；可在下方结果表查看每个账号的进度与结果。', 'No account is active; review per-account progress and results in the table below.') : text(language, '任务启动后，这里会按并发账号分别显示进度。', 'Per-account progress will appear here after the run starts.')}</div>
+            ) : moduleKey === 'gopay' ? displayedAccountProgressItems.length > 0 ? (
+              <div className="mt-4">
+                <div className="grid gap-3 2xl:grid-cols-2">
+                  {displayedAccountProgressItems.map((item, index) => {
+                    const meta = gopayItemProgressMeta(item, language)
+                    const itemStatus = String(item?.status || 'pending')
+                    const account = String(item?.email || item?.account_email || item?.subject || text(language, `账号 #${item?.sequence || index + 1}`, `Account #${item?.sequence || index + 1}`))
+                    const worker = String(item?.worker_label || item?.worker_id || item?.subtask_label || text(language, `并发槽 ${index + 1} / ${Math.max(1, Number(run?.concurrency || config.concurrency || 1))}`, `Slot ${index + 1} / ${Math.max(1, Number(run?.concurrency || config.concurrency || 1))}`))
+                    const details = [
+                      { label: 'Worker', value: worker, icon: Cpu, tone: 'text-violet-500' },
+                      { label: text(language, '账号耗时', 'Account elapsed'), value: <LiveDuration startedAt={item?.started_at} finishedAt={effectiveFinishedAt(itemStatus, item?.finished_at, item?.updated_at)} active={!TERMINAL_RUN_STATUSES.has(itemStatus)} />, icon: Clock3, tone: 'text-sky-500' },
+                      { label: text(language, '金额', 'Amount'), value: meta.amount, icon: CreditCard, tone: 'text-emerald-500' },
+                      { label: text(language, '重试', 'Retries'), value: meta.retries, icon: RotateCcw, tone: 'text-amber-500' },
+                    ]
+                    return (
+                      <div key={String(item?.id || item?.run_item_id || index)} className="min-w-0 rounded-xl border border-[var(--border)] bg-[var(--bg-input)]/45 p-3">
+                        <div className="mb-3 flex flex-wrap items-center gap-2">
+                          <UserRound className="h-4 w-4 shrink-0 text-sky-500" />
+                          <div className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text-primary)]" title={account}>{account}</div>
+                          <Badge variant={statusVariant(itemStatus)}>{statusLabel(itemStatus, language)}</Badge>
+                          <span className="font-mono text-[11px] text-[var(--text-muted)]">{meta.percent}%</span>
+                        </div>
+                        <StageProgress stages={stages} currentStage={meta.stage} status={itemStatus} language={language} stageResults={meta.stageResults} />
+                        <div className="mt-3 grid grid-cols-2 gap-2 lg:grid-cols-4 2xl:grid-cols-2 min-[1900px]:grid-cols-4">
+                          {details.map(({ label, value, icon: Icon, tone }) => (
+                            <div key={String(label)} className="flex min-w-0 items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-base)]/55 px-2.5 py-2">
+                              <Icon className={cn('h-3.5 w-3.5 shrink-0', tone)} />
+                              <div className="min-w-0"><div className="text-[11px] text-[var(--text-muted)]">{label}</div><div className="mt-0.5 truncate text-xs font-semibold text-[var(--text-primary)]" title={String(value)}>{value}</div></div>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="mt-2 flex flex-wrap gap-2 text-[10px] text-[var(--text-muted)]">
+                          <span>{meta.protocol}</span><span>·</span><span>{meta.methods}</span>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="mt-4"><StageProgress stages={stages} currentStage={currentStage} status={activeItemStatus || runStatus} language={language} stageResults={activeItem ? gopayItemProgressMeta(activeItem, language).stageResults : undefined} /></div>
             ) : (
               <div className="mt-4"><StageProgress stages={stages} currentStage={currentStage} status={activeItemStatus || runStatus} language={language} stageResults={activeGcashProgress?.stageResults} /></div>
             )}
@@ -5189,17 +5434,17 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
 
       {moduleKey === 'register'
         ? <RegistrationBatchAccounts items={progressItems} loading={resultsLoading} language={language} runId={runId} stages={stages} selectedItemId={selectedProgressItemId} onSelectItem={selectProgressItem} />
-        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao', 'gcash'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={selectProgressItem} onCodexStatusesChange={['upi', 'kakao', 'gcash'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={['upi', 'kakao', 'gcash'].includes(moduleKey) && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={['kakao', 'gcash'].includes(moduleKey) ? selectedAccounts : undefined} onSelectedAccountIdsChange={['kakao', 'gcash'].includes(moduleKey) ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
+        : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao', 'gcash'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={selectProgressItem} onCodexStatusesChange={['upi', 'kakao', 'gcash'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={['upi', 'kakao', 'gcash'].includes(moduleKey) && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={['kakao', 'gcash', 'gopay'].includes(moduleKey) ? selectedAccounts : undefined} onSelectedAccountIdsChange={['kakao', 'gcash', 'gopay'].includes(moduleKey) ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
 
-      {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'gcash' ? null : (
+      {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'gcash' || (moduleKey === 'gopay' && mode !== 'existing_accounts') ? null : (
         <Card className="overflow-hidden p-0">
           <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] px-4 py-3">
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]"><Users className="h-4 w-4" /></span>
             <div className="min-w-0 flex-1">
               <h2 className="text-base font-semibold text-[var(--text-primary)]">{text(language, '账号目录', 'Account directory')}</h2>
-              <p className="mt-0.5 text-xs text-[var(--text-muted)]">{['pix', 'ideal', 'gcash', 'paypal'].includes(moduleKey) ? text(language, '在这里筛选并勾选账号；切换到“已有账号”模式后按选择顺序运行。', 'Filter and select accounts here; existing-account mode runs the selection.') : text(language, '查看注册账号的套餐、有效性和凭证状态。', 'Review registered-account plan, validity, and credential status.')}</p>
+              <p className="mt-0.5 text-xs text-[var(--text-muted)]">{['pix', 'ideal', 'gcash', 'paypal', 'gopay'].includes(moduleKey) ? text(language, '在这里筛选并勾选账号；切换到“已有账号”模式后按选择顺序运行。', 'Filter and select accounts here; existing-account mode runs the selection.') : text(language, '查看注册账号的套餐、有效性和凭证状态。', 'Review registered-account plan, validity, and credential status.')}</p>
             </div>
-            {['pix', 'ideal', 'gcash', 'paypal'].includes(moduleKey) ? <Badge variant="secondary">{text(language, `已选 ${selectedAccounts.size}`, `${selectedAccounts.size} selected`)}</Badge> : <Badge variant="secondary">{text(language, '只读', 'Read only')}</Badge>}
+            {['pix', 'ideal', 'gcash', 'paypal', 'gopay'].includes(moduleKey) ? <Badge variant="secondary">{text(language, `已选 ${selectedAccounts.size}`, `${selectedAccounts.size} selected`)}</Badge> : <Badge variant="secondary">{text(language, '只读', 'Read only')}</Badge>}
           </div>
           <div className="p-4">
             <AccountSelector
@@ -5208,8 +5453,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               disabled={runActive}
               language={language}
               enhanced
-              selectable={['pix', 'ideal', 'gcash', 'paypal'].includes(moduleKey)}
-              showSort={['pix', 'ideal', 'gcash', 'paypal'].includes(moduleKey)}
+              selectable={['pix', 'ideal', 'gcash', 'paypal', 'gopay'].includes(moduleKey)}
+              showSort={['pix', 'ideal', 'gcash', 'paypal', 'gopay'].includes(moduleKey)}
               activityModule={moduleKey}
               allowCodexFollowup={moduleKey === 'paypal'}
               codexFollowup={config.codex_followup || {}}

@@ -55,6 +55,14 @@ _MANIFESTS = (
         entry_modes=("existing_accounts", "manual_token"),
     ),
     WorkbenchManifest(
+        key="gopay",
+        title="GoPay 提链",
+        route="/workbench/gopay",
+        description="印尼 ID Checkout/Provider + 泰国 TH Promotion 的 GoPay 0 IDR 批量提链",
+        order=45,
+        entry_modes=("existing_accounts", "manual_token"),
+    ),
+    WorkbenchManifest(
         key="ideal",
         title="iDEAL 提链",
         route="/workbench/ideal",

@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { apiFetch } from '@/lib/utils'
 
-export type WorkbenchKey = 'register' | 'pix' | 'upi' | 'kakao' | 'ideal' | 'gcash' | 'paypal'
+export type WorkbenchKey = 'register' | 'pix' | 'upi' | 'kakao' | 'gopay' | 'ideal' | 'gcash' | 'paypal'
 export type WorkbenchEntryMode = 'auto_register' | 'existing_accounts' | 'manual_token'
 
 export type LocalWorkbenchManifest = {
@@ -84,6 +84,14 @@ export const FALLBACK_WORKBENCHES: WorkbenchManifest[] = [
     entry_modes: ['existing_accounts', 'manual_token'],
   },
   {
+    key: 'gopay',
+    title: 'GoPay 提链',
+    route: '/workbench/gopay',
+    description: '参照韩国提链操作，ID 用于 Checkout/Provider，TH 用于 Promotion，输出 GoPay 0 IDR 链接',
+    order: 45,
+    entry_modes: ['existing_accounts', 'manual_token'],
+  },
+  {
     key: 'ideal',
     title: 'iDEAL 提链',
     route: '/workbench/ideal',
@@ -111,7 +119,7 @@ export const FALLBACK_WORKBENCHES: WorkbenchManifest[] = [
 
 function normalizeManifest(item: any): WorkbenchManifest | null {
   const key = String(item?.key || item?.module_key || '') as WorkbenchKey
-  if (!['register', 'pix', 'upi', 'kakao', 'ideal', 'gcash', 'paypal'].includes(key)) return null
+  if (!['register', 'pix', 'upi', 'kakao', 'gopay', 'ideal', 'gcash', 'paypal'].includes(key)) return null
   const fallback = FALLBACK_WORKBENCHES.find((entry) => entry.key === key)!
   return {
     ...fallback,

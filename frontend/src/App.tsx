@@ -29,7 +29,6 @@ import SettingsPage from "@/pages/SettingsPage";
 import TaskHistory from "@/pages/TaskHistory";
 import CtfGptPlus from "@/pages/CtfGptPlus";
 import GoPayGptPlus from "@/pages/GoPayGptPlus";
-import GoPayLinkExtractor from "@/pages/GoPayLinkExtractor";
 import PlusManager from "@/pages/PlusManager";
 import UpdateBanner from "@/components/UpdateBanner";
 import {
@@ -77,7 +76,6 @@ const DASHBOARD_NAV_ITEM: NavItem = {
 const NAV_ITEMS: NavItem[] = [
   { path: "/ctf-gpt-plus", labelKey: "nav.ctfGptPlus", icon: Sparkles },
   { path: "/gopay-gpt-plus", labelKey: "nav.gopayGptPlus", icon: Sparkles },
-  { path: "/gopay-link-extractor", labelKey: "nav.gopayLinkExtractor", icon: Link2 },
   { path: "/plus-manager", labelKey: "nav.plusManager", icon: Sparkles },
   { path: "/history", labelKey: "nav.tasks", icon: History },
 ];
@@ -208,7 +206,7 @@ function Sidebar({
           const Icon =
             workbench.key === "register"
               ? UserRoundPlus
-              : workbench.key === "upi" || workbench.key === "kakao" || workbench.key === "ideal" || workbench.key === "gcash" || workbench.key === "paypal"
+              : workbench.key === "upi" || workbench.key === "kakao" || workbench.key === "gopay" || workbench.key === "ideal" || workbench.key === "gcash" || workbench.key === "paypal"
                 ? WalletCards
                 : Link2;
           const fallbackTitle =
@@ -218,6 +216,8 @@ function Sidebar({
                 ? language === "zh-CN" ? "UPI 提链" : "UPI links"
                 : workbench.key === "kakao"
                   ? language === "zh-CN" ? "韩国提链" : "Kakao links"
+                  : workbench.key === "gopay"
+                    ? language === "zh-CN" ? "GoPay 提链" : "GoPay links"
                   : workbench.key === "ideal"
                     ? language === "zh-CN" ? "iDEAL 提链" : "iDEAL links"
                   : workbench.key === "gcash"
@@ -624,6 +624,10 @@ function Shell({
               element={<Workbench key="kakao" moduleKey="kakao" />}
             />
             <Route
+              path="/workbench/gopay"
+              element={<Workbench key="gopay" moduleKey="gopay" />}
+            />
+            <Route
               path="/workbench/direct-card"
               element={<DirectCardWorkbench />}
             />
@@ -641,7 +645,10 @@ function Shell({
             />
             <Route path="/ctf-gpt-plus" element={<CtfGptPlus />} />
             <Route path="/gopay-gpt-plus" element={<GoPayGptPlus />} />
-            <Route path="/gopay-link-extractor" element={<GoPayLinkExtractor />} />
+            <Route
+              path="/gopay-link-extractor"
+              element={<Navigate to="/workbench/gopay" replace />}
+            />
             <Route path="/plus-manager" element={<PlusManager />} />
             <Route path="/history" element={<TaskHistory />} />
             <Route path="/proxies" element={<Proxies />} />
