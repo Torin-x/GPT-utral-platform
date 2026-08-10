@@ -11,10 +11,10 @@ from workbenches.gcash_config import canonical_gcash_config
 from workbenches.proxy_config import normalize_proxy_lines
 
 
-def _rotated_pool(proxies: list[str], start: int) -> str:
+def _proxy_window(proxies: list[str], start: int, size: int) -> str:
     return "\n".join(
         proxies[(start + offset) % len(proxies)]
-        for offset in range(len(proxies))
+        for offset in range(max(1, int(size)))
     )
 
 
@@ -57,13 +57,19 @@ def reserve_gcash_proxy_assignments(
                 f"{count} accounts; at least one unique record per account is required"
             )
 
+    max_attempts = max(1, int(canonical.get("gcash_max_attempts") or 3))
+    nodes_per_account = {
+        role: max(1, min(max_attempts, len(pools[role]) // count or 1))
+        for role in active_roles
+    }
+
     reservations = repository.reserve_many(
         profile_id,
         [
             ProxyPoolRequest(
                 role=role,
                 pool="\n".join(pools[role]),
-                reserve_count=count,
+                reserve_count=count * nodes_per_account[role],
             )
             for role in active_roles
         ],
@@ -73,14 +79,23 @@ def reserve_gcash_proxy_assignments(
     for index in range(count):
         item_config = dict(canonical)
         if "registration" in reservations:
-            item_config["registration_proxy_pool"] = _rotated_pool(
-                pools["registration"], reservations["registration"].start + index
+            registration_nodes = nodes_per_account["registration"]
+            item_config["registration_proxy_pool"] = _proxy_window(
+                pools["registration"],
+                reservations["registration"].start + index * registration_nodes,
+                registration_nodes,
             )
-        item_config["gcash_checkout_proxy_pool"] = _rotated_pool(
-            pools["channel"], reservations["channel"].start + index
+        channel_nodes = nodes_per_account["channel"]
+        item_config["gcash_checkout_proxy_pool"] = _proxy_window(
+            pools["channel"],
+            reservations["channel"].start + index * channel_nodes,
+            channel_nodes,
         )
-        item_config["gcash_promotion_proxy_pool"] = _rotated_pool(
-            pools["promotion"], reservations["promotion"].start + index
+        promotion_nodes = nodes_per_account["promotion"]
+        item_config["gcash_promotion_proxy_pool"] = _proxy_window(
+            pools["promotion"],
+            reservations["promotion"].start + index * promotion_nodes,
+            promotion_nodes,
         )
         assignments.append(item_config)
 
@@ -90,9 +105,9 @@ def reserve_gcash_proxy_assignments(
             "role": role,
             "pool_size": len(pools[role]),
             "account_count": count,
-            "nodes_per_account": 1,
-            "reserved": count,
-            "view_size": len(pools[role]),
+            "nodes_per_account": nodes_per_account[role],
+            "reserved": count * nodes_per_account[role],
+            "view_size": nodes_per_account[role],
         }
         for role in active_roles
     }

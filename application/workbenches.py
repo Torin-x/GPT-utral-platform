@@ -754,6 +754,13 @@ class WorkbenchesService:
             profile["config"] = canonical_paypal_config(
                 dict(profile.get("config") or {})
             )
+        elif key == "gcash" and profile:
+            # Return the same typed values used by run creation so legacy
+            # profiles containing strings such as "false" do not render the
+            # browser switch as enabled in the workbench UI.
+            profile["config"] = canonical_gcash_config(
+                dict(profile.get("config") or {})
+            )
         return {"profile": profile}
 
     def list_profiles(self, module_key: str) -> dict:
@@ -777,6 +784,12 @@ class WorkbenchesService:
             for profile in items:
                 if profile:
                     profile["config"] = canonical_paypal_config(
+                        dict(profile.get("config") or {})
+                    )
+        elif key == "gcash":
+            for profile in items:
+                if profile:
+                    profile["config"] = canonical_gcash_config(
                         dict(profile.get("config") or {})
                     )
         return {"items": items}

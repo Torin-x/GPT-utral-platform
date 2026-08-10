@@ -2628,7 +2628,18 @@ def _read_chatgpt_session_once(driver) -> dict | None:
     """当前页面必须在 chatgpt.com；读取 /api/auth/session，拿不到 token 返回 None。"""
     script = r"""
     const done = arguments[0];
-    fetch('/api/auth/session', {credentials: 'include'})
+    const sessionUrl = new URL('/api/auth/session', window.location.origin);
+    // Session rotation can race a cached response after checkout.  A unique
+    // query plus explicit no-store makes this read reach the live auth route.
+    sessionUrl.searchParams.set(
+      'gcash_session_refresh',
+      `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
+    fetch(sessionUrl.toString(), {
+      credentials: 'include',
+      cache: 'no-store',
+      headers: {'Cache-Control': 'no-cache', 'Pragma': 'no-cache'}
+    })
       .then(r => r.json())
       .then(j => done({ok: true, data: j}))
       .catch(e => done({ok: false, error: String(e)}));

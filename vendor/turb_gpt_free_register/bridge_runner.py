@@ -1701,105 +1701,168 @@ def run_gcash(request: dict[str, Any]) -> dict[str, Any]:
     local_proxy = gcash_core.normalize_proxy_url(str(config.get("local_proxy") or ""))
     max_attempts = max(1, min(10, int(config.get("gcash_max_attempts") or 3)))
     chatgpt_cookie = str(data.get("chatgpt_cookie") or "").strip()
-    failures: list[str] = []
+    billing_email = str(data.get("email") or "").strip()
 
-    for attempt in range(1, max_attempts + 1):
-        if _CANCEL_REQUESTED.is_set():
-            raise BridgeProtocolError(
-                "GCash extraction cancelled",
-                error_code="gcash_cancelled",
+    def run_stage(
+        role: str,
+        proxies: list[str],
+        operation,
+        *,
+        start_index: int = 0,
+    ) -> tuple[dict[str, Any], int, int]:
+        attempt_limit = min(max_attempts, len(proxies))
+        failures: list[str] = []
+        for attempt in range(1, attempt_limit + 1):
+            if _CANCEL_REQUESTED.is_set():
+                raise BridgeProtocolError(
+                    "GCash extraction cancelled",
+                    error_code="gcash_cancelled",
+                )
+            proxy_index = (start_index + attempt - 1) % len(proxies)
+            emit(
+                "progress",
+                stage="preflight" if attempt == 1 else "retrying",
+                message=(
+                    f"GCash {role} proxy attempt {attempt}/{attempt_limit} selected"
+                ),
+                detail={
+                    "attempt": attempt,
+                    "max_attempts": attempt_limit,
+                    "proxy_role": role,
+                    "proxy_index": proxy_index,
+                },
             )
-        proxy_index = attempt - 1
-        # Keep retries deterministic so each account stays on its reserved
-        # checkout/promotion pair instead of randomly crossing proxy routes.
-        checkout_proxy = checkout_proxies[proxy_index % len(checkout_proxies)]
-        promotion_proxy = promotion_proxies[proxy_index % len(promotion_proxies)]
-        emit(
-            "progress",
-            stage="preflight",
-            message=f"GCash attempt {attempt}/{max_attempts}: proxy pair selected",
-            detail={"attempt": attempt, "max_attempts": max_attempts},
+
+            def progress(event: dict[str, Any]) -> None:
+                stage = str(event.get("stage_key") or "extracting")
+                emit(
+                    "progress",
+                    stage=stage,
+                    message=safe_message(event.get("stage_label") or stage),
+                    detail={
+                        **dict(event),
+                        "attempt": attempt,
+                        "max_attempts": attempt_limit,
+                        "proxy_role": role,
+                        "proxy_index": proxy_index,
+                    },
+                )
+
+            try:
+                effective_proxy = proxies[proxy_index]
+                with ExitStack() as proxy_stack:
+                    if local_proxy:
+                        effective_proxy = proxy_stack.enter_context(
+                            gcash_core.ProxyChainServer(
+                                local_proxy,
+                                effective_proxy,
+                            )
+                        ).url
+                    result = operation(effective_proxy, progress)
+                return dict(result or {}), proxy_index, attempt
+            except Exception as exc:
+                message = safe_message(exc)
+                failures.append(message)
+                emit(
+                    "progress",
+                    stage="retrying" if attempt < attempt_limit else "failed",
+                    message=(
+                        f"GCash {role} proxy attempt {attempt}/{attempt_limit} failed: "
+                        f"{message}"
+                    ),
+                    detail={
+                        "attempt": attempt,
+                        "max_attempts": attempt_limit,
+                        "proxy_role": role,
+                        "proxy_index": proxy_index,
+                        "error": message,
+                    },
+                )
+        raise BridgeProtocolError(
+            failures[-1] if failures else f"GCash {role} stage failed",
+            error_code="gcash_link_failed",
+            task={
+                "stage": role,
+                "attempts": attempt_limit,
+                "errors": failures[-10:],
+            },
         )
 
-        def progress(event: dict[str, Any]) -> None:
-            stage = str(event.get("stage_key") or "extracting")
-            emit(
-                "progress",
-                stage=stage,
-                message=safe_message(event.get("stage_label") or stage),
-                detail={
-                    **dict(event),
-                    "attempt": attempt,
-                    "max_attempts": max_attempts,
-                },
-            )
-
-        try:
-            with ExitStack() as proxy_stack:
-                checkout_effective = checkout_proxy
-                promotion_effective = promotion_proxy
-                if local_proxy:
-                    checkout_effective = proxy_stack.enter_context(
-                        gcash_core.ProxyChainServer(local_proxy, checkout_proxy)
-                    ).url
-                    promotion_effective = proxy_stack.enter_context(
-                        gcash_core.ProxyChainServer(local_proxy, promotion_proxy)
-                    ).url
-                result = gcash_core.generate_opll_ph_gcash_link(
-                    token,
-                    checkout_effective,
-                    promotion_effective,
-                    progress_callback=progress,
-                    chatgpt_cookie=chatgpt_cookie,
-                    billing_email=str(data.get("email") or "").strip(),
-                )
-            link = str(result.get("long_url") or "").strip()
-            if not link:
-                raise RuntimeError("GCash extraction returned no redirect URL")
-            emit(
-                "progress",
-                stage="saving",
-                message="GCash redirect link extracted",
-                detail={"attempt": attempt, "max_attempts": max_attempts},
-            )
-            return {
-                "ok": True,
-                "link": link,
-                "attempt": attempt,
-                "max_attempts": max_attempts,
-                "checkout_proxy_index": proxy_index % len(checkout_proxies),
-                "promotion_proxy_index": proxy_index % len(promotion_proxies),
-                "checkout_id": str(result.get("checkout_id") or ""),
-                "verification_url": str(result.get("verification_url") or ""),
-                "gcash_redirect_url": str(result.get("gcash_redirect_url") or link),
-                "gcash_qr_link": str(result.get("gcash_qr_link") or link),
-                "gcash_qr_source": str(result.get("gcash_qr_source") or ""),
-                "promotion_zero_verified": bool(result.get("promotion_zero_verified")),
-                "gcash_requires_browser_confirm": bool(
-                    result.get("gcash_requires_browser_confirm")
-                ),
-                "extraction": result,
-            }
-        except Exception as exc:
-            message = safe_message(exc)
-            failures.append(message)
-            del failures[:-10]
-            emit(
-                "progress",
-                stage="retrying" if attempt < max_attempts else "failed",
-                message=f"GCash attempt {attempt}/{max_attempts} failed: {message}",
-                detail={
-                    "attempt": attempt,
-                    "max_attempts": max_attempts,
-                    "error": message,
-                },
-            )
-
-    raise BridgeProtocolError(
-        failures[-1] if failures else "GCash extraction failed",
-        error_code="gcash_link_failed",
-        task={"attempts": max_attempts, "errors": failures},
+    prepared, prepare_proxy_index, prepare_attempts = run_stage(
+        "checkout_prepare",
+        checkout_proxies,
+        lambda proxy, progress: gcash_core.opll_prepare_ph_gcash_checkout(
+            token,
+            proxy,
+            progress_callback=progress,
+            billing_email=billing_email,
+        ),
     )
+    promoted, promotion_proxy_index, promotion_attempts = run_stage(
+        "promotion",
+        promotion_proxies,
+        lambda proxy, progress: gcash_core.opll_apply_ph_gcash_promotion(
+            token,
+            prepared,
+            proxy,
+            progress_callback=progress,
+            chatgpt_cookie=chatgpt_cookie,
+        ),
+    )
+
+    def finalize(proxy: str, progress) -> dict[str, Any]:
+        result = gcash_core.opll_finalize_ph_gcash_link(
+            token,
+            promoted,
+            proxy,
+            progress_callback=progress,
+            chatgpt_cookie=chatgpt_cookie,
+        )
+        if not str(result.get("long_url") or "").strip():
+            raise RuntimeError("GCash extraction returned no redirect URL")
+        return result
+
+    result, checkout_proxy_index, action_attempts = run_stage(
+        "checkout_action",
+        checkout_proxies,
+        finalize,
+        start_index=prepare_proxy_index,
+    )
+    link = str(result.get("long_url") or "").strip()
+    emit(
+        "progress",
+        stage="saving",
+        message="GCash redirect link extracted",
+        detail={
+            "proxy_role": "checkout_action",
+            "proxy_index": checkout_proxy_index,
+        },
+    )
+    return {
+        "ok": True,
+        "link": link,
+        "attempt": max(prepare_attempts, promotion_attempts, action_attempts),
+        "max_attempts": max_attempts,
+        "checkout_proxy_index": checkout_proxy_index,
+        "checkout_prepare_proxy_index": prepare_proxy_index,
+        "checkout_action_proxy_index": checkout_proxy_index,
+        "promotion_proxy_index": promotion_proxy_index,
+        "stage_attempts": {
+            "checkout_prepare": prepare_attempts,
+            "promotion": promotion_attempts,
+            "checkout_action": action_attempts,
+        },
+        "checkout_id": str(result.get("checkout_id") or ""),
+        "verification_url": str(result.get("verification_url") or ""),
+        "gcash_redirect_url": str(result.get("gcash_redirect_url") or link),
+        "gcash_qr_link": str(result.get("gcash_qr_link") or link),
+        "gcash_qr_source": str(result.get("gcash_qr_source") or ""),
+        "promotion_zero_verified": bool(result.get("promotion_zero_verified")),
+        "gcash_requires_browser_confirm": bool(
+            result.get("gcash_requires_browser_confirm")
+        ),
+        "extraction": result,
+    }
 
 
 @contextmanager
@@ -1832,6 +1895,62 @@ def _gcash_request_proxy(
     finally:
         if proxy_chain is not None:
             proxy_chain.close()
+
+
+class _GcashRequestProxyRouter:
+    """Lazily bind request checks to the active registration proxy."""
+
+    def __init__(
+        self,
+        registration_proxies: list[str],
+        roxy_config: Any,
+        *,
+        local_proxy: str = "",
+    ) -> None:
+        self.registration_proxies = list(registration_proxies)
+        self.roxy_config = roxy_config
+        self.local_proxy = str(local_proxy or "").strip()
+        self._stack = ExitStack()
+        self._request_proxies: dict[int, str] = {}
+        self._index = 0
+        self._next_index = 1
+
+    def __enter__(self):
+        self.select(self.registration_proxies[0])
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self._stack.__exit__(*exc_info)
+
+    def select(self, registration_proxy: str) -> str:
+        try:
+            index = self.registration_proxies.index(registration_proxy)
+        except ValueError as exc:
+            raise ValueError("GCash registration proxy is outside the reserved window") from exc
+        self._next_index = max(self._next_index, index + 1)
+        if index not in self._request_proxies:
+            self._request_proxies[index] = self._stack.enter_context(
+                _gcash_request_proxy(
+                    self.registration_proxies[index],
+                    self.roxy_config,
+                    local_proxy=self.local_proxy,
+                )
+            )
+        self._index = index
+        return self._request_proxies[index]
+
+    def current(self) -> str:
+        return self._request_proxies[self._index]
+
+    def rotate(self) -> str | None:
+        while self._next_index < len(self.registration_proxies):
+            next_index = self._next_index
+            self._next_index += 1
+            try:
+                return self.select(self.registration_proxies[next_index])
+            except Exception:
+                continue
+        return None
 
 
 def run_gcash_browser_login(request: dict[str, Any]) -> dict[str, Any]:
@@ -1873,8 +1992,18 @@ def run_gcash_browser_login(request: dict[str, Any]) -> dict[str, Any]:
             old_access_token=old_token,
             registration_proxy=registration_proxy,
             request_proxy=request_proxy,
+            saved_session=str(data.get("session") or ""),
+            saved_session_token=str(data.get("session_token") or ""),
+            saved_cookies=str(data.get("cookies") or ""),
+            saved_storage_state=data.get("storage_state") or {},
+            expected_account_id=str(data.get("expected_account_id") or ""),
+            saved_session_timeout=float(
+                config.get("gcash_saved_session_restore_timeout") or 25
+            ),
             session_timeout=float(config.get("gcash_session_refresh_timeout") or 180),
-            headless=_config_bool(config.get("gcash_browser_headless", True)),
+            headless=_config_bool(
+                data.get("headless", config.get("gcash_browser_headless", True))
+            ),
             otp_provider=otp_provider,
             progress=progress,
             should_cancel=_CANCEL_REQUESTED.is_set,
@@ -1894,6 +2023,22 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
     old_token = str(data.get("access_token") or "").strip()
     checkout_url = str(data.get("checkout_url") or "").strip()
     registration_proxy = str(data.get("registration_proxy") or "").strip()
+    raw_registration_proxies = data.get("registration_proxies")
+    if isinstance(raw_registration_proxies, list):
+        configured_registration_proxies = [
+            str(value or "").strip() for value in raw_registration_proxies
+        ]
+    else:
+        configured_registration_proxies = str(
+            raw_registration_proxies
+            or config.get("registration_proxy_pool")
+            or ""
+        ).splitlines()
+    registration_proxies: list[str] = []
+    for candidate in [registration_proxy, *configured_registration_proxies]:
+        candidate = str(candidate or "").strip()
+        if candidate and candidate not in registration_proxies:
+            registration_proxies.append(candidate)
     screenshot_path = str(data.get("screenshot_path") or "").strip()
     profile_id = str(data.get("profile_id") or "").strip()
     browser_connection = dict(data.get("browser_connection") or {})
@@ -1917,26 +2062,40 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
             detail=dict(detail or {}),
         )
 
-    with _gcash_request_proxy(
-        registration_proxy,
+    with _GcashRequestProxyRouter(
+        registration_proxies,
         roxy_config,
         local_proxy=str(config.get("local_proxy") or "").strip(),
-    ) as request_proxy:
+    ) as request_router:
         result = gcash_browser_checkout.run_gcash_browser_checkout(
             email=email,
             old_access_token=old_token,
             checkout_url=checkout_url,
             registration_proxy=registration_proxy,
-            request_proxy=request_proxy,
+            registration_proxies=registration_proxies,
+            request_proxy=request_router.current(),
+            request_proxy_getter=request_router.current,
+            rotate_request_proxy=request_router.rotate,
+            select_request_proxy=request_router.select,
             screenshot_path=screenshot_path,
             profile_id=profile_id,
             browser_connection=browser_connection,
+            saved_session=str(data.get("session") or ""),
+            saved_session_token=str(data.get("session_token") or ""),
+            saved_cookies=str(data.get("cookies") or ""),
+            saved_storage_state=data.get("storage_state") or {},
+            expected_account_id=str(data.get("expected_account_id") or ""),
+            saved_session_timeout=float(
+                config.get("gcash_saved_session_restore_timeout") or 25
+            ),
             poll_interval=float(config.get("gcash_at_poll_interval") or 10),
             payment_timeout=float(config.get("gcash_payment_timeout") or 3600),
             qr_timeout=float(config.get("gcash_qr_page_timeout") or 120),
             session_timeout=float(config.get("gcash_session_refresh_timeout") or 180),
             plus_timeout=float(config.get("gcash_plus_verify_timeout") or 180),
-            headless=_config_bool(config.get("gcash_browser_headless", True)),
+            headless=_config_bool(
+                data.get("headless", config.get("gcash_browser_headless", True))
+            ),
             otp_provider=otp_provider,
             progress=progress,
             should_cancel=_CANCEL_REQUESTED.is_set,
@@ -2420,7 +2579,14 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
     create_payload = config.get("roxy_profile_create_payload")
     if isinstance(create_payload, dict):
         roxy_config.ROXY_PROFILE_CREATE_PAYLOAD = dict(create_payload)
-    roxy_config.ROXY_OPEN_HEADLESS = _config_bool(config.get("headless", False))
+    # GCash has its own browser visibility switch.  The generic ``headless``
+    # setting is also present in the shared workbench defaults, so reading it
+    # unconditionally here used to override ``gcash_browser_headless=False``
+    # before the Roxy helpers (window centering and fallback opens) ran.
+    headless_value = config.get("headless", False)
+    if "gcash_browser_headless" in config:
+        headless_value = config.get("gcash_browser_headless")
+    roxy_config.ROXY_OPEN_HEADLESS = _config_bool(headless_value)
     local_proxy = str(config.get("local_proxy") or "").strip()
     if local_proxy:
         roxy_config.ROXY_PROXY_CHAIN_CLASH_URL = local_proxy

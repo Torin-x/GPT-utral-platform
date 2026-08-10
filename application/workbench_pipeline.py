@@ -807,20 +807,13 @@ def _gcash_registration_proxy_candidates(
 ) -> list[str]:
     candidates: list[str] = []
     seen: set[str] = set()
+    configured = normalize_proxy_lines(configured_pool)
+    source_name = "registration pool" if configured else "account history"
+    source_values = configured or normalize_proxy_lines(account_proxy)
     sources = [
-        ("registration pool", index, value)
-        for index, value in enumerate(
-            normalize_proxy_lines(configured_pool),
-            start=1,
-        )
+        (source_name, index, value)
+        for index, value in enumerate(source_values, start=1)
     ]
-    sources.extend(
-        ("account history", index, value)
-        for index, value in enumerate(
-            normalize_proxy_lines(account_proxy),
-            start=1,
-        )
-    )
     for source, index, value in sources:
         try:
             normalized = _normalize_gcash_registration_proxy(value)
@@ -876,6 +869,26 @@ def _gcash_browser_account_material(
             or credentials.get("legacy_token")
             or ""
         ).strip()
+        saved_session = str(
+            credentials.get("session")
+            or credentials.get("session_json")
+            or ""
+        ).strip()
+        saved_session_token = str(
+            credentials.get("session_token")
+            or credentials.get("sessionToken")
+            or ""
+        ).strip()
+        saved_cookies = str(credentials.get("cookies") or "").strip()
+        saved_storage_state = (
+            legacy_extra.get("storage_state")
+            or credentials.get("storage_state")
+            or {}
+        )
+        expected_account_id = ""
+        parsed_old_token = parse_credentials(old_token)
+        if parsed_old_token:
+            expected_account_id = str(parsed_old_token[0].account_id or "").strip()
 
     if not resolved_email or not old_token:
         raise RuntimeError("GCash Roxy 登录账号缺少邮箱或旧 AT")
@@ -913,8 +926,14 @@ def _gcash_browser_account_material(
         "email": resolved_email,
         "password": password,
         "old_access_token": old_token,
+        "session": saved_session,
+        "session_token": saved_session_token,
+        "cookies": saved_cookies,
+        "storage_state": saved_storage_state,
+        "expected_account_id": expected_account_id,
         "mailbox": mailbox,
         "registration_proxy": proxy_candidates[0],
+        "registration_proxies": proxy_candidates,
         "config": browser_config,
     }
 
@@ -938,6 +957,10 @@ def _persist_gcash_browser_session(
         raise RuntimeError(f"GCash 新 AT 未确认 Plus: {plan or 'unknown'}")
 
     from core.account_graph import patch_account_graph
+    try:
+        from core.account_graph import load_account_graphs
+    except ImportError:
+        load_account_graphs = None
 
     checked_at = _utcnow().isoformat().replace("+00:00", "Z")
     with Session(engine) as session:
@@ -949,6 +972,16 @@ def _persist_gcash_browser_session(
         if claims:
             model.user_id = claims.account_id or claims.subject or model.user_id
         model.updated_at = _utcnow()
+        graph = (
+            load_account_graphs(session, [int(account_id)]).get(int(account_id), {})
+            if load_account_graphs is not None
+            else {}
+        )
+        overview = dict(graph.get("overview") or {})
+        legacy_extra = dict(overview.get("legacy_extra") or {})
+        storage_state = material.get("storage_state")
+        if isinstance(storage_state, dict) and storage_state.get("cookies"):
+            legacy_extra["storage_state"] = storage_state
         patch_account_graph(
             session,
             model,
@@ -970,6 +1003,7 @@ def _persist_gcash_browser_session(
                 "checked_at": checked_at,
                 "plus_confirmed_at": checked_at,
                 "gcash_paid_at": checked_at,
+                "legacy_extra": legacy_extra,
             },
         )
         session.add(model)
@@ -2844,6 +2878,8 @@ def _schedule_codex_oauth_followup(
     logger,
     *,
     registration: dict[str, Any] | None = None,
+    queue_key: str = "",
+    source_run_id: str = "",
 ) -> dict[str, Any]:
     """Queue the source-equivalent fresh-browser Codex OAuth supplemental run."""
 
@@ -2949,6 +2985,14 @@ def _schedule_codex_oauth_followup(
                     1,
                     min(int(followup.get("max_attempts") or 3), 5),
                 ),
+                **(
+                    {
+                        "queue_key": str(queue_key),
+                        "source_run_id": str(source_run_id),
+                    }
+                    if queue_key and source_run_id
+                    else {}
+                ),
             }
         )
         task_runtime.wake_up()
@@ -2968,7 +3012,7 @@ def _schedule_codex_oauth_followup(
     return {
         "queued": True,
         "task_id": str(task.get("task_id") or task.get("id") or ""),
-        "reused": False,
+        "reused": bool(task.get("reused")),
     }
 
 
@@ -3752,6 +3796,21 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                             "account_id": account_id,
                             "email": gcash_browser_material["email"],
                             "access_token": gcash_browser_material["old_access_token"],
+                            "session": gcash_browser_material.get("session") or "",
+                            "session_token": (
+                                gcash_browser_material.get("session_token") or ""
+                            ),
+                            "cookies": gcash_browser_material.get("cookies") or "",
+                            "storage_state": (
+                                gcash_browser_material.get("storage_state") or {}
+                            ),
+                            "expected_account_id": (
+                                gcash_browser_material.get("expected_account_id") or ""
+                            ),
+                            "headless": _bool_from_payload(
+                                browser_config.get("gcash_browser_headless"),
+                                default=True,
+                            ),
                             "registration_proxy": gcash_browser_material["registration_proxy"],
                             "mailbox": gcash_browser_material["mailbox"],
                         },
@@ -3784,6 +3843,18 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         or ""
                     ).strip()
                     gcash_browser_material["old_access_token"] = token
+                    for session_key in (
+                        "session",
+                        "session_token",
+                        "cookies",
+                        "storage_state",
+                    ):
+                        if session_key in login_session:
+                            gcash_browser_material[session_key] = login_session[session_key]
+                    gcash_browser_material["registration_proxy"] = str(
+                        login_payload.get("registration_proxy")
+                        or gcash_browser_material["registration_proxy"]
+                    ).strip()
                     gcash_browser_material["profile_id"] = gcash_browser_profile_id
                     gcash_browser_material["browser_connection"] = dict(
                         login_payload.get("browser_connection") or {}
@@ -3955,10 +4026,13 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                             raise RuntimeError("GCash 登录态尚未准备完成")
                         if entry_mode != "manual_token":
                             browser_config = dict(material["config"])
-                            browser_headless = bool(browser_config.get("gcash_browser_headless", True))
+                            browser_headless = _bool_from_payload(
+                                browser_config.get("gcash_browser_headless"),
+                                default=True,
+                            )
                             final_result["gcash_browser_control"] = {
                                 "headless": browser_headless,
-                                "visible": False,
+                                "visible": not browser_headless,
                                 "can_show": False,
                                 "requested": False,
                             }
@@ -3994,6 +4068,14 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                         for key in (
                                             "poll_attempt",
                                             "plan",
+                                            "session_reads",
+                                            "empty_session_reads",
+                                            "old_token_reads",
+                                            "last_session_state",
+                                            "last_session_keys",
+                                            "session_refresh_attempt",
+                                            "verify_attempt",
+                                            "error_code",
                                             "width",
                                             "height",
                                             "browser_visible",
@@ -4041,7 +4123,18 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                     "browser_connection": dict(
                                         material.get("browser_connection") or {}
                                     ),
+                                    "headless": browser_headless,
                                     "registration_proxy": material["registration_proxy"],
+                                    "registration_proxies": list(
+                                        material.get("registration_proxies") or []
+                                    ),
+                                    "session": material.get("session") or "",
+                                    "session_token": material.get("session_token") or "",
+                                    "cookies": material.get("cookies") or "",
+                                    "storage_state": material.get("storage_state") or {},
+                                    "expected_account_id": (
+                                        material.get("expected_account_id") or ""
+                                    ),
                                     "mailbox": material["mailbox"],
                                     "screenshot_path": str(qr_path),
                                 },
@@ -4074,7 +4167,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                             }
                             final_result["gcash_browser_control"] = {
                                 "headless": browser_headless,
-                                "visible": False,
+                                "visible": not browser_headless,
                                 "can_show": False,
                                 "requested": False,
                             }
@@ -4107,6 +4200,8 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                     if isinstance(final_result.get("registration"), dict)
                                     else None
                                 ),
+                                queue_key=f"gcash:{run_id}:codex_oauth",
+                                source_run_id=run_id,
                             )
                             repository.update_item(item_id, result=final_result)
                     if module_key == "kakao":
