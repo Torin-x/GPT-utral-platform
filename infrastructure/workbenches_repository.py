@@ -626,10 +626,22 @@ def _public_run_config(value):
                 "password",
                 "secret",
                 "api_key",
+                "cookie",
+                "cookies",
             }:
                 continue
             if normalized.endswith(
-                ("_credential", "_cdk", "_cdk_pool", "_token", "_password", "_secret", "_api_key")
+                (
+                    "_credential",
+                    "_cdk",
+                    "_cdk_pool",
+                    "_token",
+                    "_password",
+                    "_secret",
+                    "_api_key",
+                    "_cookie",
+                    "_cookies",
+                )
             ):
                 continue
             if normalized.endswith("_proxy_pool") or normalized in {"proxy_pool", "local_proxy"}:
@@ -1910,6 +1922,7 @@ class WorkbenchesRepository:
         validity_status: str = "",
         display_status: str = "",
         subscription_status: str = "",
+        oai_chain_status: str = "",
         codex_status: str = "",
         codex_export_status: str = "",
         sort_by: str = "created_at",
@@ -2064,6 +2077,26 @@ class WorkbenchesRepository:
                 )
                 query = query.where(subscription_condition)
                 total_query = total_query.where(subscription_condition)
+
+            normalized_oai = str(oai_chain_status or "").strip().lower()
+            if normalized_oai not in {"", "all", "oaics", "stripe", "error", "unverified"}:
+                raise ValueError(f"unsupported OAI chain status: {normalized_oai}")
+            if normalized_oai == "all":
+                normalized_oai = ""
+            oai_state = func.json_extract(
+                AccountOverviewModel.summary_json,
+                "$.oai_chain_audit.status",
+            )
+            if normalized_oai in {"oaics", "stripe", "error"}:
+                oai_condition = oai_state == normalized_oai
+                query = query.where(oai_condition)
+                total_query = total_query.where(oai_condition)
+            elif normalized_oai == "unverified":
+                oai_condition = func.coalesce(oai_state, "").not_in(
+                    ["oaics", "stripe", "error"]
+                )
+                query = query.where(oai_condition)
+                total_query = total_query.where(oai_condition)
 
             normalized_codex = str(codex_status or "").strip().lower()
             if normalized_codex == "not_run":
@@ -2385,6 +2418,7 @@ class WorkbenchesRepository:
         validity_status: str = "",
         display_status: str = "",
         subscription_status: str = "",
+        oai_chain_status: str = "",
         codex_status: str = "",
         account_ids: list[int] | None = None,
     ) -> dict[str, int]:
@@ -2496,6 +2530,21 @@ class WorkbenchesRepository:
             filtered = filtered.where(
                 func.coalesce(subscription_state, "").not_in(["succeeded", "failed"])
             )
+        normalized_oai = str(oai_chain_status or "").strip().lower()
+        if normalized_oai not in {"", "all", "oaics", "stripe", "error", "unverified"}:
+            raise ValueError(f"unsupported OAI chain status: {normalized_oai}")
+        if normalized_oai == "all":
+            normalized_oai = ""
+        oai_state = func.json_extract(
+            AccountOverviewModel.summary_json,
+            "$.oai_chain_audit.status",
+        )
+        if normalized_oai in {"oaics", "stripe", "error"}:
+            filtered = filtered.where(oai_state == normalized_oai)
+        elif normalized_oai == "unverified":
+            filtered = filtered.where(
+                func.coalesce(oai_state, "").not_in(["oaics", "stripe", "error"])
+            )
         normalized_codex = str(codex_status or "").strip().lower()
         if normalized_codex == "not_run":
             filtered = filtered.where(
@@ -2544,6 +2593,12 @@ class WorkbenchesRepository:
             required_keys
         )
         is_plus = or_(plan_state == "subscribed", plan_name == "plus")
+        oai_status = func.lower(
+            func.coalesce(
+                func.json_extract(filtered_rows.c.summary_json, "$.oai_chain_audit.status"),
+                "unverified",
+            )
+        )
         total_accounts = (
             select(func.count()).select_from(canonical_ids).scalar_subquery()
         )
@@ -2559,6 +2614,12 @@ class WorkbenchesRepository:
             count_if(and_(~is_plus, plan_state != "free")).label("unknown"),
             count_if(validity == "valid").label("valid"),
             count_if(validity == "invalid").label("invalid"),
+            count_if(oai_status == "oaics").label("oai_oaics"),
+            count_if(oai_status == "stripe").label("oai_stripe"),
+            count_if(oai_status == "error").label("oai_error"),
+            count_if(~oai_status.in_(["oaics", "stripe", "error"])).label(
+                "oai_unverified"
+            ),
             count_if(exported_count > 0).label("exported"),
             count_if(exported_count <= 0).label("unexported"),
             count_if(and_(codex == "succeeded", exportable)).label(

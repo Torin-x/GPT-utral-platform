@@ -2301,6 +2301,8 @@ class WorkbenchesService:
             "ideal_nl",
             "ideal_vn",
             "paypal_main",
+            "paypal_auto_main",
+            "paypal_oaics_main",
             "paypal_promotion",
             "paypal_gb",
             "paypal_jp",
@@ -2323,6 +2325,8 @@ class WorkbenchesService:
             "ideal_nl",
             "ideal_vn",
             "paypal_main",
+            "paypal_auto_main",
+            "paypal_oaics_main",
             "paypal_promotion",
             "paypal_gb",
             "paypal_jp",
@@ -2370,6 +2374,8 @@ class WorkbenchesService:
                 "gopay_id",
                 "ideal_nl",
                 "paypal_main",
+                "paypal_auto_main",
+                "paypal_oaics_main",
                 "paypal_gb",
             }:
                 with Session(engine) as session:
@@ -2404,7 +2410,13 @@ class WorkbenchesService:
                 if not access_token:
                     target_label = (
                         "PayPal main proxy preflight"
-                        if kind in {"paypal_main", "paypal_gb"}
+                        if kind
+                        in {
+                            "paypal_main",
+                            "paypal_auto_main",
+                            "paypal_oaics_main",
+                            "paypal_gb",
+                        }
                         else "GoPay checkout proxy preflight"
                         if kind == "gopay_id"
                         else "GoPay promotion proxy preflight"
@@ -2429,6 +2441,8 @@ class WorkbenchesService:
                     "gopay_id",
                     "ideal_nl",
                     "paypal_main",
+                    "paypal_auto_main",
+                    "paypal_oaics_main",
                     "paypal_gb",
                 }
                 else "promotion",
@@ -2442,6 +2456,10 @@ class WorkbenchesService:
                     if kind == "ideal_nl"
                     else "VN"
                     if kind == "ideal_vn"
+                    else "BR"
+                    if kind == "paypal_oaics_main"
+                    else ""
+                    if kind == "paypal_auto_main"
                     else str(config.get("paypal_billing_country") or "JP")
                     if kind in {"paypal_main", "paypal_gb"}
                     else ""
@@ -2458,7 +2476,8 @@ class WorkbenchesService:
                     if kind == "direct_card_ph"
                     else "VN"
                 ),
-                allow_any_country=kind in {"paypal_promotion", "paypal_jp"},
+                allow_any_country=kind
+                in {"paypal_auto_main", "paypal_promotion", "paypal_jp"},
                 on_progress=progress_callback,
             )
             result["token_account"] = str(result.get("token_account") or token_account)
@@ -2608,6 +2627,7 @@ class WorkbenchesService:
         plan: str = "",
         validity_status: str = "",
         subscription_status: str = "",
+        oai_chain_status: str = "",
         display_status: str = "",
         workflow_status: str = "",
         upi_status: str = "",
@@ -2640,6 +2660,7 @@ class WorkbenchesService:
             plan=plan,
             validity_status=validity_status,
             subscription_status=subscription_status,
+            oai_chain_status=oai_chain_status,
             display_status=display_status,
             codex_status=normalized_codex_status,
             codex_export_status=(
@@ -2662,6 +2683,7 @@ class WorkbenchesService:
                     plan=plan,
                     validity_status=validity_status,
                     subscription_status=subscription_status,
+                    oai_chain_status=oai_chain_status,
                     display_status=display_status,
                     codex_status=normalized_codex_status,
                     sort_by=sort_by,
@@ -2709,6 +2731,7 @@ class WorkbenchesService:
             plan=plan,
             validity_status=validity_status,
             subscription_status=subscription_status,
+            oai_chain_status=oai_chain_status,
             display_status=display_status,
             codex_status=normalized_codex_status,
             account_ids=summary_account_ids,
@@ -2843,6 +2866,11 @@ class WorkbenchesService:
                 subscription_check = overview_summary.get("subscription_check")
                 if not isinstance(subscription_check, dict):
                     subscription_check = {}
+                from application.oai_chain_audits import sanitize_oai_chain_audit
+
+                oai_chain_audit = sanitize_oai_chain_audit(
+                    overview_summary.get("oai_chain_audit")
+                )
                 items.append(
                     {
                         "id": int(model.id or 0),
@@ -2854,6 +2882,7 @@ class WorkbenchesService:
                         "plan_name": str(getattr(overview, "plan_name", "") or ""),
                         "checked_at": getattr(overview, "checked_at", None),
                         "subscription_check": dict(subscription_check),
+                        "oai_chain_audit": oai_chain_audit,
                         "plus_confirmed_at": plus_confirmed_at or None,
                         "has_token": int(model.id or 0) in has_token_by_id,
                         "mailbox_source": mailbox_by_id.get(int(model.id or 0), ("", False))[0],
@@ -3105,6 +3134,19 @@ class WorkbenchesService:
                 raise ValueError("GCash Philippines checkout proxy pool is required")
             if not str(config_snapshot.get("gcash_promotion_proxy_pool") or "").strip():
                 raise ValueError("GCash promotion proxy pool is required")
+        elif key == "paypal":
+            config_snapshot = canonical_paypal_config(config_snapshot)
+            if not str(config_snapshot.get("paypal_main_proxy_pool") or "").strip():
+                raise ValueError("PayPal main proxy pool is required")
+            if (
+                config_snapshot.get("paypal_extraction_mode") != "oaics"
+                and not str(
+                    config_snapshot.get("paypal_promotion_proxy_pool") or ""
+                ).strip()
+            ):
+                raise ValueError(
+                    "PayPal promotion proxy pool is required for auto and classic modes"
+                )
 
         def prepare_and_create() -> dict:
             if client_request_id:
@@ -3914,7 +3956,12 @@ class WorkbenchesService:
             config_snapshot = canonical_paypal_config(config_snapshot)
             if not str(config_snapshot.get("paypal_main_proxy_pool") or "").strip():
                 raise ValueError("PayPal main proxy pool is required before retrying")
-            if not str(config_snapshot.get("paypal_promotion_proxy_pool") or "").strip():
+            if (
+                config_snapshot.get("paypal_extraction_mode") != "oaics"
+                and not str(
+                    config_snapshot.get("paypal_promotion_proxy_pool") or ""
+                ).strip()
+            ):
                 raise ValueError("PayPal promotion proxy pool is required before retrying")
         response = self._create_prepared_run(
             module_key=source["module_key"],

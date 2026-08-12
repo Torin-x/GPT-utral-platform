@@ -1,61 +1,49 @@
-# Implementation Plan: GoPay 工作台集成
+# Implementation Plan
 
-## Overview
+## Phase 1: Native OAI audit service
 
-以外围配置、代理分配和适配器连接现有 GoPay 核心，再复用统一工作台服务、流水线和韩国提链的页面结构。旧独立入口仅做兼容重定向，不再作为侧边栏主入口。
+- Add failing tests for checkout response parsing, including `cs_id` and nested
+  envelopes, status classification, token fingerprinting, and sanitization.
+- Implement a focused audit module using the existing `curl_cffi` dependency.
 
-## Architecture Decisions
+## Phase 2: Persistence, task queue, and APIs
 
-- 核心扩展保持不可变；所有字段映射、异步桥接、日志脱敏位于 `workbenches/gopay_link_adapter.py`。
-- 新 API 不另起资源模型，扩展现有 workbench manifest/profile/run/result 合同。
-- 双代理池使用现有持久化游标仓储，避免并发批次重复从第一条开始。
-- GoPay 使用“已有账号 / 手动多 AT”，不继承韩国提链的注册、支付 API、订阅和 Codex 后续动作。
-- UI 复用韩国工作台的页面骨架、模式切换、代理卡片、日志、进度、结果历史和操作菜单，仅替换业务标签及阶段。
+- Persist sanitized results in account overview summary JSON.
+- Add the shared audit task creator/executor with queued-token deduplication.
+- Add single and bulk audit endpoints.
+- Add account list serialization and `oai_chain_status` filtering.
+- Schedule audits after all successful ChatGPT Free registration paths and after
+  subscription verification first confirms an account as Free.
 
-## Task List
+## Phase 3: Account Tools UI
 
-### Phase 1: Contract and tests
-- [x] Add manifest/config/allocator/adapter/service/pipeline failing tests.
-- [x] Run focused pytest and confirm failures are caused by missing GoPay workbench integration.
+- Extend frontend account/list/task types.
+- Add status filter, column, row action, and selected-account bulk action.
+- Build, lint, and inspect responsive and interaction states.
 
-### Phase 2: Backend boundary
-- [x] Add canonical GoPay config and ID/TH proxy allocator.
-- [x] Add async core adapter with cancellation and secret redaction.
-- [x] Register GoPay profile validation and pipeline dispatch.
-- [x] Persist successful links and terminal result metadata.
+## Phase 4: PayPal oaics extraction
 
-### Checkpoint: Backend
-- [x] Focused GoPay tests pass.
-- [x] Existing GoPay extractor tests pass.
-- [x] Protected core tree is unchanged.
+- Keep the existing hosted-checkout path intact for Stripe sessions.
+- Implement the custom-checkout oaics orchestration and protocol helpers.
+- Enforce zero total, identifiers, consistent billing/proxy state, fresh Sentinel
+  per retry, intent confirmation, and strict BA URL validation.
+- Wire the bridge entry point to select oaics for audited eligible accounts.
 
-### Phase 3: Frontend integration
-- [x] Add GoPay manifest/type/default configuration.
-- [x] Add workbench route and legacy redirect.
-- [x] Move the visible navigation entry into the workbench group.
-- [x] Add ID/TH proxy controls, GoPay stages, readiness, progress, and result fields using the shared page.
+## Phase 4a: Switchable PayPal extraction
 
-### Checkpoint: UI
-- [x] TypeScript/Vite build succeeds.
-- [x] Changed frontend files pass ESLint.
-- [x] Sidebar, route, responsive layout, empty state, running state, and result actions are visually verified.
+- Preserve the existing global-rotation implementation as an explicit mode.
+- Add `auto`, forced `oaics`, and forced `global_rotation` routing at the profile,
+  run snapshot, bridge, allocator, and extraction boundaries.
+- Make proxy requirements and billing controls mode-aware in the desktop UI.
+- Persist the verified BR plus DE/EUR profile with `oaics` selected while keeping
+  the other two modes available from the workbench.
 
-### Phase 4: Review and integration
-- [x] Review correctness, architecture, secret handling, and cancellation.
-- [x] Run related backend regression tests.
-- [x] Verify protected core tree hash.
-- [x] Commit atomic changes and merge the feature branch into local `main`.
+## Phase 5: Live verification and review
 
-## Risks and Mitigations
-
-| Risk | Impact | Mitigation |
-|---|---|---|
-| Core async extractor called from sync worker | Medium | Adapter owns `asyncio.run` and cancellation polling. |
-| Sensitive AT/proxy data leaks through provider messages | High | Redact at adapter boundary and test emitted/logged content. |
-| Shared Workbench component gains scattered conditionals | Medium | Keep GoPay-specific mapping in small helpers and reuse generic result UI. |
-| Existing direct URL/bookmarks break | Medium | Retain a redirect from `/gopay-link-extractor`. |
-| Concurrent runs reuse proxy starts | Medium | Reserve both pools through existing atomic cursor repository. |
-
-## Open Questions
-
-None blocking. The implementation uses the current repository conventions and the protected-core constraint as authoritative.
+- Audit stored Free accounts and select only a current `oaics` result.
+- Run PayPal extraction through BR proxies with DE/EUR billing and verify the
+  terminal BA approval URL.
+- Run focused and related tests, frontend checks, `git diff --check`, and a final
+  correctness/security review.
+- Verify all extraction-mode controls and persistence at desktop width; mobile
+  interaction testing is outside this task.

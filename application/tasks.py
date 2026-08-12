@@ -32,7 +32,7 @@ from core.db import (
 )
 from core.platform_accounts import build_platform_account
 from core.registry import get
-from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY
+from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY, MAX_OAI_CHAIN_AUDIT_CONCURRENCY
 from infrastructure.platform_runtime import PlatformRuntime
 from application.ctf_plus import CtfPlusAccountsService
 from application.phone_binding import PhoneBindingService
@@ -40,6 +40,7 @@ from application.phone_binding import PhoneBindingService
 TASK_TYPE_REGISTER = "register"
 TASK_TYPE_ACCOUNT_CHECK = "account_check"
 TASK_TYPE_ACCOUNT_CHECK_ALL = "account_check_all"
+TASK_TYPE_OAI_CHAIN_AUDIT = "oai_chain_audit"
 TASK_TYPE_SUBSCRIPTION_VERIFY = "subscription_verify"
 TASK_TYPE_SESSION_REFRESH = "session_refresh"
 TASK_TYPE_PLATFORM_ACTION = "platform_action"
@@ -156,6 +157,7 @@ def _task_account_keys(task_type: str, payload: dict[str, Any]) -> list[str]:
         TASK_TYPE_CODEX_OAUTH,
         TASK_TYPE_SUBSCRIPTION_VERIFY,
         TASK_TYPE_SESSION_REFRESH,
+        TASK_TYPE_OAI_CHAIN_AUDIT,
     }:
         ids = [int(item) for item in payload.get("ids") or [] if int(item or 0) > 0]
         if not ids and int(payload.get("account_id") or 0) > 0:
@@ -269,6 +271,23 @@ def task_runtime_lane(
             "lane": "session_refresh",
             "capacity": 8,
             "weight": concurrency,
+        }
+    if task_type == TASK_TYPE_OAI_CHAIN_AUDIT:
+        try:
+            concurrency = max(
+                1,
+                min(
+                    int(payload.get("concurrency") or MAX_OAI_CHAIN_AUDIT_CONCURRENCY),
+                    MAX_OAI_CHAIN_AUDIT_CONCURRENCY,
+                ),
+            )
+        except (TypeError, ValueError):
+            concurrency = MAX_OAI_CHAIN_AUDIT_CONCURRENCY
+        account_count = max(1, len(_task_account_keys(task_type, payload)))
+        return {
+            "lane": "oai_chain_audit",
+            "capacity": MAX_OAI_CHAIN_AUDIT_CONCURRENCY,
+            "weight": min(account_count, concurrency),
         }
     if task_type == TASK_TYPE_WORKBENCH_PIPELINE and str(
         payload.get("module_key") or ""
@@ -417,6 +436,30 @@ def create_subscription_verify_task(
         task_type=TASK_TYPE_SUBSCRIPTION_VERIFY,
         platform="chatgpt",
         payload={"ids": ids, "concurrency": worker_count},
+        progress_total=len(ids),
+    )
+
+
+def create_oai_chain_audit_task(
+    account_ids: list[int],
+    *,
+    billing_country: str = "DE",
+) -> dict[str, Any]:
+    ids = list(
+        dict.fromkeys(
+            int(account_id)
+            for account_id in account_ids
+            if int(account_id or 0) > 0
+        )
+    )
+    return create_task(
+        task_type=TASK_TYPE_OAI_CHAIN_AUDIT,
+        platform="chatgpt",
+        payload={
+            "ids": ids,
+            "concurrency": MAX_OAI_CHAIN_AUDIT_CONCURRENCY,
+            "billing_country": str(billing_country or "DE").strip().upper() or "DE",
+        },
         progress_total=len(ids),
     )
 
@@ -1071,6 +1114,7 @@ def execute_task(task_id: str) -> None:
         TASK_TYPE_REGISTER: _execute_register_task,
         TASK_TYPE_ACCOUNT_CHECK: _execute_account_check_task,
         TASK_TYPE_ACCOUNT_CHECK_ALL: _execute_account_check_all_task,
+        TASK_TYPE_OAI_CHAIN_AUDIT: _execute_oai_chain_audit_task,
         TASK_TYPE_SUBSCRIPTION_VERIFY: _execute_subscription_verify_task,
         TASK_TYPE_SESSION_REFRESH: _execute_session_refresh_task,
         TASK_TYPE_PLATFORM_ACTION: _execute_platform_action_task,
@@ -1617,6 +1661,18 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             _save_task_log(platform_name, account.email, "success")
             _auto_upload_cpa(logger, account)
             _auto_push_any2api(logger, account)
+            if platform_name == "chatgpt":
+                try:
+                    from application.oai_chain_audits import (
+                        schedule_registered_account_audit_by_email,
+                    )
+
+                    schedule_registered_account_audit_by_email(account.email)
+                except Exception as exc:
+                    logger.log(
+                        f"OAI 链自动检测排队失败: {str(exc)[:300]}",
+                        level="warning",
+                    )
             extra = dict(account.extra or {})
             overview = dict(extra.get("account_overview") or {})
             cashier_url = str(extra.get("cashier_url") or overview.get("cashier_url") or "")
@@ -2472,6 +2528,17 @@ def _register_chatgpt_accounts_for_gopay(
                 if fresh:
                     with new_ids_lock:
                         new_ids.append(int(fresh.id))
+                    try:
+                        from application.oai_chain_audits import (
+                            schedule_registered_account_audit,
+                        )
+
+                        schedule_registered_account_audit(int(fresh.id))
+                    except Exception as exc:
+                        logger.log(
+                            f"ChatGPT OAI 链自动检测排队失败 #{seq + 1}: {str(exc)[:300]}",
+                            level="warning",
+                        )
             logger.log(f"ChatGPT 注册成功 #{seq + 1}: {account.email}")
         except Exception as exc:
             logger.log(f"ChatGPT 注册失败 #{seq + 1}: {exc}", level="error")
@@ -2510,6 +2577,12 @@ def _execute_account_check_task(payload: dict[str, Any], logger: TaskLogger) -> 
     except Exception as exc:
         logger.record_error(str(exc))
         logger.finish(TASK_STATUS_FAILED, error=str(exc))
+
+
+def _execute_oai_chain_audit_task(payload: dict[str, Any], logger: TaskLogger) -> None:
+    from application.oai_chain_audits import OaiChainAuditsService
+
+    OaiChainAuditsService().execute(payload, logger)
 
 
 def _execute_account_check_all_task(payload: dict[str, Any], logger: TaskLogger) -> None:

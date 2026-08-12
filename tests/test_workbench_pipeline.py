@@ -118,6 +118,24 @@ def test_paypal_workbench_concurrency_allows_thirty_workers():
     assert _effective_pipeline_concurrency("pix", {}, 30) == 10
 
 
+def test_paypal_oai_chain_route_requires_the_current_access_token_fingerprint():
+    from application.workbench_pipeline import _paypal_oai_chain_route_status
+    from services.oai_chain_audit import token_fingerprint
+
+    token = "CURRENT_ACCESS_TOKEN"
+    matching = {
+        "status": "oaics",
+        "access_token_fingerprint": token_fingerprint(token),
+        "task_status": "succeeded",
+    }
+
+    assert _paypal_oai_chain_route_status(token, matching) == "oaics"
+    assert _paypal_oai_chain_route_status("ROTATED_ACCESS_TOKEN", matching) == "unverified"
+    assert _paypal_oai_chain_route_status(token, {**matching, "status": "stripe"}) == "stripe"
+    assert _paypal_oai_chain_route_status(token, {**matching, "task_status": "queued"}) == "unverified"
+    assert _paypal_oai_chain_route_status(token, {"status": "oaics"}) == "unverified"
+
+
 def test_concurrency_slot_covers_complete_account_flow(monkeypatch):
     from application.workbench_pipeline import execute_workbench_pipeline
     from services import workbench_backup
@@ -247,6 +265,7 @@ def test_ideal_pipeline_dispatches_extract_and_saves_link(monkeypatch):
 
 
 def test_paypal_pipeline_dispatches_extract_and_saves_ba_link(monkeypatch):
+    from application import workbench_pipeline as pipeline_module
     from application.workbench_pipeline import execute_workbench_pipeline
     from services import legacy_engine_bridge as bridge_module
     from services import workbench_backup
@@ -255,14 +274,16 @@ def test_paypal_pipeline_dispatches_extract_and_saves_ba_link(monkeypatch):
     repository, run, stored = _seed_run("paypal", "manual_token", 1)
     operations = []
 
-    def fake_bridge(operation, *, config, **_kwargs):
+    def fake_bridge(operation, *, config, input_data, **_kwargs):
         operations.append(operation)
         assert config["paypal_main_proxy_pool"] == "http://gb.example:10000"
         assert config["paypal_promotion_proxy_pool"] == "http://jp.example:10000"
         assert config["paypal_billing_country"] == "GB"
         assert config["paypal_payment_locale"] == "en"
+        assert config["paypal_extraction_mode"] == "auto"
         assert "paypal_gb_proxy_pool" not in config
         assert "paypal_jp_proxy_pool" not in config
+        assert input_data["oai_chain_status"] == "oaics"
         return {
             "ok": True,
             "link": "https://www.paypal.com/agreements/approve?ba_token=BA-TEST",
@@ -270,6 +291,11 @@ def test_paypal_pipeline_dispatches_extract_and_saves_ba_link(monkeypatch):
         }
 
     monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(
+        pipeline_module,
+        "_paypal_oai_chain_status_for_account",
+        lambda _account_id, _token: "oaics",
+    )
     monkeypatch.setattr(
         paypal_proxy_allocator,
         "reserve_paypal_proxy_assignments",

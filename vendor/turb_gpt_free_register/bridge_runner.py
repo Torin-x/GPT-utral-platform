@@ -2153,6 +2153,8 @@ def run_paypal(request: dict[str, Any]) -> dict[str, Any]:
         payment_locale=str(config.get("paypal_payment_locale") or "en"),
         billing_email=str(config.get("paypal_billing_email") or ""),
         chatgpt_cookie=str(config.get("paypal_chatgpt_cookie") or ""),
+        extraction_mode=str(config.get("paypal_extraction_mode") or "auto"),
+        oai_chain_status=str(data.get("oai_chain_status") or "unverified"),
         outer_proxy=str(
             config.get("paypal_outer_proxy") or config.get("local_proxy") or ""
         ).strip(),

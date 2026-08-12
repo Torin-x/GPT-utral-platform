@@ -26,6 +26,7 @@ import base64
 import hashlib
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import random
@@ -1278,6 +1279,7 @@ def opll_create_checkout(access_token: str, country: str, currency: str, proxy_u
         payload["cancel_url"] = "https://chatgpt.com/#pricing"
     else:
         payload["entry_point"] = "all_plans_pricing_modal"
+        payload["request_country"] = country
     if preferred_processor_entity:
         payload["processor_entity"] = str(preferred_processor_entity).strip()
     if billing_profile:
@@ -1465,6 +1467,67 @@ def opll_chatgpt_update_ideal_taxes(access_token: str, checkout: dict, proxy_url
         return response.json() or {}
     except Exception:
         return {"raw": response.text[:500]}
+
+
+def opll_chatgpt_update_paypal_oaics_taxes(access_token: str, checkout: dict,
+                                            proxy_url: str = "", chatgpt_cookie: str = "",
+                                            billing: dict | None = None) -> dict:
+    checkout_id = str(
+        (checkout or {}).get("checkout_id") or (checkout or {}).get("cs_id") or ""
+    ).strip()
+    if not checkout_id.startswith("oaics_"):
+        raise RuntimeError(f"PayPal oaics taxes requires oaics_ checkout id: {checkout_id}")
+    entity = str((checkout or {}).get("processor_entity") or "openai_ie").strip() or "openai_ie"
+    profile = billing if isinstance(billing, dict) else {}
+    required = ("name", "email", "line1", "city", "postal_code")
+    missing = [key for key in required if not str(profile.get(key) or "").strip()]
+    if missing:
+        raise RuntimeError(f"PayPal oaics billing profile missing fields: {', '.join(missing)}")
+
+    address = {
+        "line1": str(profile.get("line1") or "").strip(),
+        "city": str(profile.get("city") or "").strip(),
+        "country": "DE",
+        "postal_code": str(profile.get("postal_code") or "").strip(),
+        "state": str(profile.get("state") or "").strip(),
+    }
+    if str(profile.get("line2") or "").strip():
+        address["line2"] = str(profile.get("line2") or "").strip()
+    payload = {
+        "checkout_session_id": checkout_id,
+        "checkout_email": str(profile.get("email") or "").strip(),
+        "billing_country": "DE",
+        "billing_name": str(profile.get("name") or "").strip(),
+        "currency": "EUR",
+        "tax_id": None,
+        "processor_entity": entity,
+        "billing_address": address,
+    }
+    chatgpt = opll_build_chatgpt_session(
+        access_token,
+        proxy_url,
+        chatgpt_cookie=chatgpt_cookie,
+    )
+    response = chatgpt.post(
+        "https://chatgpt.com/backend-api/payments/checkout/taxes",
+        json=payload,
+        headers={
+            "Referer": f"https://chatgpt.com/checkout/{entity}/{checkout_id}",
+            "x-openai-target-path": "/backend-api/payments/checkout/taxes",
+            "x-openai-target-route": "/backend-api/payments/checkout/taxes",
+        },
+        timeout=PAY_LONG_LINK_TIMEOUT,
+    )
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"PayPal oaics checkout/taxes failed: HTTP {response.status_code} "
+            f"{opll_short_error(response.text[:500])}"
+        )
+    try:
+        data = response.json() or {}
+    except Exception:
+        data = {"raw": response.text[:500]}
+    return data if isinstance(data, dict) else {"payload": data}
 
 
 def opll_chatgpt_update_pix_taxes(access_token: str, checkout: dict, proxy_url: str = "",
@@ -2602,6 +2665,173 @@ def opll_stripe_create_paypal_method(stripe: requests.Session, cs_id: str, ctx: 
     return pm_id
 
 
+def opll_stripe_create_paypal_oaics_method(stripe: requests.Session, checkout_id: str,
+                                            stripe_pk: str, billing: dict) -> str:
+    checkout_id = str(checkout_id or "").strip()
+    publishable_key = str(stripe_pk or "").strip()
+    if not checkout_id.startswith("oaics_"):
+        raise RuntimeError(f"PayPal oaics payment method requires oaics_ checkout id: {checkout_id}")
+    if not publishable_key.startswith("pk_"):
+        raise RuntimeError("PayPal oaics payment method missing Stripe publishable key")
+    profile = billing if isinstance(billing, dict) else {}
+    body = {
+        "billing_details[name]": str(profile.get("name") or "").strip(),
+        "billing_details[email]": str(profile.get("email") or "").strip(),
+        "billing_details[phone]": str(profile.get("phone") or "").strip(),
+        "billing_details[address][country]": "DE",
+        "billing_details[address][line1]": str(profile.get("line1") or "").strip(),
+        "billing_details[address][city]": str(profile.get("city") or "").strip(),
+        "billing_details[address][postal_code]": str(profile.get("postal_code") or "").strip(),
+        "billing_details[address][state]": str(profile.get("state") or "").strip(),
+        "type": "paypal",
+        "payment_user_agent": (
+            f"stripe.js/{DEFAULT_STRIPE_RUNTIME_VERSION}; "
+            f"stripe-js-v3/{DEFAULT_STRIPE_RUNTIME_VERSION}; payment-element; deferred-intent"
+        ),
+        "referrer": "https://chatgpt.com",
+        "time_on_page": str(random.randint(25000, 55000)),
+        "client_attribution_metadata[checkout_session_id]": checkout_id,
+        "client_attribution_metadata[merchant_integration_source]": "elements",
+        "client_attribution_metadata[merchant_integration_subtype]": "payment-element",
+        "client_attribution_metadata[merchant_integration_version]": "2021",
+        "client_attribution_metadata[payment_intent_creation_flow]": "deferred",
+        "client_attribution_metadata[payment_method_selection_flow]": "automatic",
+        "key": publishable_key,
+        "_stripe_version": STRIPE_VERSION_FULL,
+    }
+    if str(profile.get("line2") or "").strip():
+        body["billing_details[address][line2]"] = str(profile.get("line2") or "").strip()
+    response = stripe.post(
+        "https://api.stripe.com/v1/payment_methods",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {publishable_key}",
+            "Origin": "https://chatgpt.com",
+            "Referer": "https://chatgpt.com/",
+        },
+        timeout=PAY_LONG_LINK_TIMEOUT,
+    )
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"PayPal oaics Stripe payment method failed: HTTP {response.status_code} "
+            f"{opll_short_error(response.text[:500])}"
+        )
+    try:
+        data = response.json() or {}
+    except Exception:
+        data = {}
+    pm_id = str(data.get("id") or "") if isinstance(data, dict) else ""
+    if not pm_id.startswith("pm_"):
+        raise RuntimeError("PayPal oaics Stripe payment method response missing pm_ id")
+    return pm_id
+
+
+def opll_stripe_create_confirmation_token(stripe: requests.Session, payment_method_id: str,
+                                          stripe_pk: str) -> str:
+    pm_id = str(payment_method_id or "").strip()
+    publishable_key = str(stripe_pk or "").strip()
+    if not pm_id.startswith("pm_"):
+        raise RuntimeError("PayPal oaics confirmation token requires pm_ id")
+    if not publishable_key.startswith("pk_"):
+        raise RuntimeError("PayPal oaics confirmation token missing Stripe publishable key")
+    response = stripe.post(
+        "https://api.stripe.com/v1/confirmation_tokens",
+        data={"payment_method": pm_id},
+        headers={
+            "Authorization": f"Bearer {publishable_key}",
+            "Origin": "https://chatgpt.com",
+            "Referer": "https://chatgpt.com/",
+        },
+        timeout=PAY_LONG_LINK_TIMEOUT,
+    )
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"PayPal oaics Stripe confirmation token failed: HTTP {response.status_code} "
+            f"{opll_short_error(response.text[:500])}"
+        )
+    try:
+        data = response.json() or {}
+    except Exception:
+        data = {}
+    token_id = str(data.get("id") or "") if isinstance(data, dict) else ""
+    if not token_id.startswith("ctoken_"):
+        raise RuntimeError("PayPal oaics Stripe confirmation token response missing ctoken_ id")
+    return token_id
+
+
+def opll_stripe_confirm_paypal_oaics_intent(stripe: requests.Session, client_secret: str,
+                                             checkout: dict, stripe_pk: str,
+                                             billing: dict) -> dict:
+    secret = str(client_secret or "").strip()
+    publishable_key = str(stripe_pk or "").strip()
+    if "_secret_" not in secret or not secret.startswith(("seti_", "pi_")):
+        raise RuntimeError("PayPal oaics confirm returned unsupported Stripe client secret")
+    intent_id = secret.split("_secret_", 1)[0]
+    if not intent_id.startswith(("seti_", "pi_")):
+        raise RuntimeError("PayPal oaics confirm returned malformed Stripe intent id")
+    if not publishable_key.startswith("pk_"):
+        raise RuntimeError("PayPal oaics intent confirm missing Stripe publishable key")
+
+    ip_response = stripe.get("https://api.ipify.org", timeout=PAY_LONG_LINK_TIMEOUT)
+    if ip_response.status_code >= 400:
+        raise RuntimeError(f"PayPal oaics egress IP lookup failed: HTTP {ip_response.status_code}")
+    egress_ip = str(ip_response.text or "").strip()
+    try:
+        ipaddress.ip_address(egress_ip)
+    except ValueError as exc:
+        raise RuntimeError("PayPal oaics egress IP lookup returned invalid address") from exc
+
+    profile = billing if isinstance(billing, dict) else {}
+    checkout_id = str(
+        (checkout or {}).get("checkout_id") or (checkout or {}).get("cs_id") or ""
+    ).strip()
+    entity = str((checkout or {}).get("processor_entity") or "openai_ie").strip() or "openai_ie"
+    return_url = opll_chatgpt_success_return_url(checkout_id, "DE", entity)
+    body = {
+        "client_secret": secret,
+        "return_url": return_url,
+        "payment_method_data[type]": "paypal",
+        "payment_method_data[billing_details][name]": str(profile.get("name") or "").strip(),
+        "payment_method_data[billing_details][email]": str(profile.get("email") or "").strip(),
+        "payment_method_data[billing_details][phone]": str(profile.get("phone") or "").strip(),
+        "payment_method_data[billing_details][address][country]": "DE",
+        "payment_method_data[billing_details][address][line1]": str(profile.get("line1") or "").strip(),
+        "payment_method_data[billing_details][address][city]": str(profile.get("city") or "").strip(),
+        "payment_method_data[billing_details][address][postal_code]": str(profile.get("postal_code") or "").strip(),
+        "payment_method_data[billing_details][address][state]": str(profile.get("state") or "").strip(),
+        "mandate_data[customer_acceptance][type]": "online",
+        "mandate_data[customer_acceptance][online][ip_address]": egress_ip,
+        "mandate_data[customer_acceptance][online][user_agent]": DEFAULT_USER_AGENT,
+        "key": publishable_key,
+        "_stripe_version": STRIPE_VERSION_FULL,
+    }
+    if str(profile.get("line2") or "").strip():
+        body["payment_method_data[billing_details][address][line2]"] = str(
+            profile.get("line2") or ""
+        ).strip()
+    endpoint = "setup_intents" if intent_id.startswith("seti_") else "payment_intents"
+    response = stripe.post(
+        f"https://api.stripe.com/v1/{endpoint}/{intent_id}/confirm",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {publishable_key}",
+            "Origin": "https://chatgpt.com",
+            "Referer": "https://chatgpt.com/",
+        },
+        timeout=PAY_LONG_LINK_TIMEOUT,
+    )
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"PayPal oaics Stripe intent confirm failed: HTTP {response.status_code} "
+            f"{opll_short_error(response.text[:500])}"
+        )
+    try:
+        data = response.json() or {}
+    except Exception:
+        data = {"raw": response.text[:500]}
+    return data if isinstance(data, dict) else {"payload": data}
+
+
 def opll_stripe_create_ideal_method(stripe: requests.Session, cs_id: str, ctx: dict,
                                     billing: dict, stripe_pk: str = "") -> str:
     runtime_version = str(ctx.get("runtime_version") or DEFAULT_STRIPE_RUNTIME_VERSION)
@@ -3439,12 +3669,14 @@ def opll_extract_redirect_to_url(payload) -> str:
         return opll_pick_paypal_url(urls) or \
             next((item for item in urls if opll_is_paypal_page_url(item)), "")
     next_action = payload.get("next_action")
-    if isinstance(next_action, dict) and next_action.get("type") == "redirect_to_url":
+    if isinstance(next_action, dict):
         redirect_to_url = next_action.get("redirect_to_url") or {}
         if isinstance(redirect_to_url, dict):
             url = str(redirect_to_url.get("url") or "").strip()
             if url:
                 return url
+        elif isinstance(redirect_to_url, str) and redirect_to_url.strip():
+            return redirect_to_url.strip()
     for key in ("setup_intent", "payment_intent"):
         nested = payload.get(key)
         if isinstance(nested, dict):
@@ -3454,6 +3686,38 @@ def opll_extract_redirect_to_url(payload) -> str:
     urls = opll_collect_urls(payload)
     return opll_pick_paypal_url(urls) or \
         next((item for item in urls if opll_is_paypal_page_url(item)), "")
+
+
+def opll_follow_paypal_oaics_redirect(stripe: requests.Session, redirect_url: str) -> str:
+    current = str(redirect_url or "").strip()
+    if opll_is_paypal_ba_approve_url(current):
+        return current
+    if not opll_is_pm_redirect_url(current):
+        raise RuntimeError("PayPal oaics redirect did not produce a strict PayPal BA approval URL")
+
+    visited: set[str] = set()
+    for _ in range(8):
+        if not current or current in visited:
+            break
+        visited.add(current)
+        response = stripe.get(
+            current,
+            allow_redirects=False,
+            timeout=PAY_LONG_LINK_TIMEOUT,
+        )
+        location = str(getattr(response, "headers", {}).get("Location") or "").strip()
+        if location:
+            current = urljoin(current, location)
+            if opll_is_paypal_ba_approve_url(current):
+                return current
+            continue
+        body_candidate = opll_extract_paypal_candidate_url(
+            str(getattr(response, "text", "") or "")
+        )
+        if opll_is_paypal_ba_approve_url(body_candidate):
+            return body_candidate
+        break
+    raise RuntimeError("PayPal oaics redirect did not produce a strict PayPal BA approval URL")
 
 
 def opll_get_nested(value, path: tuple[str, ...]):
@@ -7795,6 +8059,277 @@ def _opll_amount_is_zero(value) -> bool:
         return False
 
 
+def _opll_paypal_oaics_total(payload) -> tuple[object | None, str]:
+    paths = (
+        ("checkout_session", "checkout_state", "total", "total", "minorUnitsAmount"),
+        ("checkout_session", "checkout_state", "total", "total", "minor_units_amount"),
+        ("checkout_state", "total", "total", "minorUnitsAmount"),
+        ("checkout_state", "total", "total", "minor_units_amount"),
+    )
+    for path in paths:
+        value = payload
+        for key in path:
+            if not isinstance(value, dict) or key not in value:
+                break
+            value = value.get(key)
+        else:
+            if value is not None and str(value).strip() != "":
+                return value, ".".join(path)
+    return None, ""
+
+
+def _opll_paypal_oaics_client_secret(payload) -> str:
+    seen: set[int] = set()
+
+    def visit(value) -> str:
+        if isinstance(value, str):
+            match = re.search(r"\b(?:seti|pi)_[A-Za-z0-9]+_secret_[A-Za-z0-9_-]+", value)
+            return match.group(0) if match else ""
+        if not isinstance(value, (dict, list, tuple)):
+            return ""
+        marker = id(value)
+        if marker in seen:
+            return ""
+        seen.add(marker)
+        if isinstance(value, dict):
+            for key in ("client_secret", "clientSecret"):
+                found = visit(value.get(key))
+                if found:
+                    return found
+            children = value.values()
+        else:
+            children = value
+        for child in children:
+            found = visit(child)
+            if found:
+                return found
+        return ""
+
+    return visit(payload)
+
+
+def opll_generate_paypal_oaics_link(access_token: str, proxy_url: str = "",
+                                     progress_callback=None, chatgpt_cookie: str = "",
+                                     billing: dict | None = None,
+                                     billing_email: str = "") -> dict:
+    proxy_url = str(proxy_url or "").strip()
+    if not proxy_url:
+        raise RuntimeError("PayPal oaics extraction requires a proxy")
+    if billing is None:
+        billing = opll_generate_paypal_global_profile("DE", billing_email)
+    if not isinstance(billing, dict):
+        raise RuntimeError("PayPal oaics extraction requires a billing profile")
+    billing["country"] = "DE"
+    if str(billing_email or "").strip():
+        billing["email"] = str(billing_email or "").strip()
+
+    total_steps = 9
+    _emit_payment_stage(
+        progress_callback,
+        "paypal_oaics_checkout",
+        "PayPal oaics: create custom checkout",
+        1,
+        total_steps,
+    )
+    checkout = opll_create_checkout(
+        access_token,
+        "DE",
+        "EUR",
+        proxy_url,
+        checkout_ui_mode="custom",
+        require_stripe_session=False,
+        preferred_processor_entity="openai_ie",
+        promo_campaign_id="plus-1-month-free",
+        billing_profile=billing,
+        hosted_payload_contract=False,
+    )
+    checkout_id = str(
+        checkout.get("checkout_id") or checkout.get("cs_id") or ""
+    ).strip()
+    if not checkout_id.startswith("oaics_"):
+        raise RuntimeError("PayPal oaics custom checkout did not return oaics_ id")
+    checkout["checkout_id"] = checkout_id
+    checkout["cs_id"] = checkout_id
+    checkout["openai_checkout_id"] = checkout_id
+    checkout["billing_country"] = "DE"
+    checkout["currency"] = "EUR"
+    checkout["checkout_ui_mode"] = "custom"
+    if not checkout.get("processor_entity"):
+        checkout["processor_entity"] = "openai_ie"
+
+    methods = opll_collect_payment_method_types(checkout.get("raw_checkout") or {})
+    if "paypal" not in methods:
+        raise RuntimeError(
+            f"PayPal oaics checkout did not expose PayPal; payment_method_types={methods}"
+        )
+
+    _emit_payment_stage(
+        progress_callback,
+        "paypal_oaics_promotion",
+        "PayPal oaics: apply free-month promotion",
+        2,
+        total_steps,
+    )
+    promotion_payload = opll_chatgpt_checkout_update_promotion(
+        access_token,
+        checkout,
+        proxy_url,
+        chatgpt_cookie=chatgpt_cookie,
+        normalize_vn=False,
+        billing_profile=billing,
+        include_full_profile=True,
+        include_promo=True,
+        checkout_ui_mode="custom",
+    )
+    amount, amount_source = _opll_paypal_oaics_total(promotion_payload)
+    if amount is None:
+        raise RuntimeError("PayPal oaics promotion response missing explicit zero total")
+    if not _opll_amount_is_zero(amount):
+        raise RuntimeError(
+            f"PayPal oaics amount is not 0 after promotion: amount={amount}, source={amount_source}"
+        )
+
+    _emit_payment_stage(
+        progress_callback,
+        "paypal_oaics_taxes",
+        "PayPal oaics: submit DE billing taxes",
+        3,
+        total_steps,
+    )
+    taxes_payload = opll_chatgpt_update_paypal_oaics_taxes(
+        access_token,
+        checkout,
+        proxy_url,
+        chatgpt_cookie,
+        billing,
+    )
+
+    _emit_payment_stage(
+        progress_callback,
+        "paypal_oaics_sentinel",
+        "PayPal oaics: generate checkout Sentinel token",
+        4,
+        total_steps,
+    )
+    sentinel_token = opll_paypal_oaics_sentinel_token(
+        access_token,
+        proxy_url,
+        chatgpt_cookie,
+    )
+
+    stripe_pk = opll_stripe_key_for_checkout(checkout)
+    if not stripe_pk.startswith("pk_"):
+        raise RuntimeError("PayPal oaics checkout missing Stripe publishable key")
+    stripe = opll_build_stripe_session(proxy_url)
+
+    _emit_payment_stage(
+        progress_callback,
+        "paypal_oaics_payment_method",
+        "PayPal oaics: create PayPal PaymentMethod",
+        5,
+        total_steps,
+    )
+    payment_method_id = opll_stripe_create_paypal_oaics_method(
+        stripe,
+        checkout_id,
+        stripe_pk,
+        billing,
+    )
+    confirmation_token_id = opll_stripe_create_confirmation_token(
+        stripe,
+        payment_method_id,
+        stripe_pk,
+    )
+
+    _emit_payment_stage(
+        progress_callback,
+        "paypal_oaics_checkout_confirm",
+        "PayPal oaics: confirm checkout",
+        6,
+        total_steps,
+    )
+    confirm_payload = opll_paypal_oaics_checkout_confirm(
+        access_token,
+        checkout,
+        proxy_url,
+        confirmation_token_id,
+        sentinel_token,
+        chatgpt_cookie,
+    )
+    confirm_status = str(
+        confirm_payload.get("status") or confirm_payload.get("result") or ""
+    ).strip().lower()
+    if confirm_status == "blocked":
+        raise RuntimeError("PayPal oaics checkout confirm blocked; rotate proxy and retry")
+
+    client_secret = _opll_paypal_oaics_client_secret(confirm_payload)
+    intent_payload: dict = {}
+    redirect_url = ""
+    if client_secret:
+        _emit_payment_stage(
+            progress_callback,
+            "paypal_oaics_intent_confirm",
+            "PayPal oaics: confirm Stripe intent",
+            7,
+            total_steps,
+        )
+        intent_payload = opll_stripe_confirm_paypal_oaics_intent(
+            stripe,
+            client_secret,
+            checkout,
+            stripe_pk,
+            billing,
+        )
+        redirect_url = opll_extract_redirect_to_url(intent_payload)
+    if not redirect_url:
+        redirect_url = opll_extract_redirect_to_url(confirm_payload)
+    if not redirect_url:
+        redirect_url = opll_extract_paypal_candidate_url(intent_payload) or \
+            opll_extract_paypal_candidate_url(confirm_payload)
+    if not redirect_url:
+        raise RuntimeError("PayPal oaics confirm did not return a redirect URL")
+
+    _emit_payment_stage(
+        progress_callback,
+        "paypal_oaics_follow",
+        "PayPal oaics: follow provider redirect",
+        8,
+        total_steps,
+    )
+    ba_url = opll_follow_paypal_oaics_redirect(stripe, redirect_url)
+    if not opll_is_paypal_ba_approve_url(ba_url):
+        raise RuntimeError("PayPal oaics result is not a strict PayPal BA approval URL")
+
+    _emit_payment_stage(
+        progress_callback,
+        "paypal_oaics_done",
+        "PayPal oaics: BA link extracted",
+        9,
+        total_steps,
+    )
+    return {
+        **checkout,
+        "openai_checkout_id": checkout_id,
+        "long_url": ba_url,
+        "paypal_approval_url": ba_url,
+        "provider_redirect_url": redirect_url,
+        "paypal_result_kind": "ba",
+        "paypal_result_mode": "ba",
+        "payment_method_id": payment_method_id,
+        "confirmation_token_id": confirmation_token_id,
+        "payment_methods": methods,
+        "promotion_update": promotion_payload,
+        "taxes_update": taxes_payload,
+        "billing_profile": billing,
+        "billing_email": str(billing.get("email") or ""),
+        "stripe_amount": str(amount),
+        "stripe_amount_source": amount_source,
+        "checkout_amount": "0 EUR",
+        "local_payment": "paypal_oaics",
+        "local_payment_detected": True,
+    }
+
+
 def generate_opll_paypal_global_rotation_link(access_token: str, country_proxy_url: str = "",
                                                promo_proxy_url: str = "", progress_callback=None,
                                                chatgpt_cookie: str = "", billing_email: str = "",
@@ -8676,6 +9211,86 @@ def opll_gcash_checkout_approval_headers(chatgpt) -> dict:
         } if token else {}
     finally:
         sentinel_session.close()
+
+
+def opll_paypal_oaics_sentinel_token(access_token: str, proxy_url: str = "",
+                                      chatgpt_cookie: str = "") -> str:
+    chatgpt = opll_build_chatgpt_session(
+        access_token,
+        proxy_url,
+        chatgpt_cookie=chatgpt_cookie,
+    )
+    headers = opll_gcash_checkout_approval_headers(chatgpt)
+    token = str(
+        headers.get("OpenAI-Sentinel-Token")
+        or headers.get("openai-sentinel-token")
+        or ""
+    ).strip()
+    if not token:
+        raise RuntimeError("PayPal oaics Sentinel token generation returned empty token")
+    return token
+
+
+def opll_paypal_oaics_checkout_confirm(access_token: str, checkout: dict,
+                                        proxy_url: str, confirmation_token_id: str,
+                                        sentinel_token: str, chatgpt_cookie: str = "") -> dict:
+    checkout_id = str(
+        (checkout or {}).get("checkout_id") or (checkout or {}).get("cs_id") or ""
+    ).strip()
+    entity = str((checkout or {}).get("processor_entity") or "openai_ie").strip() or "openai_ie"
+    confirm_token = str(confirmation_token_id or "").strip()
+    sentinel = str(sentinel_token or "").strip()
+    if not checkout_id.startswith("oaics_"):
+        raise RuntimeError(f"PayPal oaics checkout confirm requires oaics_ id: {checkout_id}")
+    if not confirm_token.startswith("ctoken_"):
+        raise RuntimeError("PayPal oaics checkout confirm requires ctoken_ id")
+    if not sentinel:
+        raise RuntimeError("PayPal oaics checkout confirm missing Sentinel token")
+
+    chatgpt = opll_build_chatgpt_session(
+        access_token,
+        proxy_url,
+        chatgpt_cookie=chatgpt_cookie,
+    )
+    route_headers = {
+        "Referer": f"https://chatgpt.com/checkout/{entity}/{checkout_id}",
+        "x-openai-target-path": "/backend-api/payments/checkout/confirm",
+        "x-openai-target-route": "/backend-api/payments/checkout/confirm",
+        "OpenAI-Sentinel-Token": sentinel,
+    }
+    ping_headers = dict(route_headers)
+    ping_headers.update({
+        "x-openai-target-path": "/backend-api/sentinel/ping",
+        "x-openai-target-route": "/backend-api/sentinel/ping",
+    })
+    ping = chatgpt.post(
+        "https://chatgpt.com/backend-api/sentinel/ping",
+        json={},
+        headers=ping_headers,
+        timeout=PAY_LONG_LINK_TIMEOUT,
+    )
+    if ping.status_code >= 400:
+        raise RuntimeError(f"PayPal oaics Sentinel ping failed: HTTP {ping.status_code}")
+    response = chatgpt.post(
+        "https://chatgpt.com/backend-api/payments/checkout/confirm",
+        json={
+            "checkout_session_id": checkout_id,
+            "selected_payment_method_type": "paypal",
+            "confirm_token": confirm_token,
+        },
+        headers=route_headers,
+        timeout=PAY_LONG_LINK_TIMEOUT,
+    )
+    try:
+        data = response.json() or {}
+    except Exception:
+        data = {"raw": response.text[:500]}
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"PayPal oaics checkout confirm failed: HTTP {response.status_code} "
+            f"{opll_short_error(str(data), 500)}"
+        )
+    return data if isinstance(data, dict) else {"payload": data}
 
 
 def opll_submit_gcash_action(access_token: str, checkout: dict, proxy_url: str = "",

@@ -7,6 +7,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from application.account_checks import AccountChecksService
+from application.oai_chain_audits import OaiChainAuditsService
 from application.tasks import create_subscription_verify_task
 from services.task_runtime import task_runtime
 
@@ -24,6 +25,12 @@ class _RefreshPlanBody(BaseModel):
     ids: list[int] = Field(default_factory=list)
     candidates_only: bool = False
     limit: int = Field(default=50, ge=1, le=500)
+
+
+class _OaiChainAuditBody(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    force: bool = False
+    billing_country: str = Field(default="DE", min_length=2, max_length=2)
 
 
 @router.post("/check-all")
@@ -85,6 +92,32 @@ def refresh_plan_stream(
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.post("/oai-chain/audit", status_code=202)
+def audit_oai_chain_bulk(body: _OaiChainAuditBody):
+    ids = list(dict.fromkeys(int(value) for value in body.ids if int(value or 0) > 0))
+    if not ids:
+        raise HTTPException(400, "缺少待检测账号")
+    result = OaiChainAuditsService().queue(
+        ids,
+        force=body.force,
+        billing_country=body.billing_country,
+    )
+    if result.get("task"):
+        task_runtime.wake_up()
+    return result
+
+
+@router.post("/{account_id}/oai-chain/audit", status_code=202)
+def audit_oai_chain_one(account_id: int, force: bool = False):
+    result = OaiChainAuditsService().queue([account_id], force=force)
+    reasons = result.get("skip_reasons") or {}
+    if not result.get("task") and reasons.get(str(account_id)) == "missing":
+        raise HTTPException(404, "账号不存在")
+    if result.get("task"):
+        task_runtime.wake_up()
+    return result
 
 
 @router.post("/{account_id}/check")

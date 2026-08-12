@@ -82,7 +82,7 @@ _MANIFESTS = (
         key="paypal",
         title="PayPal 提链",
         route="/workbench/paypal",
-        description="21 国账单轮转，主代理贯穿完整链路、跨区代理仅用于 Promotion，输出 PayPal BA 或 Stripe PM redirect",
+        description="可自动分流、强制 OAI 九步 BA，或切换经典 21 国 PayPal 全球轮转",
         order=60,
         entry_modes=("existing_accounts", "manual_token"),
     ),

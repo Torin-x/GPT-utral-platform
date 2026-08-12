@@ -8,6 +8,374 @@ import core
 
 
 class PaypalGlobalBillingControlsTests(unittest.TestCase):
+    def test_oaics_flow_runs_custom_checkout_through_intent_confirm(self):
+        billing = {
+            "name": "Test Buyer",
+            "email": "buyer@example.net",
+            "phone": "+491234567890",
+            "country": "DE",
+            "line1": "1 Test Street",
+            "city": "Berlin",
+            "state": "Berlin",
+            "postal_code": "10115",
+        }
+        checkout = {
+            "cs_id": "oaics_test_flow",
+            "checkout_id": "oaics_test_flow",
+            "processor_entity": "openai_ie",
+            "stripe_publishable_key": "pk_test",
+            "billing_country": "DE",
+            "currency": "EUR",
+            "checkout_ui_mode": "custom",
+            "raw_checkout": {
+                "payment_method_types": ["card", "link", "paypal"],
+            },
+        }
+        update_payload = {
+            "checkout_session": {
+                "checkout_state": {
+                    "total": {"total": {"minorUnitsAmount": 0}},
+                },
+            },
+        }
+        intent_payload = {
+            "next_action": {
+                "redirect_to_url": {
+                    "url": "https://pm-redirects.stripe.com/redirect/test-oaics",
+                },
+            },
+        }
+        ba_url = "https://www.paypal.com/agreements/approve?ba_token=BA_OAICS"
+
+        with ExitStack() as stack:
+            create = stack.enter_context(patch.object(core, "opll_create_checkout", return_value=checkout))
+            update = stack.enter_context(patch.object(
+                core,
+                "opll_chatgpt_checkout_update_promotion",
+                return_value=update_payload,
+            ))
+            taxes = stack.enter_context(patch.object(core, "opll_chatgpt_update_paypal_oaics_taxes", return_value={}))
+            sentinel = stack.enter_context(patch.object(core, "opll_paypal_oaics_sentinel_token", return_value="sentinel-test"))
+            payment_method = stack.enter_context(patch.object(
+                core,
+                "opll_stripe_create_paypal_oaics_method",
+                return_value="pm_test_oaics",
+            ))
+            confirmation_token = stack.enter_context(patch.object(
+                core,
+                "opll_stripe_create_confirmation_token",
+                return_value="ctoken_test_oaics",
+            ))
+            checkout_confirm = stack.enter_context(patch.object(
+                core,
+                "opll_paypal_oaics_checkout_confirm",
+                return_value={
+                    "status": "success",
+                    "client_secret": "seti_test_secret_oaics",
+                },
+            ))
+            intent_confirm = stack.enter_context(patch.object(
+                core,
+                "opll_stripe_confirm_paypal_oaics_intent",
+                return_value=intent_payload,
+            ))
+            follow = stack.enter_context(patch.object(
+                core,
+                "opll_follow_paypal_oaics_redirect",
+                return_value=ba_url,
+            ))
+
+            result = core.opll_generate_paypal_oaics_link(
+                "TOKEN",
+                "socks5h://user:pass@main.example:1080",
+                billing=billing,
+                chatgpt_cookie="session=test",
+            )
+
+        self.assertEqual(ba_url, result["long_url"])
+        self.assertEqual("ba", result["paypal_result_kind"])
+        self.assertEqual("oaics_test_flow", result["openai_checkout_id"])
+        self.assertEqual("pm_test_oaics", result["payment_method_id"])
+        self.assertEqual("ctoken_test_oaics", result["confirmation_token_id"])
+        create.assert_called_once()
+        self.assertEqual("custom", create.call_args.kwargs["checkout_ui_mode"])
+        self.assertFalse(create.call_args.kwargs["require_stripe_session"])
+        self.assertEqual("plus-1-month-free", create.call_args.kwargs["promo_campaign_id"])
+        self.assertIs(billing, update.call_args.kwargs["billing_profile"])
+        self.assertIs(billing, taxes.call_args.args[4])
+        sentinel.assert_called_once()
+        self.assertIs(billing, payment_method.call_args.args[3])
+        confirmation_token.assert_called_once_with(
+            unittest.mock.ANY,
+            "pm_test_oaics",
+            "pk_test",
+        )
+        self.assertEqual("ctoken_test_oaics", checkout_confirm.call_args.args[3])
+        self.assertEqual("sentinel-test", checkout_confirm.call_args.args[4])
+        self.assertEqual("seti_test_secret_oaics", intent_confirm.call_args.args[1])
+        self.assertIs(billing, intent_confirm.call_args.args[4])
+        follow.assert_called_once()
+
+    def test_oaics_flow_requires_an_explicit_zero_total(self):
+        billing = {
+            "name": "Test Buyer",
+            "email": "buyer@example.net",
+            "country": "DE",
+            "line1": "1 Test Street",
+            "city": "Berlin",
+            "state": "Berlin",
+            "postal_code": "10115",
+        }
+        checkout = {
+            "cs_id": "oaics_zero_check",
+            "checkout_id": "oaics_zero_check",
+            "processor_entity": "openai_ie",
+            "stripe_publishable_key": "pk_test",
+            "raw_checkout": {"payment_method_types": ["paypal"]},
+        }
+        invalid_updates = (
+            ({"checkout_session": {"checkout_state": {}}}, "missing explicit zero total"),
+            ({
+                "checkout_session": {
+                    "checkout_state": {
+                        "total": {"total": {"minorUnitsAmount": 2000}},
+                    },
+                },
+            }, "amount is not 0"),
+        )
+
+        for update_payload, expected_error in invalid_updates:
+            with self.subTest(update_payload=update_payload), patch.object(
+                core,
+                "opll_create_checkout",
+                return_value=checkout,
+            ), patch.object(
+                core,
+                "opll_chatgpt_checkout_update_promotion",
+                return_value=update_payload,
+            ):
+                with self.assertRaisesRegex(RuntimeError, expected_error):
+                    core.opll_generate_paypal_oaics_link(
+                        "TOKEN",
+                        "socks5h://main.example:1080",
+                        billing=billing,
+                    )
+
+    def test_oaics_checkout_confirm_uses_confirm_token_and_sentinel(self):
+        ping_response = MagicMock(status_code=200, text="")
+        ping_response.json.return_value = {}
+        confirm_response = MagicMock(status_code=200, text="")
+        confirm_response.json.return_value = {
+            "status": "success",
+            "client_secret": "seti_test_secret_value",
+        }
+        chatgpt = MagicMock()
+        chatgpt.post.side_effect = [ping_response, confirm_response]
+        checkout = {
+            "checkout_id": "oaics_confirm",
+            "processor_entity": "openai_ie",
+        }
+
+        with patch.object(core, "opll_build_chatgpt_session", return_value=chatgpt):
+            result = core.opll_paypal_oaics_checkout_confirm(
+                "TOKEN",
+                checkout,
+                "socks5h://main.example:1080",
+                "ctoken_test",
+                "sentinel-test",
+                "session=test",
+            )
+
+        self.assertEqual("seti_test_secret_value", result["client_secret"])
+        self.assertEqual(2, chatgpt.post.call_count)
+        confirm_call = chatgpt.post.call_args_list[1]
+        self.assertEqual(
+            "https://chatgpt.com/backend-api/payments/checkout/confirm",
+            confirm_call.args[0],
+        )
+        self.assertEqual("ctoken_test", confirm_call.kwargs["json"]["confirm_token"])
+        self.assertNotIn("confirmation_token_id", confirm_call.kwargs["json"])
+        self.assertEqual(
+            "sentinel-test",
+            confirm_call.kwargs["headers"]["OpenAI-Sentinel-Token"],
+        )
+
+    def test_oaics_taxes_uses_the_supplied_de_billing_profile(self):
+        response = MagicMock(status_code=200, text="")
+        response.json.return_value = {"success": True}
+        chatgpt = MagicMock()
+        chatgpt.post.return_value = response
+        billing = {
+            "name": "Test Buyer",
+            "email": "buyer@example.net",
+            "country": "DE",
+            "line1": "1 Test Street",
+            "city": "Berlin",
+            "state": "Berlin",
+            "postal_code": "10115",
+        }
+        checkout = {
+            "checkout_id": "oaics_taxes",
+            "processor_entity": "openai_ie",
+        }
+
+        with patch.object(core, "opll_build_chatgpt_session", return_value=chatgpt):
+            core.opll_chatgpt_update_paypal_oaics_taxes(
+                "TOKEN",
+                checkout,
+                "socks5h://main.example:1080",
+                "session=test",
+                billing,
+            )
+
+        payload = chatgpt.post.call_args.kwargs["json"]
+        self.assertEqual("DE", payload["billing_country"])
+        self.assertEqual("EUR", payload["currency"])
+        self.assertEqual(billing["email"], payload["checkout_email"])
+        self.assertEqual(billing["line1"], payload["billing_address"]["line1"])
+        self.assertEqual(billing["state"], payload["billing_address"]["state"])
+
+    def test_oaics_stripe_method_is_wrapped_in_a_confirmation_token(self):
+        pm_response = MagicMock(status_code=200, text="")
+        pm_response.json.return_value = {"id": "pm_test_oaics"}
+        token_response = MagicMock(status_code=200, text="")
+        token_response.json.return_value = {"id": "ctoken_test_oaics"}
+        stripe = MagicMock()
+        stripe.post.side_effect = [pm_response, token_response]
+        billing = {
+            "name": "Test Buyer",
+            "email": "buyer@example.net",
+            "country": "DE",
+            "line1": "1 Test Street",
+            "city": "Berlin",
+            "state": "Berlin",
+            "postal_code": "10115",
+        }
+
+        pm_id = core.opll_stripe_create_paypal_oaics_method(
+            stripe,
+            "oaics_method",
+            "pk_test",
+            billing,
+        )
+        confirmation_token_id = core.opll_stripe_create_confirmation_token(
+            stripe,
+            pm_id,
+            "pk_test",
+        )
+
+        self.assertEqual("pm_test_oaics", pm_id)
+        self.assertEqual("ctoken_test_oaics", confirmation_token_id)
+        method_call, token_call = stripe.post.call_args_list
+        self.assertTrue(method_call.args[0].endswith("/v1/payment_methods"))
+        self.assertEqual("paypal", method_call.kwargs["data"]["type"])
+        self.assertEqual(billing["email"], method_call.kwargs["data"]["billing_details[email]"])
+        self.assertTrue(token_call.args[0].endswith("/v1/confirmation_tokens"))
+        self.assertEqual("pm_test_oaics", token_call.kwargs["data"]["payment_method"])
+        self.assertEqual("Bearer pk_test", token_call.kwargs["headers"]["Authorization"])
+
+    def test_oaics_sentinel_is_generated_fresh_for_each_attempt(self):
+        chatgpt = MagicMock()
+        with patch.object(
+            core,
+            "opll_build_chatgpt_session",
+            return_value=chatgpt,
+        ), patch.object(
+            core,
+            "opll_gcash_checkout_approval_headers",
+            side_effect=(
+                {"OpenAI-Sentinel-Token": "sentinel-one"},
+                {"OpenAI-Sentinel-Token": "sentinel-two"},
+            ),
+        ) as headers:
+            first = core.opll_paypal_oaics_sentinel_token(
+                "TOKEN",
+                "socks5h://main.example:1080",
+                "session=test",
+            )
+            second = core.opll_paypal_oaics_sentinel_token(
+                "TOKEN",
+                "socks5h://main.example:1080",
+                "session=test",
+            )
+
+        self.assertEqual("sentinel-one", first)
+        self.assertEqual("sentinel-two", second)
+        self.assertEqual(2, headers.call_count)
+
+    def test_oaics_intent_confirm_supports_setup_and_payment_intents(self):
+        billing = {
+            "name": "Test Buyer",
+            "email": "buyer@example.net",
+            "country": "DE",
+            "line1": "1 Test Street",
+            "city": "Berlin",
+            "state": "Berlin",
+            "postal_code": "10115",
+        }
+        checkout = {"checkout_id": "oaics_intent", "processor_entity": "openai_ie"}
+
+        for client_secret, endpoint in (
+            ("seti_test_secret_value", "setup_intents/seti_test/confirm"),
+            ("pi_test_secret_value", "payment_intents/pi_test/confirm"),
+        ):
+            with self.subTest(client_secret=client_secret):
+                ip_response = MagicMock(status_code=200, text="203.0.113.10")
+                confirm_response = MagicMock(status_code=200, text="")
+                confirm_response.json.return_value = {
+                    "next_action": {
+                        "redirect_to_url": {
+                            "url": "https://pm-redirects.stripe.com/redirect/test",
+                        },
+                    },
+                }
+                stripe = MagicMock()
+                stripe.get.return_value = ip_response
+                stripe.post.return_value = confirm_response
+
+                core.opll_stripe_confirm_paypal_oaics_intent(
+                    stripe,
+                    client_secret,
+                    checkout,
+                    "pk_test",
+                    billing,
+                )
+
+                confirm_call = stripe.post.call_args
+                self.assertTrue(confirm_call.args[0].endswith(endpoint))
+                self.assertEqual(
+                    "203.0.113.10",
+                    confirm_call.kwargs["data"][
+                        "mandate_data[customer_acceptance][online][ip_address]"
+                    ],
+                )
+                self.assertEqual(
+                    "paypal",
+                    confirm_call.kwargs["data"]["payment_method_data[type]"],
+                )
+
+    def test_oaics_redirect_follow_requires_a_strict_paypal_ba_url(self):
+        ba_url = "https://www.paypal.com/agreements/approve?ba_token=BA_TEST"
+        redirect_response = MagicMock(
+            status_code=302,
+            text="",
+            headers={"Location": ba_url},
+        )
+        stripe = MagicMock()
+        stripe.get.return_value = redirect_response
+
+        result = core.opll_follow_paypal_oaics_redirect(
+            stripe,
+            "https://pm-redirects.stripe.com/redirect/test",
+        )
+
+        self.assertEqual(ba_url, result)
+        with self.assertRaisesRegex(RuntimeError, "strict PayPal BA approval URL"):
+            core.opll_follow_paypal_oaics_redirect(
+                stripe,
+                "https://example.test/agreements/approve?ba_token=BA_FAKE",
+            )
+
     def test_checkout_html_403_is_not_mislabeled_as_expired_token(self):
         classified = app._classify_attempt_error(
             "checkout create failed: HTTP 403 <html><head></head></html>"
@@ -120,6 +488,38 @@ class PaypalGlobalBillingControlsTests(unittest.TestCase):
         self.assertNotIn("entry_point", payload)
         self.assertNotIn("promo_campaign", payload)
         self.assertEqual("cs_test_hosted", result["cs_id"])
+
+    def test_custom_checkout_sends_explicit_request_country(self):
+        response = MagicMock(status_code=200, text="")
+        response.json.return_value = {
+            "checkout_session_id": "oaics_test_custom",
+            "processor_entity": "openai_ie",
+            "publishable_key": "pk_live_test",
+        }
+        session = MagicMock()
+        session.post.return_value = response
+
+        with patch.object(core, "opll_build_chatgpt_session", return_value=session):
+            core.opll_create_checkout(
+                "TOKEN",
+                "DE",
+                "EUR",
+                "socks5h://main.example:1080",
+                checkout_ui_mode="custom",
+                require_stripe_session=False,
+                promo_campaign_id="plus-1-month-free",
+            )
+
+        payload = session.post.call_args.kwargs["json"]
+        self.assertEqual("DE", payload["request_country"])
+        self.assertEqual(
+            {"country": "DE", "currency": "EUR"},
+            payload["billing_details"],
+        )
+        self.assertEqual(
+            "plus-1-month-free",
+            payload["promo_campaign"]["promo_campaign_id"],
+        )
 
     @patch.object(core, "opll_redirect_url_after_confirm")
     @patch.object(core, "opll_find_submission_attempt", return_value={})

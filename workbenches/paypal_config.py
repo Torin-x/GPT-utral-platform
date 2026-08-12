@@ -41,6 +41,11 @@ PAYPAL_GLOBAL_PAYMENT_LOCALES = (
     "id",
     "pt-BR",
 )
+PAYPAL_EXTRACTION_MODES = (
+    "auto",
+    "oaics",
+    "global_rotation",
+)
 PAYPAL_GLOBAL_FLOW_BUILD = (
     "explicit_pm_fallback_v7_ba_or_pm_compact403_21country_ba_bh_20260728"
 )
@@ -72,6 +77,11 @@ def canonical_paypal_config(config: dict[str, Any]) -> dict[str, Any]:
     locale = str(data.get("paypal_payment_locale") or "en").strip()
     if locale not in PAYPAL_GLOBAL_PAYMENT_LOCALES:
         locale = "en"
+    extraction_mode = str(
+        data.get("paypal_extraction_mode") or "auto"
+    ).strip().lower()
+    if extraction_mode not in PAYPAL_EXTRACTION_MODES:
+        extraction_mode = "auto"
 
     data["paypal_main_proxy_pool"] = normalized_paypal_proxy_pool(str(main_pool or ""))
     data["paypal_promotion_proxy_pool"] = normalized_paypal_proxy_pool(
@@ -79,6 +89,7 @@ def canonical_paypal_config(config: dict[str, Any]) -> dict[str, Any]:
     )
     data["paypal_billing_country"] = country
     data["paypal_payment_locale"] = locale
+    data["paypal_extraction_mode"] = extraction_mode
     data["paypal_billing_email"] = str(
         data.get("paypal_billing_email") or ""
     ).strip()

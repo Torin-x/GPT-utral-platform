@@ -26,6 +26,7 @@ import {
   MailPlus,
   RefreshCw,
   RotateCcw,
+  ScanSearch,
   Search,
   Settings2,
   ShieldCheck,
@@ -61,6 +62,7 @@ type AccountFilters = {
   plan: string
   validity: string
   subscriptionStatus: string
+  oaiChainStatus: string
   codexStatus: string
   sortBy: AccountSortBy
   sortOrder: AccountSortOrder
@@ -112,6 +114,7 @@ const EMPTY_FILTERS: AccountFilters = {
   plan: '',
   validity: '',
   subscriptionStatus: '',
+  oaiChainStatus: '',
   codexStatus: '',
   sortBy: 'id',
   sortOrder: 'desc',
@@ -153,6 +156,13 @@ const CODEX_STATUS_OPTIONS = [
   { value: 'deactivated', zh: '账号已废', en: 'Deactivated', variant: 'danger' as const, summaryKey: 'codex_deactivated' },
 ]
 
+const OAI_CHAIN_STATUS_OPTIONS = [
+  { value: 'oaics', zh: 'OAI 链', en: 'OAI chain', variant: 'success' as const, summaryKey: 'oai_oaics' },
+  { value: 'stripe', zh: 'Stripe 链', en: 'Stripe chain', variant: 'default' as const, summaryKey: 'oai_stripe' },
+  { value: 'error', zh: '检测异常', en: 'Audit error', variant: 'danger' as const, summaryKey: 'oai_error' },
+  { value: 'unverified', zh: '未检测', en: 'Not audited', variant: 'secondary' as const, summaryKey: 'oai_unverified' },
+]
+
 const MODE_META = {
   filter: {
     icon: ListFilter,
@@ -191,6 +201,17 @@ function normalizeCodexStatus(value: unknown) {
 function codexMeta(value: unknown) {
   const normalized = normalizeCodexStatus(value)
   return CODEX_STATUS_OPTIONS.find((item) => item.value === normalized) || {
+    value: normalized,
+    zh: normalized,
+    en: normalized,
+    variant: 'secondary' as const,
+    summaryKey: '',
+  }
+}
+
+function oaiChainMeta(value: unknown) {
+  const normalized = String(value || 'unverified').trim().toLowerCase() || 'unverified'
+  return OAI_CHAIN_STATUS_OPTIONS.find((item) => item.value === normalized) || {
     value: normalized,
     zh: normalized,
     en: normalized,
@@ -590,6 +611,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       if (filters.plan) params.set('plan', filters.plan)
       if (filters.validity) params.set('validity_status', filters.validity)
       if (filters.subscriptionStatus) params.set('subscription_status', filters.subscriptionStatus)
+      if (filters.oaiChainStatus) params.set('oai_chain_status', filters.oaiChainStatus)
       if (filters.codexStatus) params.set('codex_status', filters.codexStatus)
       params.set('sort_by', filters.sortBy)
       params.set('sort_order', filters.sortOrder)
@@ -1035,6 +1057,89 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         ? { ...account, checked_at: checkedAt, subscription_check: { ...failedCheck, status: 'failed' } }
         : account))
       addActivity(message, 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const monitorOaiChainAudit = async (taskId: string, activityId: number, expectedTotal: number) => {
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const task = await apiFetch(`/tasks/${encodeURIComponent(taskId)}`)
+      const terminal = Boolean(task?.terminal) || ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(String(task?.status || '').toLowerCase())
+      const progress = task?.progress_detail || {}
+      const completed = countValue(progress.current)
+      const totalCount = countValue(progress.total) || expectedTotal
+      if (!terminal) {
+        updateActivity(
+          activityId,
+          text(language, `OAI 链检测中：${completed}/${totalCount}`, `Auditing OAI chain: ${completed}/${totalCount}`),
+          'default',
+        )
+        await new Promise((resolve) => window.setTimeout(resolve, 1000))
+        continue
+      }
+
+      const result = task?.data || task?.result?.data || {}
+      const resultItems = Array.isArray(result?.items) ? result.items : []
+      const counts = resultItems.reduce((current: Record<string, number>, item: any) => {
+        const status = oaiChainMeta(item?.status).value
+        current[status] = countValue(current[status]) + 1
+        return current
+      }, {})
+      const failedTask = String(task?.status || '').toLowerCase() !== 'succeeded'
+      const errorCount = countValue(counts.error)
+      updateActivity(
+        activityId,
+        failedTask
+          ? text(language, `OAI 链检测任务结束：${task?.error || task?.status || 'failed'}`, `OAI chain audit ended: ${task?.error || task?.status || 'failed'}`)
+          : text(language, `OAI 链检测完成：OAI 链 ${countValue(counts.oaics)}，Stripe 链 ${countValue(counts.stripe)}，异常 ${errorCount}`, `OAI chain audit finished: ${countValue(counts.oaics)} OAI, ${countValue(counts.stripe)} Stripe, ${errorCount} errors`),
+        failedTask ? 'danger' : errorCount ? 'warning' : 'success',
+      )
+      await loadAccounts({ quiet: true })
+      return
+    }
+    throw new Error(text(language, 'OAI 链检测等待超时，请稍后刷新查看结果。', 'OAI chain audit timed out; refresh later to view the result.'))
+  }
+
+  const auditOaiChain = async (accountIds: number[], actionKey = 'audit-oai-selected') => {
+    const ids = Array.from(new Set(accountIds.filter((id) => Number.isFinite(id) && id > 0)))
+    if (ids.length === 0) {
+      addActivity(text(language, '请先选择要检测的账号。', 'Select accounts to audit first.'), 'warning')
+      return
+    }
+    setBusyAction(actionKey)
+    const activityId = addActivity(
+      text(language, `正在提交 ${ids.length} 个账号的 OAI 链检测…`, `Submitting OAI chain audits for ${ids.length} account(s)…`),
+      'default',
+    )
+    try {
+      const response = ids.length === 1
+        ? await apiFetch(`/accounts/${encodeURIComponent(ids[0])}/oai-chain/audit?force=true`, { method: 'POST' })
+        : await apiFetch('/accounts/oai-chain/audit', {
+          method: 'POST',
+          body: JSON.stringify({ ids, force: true, billing_country: 'DE' }),
+        })
+      const task = response?.task || null
+      const taskId = String(task?.task_id || task?.id || '')
+      const queuedCount = Array.isArray(response?.queued_ids) ? response.queued_ids.length : 0
+      const skippedCount = Array.isArray(response?.skipped_ids) ? response.skipped_ids.length : 0
+      if (!taskId) {
+        updateActivity(
+          activityId,
+          text(language, `OAI 链检测未新增任务：${skippedCount} 个账号被跳过。`, `No OAI chain audit was queued; ${skippedCount} account(s) were skipped.`),
+          'warning',
+        )
+        await loadAccounts({ quiet: true })
+        return
+      }
+      updateActivity(
+        activityId,
+        text(language, `OAI 链检测已提交：${queuedCount || ids.length} 个账号 · Task ${shortId(taskId)}`, `OAI chain audit submitted for ${queuedCount || ids.length} account(s) · Task ${shortId(taskId)}`),
+        'default',
+      )
+      await monitorOaiChainAudit(taskId, activityId, Math.max(queuedCount, ids.length - skippedCount, 1))
+    } catch (error) {
+      updateActivity(activityId, errorMessage(error), 'danger')
     } finally {
       setBusyAction('')
     }
@@ -1520,7 +1625,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   }
 
   const renderFilterControls = (compact = false) => (
-    <div className={cn('grid gap-3', compact ? 'md:grid-cols-2 xl:grid-cols-4' : 'md:grid-cols-2 xl:grid-cols-6')}>
+    <div className={cn('grid gap-3', compact ? 'md:grid-cols-2 xl:grid-cols-4' : 'md:grid-cols-2 xl:grid-cols-7')}>
       <label className={cn('relative', compact ? 'xl:col-span-2' : 'xl:col-span-2')}>
         <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
         <input value={filters.search} onChange={(event) => updateFilter('search', event.target.value)} className="control-surface h-11 pl-10 text-[15px]" placeholder={text(language, '搜索邮箱或账号 ID', 'Search email or account ID')} />
@@ -1538,6 +1643,10 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         <option value="succeeded">{text(language, '成功', 'Succeeded')}</option>
         <option value="failed">{text(language, '失败', 'Failed')}</option>
         <option value="unverified">{text(language, '未验证', 'Unverified')}</option>
+      </select> : null}
+      {!compact ? <select value={filters.oaiChainStatus} onChange={(event) => updateFilter('oaiChainStatus', event.target.value)} className="control-surface h-11 text-[15px]">
+        <option value="">{text(language, '全部 OAI 链状态', 'All OAI chain states')}</option>
+        {OAI_CHAIN_STATUS_OPTIONS.map((item) => <option key={item.value} value={item.value}>{text(language, item.zh, item.en)}</option>)}
       </select> : null}
       {!compact ? <select value={filters.sortBy === 'recent_plus' ? 'recent_plus' : filters.sortBy === 'created_at' ? 'created_at' : ''} onChange={(event) => setSortPreset(event.target.value as AccountSortBy)} className="control-surface h-11 text-[15px]" aria-label={text(language, '账号排序', 'Account sorting')}>
         <option value="">{text(language, '默认排序', 'Default sorting')}</option>
@@ -1581,7 +1690,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       </div>
       <div className="max-h-[620px] overflow-auto">
         {loadError ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-red-500"><AlertCircle className="h-4 w-4" />{loadError}</div> : loading && items.length === 0 ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Loader2 className="h-4 w-4 animate-spin" />{text(language, '正在读取账号库…', 'Loading account library…')}</div> : directoryItems.length === 0 ? <div className="flex min-h-40 items-center justify-center gap-2 p-6 text-sm text-[var(--text-muted)]"><Inbox className="h-4 w-4" />{text(language, '没有符合当前筛选的账号。', 'No accounts match the current filters.')}</div> : (
-          <table className="w-full min-w-[1360px] text-sm">
+          <table className="w-full min-w-[1520px] text-sm">
             <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
               <tr className="border-b border-[var(--border)] text-left">
                 <th className="w-12 px-4 py-3"><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisible} className="checkbox-accent h-4 w-4" aria-label={text(language, '选择当前页', 'Select current page')} /></th>
@@ -1589,6 +1698,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 {renderSortableHeader('plan', text(language, '套餐', 'Plan'), 'min-w-28')}
                 {renderSortableHeader('validity_status', text(language, 'AT 有效性', 'AT validity'), 'min-w-28')}
                 {renderSortableHeader('subscription_checked_at', text(language, '订阅验证', 'Subscription check'), 'min-w-52')}
+                <th className="min-w-48 px-4 py-3">{text(language, 'OAI 链', 'OAI chain')}</th>
                 {renderSortableHeader('codex_exported_at', 'Codex', 'min-w-64')}
                 <th className="min-w-48 px-4 py-3">{text(language, '凭证 / 导出', 'Credentials / export')}</th>
                 {renderSortableHeader('updated_at', text(language, '更新时间', 'Updated'))}
@@ -1613,6 +1723,13 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                       ? 'Free'
                       : String(subscriptionResult.plan || item.plan_name || item.plan_state || 'unknown')
                 const subscriptionSucceeded = subscriptionResult.ok === true || subscriptionResult.status === 'succeeded'
+                const oaiAudit = item.oai_chain_audit && typeof item.oai_chain_audit === 'object' ? item.oai_chain_audit : {}
+                const oaiState = oaiChainMeta(oaiAudit.status)
+                const oaiTaskStatus = String(oaiAudit.task_status || '').trim().toLowerCase()
+                const oaiActive = ['queued', 'claimed', 'running'].includes(oaiTaskStatus)
+                const oaiPaymentMethods = Array.isArray(oaiAudit.payment_methods)
+                  ? oaiAudit.payment_methods.map((method: unknown) => String(method || '').trim()).filter(Boolean)
+                  : []
                 const codex = item.latest_codex && typeof item.latest_codex === 'object' ? item.latest_codex : {}
                 const codexState = codexMeta(codex.status)
                 const planName = String(item.plan_name || '').trim()
@@ -1645,6 +1762,11 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                     </td>
                     <td className="px-4 py-3.5"><div className="flex items-center gap-1.5">{subscriptionResult.checking ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> : null}<Badge variant={subscriptionResult.checking ? 'warning' : subscriptionAtInvalid ? 'danger' : subscriptionSucceeded ? subscriptionPlanLabel === 'Plus' || subscriptionPlanLabel === 'Team' ? 'success' : 'default' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionAtInvalid ? text(language, 'AT 失效', 'AT invalid') : subscriptionSucceeded ? subscriptionPlanLabel : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge></div>{subscriptionResult.checked_at ? <div className="mt-1.5 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}{subscriptionResult.error ? <div className="mt-1.5 max-w-64 whitespace-normal text-xs leading-5 text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}</td>
                     <td className="px-4 py-3.5">
+                      <div className="flex items-center gap-1.5">{oaiActive ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" aria-label={text(language, '检测中', 'Auditing')} /> : null}<Badge variant={oaiActive ? 'warning' : oaiState.variant}>{text(language, oaiState.zh, oaiState.en)}</Badge></div>
+                      <div className="mt-1.5 text-xs text-[var(--text-secondary)]">{oaiPaymentMethods.length ? oaiPaymentMethods.map((method: string) => method.toLowerCase() === 'paypal' ? 'PayPal' : method).join(' · ') : '-'}</div>
+                      <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">{formatTime(oaiAudit.checked_at)}</div>
+                    </td>
+                    <td className="px-4 py-3.5">
                       <div className="flex flex-wrap items-center gap-1.5"><Badge variant={codexState.variant}>{text(language, codexState.zh, codexState.en)}</Badge>{codex.exportable ? <Badge variant="success">{text(language, '凭证完整', 'Complete')}</Badge> : codexState.value === 'succeeded' ? <Badge variant="warning">{text(language, '凭证不完整', 'Incomplete')}</Badge> : null}</div>
                       <div className={cn('mt-1.5 max-w-80 whitespace-normal text-xs leading-5', codexState.value === 'failed' ? 'text-red-500' : 'text-[var(--text-secondary)]')}>{codex.error || codex.message || '-'}</div>
                       <div className="mt-1 flex flex-wrap gap-x-2 font-mono text-[11px] text-[var(--text-muted)]"><span>{formatTime(codexTime)}</span>{codex.attempt_count ? <span>{text(language, `尝试 ${codex.attempt_count}`, `Attempt ${codex.attempt_count}`)}</span> : null}{codex.task_id ? <span title={String(codex.task_id)}>Task {shortId(codex.task_id)}</span> : null}</div>
@@ -1666,6 +1788,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                           <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
                             <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
                             <AccountActionMenuItem icon={busyAction === `verify-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />} title={text(language, '验证订阅', 'Verify subscription')} description={text(language, '使用账号 AT 实时检测 Free / Plus', 'Check Free / Plus using the account token')} tone="sky" disabled={!item.has_token || Boolean(busyAction)} onSelect={() => { void verifySubscription(item) }} />
+                            <AccountActionMenuItem icon={oaiActive || busyAction === `audit-oai-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />} title={oaiActive ? text(language, 'OAI 链检测中', 'OAI chain audit running') : text(language, '检测 OAI 链', 'Audit OAI chain')} description={text(language, '按当前 AT 检测 OAI / Stripe checkout 链路', 'Audit the OAI / Stripe checkout route using the current token')} tone="emerald" disabled={!item.has_token || oaiActive || Boolean(busyAction)} onSelect={() => { void auditOaiChain([Number(id)], `audit-oai-${id}`) }} />
                             <AccountActionMenuItem icon={sessionBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} title={text(language, '重新获取 AT（无头登录）', 'Refresh AT (headless login)')} description={text(language, '无头登录并更新 AT、Session 与 Cookie', 'Headless sign-in updates the AT, session, and cookies')} tone="emerald" disabled={sessionBusy || Boolean(busyAction)} onSelect={() => { void refreshAccountSession(item) }} />
                             <AccountActionMenuItem icon={codexActive || busyAction === `codex-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : retryLabel ? <RotateCcw className="h-4 w-4" /> : <FileKey2 className="h-4 w-4" />} title={codexActive ? text(language, 'Codex 补跑中', 'Codex follow-up running') : retryLabel ? text(language, '重新补跑 Codex', 'Retry Codex follow-up') : text(language, '补跑 Codex', 'Run Codex follow-up')} description={codexActive ? text(language, '页面会自动刷新成功或失败结果', 'The page will refresh the result automatically') : text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={codexActive || Boolean(busyAction)} onSelect={() => { void submitCodex([Number(id)], retryLabel, `codex-${id}`) }} />
                             <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
@@ -1816,6 +1939,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
               {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshPlans('page_prefix') }} disabled={Boolean(busyAction) || visibleIds.length === 0}>{busyAction === 'refresh-plan' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '刷新当前页前 N 个', 'Refresh current page first N')}</Button> : null}
               {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshSessions('selection') }} disabled={Boolean(busyAction) || Boolean(sessionRefreshScan?.running)}>{sessionRefreshScan?.running ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '重新获取 AT（无头登录）', 'Refresh AT (headless login)')}</Button> : null}
               {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void refreshSessions('page_prefix') }} disabled={Boolean(busyAction) || Boolean(sessionRefreshScan?.running) || visibleIds.length === 0}>{sessionRefreshScan?.running ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}{text(language, '重新获取当前页前 N 个 AT', 'Refresh AT for current page first N')}</Button> : null}
+              {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void auditOaiChain(Array.from(selected).map(Number), 'audit-oai-selected') }} disabled={Boolean(busyAction) || selected.size === 0}>{busyAction === 'audit-oai-selected' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <ScanSearch className="mr-2 h-4 w-4" />}{text(language, `检测选中账号 (${selected.size})`, `Audit selected (${selected.size})`)}</Button> : null}
               {mode === 'filter' ? <Button type="button" variant="outline" onClick={() => { void copySelectedAccessTokens() }} disabled={Boolean(busyAction) || selected.size === 0}>{busyAction === 'copy-selected-at' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Copy className="mr-2 h-4 w-4" />}{text(language, `复制已选 AT (${selected.size})`, `Copy selected AT (${selected.size})`)}</Button> : null}
             </div>
           </div>
@@ -1866,6 +1990,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
             </div>
           ) : null}
           {renderFilterControls(mode === 'codex')}
+          {mode === 'filter' ? <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, 'OAI 链', 'OAI chain')}</span><button type="button" onClick={() => updateFilter('oaiChainStatus', '')} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', !filters.oaiChainStatus ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {summary.total ?? total}</button>{OAI_CHAIN_STATUS_OPTIONS.map((item) => <button key={item.value} type="button" onClick={() => updateFilter('oaiChainStatus', item.value)} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', filters.oaiChainStatus === item.value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, item.zh, item.en)} {summary[item.summaryKey] ?? 0}</button>)}</div> : null}
           {mode === 'filter' ? <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">Codex</span><button type="button" onClick={() => updateFilter('codexStatus', '')} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', !filters.codexStatus ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {summary.total ?? total}</button>{CODEX_STATUS_OPTIONS.map((item) => <button key={item.value} type="button" onClick={() => updateFilter('codexStatus', item.value)} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', filters.codexStatus === item.value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, item.zh, item.en)} {summary[item.summaryKey] ?? 0}</button>)}</div> : <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '凭证完整度', 'Credential readiness')}</span><button type="button" onClick={() => { setPage(1); setReadiness('exportable') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'exportable' ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '可导出', 'Exportable')} {summary.codex_exportable ?? 0}</button><button type="button" onClick={() => { setPage(1); setReadiness('incomplete') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'incomplete' ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '凭证不完整', 'Incomplete')} {summary.codex_incomplete ?? 0}</button><button type="button" onClick={() => { setPage(1); setReadiness('all') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部成功', 'All successful')} {summary.codex_succeeded ?? total}</button></div>}
           <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '导出状态', 'Export status')}</span><button type="button" onClick={() => { setPage(1); setCodexExportStatus('all') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {mode === 'codex' ? summary.codex_exportable ?? 0 : countValue(summary.exported) + countValue(summary.unexported)}</button><button type="button" onClick={() => { setPage(1); setCodexExportStatus('unexported') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'unexported' ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '未导出', 'Unexported')} {mode === 'codex' ? summary.codex_unexported ?? 0 : summary.unexported ?? 0}</button><button type="button" onClick={() => { setPage(1); setCodexExportStatus('exported') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'exported' ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '已导出', 'Exported')} {mode === 'codex' ? summary.codex_exported ?? 0 : summary.exported ?? 0}</button></div>
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-pane)] p-3">

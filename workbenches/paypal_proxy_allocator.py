@@ -66,6 +66,10 @@ def reserve_paypal_proxy_assignments(
     if count <= 0:
         return [], {"main": {}, "promotion": {}}
     attempts = max(1, int(canonical.get("paypal_max_attempts") or 100))
+    extraction_mode = str(
+        canonical.get("paypal_extraction_mode") or "auto"
+    ).strip().lower()
+    roles = ("main",) if extraction_mode == "oaics" else ("main", "promotion")
     pools = {
         "main": str(canonical.get("paypal_main_proxy_pool") or ""),
         "promotion": str(canonical.get("paypal_promotion_proxy_pool") or ""),
@@ -77,7 +81,7 @@ def reserve_paypal_proxy_assignments(
             count,
             attempts,
         )
-        for role in ("main", "promotion")
+        for role in roles
     }
     repository_roles = {"main": "channel", "promotion": "promotion"}
     reserved = repository.reserve_many(
@@ -88,25 +92,27 @@ def reserve_paypal_proxy_assignments(
                 pool=pools[role],
                 reserve_count=plans[role].reserved,
             )
-            for role in ("main", "promotion")
+            for role in roles
         ],
         module_key="paypal",
     )
     reservations = {
         role: reserved[repository_roles[role]]
-        for role in ("main", "promotion")
+        for role in roles
     }
     views = {
         role: _views(
             pools[role], count, plans[role].nodes_per_account, reservations[role].start
         )
-        for role in ("main", "promotion")
+        for role in roles
     }
     assignments: list[dict[str, Any]] = []
     for index in range(count):
         item = dict(canonical)
         item["paypal_main_proxy_pool"] = views["main"][index]
-        item["paypal_promotion_proxy_pool"] = views["promotion"][index]
+        item["paypal_promotion_proxy_pool"] = (
+            views["promotion"][index] if "promotion" in views else ""
+        )
         assignments.append(item)
     usage = {
         role: {
@@ -114,6 +120,7 @@ def reserve_paypal_proxy_assignments(
             **reservations[role].serialize(),
             "view_size": plans[role].pool_size,
         }
-        for role in ("main", "promotion")
+        for role in roles
     }
+    usage.setdefault("promotion", {})
     return assignments, usage

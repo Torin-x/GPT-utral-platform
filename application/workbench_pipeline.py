@@ -199,6 +199,34 @@ def _token_from_payload(item: dict[str, Any]) -> str:
     ).strip()
 
 
+def _paypal_oai_chain_route_status(access_token: str, audit: Any) -> str:
+    from services.oai_chain_audit import token_fingerprint
+
+    token = str(access_token or "").strip()
+    source = audit if isinstance(audit, dict) else {}
+    current_fingerprint = token_fingerprint(token)
+    audited_fingerprint = str(source.get("access_token_fingerprint") or "").strip()
+    if not current_fingerprint or audited_fingerprint != current_fingerprint:
+        return "unverified"
+    if str(source.get("task_status") or "").strip().lower() != "succeeded":
+        return "unverified"
+    status = str(source.get("status") or "unverified").strip().lower()
+    return status if status in {"oaics", "stripe"} else "unverified"
+
+
+def _paypal_oai_chain_status_for_account(account_id: int | None, access_token: str) -> str:
+    normalized_id = int(account_id or 0)
+    if normalized_id <= 0:
+        return "unverified"
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, normalized_id)
+        summary = overview.get_summary() if overview else {}
+    return _paypal_oai_chain_route_status(
+        access_token,
+        summary.get("oai_chain_audit") if isinstance(summary, dict) else {},
+    )
+
+
 def _session_credential_from_payload(item: dict[str, Any]) -> str:
     credential = _credential_from_payload(item)
     containers = [credential]
@@ -413,6 +441,13 @@ def _persist_chatgpt_credential(
         except Exception:
             # Mailbox export material must not turn a successful registration into a failure.
             pass
+    try:
+        from application.oai_chain_audits import schedule_registered_account_audit
+
+        schedule_registered_account_audit(account_id)
+    except Exception:
+        # Audit scheduling is a post-registration background concern.
+        pass
     return account_id
 
 
@@ -1249,6 +1284,17 @@ def _mark_account_subscription(account_id: int | None, checked: dict[str, Any]) 
             summary_updates=summary_updates,
         )
         session.commit()
+    if plan == "free":
+        try:
+            from application.oai_chain_audits import (
+                schedule_verified_free_account_audit,
+            )
+
+            schedule_verified_free_account_audit(int(account_id))
+        except Exception:
+            # Subscription verification remains authoritative even if the
+            # background audit queue is temporarily unavailable.
+            pass
 
 
 def _mark_account_plus(account_id: int | None, postcheck: dict[str, Any]) -> None:
@@ -3933,6 +3979,11 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     )
                 else:
                     repository.update_item(item_id, stage="extracting")
+                paypal_oai_chain_status = (
+                    _paypal_oai_chain_status_for_account(account_id, token)
+                    if module_key == "paypal"
+                    else "unverified"
+                )
                 operation = {
                     "upi": "upi.extract",
                     "pix": "pix.extract",
@@ -4043,6 +4094,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                 "email": email,
                                 "access_token": token,
                                 "chatgpt_cookie": session_credential,
+                                "oai_chain_status": paypal_oai_chain_status,
                             },
                             config=item_config,
                             on_event=handle_extraction_event,

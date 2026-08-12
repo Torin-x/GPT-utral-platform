@@ -7,15 +7,17 @@ from sqlmodel import Session
 
 from application.tasks import (
     TASK_TYPE_CODEX_OAUTH,
+    TASK_TYPE_OAI_CHAIN_AUDIT,
     TASK_TYPE_WORKBENCH_PIPELINE,
     claim_next_runnable_task,
     create_codex_oauth_task,
+    create_oai_chain_audit_task,
     create_workbench_pipeline_task,
     task_runtime_account_keys,
     task_runtime_lane,
 )
 from core.db import TaskModel, WorkbenchRunItemModel, WorkbenchRunModel, engine
-from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY
+from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY, MAX_OAI_CHAIN_AUDIT_CONCURRENCY
 
 
 def test_runtime_retries_after_transient_database_pool_timeout(monkeypatch):
@@ -96,6 +98,55 @@ def test_codex_and_link_payment_use_independent_runtime_lanes(monkeypatch):
     assert ideal == link
     assert paypal == link
     assert gopay == link
+
+
+def test_oai_chain_audit_uses_a_dedicated_ten_account_lane():
+    account_ids = list(range(1001, 1013))
+
+    lane = task_runtime_lane(
+        TASK_TYPE_OAI_CHAIN_AUDIT,
+        {"ids": account_ids, "concurrency": 99},
+        "chatgpt",
+    )
+    single = task_runtime_lane(
+        TASK_TYPE_OAI_CHAIN_AUDIT,
+        {"ids": [2001], "concurrency": 99},
+        "chatgpt",
+    )
+    task = create_oai_chain_audit_task(account_ids)
+
+    assert lane == {
+        "lane": "oai_chain_audit",
+        "capacity": MAX_OAI_CHAIN_AUDIT_CONCURRENCY,
+        "weight": MAX_OAI_CHAIN_AUDIT_CONCURRENCY,
+    }
+    assert single == {
+        "lane": "oai_chain_audit",
+        "capacity": MAX_OAI_CHAIN_AUDIT_CONCURRENCY,
+        "weight": 1,
+    }
+    with Session(engine) as session:
+        stored = session.get(TaskModel, task["task_id"])
+        assert stored is not None
+        payload = stored.get_payload()
+    assert payload["concurrency"] == MAX_OAI_CHAIN_AUDIT_CONCURRENCY
+
+
+def test_oai_chain_audit_eleventh_single_account_task_waits_for_lane_capacity():
+    task = create_oai_chain_audit_task([3001])
+
+    claimed = claim_next_runnable_task(
+        running_lane_usage={
+            "oai_chain_audit": MAX_OAI_CHAIN_AUDIT_CONCURRENCY,
+        },
+        busy_account_keys={f"account:{account_id}" for account_id in range(2001, 2011)},
+    )
+
+    assert claimed is None
+    with Session(engine) as session:
+        stored = session.get(TaskModel, task["task_id"])
+        assert stored is not None
+        assert stored.status == "pending"
 
 
 def test_explicit_codex_queue_concurrency_overrides_saved_capacity(monkeypatch):
