@@ -253,7 +253,7 @@ def run_paypal_extract(
     )
     attempts = max(1, min(500, int(max_attempts or 100)))
     main_candidates = list(main_pool)
-    promotion_candidates = list(promotion_pool)
+    promotion_candidates = list(promotion_pool or main_pool)
     random.shuffle(main_candidates)
     random.shuffle(promotion_candidates)
     failures: list[str] = []
@@ -336,7 +336,7 @@ def run_paypal_extract(
                     )
                     if use_oaics:
                         billing = core.opll_generate_paypal_global_profile(
-                            "DE",
+                            normalized_country,
                             str(billing_email or "").strip(),
                         )
                         result = core.opll_generate_paypal_oaics_link(
@@ -345,6 +345,8 @@ def run_paypal_extract(
                             progress_callback=emit,
                             chatgpt_cookie=str(chatgpt_cookie or ""),
                             billing=billing,
+                            promotion_proxy_url=runtime_promotion_proxy or runtime_main_proxy,
+                            billing_country=normalized_country,
                         )
                     else:
                         result = core.generate_payment_link(

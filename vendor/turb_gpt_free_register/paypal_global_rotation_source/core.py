@@ -196,6 +196,26 @@ PAYPAL_GLOBAL_EMAIL_DOMAINS = {
     "BA": "ba.example.com", "BH": "bh.example.com",
 }
 
+_PAYPAL_EMAIL_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9._%+-]{0,62}[a-z0-9])?@"
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$",
+    re.IGNORECASE,
+)
+
+
+def _opll_normalize_paypal_email(value: str, name: str, country: str) -> str:
+    """Return a Stripe-compatible email, repairing malformed generated input."""
+    candidate = str(value or "").strip().lower()
+    if _PAYPAL_EMAIL_RE.fullmatch(candidate):
+        return candidate
+    normalized = unicodedata.normalize("NFD", str(name or "user buyer")).lower()
+    ascii_name = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    local = re.sub(r"[^a-z0-9]+", ".", ascii_name).strip(".") or "user.buyer"
+    local = local[:50].rstrip(".") or "user.buyer"
+    domain = PAYPAL_GLOBAL_EMAIL_DOMAINS.get(str(country or "").upper(), "example.com")
+    return f"{local}{random.randint(1000, 9999)}@{domain}"
+
 COUNTRY_CURRENCY = {
     "AT": "EUR", "AU": "AUD", "BE": "EUR", "BR": "BRL", "CA": "CAD", "CH": "CHF",
     "CZ": "CZK", "DE": "EUR", "DK": "DKK", "ES": "EUR", "FI": "EUR", "FR": "EUR",
@@ -1484,10 +1504,12 @@ def opll_chatgpt_update_paypal_oaics_taxes(access_token: str, checkout: dict,
     if missing:
         raise RuntimeError(f"PayPal oaics billing profile missing fields: {', '.join(missing)}")
 
+    country = str(profile.get("country") or (checkout or {}).get("billing_country") or "DE").strip().upper() or "DE"
+    currency = str(profile.get("currency") or (checkout or {}).get("currency") or currency_for_country(country)).strip().upper()
     address = {
         "line1": str(profile.get("line1") or "").strip(),
         "city": str(profile.get("city") or "").strip(),
-        "country": "DE",
+        "country": country,
         "postal_code": str(profile.get("postal_code") or "").strip(),
         "state": str(profile.get("state") or "").strip(),
     }
@@ -1496,9 +1518,9 @@ def opll_chatgpt_update_paypal_oaics_taxes(access_token: str, checkout: dict,
     payload = {
         "checkout_session_id": checkout_id,
         "checkout_email": str(profile.get("email") or "").strip(),
-        "billing_country": "DE",
+        "billing_country": country,
         "billing_name": str(profile.get("name") or "").strip(),
-        "currency": "EUR",
+        "currency": currency,
         "tax_id": None,
         "processor_entity": entity,
         "billing_address": address,
@@ -2607,6 +2629,9 @@ def opll_generate_paypal_global_profile(country: str, payment_email: str = "") -
             f"{email_base}{random.randint(1000, 9999)}@"
             f"{PAYPAL_GLOBAL_EMAIL_DOMAINS[country]}"
         )
+    profile["email"] = _opll_normalize_paypal_email(
+        profile.get("email"), profile.get("name"), country
+    )
     profile["profile_source"] = (
         profile.get("profile_source")
         or f"资料生成/static/js/sff_core.js:{country.lower()}"
@@ -8111,15 +8136,19 @@ def _opll_paypal_oaics_client_secret(payload) -> str:
 def opll_generate_paypal_oaics_link(access_token: str, proxy_url: str = "",
                                      progress_callback=None, chatgpt_cookie: str = "",
                                      billing: dict | None = None,
-                                     billing_email: str = "") -> dict:
+                                     billing_email: str = "", promotion_proxy_url: str = "",
+                                     billing_country: str = "DE") -> dict:
     proxy_url = str(proxy_url or "").strip()
     if not proxy_url:
         raise RuntimeError("PayPal oaics extraction requires a proxy")
     if billing is None:
-        billing = opll_generate_paypal_global_profile("DE", billing_email)
+        billing = opll_generate_paypal_global_profile(billing_country, billing_email)
     if not isinstance(billing, dict):
         raise RuntimeError("PayPal oaics extraction requires a billing profile")
-    billing["country"] = "DE"
+    country = str(billing.get("country") or billing_country or "DE").strip().upper() or "DE"
+    currency = str(billing.get("currency") or currency_for_country(country)).strip().upper()
+    billing["country"] = country
+    billing["currency"] = currency
     if str(billing_email or "").strip():
         billing["email"] = str(billing_email or "").strip()
 
@@ -8133,8 +8162,8 @@ def opll_generate_paypal_oaics_link(access_token: str, proxy_url: str = "",
     )
     checkout = opll_create_checkout(
         access_token,
-        "DE",
-        "EUR",
+        country,
+        currency,
         proxy_url,
         checkout_ui_mode="custom",
         require_stripe_session=False,
@@ -8151,8 +8180,8 @@ def opll_generate_paypal_oaics_link(access_token: str, proxy_url: str = "",
     checkout["checkout_id"] = checkout_id
     checkout["cs_id"] = checkout_id
     checkout["openai_checkout_id"] = checkout_id
-    checkout["billing_country"] = "DE"
-    checkout["currency"] = "EUR"
+    checkout["billing_country"] = country
+    checkout["currency"] = currency
     checkout["checkout_ui_mode"] = "custom"
     if not checkout.get("processor_entity"):
         checkout["processor_entity"] = "openai_ie"
@@ -8173,7 +8202,7 @@ def opll_generate_paypal_oaics_link(access_token: str, proxy_url: str = "",
     promotion_payload = opll_chatgpt_checkout_update_promotion(
         access_token,
         checkout,
-        proxy_url,
+        promotion_proxy_url or proxy_url,
         chatgpt_cookie=chatgpt_cookie,
         normalize_vn=False,
         billing_profile=billing,
@@ -8192,7 +8221,7 @@ def opll_generate_paypal_oaics_link(access_token: str, proxy_url: str = "",
     _emit_payment_stage(
         progress_callback,
         "paypal_oaics_taxes",
-        "PayPal oaics: submit DE billing taxes",
+        f"PayPal oaics: submit {country} billing taxes",
         3,
         total_steps,
     )

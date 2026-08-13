@@ -93,6 +93,19 @@ def test_paypal_source_contract_matches_workbench_constants():
     )
 
 
+def test_paypal_generated_and_invalid_custom_emails_are_stripe_compatible():
+    core = paypal_extract.load_paypal_global_source_core()
+
+    for country in core.PAYPAL_GLOBAL_BILLING_COUNTRIES:
+        profile = core.opll_generate_paypal_global_profile(country)
+        assert " " not in profile["email"]
+        assert core._PAYPAL_EMAIL_RE.fullmatch(profile["email"])
+
+    repaired = core.opll_generate_paypal_global_profile("BH", "Aisha Al Doseri@bh.example.com")
+    assert repaired["email"] != "Aisha Al Doseri@bh.example.com"
+    assert core._PAYPAL_EMAIL_RE.fullmatch(repaired["email"])
+
+
 def test_paypal_manifest_and_legacy_profile_migrate_to_global_rotation():
     manifest = next(item for item in list_workbenches() if item["key"] == "paypal")
     config = canonical_paypal_config(
@@ -181,6 +194,15 @@ def test_paypal_config_normalizes_extraction_mode(value, expected):
     config = canonical_paypal_config({"paypal_extraction_mode": value})
 
     assert config["paypal_extraction_mode"] == expected
+
+
+def test_paypal_config_clears_placeholder_or_invalid_billing_email():
+    assert canonical_paypal_config({"paypal_billing_email": "demo-admin"})[
+        "paypal_billing_email"
+    ] == ""
+    assert canonical_paypal_config({"paypal_billing_email": "buyer@example.com"})[
+        "paypal_billing_email"
+    ] == "buyer@example.com"
 
 
 def test_paypal_config_accepts_common_proxy_export_formats():
@@ -649,8 +671,10 @@ def test_paypal_adapter_routes_confirmed_oaics_to_the_nine_step_flow(monkeypatch
 
     assert captured["access_token"] == "AT-OAICS"
     assert captured["proxy_url"] == "http://user:pass@de.example:10000"
-    assert captured["billing"]["country"] == "DE"
+    assert captured["billing"]["country"] == "JP"
     assert captured["billing"]["email"] == "billing@example.com"
+    assert captured["billing_country"] == "JP"
+    assert captured["promotion_proxy_url"] == "http://user:pass@de.example:10000"
     assert result["link"] == ba_link
     assert result["extraction"]["route"] == "oaics-main"
     assert result["extraction"]["oai_chain_status"] == "oaics"
