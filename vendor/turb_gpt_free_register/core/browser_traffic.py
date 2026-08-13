@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import logging
+import secrets
 import threading
 import time
 from collections import defaultdict
@@ -17,6 +18,9 @@ from urllib.parse import urlsplit
 logger = logging.getLogger(__name__)
 
 ROXY_TRAFFIC_BUDGET_BYTES = 3 * 1024 * 1024
+_DEFAULT_CACHE_REFRESH_BUDGET_BYTES = 256 * 1024
+_DEFAULT_CACHE_REFRESH_MAX_ITEM_BYTES = 64 * 1024
+_DEFAULT_CACHE_REFRESH_RATE = 0.12
 _CACHE_DIR = Path(__file__).resolve().parent.parent / ".run" / "headless_static_cache"
 _CACHE_LOCK = threading.RLock()
 _SECURITY_HOST_SUFFIXES = (
@@ -174,6 +178,9 @@ def install_selenium_static_cache(
     enabled: bool,
     cache_max_age: int = 7 * 24 * 60 * 60,
     cache_max_item_bytes: int = 8 * 1024 * 1024,
+    cache_refresh_budget_bytes: int = _DEFAULT_CACHE_REFRESH_BUDGET_BYTES,
+    cache_refresh_max_item_bytes: int = _DEFAULT_CACHE_REFRESH_MAX_ITEM_BYTES,
+    cache_refresh_rate: float = _DEFAULT_CACHE_REFRESH_RATE,
 ) -> dict[str, object]:
     """Reuse only public first-party JS/CSS through Selenium DevTools.
 
@@ -187,6 +194,10 @@ def install_selenium_static_cache(
         "cache_hits": 0,
         "cache_misses": 0,
         "cache_saved_bytes": 0,
+        "cache_refreshes": 0,
+        "cache_refresh_bytes_planned": 0,
+        "cache_refresh_budget_bytes": max(0, int(cache_refresh_budget_bytes)),
+        "cache_refresh_salt": secrets.token_hex(16),
     }
     if not enabled:
         return stats
@@ -216,6 +227,28 @@ def install_selenium_static_cache(
                     cached = _read_cache(url, cache_max_age)
                     if cached is not None:
                         status, headers, body = cached
+                        if _should_refresh_cached_asset(
+                            url,
+                            len(body),
+                            stats,
+                            refresh_budget_bytes=cache_refresh_budget_bytes,
+                            refresh_max_item_bytes=cache_refresh_max_item_bytes,
+                            refresh_rate=cache_refresh_rate,
+                        ):
+                            stats["cache_refreshes"] = int(stats["cache_refreshes"]) + 1
+                            stats["cache_refresh_bytes_planned"] = (
+                                int(stats["cache_refresh_bytes_planned"]) + len(body)
+                            )
+                            # Let a small, bounded and session-varying subset use
+                            # Chrome's normal network path. This prevents every
+                            # disposable profile from presenting an identical
+                            # 100%-warm shared-cache pattern while keeping large
+                            # bundles cached and traffic predictable.
+                            connection.execute(fetch.continue_request(
+                                event.request_id,
+                                intercept_response=True,
+                            ))
+                            return
                         response_headers = [
                             fetch.HeaderEntry(name=str(key), value=str(value))
                             for key, value in headers.items()
@@ -485,6 +518,39 @@ def _cacheable_asset(url: str, method: str, resource_type: str) -> bool:
     return not path.endswith(("service-worker.js", "sw.js"))
 
 
+def _should_refresh_cached_asset(
+    url: str,
+    body_size: int,
+    stats: dict[str, object],
+    *,
+    refresh_budget_bytes: int,
+    refresh_max_item_bytes: int,
+    refresh_rate: float,
+) -> bool:
+    """Select a bounded subset of small cache hits for normal network loading.
+
+    Selection is stable within one browser session but differs between
+    sessions. Large bundles always remain cached, which caps the extra transfer
+    caused by this cache-normalisation policy.
+    """
+
+    size = max(0, int(body_size or 0))
+    budget = max(0, int(refresh_budget_bytes or 0))
+    max_item = max(0, int(refresh_max_item_bytes or 0))
+    planned = max(0, int(stats.get("cache_refresh_bytes_planned") or 0))
+    rate = min(1.0, max(0.0, float(refresh_rate or 0.0)))
+    if not size or not budget or not max_item or not rate:
+        return False
+    if size > max_item or planned + size > budget:
+        return False
+    salt = str(stats.get("cache_refresh_salt") or "")
+    sample = int.from_bytes(
+        hashlib.sha256(f"{salt}\0{url}".encode("utf-8")).digest()[:8],
+        "big",
+    ) / float(1 << 64)
+    return sample < rate
+
+
 def _cache_paths(url: str) -> tuple[Path, Path]:
     digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
     return _CACHE_DIR / f"{digest}.json", _CACHE_DIR / f"{digest}.bin"
@@ -553,6 +619,9 @@ def install_playwright_low_traffic(
     static_cache: bool = True,
     cache_max_age: int = 7 * 24 * 60 * 60,
     cache_max_item_bytes: int = 8 * 1024 * 1024,
+    cache_refresh_budget_bytes: int = _DEFAULT_CACHE_REFRESH_BUDGET_BYTES,
+    cache_refresh_max_item_bytes: int = _DEFAULT_CACHE_REFRESH_MAX_ITEM_BYTES,
+    cache_refresh_rate: float = _DEFAULT_CACHE_REFRESH_RATE,
 ) -> dict[str, object]:
     stats: dict[str, object] = {
         "blocked": 0,
@@ -560,6 +629,10 @@ def install_playwright_low_traffic(
         "cache_hits": 0,
         "cache_misses": 0,
         "cache_saved_bytes": 0,
+        "cache_refreshes": 0,
+        "cache_refresh_bytes_planned": 0,
+        "cache_refresh_budget_bytes": max(0, int(cache_refresh_budget_bytes)),
+        "cache_refresh_salt": secrets.token_hex(16),
         "session_only": False,
     }
     if not enabled:
@@ -587,6 +660,33 @@ def install_playwright_low_traffic(
             cached = _read_cache(request.url, cache_max_age)
             if cached is not None:
                 status, headers, body = cached
+                if _should_refresh_cached_asset(
+                    request.url,
+                    len(body),
+                    stats,
+                    refresh_budget_bytes=cache_refresh_budget_bytes,
+                    refresh_max_item_bytes=cache_refresh_max_item_bytes,
+                    refresh_rate=cache_refresh_rate,
+                ):
+                    stats["cache_refreshes"] = int(stats["cache_refreshes"]) + 1
+                    stats["cache_refresh_bytes_planned"] = (
+                        int(stats["cache_refresh_bytes_planned"]) + len(body)
+                    )
+                    try:
+                        response = route.fetch()
+                        refreshed_body = response.body()
+                        route.fulfill(response=response)
+                        if response.ok:
+                            _write_cache(
+                                request.url,
+                                response.status,
+                                response.headers,
+                                refreshed_body,
+                                cache_max_item_bytes,
+                            )
+                        return
+                    except Exception as exc:
+                        logger.debug("[Headless low traffic] cache refresh fell back to shared copy: %s", exc)
                 route.fulfill(status=status, headers=headers, body=body)
                 stats["cache_hits"] = int(stats.get("cache_hits") or 0) + 1
                 stats["cache_saved_bytes"] = int(stats.get("cache_saved_bytes") or 0) + len(body)

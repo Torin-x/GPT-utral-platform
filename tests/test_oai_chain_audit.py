@@ -183,6 +183,32 @@ def test_audit_account_returns_only_sanitized_persistable_fields():
     checkout_body = checkout_calls[0][2]["json"]
     assert checkout_body["checkout_ui_mode"] == "custom"
     assert checkout_body["billing_details"] == {"country": "DE", "currency": "EUR"}
+    assert "request_country" not in checkout_body
+    assert [call[0] for call in session.calls] == ["GET", "POST", "GET", "GET", "GET"]
+    assert session.calls[0][2]["params"]["coupon"] == "plus-1-month-free"
+
+
+def test_coupon_probe_failure_does_not_prevent_checkout_classification():
+    session = _AuditSession(
+        _Response(200, {"checkout_session_id": "oaics_coupon_network_failure"})
+    )
+    coupon_calls = 0
+
+    def flaky_coupon(url: str, **kwargs):
+        nonlocal coupon_calls
+        session.calls.append(("GET", url, kwargs))
+        coupon_calls += 1
+        if coupon_calls == 1:
+            raise RuntimeError("coupon endpoint unavailable")
+        return _Response(200, {"state": "not_eligible"})
+
+    session.get = flaky_coupon
+
+    result = audit_account("header.payload.current-token", session=session)
+
+    assert result["status"] == "oaics"
+    assert result["checkout_http"] == 200
+    assert [call[0] for call in session.calls[:2]] == ["GET", "POST"]
 
 
 def test_audit_account_classifies_auth_failure_without_response_body():

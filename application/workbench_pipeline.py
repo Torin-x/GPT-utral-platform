@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -468,24 +469,47 @@ def _verify_registered_account_subscription(
 
     check_config = dict(config or {})
     registration = dict(registration or {})
+    registration_extra = dict(registration.get("extra") or {})
+    session_token = str(
+        registration.get("session_token")
+        or registration.get("sessionToken")
+        or registration_extra.get("session_token")
+        or registration_extra.get("sessionToken")
+        or ""
+    ).strip()
+    cookies = str(
+        registration.get("cookies")
+        or registration_extra.get("cookies")
+        or ""
+    ).strip()
     dedicated_trial_pool = str(check_config.get("trial_proxy_pool") or "").strip()
     account_proxy = str(
         registration.get("proxy_used")
         or dict(registration.get("extra") or {}).get("proxy_used")
         or ""
     ).strip()
-    proxy_source = dedicated_trial_pool or account_proxy or str(
-        check_config.get("registration_proxy_pool") or ""
-    )
-    trial_proxies = normalize_upi_proxy_lines(proxy_source)
+    if dedicated_trial_pool:
+        trial_proxies = normalize_upi_proxy_lines(dedicated_trial_pool)
+        proxy_source_name = "trial_pool"
+    else:
+        trial_proxies = normalize_upi_proxy_lines(account_proxy)
+        for candidate in normalize_upi_proxy_lines(
+            str(check_config.get("registration_proxy_pool") or "")
+        ):
+            if candidate not in trial_proxies:
+                trial_proxies.append(candidate)
+        proxy_source_name = "account_or_registration"
     configured_attempts = check_config.get("subscription_proxy_attempts") or 5
     try:
         max_attempts = max(1, min(int(configured_attempts), 10))
     except (TypeError, ValueError):
         max_attempts = 5
     if trial_proxies:
-        offset = int(run_item_id or 0) % len(trial_proxies)
-        trial_proxies = (trial_proxies[offset:] + trial_proxies[:offset])[:max_attempts]
+        # Each account gets its own randomized order. A retry never reuses the
+        # same verification node until all candidates have been tried.
+        if dedicated_trial_pool:
+            random.shuffle(trial_proxies)
+        trial_proxies = trial_proxies[:max_attempts]
     check_config["local_proxy"] = _resolve_local_proxy(check_config)
     attempts: list[dict[str, Any]] = []
     checked: dict[str, Any] = {}
@@ -498,6 +522,8 @@ def _verify_registered_account_subscription(
             checked = _verify_upi_subscription(
                 run_item_id=run_item_id,
                 token=token,
+                session_token=session_token,
+                cookies=cookies,
                 config=attempt_config,
                 on_event=lambda event: _handle_bridge_event(
                     WorkbenchesRepository(), run_item_id, logger, event
@@ -509,19 +535,40 @@ def _verify_registered_account_subscription(
             attempts.append({"attempt": attempt_index, "status": "succeeded"})
             checked["attempt_count"] = attempt_index
             checked["attempts"] = attempts
-            checked["proxy_source"] = "trial_pool" if dedicated_trial_pool else "account_or_registration"
+            checked["proxy_source"] = proxy_source_name
             checked["trial_proxy_used"] = proxy
             break
         except Exception as exc:
             last_error = exc
             checked = {}
+            error_code = str(getattr(exc, "error_code", type(exc).__name__)).strip().lower()
+            error_text = str(exc or "").strip().lower()
+            if "403" in error_text:
+                error_code = "http_403"
+            elif "429" in error_text or "rate limit" in error_text:
+                error_code = "rate_limited"
+            elif any(marker in error_text for marker in ("sslerror", "curl=", "network", "connection", "timeout")):
+                error_code = "network_error"
             attempts.append(
                 {
                     "attempt": attempt_index,
                     "status": "failed",
-                    "error_code": str(getattr(exc, "error_code", type(exc).__name__)),
+                    "error_code": error_code,
                 }
             )
+            if error_code not in {
+                "network_error",
+                "http_403",
+                "rate_limited",
+                "http_429",
+                "http_500",
+                "http_502",
+                "http_503",
+                "http_504",
+            }:
+                break
+            if attempt_index < len(trial_proxies):
+                time.sleep(min(8.0, 1.5 * attempt_index))
     if not checked:
         raise last_error or RuntimeError("subscription check failed")
     _mark_account_subscription(account_id, checked)
@@ -1517,11 +1564,17 @@ def _verify_upi_subscription(
     config: dict[str, Any],
     on_event,
     should_cancel,
+    session_token: str = "",
+    cookies: str = "",
 ) -> dict[str, Any]:
     result = legacy_engine_bridge.run(
         "upi.subscription",
         run_item_id=run_item_id,
-        input_data={"access_token": token},
+        input_data={
+            "access_token": token,
+            "session_token": session_token,
+            "cookies": cookies,
+        },
         config=config,
         on_event=on_event,
         should_cancel=should_cancel,
@@ -1666,7 +1719,13 @@ def _mark_account_subscription(account_id: int | None, checked: dict[str, Any]) 
                 "trial_offers": list(checked.get("trial_offers") or []),
             },
             "trial_eligibility": {
-                "status": "succeeded" if checked.get("trial_eligible") is not None else "unknown",
+                "status": (
+                    "eligible"
+                    if checked.get("trial_eligible") is True
+                    else "ineligible"
+                    if checked.get("trial_eligible") is False
+                    else "unknown"
+                ),
                 "eligible": checked.get("trial_eligible"),
                 "state": str(checked.get("trial_state") or ""),
                 "offers": list(checked.get("trial_offers") or []),

@@ -1718,15 +1718,19 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 const trialEligible = subscriptionResult.trial_eligible === true || persistedTrialEligibility.eligible === true
                 const subscriptionErrorCode = String(subscriptionResult.error_code || subscriptionResult.subscription_check?.error_code || '').trim().toLowerCase()
                 const subscriptionAtInvalid = subscriptionErrorCode === 'unauthorized' || item.validity_status === 'invalid'
+                const subscriptionSucceeded = subscriptionResult.ok === true || subscriptionResult.status === 'succeeded'
                 const subscriptionPlanRaw = String(subscriptionResult.plan || item.plan_name || item.plan_state || '').trim().toLowerCase()
                 const subscriptionPlanLabel = subscriptionPlanRaw === 'plus' || subscriptionPlanRaw === 'subscribed'
                   ? 'Plus'
                   : ['team', 'business', 'enterprise'].includes(subscriptionPlanRaw)
                     ? 'Team'
                     : subscriptionPlanRaw === 'free' || subscriptionPlanRaw === 'trial'
-                      ? trialEligible ? text(language, 'Free（有试用）', 'Free (trial)') : 'Free'
+                      ? trialEligible
+                        ? text(language, 'Free（有试用）', 'Free (trial)')
+                        : subscriptionSucceeded
+                          ? text(language, 'Free（已验证，无试用）', 'Free (verified, no trial)')
+                          : 'Free'
                       : String(subscriptionResult.plan || item.plan_name || item.plan_state || 'unknown')
-                const subscriptionSucceeded = subscriptionResult.ok === true || subscriptionResult.status === 'succeeded'
                 const oaiAudit = item.oai_chain_audit && typeof item.oai_chain_audit === 'object' ? item.oai_chain_audit : {}
                 const oaiState = oaiChainMeta(oaiAudit.status)
                 const oaiTaskStatus = String(oaiAudit.task_status || '').trim().toLowerCase()
@@ -1748,7 +1752,9 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                     ? 'Plus'
                     : planIsFree && trialEligible
                       ? text(language, 'Free（有试用）', 'Free (trial)')
-                      : planName || normalizedPlanState || 'unknown'
+                      : planIsFree && subscriptionSucceeded
+                        ? text(language, 'Free（已验证，无试用）', 'Free (verified, no trial)')
+                        : planName || normalizedPlanState || 'unknown'
                 const codexTime = codex.finished_at || codex.updated_at || codex.started_at || codex.queued_at
                 const codexActive = ['queued', 'running'].includes(codexState.value)
                 const sessionBusy = refreshingSessionIds.has(id)

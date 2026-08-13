@@ -1486,6 +1486,8 @@ def run_subscription(request: dict[str, Any]) -> dict[str, Any]:
     config = dict(request.get("config") or {})
     configure_legacy_runtime(config)
     token = str(data.get("access_token") or "").strip()
+    session_token = str(data.get("session_token") or "").strip()
+    cookies = str(data.get("cookies") or "").strip()
     channel_proxy = _first_line(str(config.get("upi_inout_proxy_pool") or ""))
     local_proxy = str(config.get("local_proxy") or "").strip()
     chain = None
@@ -1508,12 +1510,16 @@ def run_subscription(request: dict[str, Any]) -> dict[str, Any]:
             token,
             timeout=float(config.get("subscription_check_timeout") or 25),
             proxy=request_proxy,
+            session_token=session_token,
+            cookies=cookies,
         )
         try:
             trial = probe_trial_eligibility(
                 token,
                 timeout=float(config.get("subscription_check_timeout") or 25),
                 proxy=request_proxy,
+                session_token=session_token,
+                cookies=cookies,
             )
         except SubscriptionStatusError as exc:
             # Plan verification remains authoritative when the optional coupon
