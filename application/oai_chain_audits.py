@@ -15,6 +15,7 @@ from services.oai_chain_audit import audit_account, token_fingerprint
 
 TASK_TYPE_OAI_CHAIN_AUDIT = "oai_chain_audit"
 ACTIVE_STATUSES = {"pending", "claimed", "running", "cancel_requested"}
+OAI_CHAIN_RESULT_STATUSES = {"oaics", "stripe", "error"}
 
 
 def _ids(values: list[int] | None) -> list[int]:
@@ -363,7 +364,12 @@ def sanitize_oai_chain_audit(
     }
     source = result if isinstance(result, dict) else {}
     output = {key: source.get(key) for key in allowed if key in source}
-    output["status"] = str(output.get("status") or "unverified")
+    normalized_status = str(output.get("status") or "").strip().lower()
+    output["status"] = (
+        normalized_status
+        if normalized_status in OAI_CHAIN_RESULT_STATUSES
+        else "unverified"
+    )
     output["payment_methods"] = [str(item).strip().lower() for item in output.get("payment_methods") or [] if str(item).strip()]
     output["trial_offers"] = [str(item).strip() for item in output.get("trial_offers") or [] if str(item).strip()]
     output["error_code"] = str(output.get("error_code") or "")[:120]

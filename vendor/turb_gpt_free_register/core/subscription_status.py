@@ -15,6 +15,12 @@ from curl_cffi import requests as curl_requests
 CHECK_URL = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27"
 SUBSCRIPTIONS_URL = "https://chatgpt.com/backend-api/subscriptions"
 CANCEL_SUBSCRIPTION_URL = "https://chatgpt.com/backend-api/subscriptions/cancel"
+TRIAL_COUPON_URL = "https://chatgpt.com/backend-api/promo_campaign/check_coupon"
+TRIAL_COUPONS = (
+    "plus-1-month-free",
+    "team-1-month-free",
+    "pro-1-month-free",
+)
 _TRANSIENT_PROXY_ERRORS = {
     "network_error",
     "http_403",
@@ -63,6 +69,93 @@ def _token_payload(access_token: str) -> dict[str, Any]:
 def validate_access_token(access_token: str) -> dict[str, Any]:
     """Validate JWT shape and expiry without making a network request."""
     return _token_payload(access_token)
+
+
+def probe_trial_eligibility(
+    access_token: str,
+    *,
+    timeout: float = 25.0,
+    proxy: str = "",
+    coupons: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Check the coupon endpoint without creating a checkout session."""
+
+    token = str(access_token or "").strip()
+    _token_payload(token)
+    offers: list[dict[str, Any]] = []
+    for raw_coupon in coupons or TRIAL_COUPONS:
+        coupon = str(raw_coupon or "").strip()
+        if not coupon:
+            continue
+        request_kwargs: dict[str, Any] = {
+            "headers": {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+                "Accept-Language": "en-US,en;q=0.9",
+                "OAI-Language": "en-US",
+                "Origin": "https://chatgpt.com",
+                "Referer": "https://chatgpt.com/",
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+                ),
+            },
+            "params": {
+                "coupon": coupon,
+                "is_coupon_from_query_param": "true",
+            },
+            "impersonate": "chrome136",
+            "timeout": max(3.0, float(timeout)),
+        }
+        if str(proxy or "").strip():
+            request_kwargs["proxy"] = str(proxy).strip()
+        try:
+            response = curl_requests.get(TRIAL_COUPON_URL, **request_kwargs)
+            status_code = int(response.status_code)
+            if status_code in {401, 403}:
+                _raise_subscription_http_error(response, "trial eligibility check")
+            try:
+                payload = response.json()
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            state = str(payload.get("state") or "").strip().lower()
+            offers.append(
+                {
+                    "coupon": coupon,
+                    "http": status_code,
+                    "state": state,
+                    "eligible": status_code == 200 and state == "eligible",
+                }
+            )
+        except SubscriptionStatusError:
+            raise
+        except Exception as exc:
+            offers.append(
+                {
+                    "coupon": coupon,
+                    "http": 0,
+                    "state": "",
+                    "eligible": False,
+                    "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+                }
+            )
+
+    eligible_offers = [str(item["coupon"]) for item in offers if item.get("eligible")]
+    primary = next(
+        (item for item in offers if item.get("coupon") == "plus-1-month-free"),
+        offers[0] if offers else {},
+    )
+    successful = [item for item in offers if int(item.get("http") or 0) > 0]
+    return {
+        "ok": bool(successful),
+        "eligible": bool(eligible_offers) if successful else None,
+        "state": str(primary.get("state") or ""),
+        "offers": eligible_offers,
+        "probes": offers,
+        "source": "chatgpt_check_coupon",
+    }
 
 
 def _chatgpt_account_id(access_token: str, explicit_account_id: str = "") -> str:

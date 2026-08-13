@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import ipaddress
 import logging
 import random
 import re
+import socket
 import string
 import time
 import uuid
@@ -20,6 +22,14 @@ from config import roxybrowser as _cfg
 from config import proxy as _proxy_cfg
 from config import twofa as _twofa_cfg
 from core.account_export import save_account_data
+from core.browser_traffic import (
+    finalize_selenium_traffic_meter,
+    install_selenium_low_traffic,
+    install_selenium_session_only,
+    install_selenium_static_cache,
+    install_selenium_traffic_meter,
+    traffic_budget_status,
+)
 from core.email_provider import wait_for_otp, resolve_email_source
 from core.humanize import delay as human_delay
 from core.roxybrowser_client import RoxyBrowserClient, RoxyOpenResult
@@ -27,8 +37,131 @@ from core.roxybrowser_client import RoxyBrowserClient, RoxyOpenResult
 logger = logging.getLogger(__name__)
 
 
+def _format_bytes(value: int) -> str:
+    size = float(max(0, int(value or 0)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.1f}{unit}"
+        size /= 1024
+    return f"{size:.1f}GB"
+
+
+def _short_digest(value: object, length: int = 16) -> str:
+    encoded = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[: max(8, int(length))]
+
+
+def _collect_roxy_fingerprint_summary(driver, profile_id: str) -> dict[str, object]:
+    """Capture a non-sensitive digest of the fingerprint visible to the page."""
+
+    script = r"""
+return (() => {
+  const canvas = document.createElement('canvas');
+  canvas.width = 240;
+  canvas.height = 60;
+  const ctx = canvas.getContext('2d');
+  let canvasValue = '';
+  if (ctx) {
+    ctx.textBaseline = 'top';
+    ctx.font = '16px Arial';
+    ctx.fillStyle = '#f60';
+    ctx.fillRect(12, 8, 90, 24);
+    ctx.fillStyle = '#069';
+    ctx.fillText('Roxy fingerprint check 0123456789', 4, 4);
+    canvasValue = canvas.toDataURL();
+  }
+  let webglVendor = '';
+  let webglRenderer = '';
+  try {
+    const glCanvas = document.createElement('canvas');
+    const gl = glCanvas.getContext('webgl') || glCanvas.getContext('experimental-webgl');
+    if (gl) {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      if (ext) {
+        webglVendor = String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) || '');
+        webglRenderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '');
+      }
+    }
+  } catch (_) {}
+  const uaData = navigator.userAgentData || {};
+  return {
+    userAgent: String(navigator.userAgent || ''),
+    uaBrands: Array.isArray(uaData.brands) ? uaData.brands : [],
+    uaMobile: Boolean(uaData.mobile),
+    uaPlatform: String(uaData.platform || ''),
+    platform: String(navigator.platform || ''),
+    vendor: String(navigator.vendor || ''),
+    language: String(navigator.language || ''),
+    languages: Array.from(navigator.languages || []),
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+    hardwareConcurrency: Number(navigator.hardwareConcurrency || 0),
+    deviceMemory: Number(navigator.deviceMemory || 0),
+    maxTouchPoints: Number(navigator.maxTouchPoints || 0),
+    screen: {
+      width: Number(screen.width || 0), height: Number(screen.height || 0),
+      availWidth: Number(screen.availWidth || 0), availHeight: Number(screen.availHeight || 0),
+      colorDepth: Number(screen.colorDepth || 0), pixelDepth: Number(screen.pixelDepth || 0)
+    },
+    viewport: {width: Number(innerWidth || 0), height: Number(innerHeight || 0)},
+    devicePixelRatio: Number(devicePixelRatio || 0),
+    canvasValue,
+    webglVendor,
+    webglRenderer
+  };
+})();
+"""
+    try:
+        raw = dict(driver.execute_script(script) or {})
+    except Exception as exc:
+        return {
+            "profile_hash": _short_digest(str(profile_id or "")),
+            "error": f"{type(exc).__name__}: {str(exc)[:120]}",
+        }
+
+    canvas_value = str(raw.pop("canvasValue", "") or "")
+    raw["canvas_hash"] = _short_digest(canvas_value) if canvas_value else ""
+    raw["fingerprint_hash"] = _short_digest(raw)
+    raw["profile_hash"] = _short_digest(str(profile_id or ""))
+    user_agent = str(raw.get("userAgent") or "")
+    match = re.search(r"Chrome/(\d+)", user_agent)
+    raw["ua_major"] = match.group(1) if match else ""
+    return raw
+
+
+def _enable_roxy_post_auth_low_traffic(driver) -> dict[str, object]:
+    if not bool(getattr(_cfg, "ROXY_LOW_TRAFFIC", False)):
+        return {"enabled": False, "patterns": 0}
+    result = install_selenium_session_only(driver)
+    if result.get("enabled"):
+        logger.info(
+            "[Roxy][low traffic] post-auth session-only mode enabled: patterns=%s; security and telemetry remain allowed",
+            result.get("patterns", 0),
+        )
+    elif result.get("error"):
+        logger.warning("[Roxy][low traffic] post-auth mode unavailable: %s", result["error"])
+    return result
+
+
+def _roxy_proxy_advertise_host() -> str:
+    configured = str(getattr(_cfg, "ROXY_PROXY_CHAIN_ADVERTISE_HOST", "") or "").strip()
+    if configured:
+        return configured
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("8.8.8.8", 80))
+        return str(probe.getsockname()[0] or "").strip()
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        probe.close()
+
+
 class RoxyChallengeError(RuntimeError):
     """当前 Roxy Profile 被 Cloudflare 挑战阻断，需要换代理和新 Profile。"""
+
+
+class RoxyProxyExitError(RoxyChallengeError):
+    """The proxy exit could not be verified before loading the registration flow."""
 
 
 def _is_stop_requested_error(exc: BaseException) -> bool:
@@ -305,6 +438,10 @@ def _recover_chatgpt_signin_cloudflare(driver, response: dict, timeout: int | No
         driver.get("https://chatgpt.com/")
         _wait_for_cloudflare_exit(driver, "signin 重试前返回 ChatGPT", timeout=wait_seconds)
         return True
+    except RoxyProxyExitError:
+        force_cleanup = True
+        logger.warning("[Roxy][proxy] current Profile exit verification failed; closing immediately")
+        raise
     except RoxyChallengeError:
         raise
     except Exception as exc:
@@ -927,13 +1064,18 @@ def _type_any(driver, selectors: list[str], value: str, timeout: int | None = No
             el.clear()
         except Exception:
             pass
-    el.send_keys(value)
+    time.sleep(random.uniform(0.08, 0.24))
+    _send_keys_humanly(el, value)
 
 
-def _send_keys_humanly(el, value: str, min_delay: float = 0.04, max_delay: float = 0.12) -> None:
+def _send_keys_humanly(el, value: str, min_delay: float = 0.04, max_delay: float = 0.13) -> None:
     for char in str(value or ""):
         el.send_keys(char)
-        time.sleep(random.uniform(min_delay, max_delay))
+        delay = random.uniform(min_delay, max_delay)
+        if char in " .-_@" and random.random() < 0.45:
+            delay += random.uniform(0.04, 0.16)
+        time.sleep(delay)
+    time.sleep(random.uniform(0.08, 0.28))
 
 
 _EMAIL_INPUT_SELECTORS = [
@@ -1805,7 +1947,12 @@ def _select_or_type(driver, selectors: list[str], value: str, timeout: int = 3) 
                         sel.select_by_index(max(0, int(value)-1))
                 driver.execute_script("arguments[0].dispatchEvent(new Event('change', {bubbles:true}));", el)
         else:
-            _set_element_value(driver, el, str(value))
+            try:
+                el.clear()
+            except Exception:
+                pass
+            time.sleep(random.uniform(0.08, 0.24))
+            _send_keys_humanly(el, str(value))
         return True
     except Exception as exc:
         logger.debug('%s 填写字段失败 selectors=%s value=%s err=%s', _log_prefix(driver), selectors, value, exc)
@@ -1935,7 +2082,7 @@ def _fill_birthday_or_age(driver, birthday: str, age: int) -> str | None:
             time.sleep(0.1)
             el.send_keys(mod, 'a')
             time.sleep(0.05)
-            el.send_keys(str(value))
+            _send_keys_humanly(el, str(value), min_delay=0.06, max_delay=0.16)
             time.sleep(0.1)
             driver.execute_script("arguments[0].dispatchEvent(new Event('input', {bubbles:true})); arguments[0].dispatchEvent(new Event('change', {bubbles:true})); arguments[0].blur();", el)
         driver.execute_script(r"""
@@ -2597,6 +2744,7 @@ def _submit_profile_and_wait(driver, timeout: int = 45) -> bool:
                 and parsed.path.startswith("/api/auth/callback/openai")
             ):
                 logger.info("%s create_account 成功，主动跟随 ChatGPT OAuth 回调", _log_prefix(driver))
+                _enable_roxy_post_auth_low_traffic(driver)
                 driver.get(continue_url)
             return True
 
@@ -2606,6 +2754,10 @@ def _submit_profile_and_wait(driver, timeout: int = 45) -> bool:
             if not _click_if_enabled_submit(driver):
                 next_click_at = time.time() + 1
                 continue
+            # The create_account POST still runs on auth.openai.com.  Prepare
+            # the ChatGPT-only post-auth filter now so the automatic OAuth
+            # callback cannot start downloading the full application shell.
+            _enable_roxy_post_auth_low_traffic(driver)
             logger.info(
                 "%s 已提交资料 attempt=%s mode=%s，等待 create_account 响应",
                 _log_prefix(driver),
@@ -2853,41 +3005,73 @@ def _normalize_proxy_exit_payload(payload) -> dict:
     }
 
 
+def _proxy_exit_check_urls() -> list[str]:
+    configured = str(
+        getattr(_cfg, "ROXY_PROXY_EXIT_CHECK_URL", "https://ipinfo.io/json") or ""
+    ).strip()
+    candidates = [
+        configured,
+        "https://api.ipify.org?format=json",
+        "https://ifconfig.co/json",
+        "https://ifconfig.me/ip",
+    ]
+    return list(dict.fromkeys(url for url in candidates if url))
+
+
+def _parse_proxy_exit_body(raw) -> dict:
+    text = str(raw or "").strip()
+    if not text:
+        raise RoxyProxyExitError("代理出口检测响应为空")
+    try:
+        payload = json.loads(text)
+    except Exception:
+        payload = None
+    if isinstance(payload, dict):
+        return _normalize_proxy_exit_payload(payload)
+    candidate = text.strip('\\" \\t\\r\\n')
+    try:
+        ipaddress.ip_address(candidate)
+    except ValueError as exc:
+        raise RoxyProxyExitError("代理出口检测未返回有效 IP") from exc
+    return {"ip": candidate, "country": ""}
+
+
 def _preflight_proxy_exit(proxy_url: str) -> dict:
-    check_url = str(getattr(_cfg, "ROXY_PROXY_EXIT_CHECK_URL", "https://ipinfo.io/json") or "").strip()
     timeout = max(1, int(getattr(_cfg, "ROXY_PROXY_PREFLIGHT_TIMEOUT", 20)))
-    try:
-        response = requests.get(
-            check_url,
-            proxies={"http": proxy_url, "https": proxy_url},
-            headers={"Accept": "application/json"},
-            timeout=timeout,
-        )
-        response.raise_for_status()
-    except Exception as exc:
-        raise RoxyChallengeError(
-            f"代理链预检失败，已阻止注册：{type(exc).__name__}: {str(exc)[:180]}"
-        ) from exc
-    try:
-        payload = response.json()
-    except Exception as exc:
-        raise RoxyChallengeError("代理出口检测返回的不是有效 JSON") from exc
-    return _normalize_proxy_exit_payload(payload)
+    diagnostics = []
+    for check_url in _proxy_exit_check_urls():
+        try:
+            response = requests.get(
+                check_url,
+                proxies={"http": proxy_url, "https": proxy_url},
+                headers={"Accept": "application/json,text/plain"},
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            return _parse_proxy_exit_body(response.text)
+        except Exception as exc:
+            diagnostics.append(f"{check_url}: {type(exc).__name__}: {str(exc)[:100]}")
+    raise RoxyProxyExitError(
+        "代理出口预检失败，无法验证代理出口；这不是已确认的 Cloudflare 页面挑战："
+        + " | ".join(diagnostics)
+    )
 
 
 def _browser_proxy_exit(driver) -> dict:
-    check_url = str(getattr(_cfg, "ROXY_PROXY_EXIT_CHECK_URL", "https://ipinfo.io/json") or "").strip()
-    try:
-        driver.get(check_url)
-        raw = driver.execute_script(
-            "return document.body ? (document.body.innerText || document.body.textContent || '') : '';"
-        )
-        payload = json.loads(str(raw or "").strip())
-    except Exception as exc:
-        raise RoxyChallengeError(
-            f"Roxy 浏览器出口检测失败，已阻止注册：{type(exc).__name__}: {str(exc)[:180]}"
-        ) from exc
-    return _normalize_proxy_exit_payload(payload)
+    diagnostics = []
+    for check_url in _proxy_exit_check_urls():
+        try:
+            driver.get(check_url)
+            raw = driver.execute_script(
+                "return document.body ? (document.body.innerText || document.body.textContent || '') : '';"
+            )
+            return _parse_proxy_exit_body(raw)
+        except Exception as exc:
+            diagnostics.append(f"{check_url}: {type(exc).__name__}: {str(exc)[:100]}")
+    raise RoxyProxyExitError(
+        "Roxy 浏览器出口检查失败，无法验证代理出口；这不是已确认的 Cloudflare 页面挑战："
+        + " | ".join(diagnostics)
+    )
 
 
 def _same_rotating_proxy_network(expected_ip: str, actual_ip: str) -> bool:
@@ -2927,7 +3111,7 @@ def _verify_roxy_proxy_exit(
                 actual_country or expected_country or "-",
             )
             return actual
-        raise RoxyChallengeError(
+        raise RoxyProxyExitError(
             "Roxy 浏览器未使用指定代理链，已阻止注册："
             f"预检出口={expected['ip']}，浏览器出口={actual['ip']}"
         )
@@ -2948,15 +3132,24 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
     force_cleanup = False
     openai_password: str | None = None
     proxy_chain = None
+    traffic_meter = None
+    static_cache = None
+    fingerprint_summary: dict[str, object] = {}
+    traffic_summary: dict[str, object] = {}
+    proxy_traffic_summary: dict[str, object] = {}
+    registration_extra: dict[str, object] = {}
     roxy_proxy = str(proxy or "").strip() or None
     request_proxy = roxy_proxy
     try:
         if roxy_proxy and bool(getattr(_cfg, "ROXY_PROXY_CHAIN_ENABLED", False)):
             from core.proxy_chain import BrowserProxyChain
 
+            proxy_chain_host = _roxy_proxy_advertise_host()
             proxy_chain = BrowserProxyChain(
                 upstream_proxy=roxy_proxy,
                 clash_proxy=str(getattr(_cfg, "ROXY_PROXY_CHAIN_CLASH_URL", "") or "").strip(),
+                listen_host=proxy_chain_host,
+                advertise_host=proxy_chain_host,
             )
             request_proxy = proxy_chain.start()
             logger.info(
@@ -2986,16 +3179,42 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
                 profile_payload.get("os") or "Roxy默认",
             )
 
-        # Roxy's roxynet layer cannot use a loopback proxyInfo endpoint: doing
-        # so produces ERR_TUNNEL_CONNECTION_FAILED before the relay receives
-        # any bytes.  Keep the provider proxy in the Profile.  On Windows,
-        # roxynet inherits the configured system proxy (the same project-local
-        # route used by BrowserProxyChain), and the strict browser exit check
-        # below proves that both paths reached the same provider exit.
-        opened = client.open_profile(proxy_url=roxy_proxy, profile_payload=profile_payload)
+        # Roxy owns the browser proxy route through the Profile's proxyInfo.
+        # The workbench's shared local_proxy is intentionally not inserted
+        # here; doing so adds an unnecessary local hop and breaks roxynet on
+        # installations where the relay is not reachable from the profile.
+        opened = client.open_profile(proxy_url=request_proxy, profile_payload=profile_payload)
         driver = _build_driver(opened)
+        traffic_meter = install_selenium_traffic_meter(driver)
         _center_browser_window(driver)
         driver.set_page_load_timeout(int(_cfg.ROXY_SELENIUM_TIMEOUT))
+        low_traffic = install_selenium_low_traffic(
+            driver,
+            enabled=bool(getattr(_cfg, "ROXY_LOW_TRAFFIC", False)),
+        )
+        if low_traffic.get("enabled"):
+            logger.info(
+                "[Roxy注册][省流] 已启用 CDP 请求拦截：patterns=%s；安全验证资源保持放行",
+                low_traffic.get("patterns", 0),
+            )
+        elif low_traffic.get("error"):
+            logger.warning(
+                "[Roxy注册][省流] 当前 WebDriver 不支持 CDP 请求拦截，已回退正常加载：%s",
+                low_traffic["error"],
+            )
+        static_cache = install_selenium_static_cache(
+            driver,
+            enabled=bool(getattr(_cfg, "ROXY_LOW_TRAFFIC", False))
+            and bool(getattr(_cfg, "ROXY_STATIC_CACHE", True)),
+            cache_max_age=30 * 24 * 60 * 60,
+        )
+        if static_cache.get("enabled"):
+            logger.info("[Roxy][low traffic] shared public JS/CSS cache enabled")
+        elif static_cache.get("error"):
+            logger.warning(
+                "[Roxy][low traffic] shared static cache unavailable; continuing with URL blocks: %s",
+                static_cache["error"],
+            )
         if expected_exit:
             _verify_roxy_proxy_exit(driver, expected_exit)
         _install_email_otp_response_hook(driver)
@@ -3025,6 +3244,7 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
                 cookie_count,
                 "OAuth 回调" if k12_callback_ready else "资料页",
             )
+            _enable_roxy_post_auth_low_traffic(driver)
             driver.get(continue_url)
             _wait_for_cloudflare_exit(
                 driver,
@@ -3048,6 +3268,7 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             human_delay("post_auth")
 
         logger.info("[Roxy注册] 等待 ChatGPT 跳转并写入 session/accessToken")
+        _enable_roxy_post_auth_low_traffic(driver)
         _check_manual_stop()
         session_info = _fetch_chatgpt_session(driver, timeout=120)
         access_token = session_info["accessToken"]
@@ -3070,6 +3291,22 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             email,
             session_store_summary["cookie_count"],
             session_store_summary["has_session_token"],
+        )
+
+        fingerprint_summary = _collect_roxy_fingerprint_summary(driver, opened.profile_id)
+        logger.info(
+            "[Roxy][fingerprint] profile=%s fp=%s ua=%s platform=%s viewport=%sx%s dpr=%s hw=%s mem=%s tz=%s canvas=%s",
+            fingerprint_summary.get("profile_hash", "-"),
+            fingerprint_summary.get("fingerprint_hash", "-"),
+            fingerprint_summary.get("ua_major", "-"),
+            fingerprint_summary.get("platform", "-"),
+            (fingerprint_summary.get("viewport") or {}).get("width", 0),
+            (fingerprint_summary.get("viewport") or {}).get("height", 0),
+            fingerprint_summary.get("devicePixelRatio", 0),
+            fingerprint_summary.get("hardwareConcurrency", 0),
+            fingerprint_summary.get("deviceMemory", 0),
+            fingerprint_summary.get("timezone", "-"),
+            fingerprint_summary.get("canvas_hash", "-"),
         )
 
         if _twofa_cfg.ENABLE_2FA:
@@ -3102,6 +3339,16 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
         except Exception as exc:
             codex_result = {"status": "failed", "ok": False, "message": f"{type(exc).__name__}: {str(exc)[:180]}"}
 
+        if driver is not None and traffic_meter is not None:
+            traffic_summary = dict(finalize_selenium_traffic_meter(driver, traffic_meter))
+            traffic_summary["source"] = "browser_performance"
+            traffic_summary["cache_hits"] = int((static_cache or {}).get("cache_hits") or 0)
+            traffic_summary["cache_misses"] = int((static_cache or {}).get("cache_misses") or 0)
+            traffic_summary["cache_saved_bytes"] = int((static_cache or {}).get("cache_saved_bytes") or 0)
+        if proxy_chain is not None and callable(getattr(proxy_chain, "traffic_totals", None)):
+            proxy_traffic_summary = dict(proxy_chain.traffic_totals())
+            proxy_traffic_summary["source"] = "proxy_chain"
+
         registration_extra = {
             "user": session_info.get("user"),
             "account": session_info.get("account"),
@@ -3113,6 +3360,9 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             "session_token": session_material["session_token"],
             "cookies": session_material["cookies"],
             "chatgpt_session_store": session_store_summary,
+            "fingerprint_summary": fingerprint_summary,
+            "browser_traffic": traffic_summary,
+            "proxy_traffic": proxy_traffic_summary,
             "codex": codex_result,
         }
         account_id = save_account_data(
@@ -3159,6 +3409,73 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             pass
         return {"success": False, "email": email, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
     finally:
+        if driver is not None and traffic_meter is not None:
+            traffic = finalize_selenium_traffic_meter(driver, traffic_meter)
+            traffic_summary = dict(traffic)
+            logger.info(
+                "[Roxy注册][流量] 上传=%s 下载=%s 总计=%s 请求=%s",
+                _format_bytes(traffic["uploaded"]),
+                _format_bytes(traffic["downloaded"]),
+                _format_bytes(traffic["total"]),
+                traffic["requests"],
+            )
+            top_hosts = sorted(
+                dict(traffic.get("by_host") or {}).items(),
+                key=lambda item: int(item[1].get("downloaded") or 0)
+                + int(item[1].get("uploaded") or 0),
+                reverse=True,
+            )[:8]
+            if top_hosts:
+                logger.info(
+                    "[Roxy注册][流量域名] %s",
+                    "，".join(
+                        f"{host}={_format_bytes(int(values.get('downloaded') or 0) + int(values.get('uploaded') or 0))}"
+                        for host, values in top_hosts
+                    ),
+                )
+        if static_cache and static_cache.get("enabled"):
+            logger.info(
+                "[Roxy][low traffic] static cache hits=%s misses=%s saved=%s",
+                static_cache.get("cache_hits", 0),
+                static_cache.get("cache_misses", 0),
+                _format_bytes(int(static_cache.get("cache_saved_bytes") or 0)),
+            )
+        if proxy_chain is not None and callable(getattr(proxy_chain, "traffic_totals", None)):
+            chain_traffic = proxy_chain.traffic_totals()
+            proxy_traffic_summary = dict(chain_traffic)
+            logger.info(
+                "[Roxy][proxy traffic] uploaded=%s downloaded=%s total=%s",
+                _format_bytes(int(chain_traffic.get("uploaded") or 0)),
+                _format_bytes(int(chain_traffic.get("downloaded") or 0)),
+                _format_bytes(int(chain_traffic.get("total") or 0)),
+            )
+            budget_source = "proxy_chain"
+            budget_traffic = chain_traffic
+        else:
+            budget_source = "browser_performance"
+            budget_traffic = traffic if driver is not None and traffic_meter is not None else {"total": 0}
+        budget = traffic_budget_status(budget_traffic)
+        logger.info(
+            "[Roxy][traffic budget] status=%s source=%s total=%s budget=%s delta=%s",
+            "within_budget" if budget["within_budget"] else "over_budget",
+            budget_source,
+            _format_bytes(int(budget["total"])),
+            _format_bytes(int(budget["budget"])),
+            _format_bytes(int(budget["remaining"] if budget["within_budget"] else budget["over_by"])),
+        )
+        if traffic_summary:
+            traffic_summary["source"] = "browser_performance"
+            traffic_summary["cache_hits"] = int((static_cache or {}).get("cache_hits") or 0)
+            traffic_summary["cache_misses"] = int((static_cache or {}).get("cache_misses") or 0)
+            traffic_summary["cache_saved_bytes"] = int((static_cache or {}).get("cache_saved_bytes") or 0)
+            registration_extra["browser_traffic"] = traffic_summary
+        if proxy_traffic_summary:
+            proxy_traffic_summary["source"] = "proxy_chain"
+            registration_extra["proxy_traffic"] = proxy_traffic_summary
+        registration_extra["traffic_budget"] = {
+            **budget,
+            "source": budget_source,
+        }
         should_cleanup = force_cleanup or not bool(_cfg.ROXY_KEEP_BROWSER_OPEN)
         try:
             if driver and should_cleanup:
@@ -3206,6 +3523,13 @@ def run_roxy_registration(email: str, name: str, birthday: str, proxy: str = Non
                 otp_code=otp_code if profile_attempt == 1 else None,
                 batch_dir=batch_dir,
             )
+        except RoxyProxyExitError as exc:
+            last_error = exc
+            logger.error(
+                "[Roxy] proxy exit verification failed; stopping profile retries: %s",
+                exc,
+            )
+            break
         except RoxyChallengeError as exc:
             last_error = exc
             if selected_proxy:
@@ -3231,6 +3555,8 @@ def run_roxy_registration(email: str, name: str, birthday: str, proxy: str = Non
     message = f"Cloudflare/注册会话持续阻断，已尝试 {attempt_label}"
     if last_error:
         message = f"{message}: {last_error}"
+    if isinstance(last_error, RoxyProxyExitError):
+        message = f"proxy exit verification failed; Cloudflare page challenge was not confirmed ({attempt_label}): {last_error}"
     try:
         from core.email_provider import release_email
         # 同一邮箱跨多个独立 Profile 仍在 OTP 阶段被拒绝，继续回收到 available

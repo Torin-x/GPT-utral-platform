@@ -10,7 +10,7 @@
     - socks5://            SOCKS5（DNS 本地解析，可能泄漏）
     - socks5h://           SOCKS5（DNS 在代理端解析，推荐，避免 DNS-IP 错配）
 """
-from config.env_loader import apply_env_overrides
+from config.env_loader import apply_env_overrides, env_str
 from contextlib import contextmanager
 import hashlib
 import json
@@ -40,9 +40,10 @@ logger = logging.getLogger(__name__)
 PROXY_POOL = [
     "socks5://127.0.0.1:7897",
 ]
+PROXY_POOL_DEFAULT_SCHEME = env_str("PROXY_POOL_DEFAULT_SCHEME", "http").strip().lower() or "http"
 
 
-def normalize_proxy_url(value: str | None, default_scheme: str = "http") -> str:
+def normalize_proxy_url(value: str | None, default_scheme: str | None = None) -> str:
     """Normalize proxy input to a URL accepted by HTTP/browser clients.
 
     Besides standard proxy URLs, accepts provider exports such as
@@ -51,6 +52,13 @@ def normalize_proxy_url(value: str | None, default_scheme: str = "http") -> str:
     text = str(value or "").strip()
     if not text:
         return ""
+    resolved_default_scheme = str(
+        default_scheme or PROXY_POOL_DEFAULT_SCHEME or "http"
+    ).strip().lower()
+    if resolved_default_scheme not in _SUPPORTED_PROXY_SCHEMES:
+        raise ValueError(
+            f"不支持的默认代理协议: {resolved_default_scheme or '-'}，可选 http / https / socks5 / socks5h"
+        )
 
     if not _PROXY_SCHEME_RE.match(text):
         # Some providers export host:port:user:password instead of URL syntax.
@@ -66,7 +74,7 @@ def normalize_proxy_url(value: str | None, default_scheme: str = "http") -> str:
                 f"{quote(username, safe='')}:{quote(password, safe='')}"
                 f"@{host}:{port}"
             )
-        text = f"{default_scheme}://{text}"
+        text = f"{resolved_default_scheme}://{text}"
 
     parsed = urlsplit(text)
     scheme = (parsed.scheme or "").lower()

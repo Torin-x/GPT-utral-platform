@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from workbenches.proxy_config import normalized_paypal_proxy_pool
@@ -49,6 +50,7 @@ PAYPAL_EXTRACTION_MODES = (
 PAYPAL_GLOBAL_FLOW_BUILD = (
     "explicit_pm_fallback_v7_ba_or_pm_compact403_21country_ba_bh_20260728"
 )
+_PAYPAL_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 def _bounded_int(value: Any, default: int, minimum: int, maximum: int) -> int:
@@ -90,9 +92,12 @@ def canonical_paypal_config(config: dict[str, Any]) -> dict[str, Any]:
     data["paypal_billing_country"] = country
     data["paypal_payment_locale"] = locale
     data["paypal_extraction_mode"] = extraction_mode
-    data["paypal_billing_email"] = str(
-        data.get("paypal_billing_email") or ""
-    ).strip()
+    billing_email = str(data.get("paypal_billing_email") or "").strip()
+    # An empty value deliberately means "generate a fresh billing email for
+    # each attempt". Never preserve UI placeholders or malformed values.
+    data["paypal_billing_email"] = (
+        billing_email if _PAYPAL_EMAIL_RE.fullmatch(billing_email) else ""
+    )
     data["paypal_chatgpt_cookie"] = str(
         data.get("paypal_chatgpt_cookie") or ""
     ).strip()

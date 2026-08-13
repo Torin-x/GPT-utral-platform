@@ -50,7 +50,11 @@ from workbenches.kakao_workflow_status import (
     is_kakao_trial_unavailable_failure,
     is_kakao_unauthorized_failure,
 )
-from workbenches.proxy_config import canonical_upi_config, normalize_proxy_lines
+from workbenches.proxy_config import (
+    canonical_upi_config,
+    normalize_proxy_lines,
+    normalize_upi_proxy_lines,
+)
 from workbenches.upi_state_machine import (
     UpiBridgeEvidence,
     UpiStateRecorder,
@@ -455,6 +459,79 @@ def _persist_chatgpt_credential(
         # Audit scheduling is a post-registration background concern.
         pass
     return account_id
+
+
+def _verify_registered_account_subscription(
+    *,
+    account_id: int,
+    token: str,
+    config: dict[str, Any],
+    run_item_id: int,
+    logger,
+    registration: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify plan and trial immediately after registration without rollback."""
+
+    check_config = dict(config or {})
+    registration = dict(registration or {})
+    dedicated_trial_pool = str(check_config.get("trial_proxy_pool") or "").strip()
+    account_proxy = str(
+        registration.get("proxy_used")
+        or dict(registration.get("extra") or {}).get("proxy_used")
+        or ""
+    ).strip()
+    proxy_source = dedicated_trial_pool or account_proxy or str(
+        check_config.get("registration_proxy_pool") or ""
+    )
+    trial_proxies = normalize_upi_proxy_lines(proxy_source)
+    configured_attempts = check_config.get("subscription_proxy_attempts") or 5
+    try:
+        max_attempts = max(1, min(int(configured_attempts), 10))
+    except (TypeError, ValueError):
+        max_attempts = 5
+    if trial_proxies:
+        offset = int(run_item_id or 0) % len(trial_proxies)
+        trial_proxies = (trial_proxies[offset:] + trial_proxies[:offset])[:max_attempts]
+    check_config["local_proxy"] = _resolve_local_proxy(check_config)
+    attempts: list[dict[str, Any]] = []
+    checked: dict[str, Any] = {}
+    last_error: Exception | None = None
+    for attempt_index, proxy in enumerate(trial_proxies or [""], start=1):
+        attempt_config = dict(check_config)
+        if proxy:
+            attempt_config["upi_inout_proxy_pool"] = proxy
+        try:
+            checked = _verify_upi_subscription(
+                run_item_id=run_item_id,
+                token=token,
+                config=attempt_config,
+                on_event=lambda event: _handle_bridge_event(
+                    WorkbenchesRepository(), run_item_id, logger, event
+                ),
+                should_cancel=logger.is_cancel_requested,
+            )
+            if checked.get("plan") not in {"free", "plus", "team"}:
+                raise RuntimeError("subscription check returned an unknown plan")
+            attempts.append({"attempt": attempt_index, "status": "succeeded"})
+            checked["attempt_count"] = attempt_index
+            checked["attempts"] = attempts
+            checked["proxy_source"] = "trial_pool" if dedicated_trial_pool else "account_or_registration"
+            checked["trial_proxy_used"] = proxy
+            break
+        except Exception as exc:
+            last_error = exc
+            checked = {}
+            attempts.append(
+                {
+                    "attempt": attempt_index,
+                    "status": "failed",
+                    "error_code": str(getattr(exc, "error_code", type(exc).__name__)),
+                }
+            )
+    if not checked:
+        raise last_error or RuntimeError("subscription check failed")
+    _mark_account_subscription(account_id, checked)
+    return checked
 
 
 def _refresh_chatgpt_session_headless(
@@ -1508,6 +1585,10 @@ def _verify_upi_subscription(
         "account_id": str(checked.get("account_id") or ""),
         "active": checked.get("active"),
         "route": str(checked.get("route") or ""),
+        "trial_eligible": checked.get("trial_eligible"),
+        "trial_state": str(checked.get("trial_state") or ""),
+        "trial_offers": list(checked.get("trial_offers") or []),
+        "trial_probe": dict(checked.get("trial_probe") or {}),
         "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
     }
 
@@ -1627,6 +1708,17 @@ def _mark_account_subscription(account_id: int | None, checked: dict[str, Any]) 
                 "plan": plan,
                 "source": str(checked.get("source") or ""),
                 "route": str(checked.get("route") or ""),
+                "checked_at": checked_at,
+                "trial_eligible": checked.get("trial_eligible"),
+                "trial_state": str(checked.get("trial_state") or ""),
+                "trial_offers": list(checked.get("trial_offers") or []),
+            },
+            "trial_eligibility": {
+                "status": "succeeded" if checked.get("trial_eligible") is not None else "unknown",
+                "eligible": checked.get("trial_eligible"),
+                "state": str(checked.get("trial_state") or ""),
+                "offers": list(checked.get("trial_offers") or []),
+                "source": "chatgpt_check_coupon",
                 "checked_at": checked_at,
             },
         }
@@ -3751,6 +3843,37 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             name=str(item.get("name") or ""),
             registration=registration,
         )
+        repository.update_item(item_id, stage="subscription_check")
+        try:
+            registration_check = _verify_registered_account_subscription(
+                account_id=account_id,
+                token=token,
+                config=config,
+                run_item_id=item_id,
+                logger=logger,
+                registration=registration,
+            )
+            registration["subscription_check"] = registration_check
+            logger.log(
+                "注册后套餐与试用资格检查完成",
+                detail={
+                    "stage": "subscription_check",
+                    "run_item_id": item_id,
+                    "plan": registration_check.get("plan"),
+                    "trial_eligible": registration_check.get("trial_eligible"),
+                },
+            )
+        except Exception as check_exc:
+            registration["subscription_check"] = {
+                "status": "failed",
+                "error": f"{type(check_exc).__name__}: {str(check_exc)[:300]}",
+                "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
+            }
+            logger.log(
+                f"注册后套餐与试用资格检查失败：{type(check_exc).__name__}: {check_exc}",
+                level="warning",
+                detail={"stage": "subscription_check", "run_item_id": item_id},
+            )
         credential = {
             key: value
             for key, value in _credential_from_payload(item).items()

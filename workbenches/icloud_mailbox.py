@@ -11,6 +11,8 @@ from urllib.parse import quote, urlparse
 import requests
 
 
+# Keep the default configurable through the import form. Existing and new
+# records may supply an explicit Base URL, including the new server address.
 ICLOUD_API_BASE = "https://mail.98104.cn"
 _VERIFICATION_CODE_PATH = "/api/v1/verification-code"
 _INBOX_PATH = "/api/inbox"

@@ -63,6 +63,12 @@ ROXY_OPEN_EXTRA_PARAMS: dict = {}
 ROXY_SELENIUM_TIMEOUT: int = 90
 ROXY_KEEP_BROWSER_OPEN: bool = False
 
+# Block nonessential telemetry and heavy first-party assets through CDP.  The
+# bridge maps the workbench's shared ``low_traffic`` switch onto this setting.
+ROXY_LOW_TRAFFIC: bool = False
+# Public JS/CSS cache is independently controllable from URL blocking.
+ROXY_STATIC_CACHE: bool = True
+
 # Roxy API transient 错误重试。create 接口默认不重试，避免超时后重复创建孤儿环境；open/close/delete 会重试。
 ROXY_API_RETRIES: int = 3
 ROXY_API_RETRY_DELAY: int = 2
@@ -110,9 +116,10 @@ ROXY_CREATE_USE_PROXY_POOL: bool = False
 # Roxy 代理检测通道；留空则不传 checkChannel。
 ROXY_PROXY_CHECK_CHANNEL: str = "IPRust.io"
 
-# Strict proxy verification. The provider exit is checked through the exact
-# per-account route before profile creation and again inside the Roxy browser.
-ROXY_VERIFY_PROXY_EXIT: bool = True
+# Optional strict proxy verification.  Some provider gateways work in Roxy
+# but reject requests to public IP-check services, so this must not block the
+# normal registration path unless explicitly enabled for diagnostics.
+ROXY_VERIFY_PROXY_EXIT: bool = False
 ROXY_PROXY_PREFLIGHT_TIMEOUT: int = 20
 ROXY_PROXY_EXIT_CHECK_URL: str = "https://ipinfo.io/json"
 
@@ -140,4 +147,4 @@ ROXY_PROFILE_CREATE_PAYLOAD: dict = {
 ROXY_CODEX_CALLBACK_TIMEOUT: int = 180
 
 # ---- .env overrides for WebUI editable fields ----
-apply_env_overrides(globals(), {'REGISTRATION_DRIVER': 'str', 'ROXY_API_BASE': 'str', 'ROXY_API_TOKEN': 'str', 'ROXY_CHROMEDRIVER_PATH': 'str', 'ROXY_PROFILE_ID': 'str', 'ROXY_WORKSPACE_ID': 'str', 'ROXY_PROJECT_ID': 'str', 'ROXY_WORKSPACE_LIST_PATH': 'str', 'ROXY_OPEN_PATH': 'str', 'ROXY_OPEN_HEADLESS': 'bool', 'ROXY_TOKEN_REFRESH_HEADLESS': 'bool', 'ROXY_CLOSE_PATH': 'str', 'ROXY_KEEP_BROWSER_OPEN': 'bool', 'ROXY_ONE_PROFILE_PER_ACCOUNT': 'bool', 'ROXY_DELETE_PROFILE_AFTER_RUN': 'bool', 'ROXY_RANDOM_FINGERPRINT': 'bool', 'ROXY_RANDOM_DEVICE': 'bool', 'ROXY_DEVICE_OS_POOL': 'str', 'ROXY_DEFAULT_OS': 'str', 'ROXY_DEFAULT_OS_VERSION': 'str', 'ROXY_USE_K12_OTP_PRELUDE': 'bool', 'ROXY_CREATE_USE_PROXY_POOL': 'bool', 'ROXY_PROXY_CHECK_CHANNEL': 'str', 'ROXY_VERIFY_PROXY_EXIT': 'bool', 'ROXY_PROXY_PREFLIGHT_TIMEOUT': 'int', 'ROXY_PROXY_EXIT_CHECK_URL': 'str', 'ROXY_PROXY_CHAIN_ENABLED': 'bool', 'ROXY_PROXY_CHAIN_CLASH_URL': 'str', 'ROXY_CHALLENGE_WAIT_SECONDS': 'int', 'ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS': 'int', 'ROXY_PROXY_COOLDOWN_SECONDS': 'int', 'ROXY_SIGNIN_CF_RETRIES': 'int', 'ROXY_SIGNIN_CF_RETRY_DELAY': 'int', 'ROXY_REFRESH_SYSTEM_FALLBACK': 'bool', 'ROXY_DELETE_PATH': 'str', 'ROXY_CREATE_WAIT_TIMEOUT': 'int', 'ROXY_CREATE_RETRY_DELAY': 'int', 'ROXY_CODEX_CALLBACK_TIMEOUT': 'int'})
+apply_env_overrides(globals(), {'REGISTRATION_DRIVER': 'str', 'ROXY_API_BASE': 'str', 'ROXY_API_TOKEN': 'str', 'ROXY_CHROMEDRIVER_PATH': 'str', 'ROXY_PROFILE_ID': 'str', 'ROXY_WORKSPACE_ID': 'str', 'ROXY_PROJECT_ID': 'str', 'ROXY_WORKSPACE_LIST_PATH': 'str', 'ROXY_OPEN_PATH': 'str', 'ROXY_OPEN_HEADLESS': 'bool', 'ROXY_TOKEN_REFRESH_HEADLESS': 'bool', 'ROXY_CLOSE_PATH': 'str', 'ROXY_KEEP_BROWSER_OPEN': 'bool', 'ROXY_LOW_TRAFFIC': 'bool', 'ROXY_STATIC_CACHE': 'bool', 'ROXY_ONE_PROFILE_PER_ACCOUNT': 'bool', 'ROXY_DELETE_PROFILE_AFTER_RUN': 'bool', 'ROXY_RANDOM_FINGERPRINT': 'bool', 'ROXY_RANDOM_DEVICE': 'bool', 'ROXY_DEVICE_OS_POOL': 'str', 'ROXY_DEFAULT_OS': 'str', 'ROXY_DEFAULT_OS_VERSION': 'str', 'ROXY_USE_K12_OTP_PRELUDE': 'bool', 'ROXY_CREATE_USE_PROXY_POOL': 'bool', 'ROXY_PROXY_CHECK_CHANNEL': 'str', 'ROXY_VERIFY_PROXY_EXIT': 'bool', 'ROXY_PROXY_PREFLIGHT_TIMEOUT': 'int', 'ROXY_PROXY_EXIT_CHECK_URL': 'str', 'ROXY_PROXY_CHAIN_ENABLED': 'bool', 'ROXY_PROXY_CHAIN_CLASH_URL': 'str', 'ROXY_CHALLENGE_WAIT_SECONDS': 'int', 'ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS': 'int', 'ROXY_PROXY_COOLDOWN_SECONDS': 'int', 'ROXY_SIGNIN_CF_RETRIES': 'int', 'ROXY_SIGNIN_CF_RETRY_DELAY': 'int', 'ROXY_REFRESH_SYSTEM_FALLBACK': 'bool', 'ROXY_DELETE_PATH': 'str', 'ROXY_CREATE_WAIT_TIMEOUT': 'int', 'ROXY_CREATE_RETRY_DELAY': 'int', 'ROXY_CODEX_CALLBACK_TIMEOUT': 'int'})

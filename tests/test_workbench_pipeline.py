@@ -553,8 +553,10 @@ def test_auto_register_extracts_before_next_account_gets_slot(monkeypatch):
     second_id = stored[1]["id"]
     assert operations == [
         ("register.headless", first_id),
+        ("upi.subscription", first_id),
         ("pix.extract", first_id),
         ("register.headless", second_id),
+        ("upi.subscription", second_id),
         ("pix.extract", second_id),
     ]
     assert logger.finished == "succeeded"
@@ -640,7 +642,7 @@ def test_kakao_workbench_reuses_registration_queue_and_dispatches_kakao_extract(
         logger,
     )
 
-    assert operations == ["register.headless", "kakao.extract"]
+    assert operations == ["register.headless", "upi.subscription", "kakao.extract"]
     completed = repository.list_items(run.id, include_secret=True)[0]
     assert completed["status"] == "succeeded"
     assert completed["result"]["link"].startswith("https://pay.nicepay.co.kr/")
