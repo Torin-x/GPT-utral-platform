@@ -559,6 +559,9 @@ class ChatGPTPlatform(BasePlatform):
                 data["access_token"] = remote_state["access_token"]
             if remote_state.get("refresh_token"):
                 data["refresh_token"] = remote_state["refresh_token"]
+            for key in ("id_token", "account_id", "chatgpt_account_id", "expires_at", "expired"):
+                if remote_state.get(key):
+                    data[key] = remote_state[key]
             return {"ok": True, "data": data}
 
         if action_id == "upload_cpa":
@@ -588,8 +591,10 @@ class ChatGPTPlatform(BasePlatform):
         class _A: pass
         a = _A()
         a.access_token = extra.get("access_token") or account.token
+        a.refresh_token = extra.get("refresh_token", "")
         a.session_token = extra.get("session_token", "")
         a.cookies = extra.get("cookies", "")
+        a.client_id = extra.get("client_id", "")
 
         from platforms.chatgpt.switch import fetch_chatgpt_account_state, get_codex_desktop_state, read_current_codex_account
 
@@ -616,12 +621,19 @@ class ChatGPTPlatform(BasePlatform):
         a.refresh_token = extra.get("refresh_token", "")
         a.session_token = extra.get("session_token", "")
         a.cookies = extra.get("cookies", "")
+        a.client_id = extra.get("client_id", "")
 
         from platforms.chatgpt.token_refresh import TokenRefreshManager
         manager = TokenRefreshManager(proxy_url=proxy)
         result = manager.refresh_account(a)
         if result.success:
-            data = {"access_token": result.access_token, "refresh_token": result.refresh_token}
+            data = {
+                "access_token": result.access_token,
+                "refresh_token": result.refresh_token or a.refresh_token,
+                "id_token": result.id_token or result.access_token,
+                "account_id": result.account_id,
+                "expires_at": result.expires_at.isoformat().replace("+00:00", "Z") if result.expires_at else "",
+            }
             try:
                 from platforms.chatgpt.switch import fetch_chatgpt_account_state
                 data["account_state"] = fetch_chatgpt_account_state(

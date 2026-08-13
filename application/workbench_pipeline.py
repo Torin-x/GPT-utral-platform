@@ -625,6 +625,9 @@ def _refresh_chatgpt_session_headless(
                     refreshed = {
                         "access_token": token,
                         "refresh_token": str(result.refresh_token or refresh_token).strip(),
+                        "id_token": str(result.id_token or token).strip(),
+                        "account_id": str(result.account_id or "").strip(),
+                        "expires_at": result.expires_at,
                         "session": previous_session,
                         "session_token": session_token,
                         "cookies": cookies,
@@ -790,6 +793,9 @@ def _refresh_chatgpt_session_headless(
     refreshed_refresh_token = str(
         refreshed.get("refresh_token") or refresh_token or ""
     ).strip()
+    refreshed_id_token = str(
+        refreshed.get("id_token") or refreshed.get("idToken") or token
+    ).strip()
     session_json = str(refreshed.get("session") or "").strip()
     session_token = str(refreshed.get("session_token") or "").strip()
     cookies = str(refreshed.get("cookies") or "").strip()
@@ -829,12 +835,26 @@ def _refresh_chatgpt_session_headless(
         )
         parsed = parse_credentials(token)
         claims = parsed[0] if parsed else None
+        refreshed_account_id = str(
+            refreshed.get("account_id")
+            or (claims.account_id if claims else "")
+            or (claims.subject if claims else "")
+            or ""
+        ).strip()
+        expires_at = refreshed.get("expires_at")
+        if isinstance(expires_at, datetime):
+            expires_at = expires_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        elif not expires_at and claims and claims.expires_at:
+            expires_at = datetime.fromtimestamp(
+                claims.expires_at,
+                tz=timezone.utc,
+            ).isoformat().replace("+00:00", "Z")
         with Session(engine) as session:
             model = session.get(AccountModel, normalized_account_id)
             if not model:
                 raise RuntimeError("重新登录完成后账号记录已不存在")
-            if claims:
-                model.user_id = claims.account_id or claims.subject or model.user_id
+            if refreshed_account_id:
+                model.user_id = refreshed_account_id
             model.updated_at = _utcnow()
             patch_account_graph(
                 session,
@@ -847,6 +867,9 @@ def _refresh_chatgpt_session_headless(
                     "session_token": session_token,
                     "cookies": cookies,
                     "refresh_token": refreshed_refresh_token,
+                    "id_token": refreshed_id_token,
+                    "account_id": refreshed_account_id,
+                    "expires_at": expires_at,
                 },
             )
             session.add(model)
@@ -862,12 +885,30 @@ def _refresh_chatgpt_session_headless(
             "token_changed": bool(previous_token and previous_token != token),
         },
     )
+    parsed_final = parse_credentials(token)
+    final_account_id = str(
+        refreshed.get("account_id")
+        or (parsed_final[0].account_id if parsed_final else "")
+        or (parsed_final[0].subject if parsed_final else "")
+        or ""
+    ).strip()
+    final_expires_at = refreshed.get("expires_at")
+    if isinstance(final_expires_at, datetime):
+        final_expires_at = final_expires_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    elif not final_expires_at and parsed_final and parsed_final[0].expires_at:
+        final_expires_at = datetime.fromtimestamp(
+            parsed_final[0].expires_at,
+            tz=timezone.utc,
+        ).isoformat().replace("+00:00", "Z")
     return {
         "access_token": token,
         "session": session_json,
         "session_token": session_token,
         "cookies": cookies,
         "refresh_token": refreshed_refresh_token,
+        "id_token": refreshed_id_token,
+        "account_id": final_account_id,
+        "expires_at": str(final_expires_at or ""),
         "email": email,
         "proxy_used": selected_proxy,
         "refreshed_at": refreshed_at,

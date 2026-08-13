@@ -375,6 +375,13 @@ def fetch_chatgpt_account_state(
                 state["access_token"] = refresh.access_token
                 if refresh.refresh_token:
                     state["refresh_token"] = refresh.refresh_token
+                if refresh.account_id:
+                    state["account_id"] = refresh.account_id
+                if refresh.expires_at:
+                    state["expires_at"] = refresh.expires_at.isoformat().replace("+00:00", "Z")
+                state["id_token"] = refresh.id_token or refresh.access_token
+                if refresh.account_id:
+                    state["chatgpt_account_id"] = refresh.account_id
                 return True
             state["token_refresh_error"] = refresh.error_message
             return False
@@ -386,6 +393,8 @@ def fetch_chatgpt_account_state(
         _refresh_access()
 
     if resolved_access:
+        if "id_token" not in state:
+            state["id_token"] = resolved_access
         ok, profile = _fetch_profile(resolved_access, proxy=proxy)
         if not ok and not token_refresh_attempted and (resolved_session or refresh_token):
             if _refresh_access():

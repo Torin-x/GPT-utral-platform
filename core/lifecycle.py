@@ -180,10 +180,19 @@ def refresh_expiring_tokens(
                     credential_updates["access_token"] = result.access_token
                 if result.refresh_token:
                     credential_updates["refresh_token"] = result.refresh_token
+                if result.id_token:
+                    credential_updates["id_token"] = result.id_token
+                if result.account_id:
+                    credential_updates["account_id"] = result.account_id
+                    credential_updates["chatgpt_account_id"] = result.account_id
+                if result.expires_at:
+                    credential_updates["expires_at"] = result.expires_at.isoformat().replace("+00:00", "Z")
 
                 with Session(engine) as session:
                     model = session.get(AccountModel, acc.id)
                     if model and credential_updates:
+                        if result.account_id:
+                            model.user_id = result.account_id
                         model.updated_at = _utcnow()
                         patch_account_graph(
                             session, model,
@@ -358,6 +367,9 @@ def refresh_and_sync_cpa(
                 continue
             access_token = ""
             rotated_refresh_token = ""
+            refreshed_id_token = ""
+            refreshed_account_id = ""
+            refreshed_expires_at = None
             new_session = session_token
             if refresh_token:
                 from platforms.chatgpt.token_refresh import TokenRefreshManager
@@ -377,6 +389,9 @@ def refresh_and_sync_cpa(
                     continue
                 access_token = result.access_token
                 rotated_refresh_token = result.refresh_token
+                refreshed_id_token = result.id_token or access_token
+                refreshed_account_id = result.account_id
+                refreshed_expires_at = result.expires_at
             else:
                 s = cffi_requests.Session(impersonate="chrome120", proxy=proxy)
                 s.cookies.set(
@@ -402,7 +417,35 @@ def refresh_and_sync_cpa(
                     log(f"  ✗ {acc.email}: 无 accessToken")
                     results["error"] += 1
                     continue
+                refreshed_id_token = str(
+                    data.get("id_token") or data.get("idToken") or ""
+                ).strip()
+                expires_value = data.get("expires") or data.get("expires_at")
+                if expires_value:
+                    try:
+                        refreshed_expires_at = datetime.fromisoformat(
+                            str(expires_value).replace("Z", "+00:00")
+                        )
+                        if refreshed_expires_at.tzinfo is None:
+                            refreshed_expires_at = refreshed_expires_at.replace(tzinfo=timezone.utc)
+                        else:
+                            refreshed_expires_at = refreshed_expires_at.astimezone(timezone.utc)
+                    except (TypeError, ValueError):
+                        refreshed_expires_at = None
                 new_session = s.cookies.get("__Secure-next-auth.session-token") or session_token
+
+            token_payload = _decode_jwt(access_token)
+            token_auth = token_payload.get("https://api.openai.com/auth", {})
+            if not isinstance(token_auth, dict):
+                token_auth = {}
+            refreshed_id_token = refreshed_id_token or access_token
+            refreshed_account_id = refreshed_account_id or str(
+                token_auth.get("chatgpt_account_id") or token_auth.get("account_id") or ""
+            ).strip()
+            if not refreshed_expires_at:
+                exp_timestamp = token_payload.get("exp")
+                if isinstance(exp_timestamp, (int, float)) and exp_timestamp > 0:
+                    refreshed_expires_at = datetime.fromtimestamp(exp_timestamp, tz=timezone.utc)
 
             results["refreshed"] += 1
 
@@ -412,12 +455,18 @@ def refresh_and_sync_cpa(
                 credential_updates["session_token"] = new_session
             if rotated_refresh_token:
                 credential_updates["refresh_token"] = rotated_refresh_token
-            # id_token = access_token (NextAuth 没有独立 id_token)
-            credential_updates["id_token"] = access_token
+            credential_updates["id_token"] = refreshed_id_token or access_token
+            if refreshed_account_id:
+                credential_updates["account_id"] = refreshed_account_id
+                credential_updates["chatgpt_account_id"] = refreshed_account_id
+            if refreshed_expires_at:
+                credential_updates["expires_at"] = refreshed_expires_at.isoformat().replace("+00:00", "Z")
 
             with Session(engine) as sess:
                 model = sess.get(AccountModel, acc.id)
                 if model:
+                    if refreshed_account_id:
+                        model.user_id = refreshed_account_id
                     model.updated_at = _utcnow()
                     patch_account_graph(
                         sess, model,
@@ -477,7 +526,7 @@ def refresh_and_sync_cpa(
                 tz8 = timezone(timedelta(hours=8))
                 jwt_payload = _decode_jwt(access_token)
                 auth_info = jwt_payload.get("https://api.openai.com/auth", {})
-                account_id = auth_info.get("chatgpt_account_id", "")
+                account_id = refreshed_account_id or auth_info.get("chatgpt_account_id", "")
                 exp = jwt_payload.get("exp", 0)
                 iat = jwt_payload.get("iat", 0)
                 expired_str = datetime.fromtimestamp(exp, tz=tz8).strftime("%Y-%m-%dT%H:%M:%S+08:00") if exp else ""
@@ -489,9 +538,9 @@ def refresh_and_sync_cpa(
                     "disabled": False,
                     "email": acc.email,
                     "expired": expired_str,
-                    "id_token": access_token,
+                    "id_token": refreshed_id_token or access_token,
                     "last_refresh": last_refresh,
-                    "refresh_token": credentials.get("refresh_token", ""),
+                    "refresh_token": rotated_refresh_token or refresh_token,
                     "type": "codex",
                 }
 

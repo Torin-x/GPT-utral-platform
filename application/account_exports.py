@@ -100,17 +100,77 @@ def _chatgpt_auth_info(*tokens: str) -> dict:
     return merged
 
 
+def _chatgpt_account_id_from_payload(payload: dict) -> str:
+    auth_info = payload.get("https://api.openai.com/auth", {})
+    if not isinstance(auth_info, dict):
+        return ""
+    return str(
+        auth_info.get("chatgpt_account_id")
+        or auth_info.get("account_id")
+        or ""
+    ).strip()
+
+
+def _jwt_timestamp(payload: dict, key: str) -> int:
+    value = payload.get(key)
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return int(value)
+    return 0
+
+
+def _parse_export_datetime(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _current_id_token(access_token: str, id_token: str) -> str:
+    """Avoid exporting an older ID token beside a newly refreshed access token."""
+    if not access_token:
+        return id_token
+    access_payload = _decode_jwt_payload(access_token)
+    id_payload = _decode_jwt_payload(id_token)
+    if not id_token or not id_payload:
+        return access_token
+
+    access_account_id = _chatgpt_account_id_from_payload(access_payload)
+    id_account_id = _chatgpt_account_id_from_payload(id_payload)
+    if access_account_id and id_account_id and access_account_id != id_account_id:
+        return access_token
+
+    access_issued_at = _jwt_timestamp(access_payload, "iat")
+    id_issued_at = _jwt_timestamp(id_payload, "iat")
+    if access_issued_at and id_issued_at and id_issued_at < access_issued_at:
+        return access_token
+    return id_token
+
+
 def _chatgpt_export_payload(item: AccountRecord) -> dict:
     access_token = _credential_value(item, "access_token", "accessToken", "legacy_token")
     refresh_token = _credential_value(item, "refresh_token", "refreshToken")
-    id_token = _credential_value(item, "id_token", "idToken")
+    id_token = _current_id_token(
+        access_token,
+        _credential_value(item, "id_token", "idToken"),
+    )
     session_token = _credential_value(item, "session_token", "sessionToken")
     workspace_id = _credential_value(item, "workspace_id", "workspaceId")
     payload = _decode_jwt_payload(access_token) if access_token else {}
-    auth_info = _chatgpt_auth_info(access_token, id_token)
+    auth_info = _chatgpt_auth_info(id_token, access_token)
     client_id = _credential_value(item, "client_id", "clientId") or str(payload.get("client_id", "") or DEFAULT_CHATGPT_CLIENT_ID)
     cookies = _credential_value(item, "cookies", "cookie")
-    account_id = item.user_id or _credential_value(item, "account_id", "chatgpt_account_id") or ""
+    account_id = (
+        _chatgpt_account_id_from_payload(payload)
+        or _credential_value(item, "account_id", "chatgpt_account_id")
+        or item.user_id
+        or ""
+    )
     email_service = _mailbox_provider_name(item)
 
     if not account_id:
@@ -118,12 +178,16 @@ def _chatgpt_export_payload(item: AccountRecord) -> dict:
     if not workspace_id:
         workspace_id = str(auth_info.get("organization_id", "") or "")
     expires_at = None
-    exp_timestamp = payload.get("exp")
-    if isinstance(exp_timestamp, int) and exp_timestamp > 0:
+    exp_timestamp = _jwt_timestamp(payload, "exp")
+    if exp_timestamp:
         expires_at = datetime.fromtimestamp(exp_timestamp, tz=timezone.utc)
+    if expires_at is None:
+        expires_at = _parse_export_datetime(
+            _credential_value(item, "expires_at", "expiresAt", "expired", "expires")
+        )
     last_refresh_at = item.updated_at
-    iat_timestamp = payload.get("iat")
-    if isinstance(iat_timestamp, int) and iat_timestamp > 0:
+    iat_timestamp = _jwt_timestamp(payload, "iat")
+    if iat_timestamp:
         last_refresh_at = datetime.fromtimestamp(iat_timestamp, tz=timezone.utc)
 
     return {
@@ -355,7 +419,7 @@ def _build_any2api_admin_config(items: list[AccountRecord]) -> dict:
                     "workspaceSlug": slug,
                 }
         elif item.platform == "chatgpt":
-            token = _credential_value(item, "access_token", "accessToken", "legacy_token")
+            token = str(_chatgpt_export_payload(item).get("access_token") or "").strip()
             if token:
                 chatgpt_config = {"token": token}
 

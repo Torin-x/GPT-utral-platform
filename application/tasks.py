@@ -978,6 +978,7 @@ def _auto_upload_cpa(task_logger: TaskLogger, account) -> None:
             target.user_id = account.user_id or ""
             target.account_id = account.user_id or ""
             target.cookies = extra.get("cookies", "")
+            target.client_id = extra.get("client_id", "")
 
             token_data = generate_token_json(target)
             ok, msg = upload_to_cpa(token_data)

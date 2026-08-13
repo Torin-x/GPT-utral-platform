@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import base64
+import csv
+import io
 import json
+import zipfile
 from datetime import datetime, timedelta, timezone
 
 from application.account_exports import AccountExportsService
@@ -378,6 +381,87 @@ def test_export_cockpit_uses_flat_codex_token_schema(client):
     assert payload["expired"].endswith("Z")
 
 
+def test_refreshed_credentials_are_consistent_across_all_chatgpt_exports():
+    fresh_access_token = _make_jwt({
+        "exp": 1_900_000_000,
+        "iat": 1_899_996_400,
+        "email": "all-exports@test.com",
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "acct-fresh",
+            "chatgpt_plan_type": "plus",
+        },
+    })
+    stale_id_token = _make_jwt({
+        "exp": 1_800_000_000,
+        "iat": 1_799_996_400,
+        "email": "all-exports@test.com",
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "acct-old",
+        },
+    })
+    repository = AccountsRepository()
+    account = repository.create(
+        AccountCreateCommand(
+            platform="chatgpt",
+            email="all-exports@test.com",
+            password="TestPass123!",
+            user_id="acct-old",
+            credentials={
+                "access_token": fresh_access_token,
+                "refresh_token": "rotated-rt",
+                "id_token": stale_id_token,
+                "account_id": "acct-old",
+            },
+        )
+    )
+    service = AccountExportsService(repository)
+    selection = AccountExportSelection(platform="chatgpt", ids=[account.id])
+
+    json_payload = json.loads(service.export_chatgpt_json(selection).content)[0]
+    csv_payload = next(csv.DictReader(io.StringIO(service.export_chatgpt_csv(selection).content)))
+    cpa_payload = json.loads(service.export_chatgpt_cpa(selection).content)
+    cockpit_payload = json.loads(service.export_chatgpt_cockpit(selection).content)
+    sub2api_payload = json.loads(service.export_chatgpt_sub2api(selection).content)
+    codex_sub2api_payload = json.loads(service.export_codex_sub2api(selection).content)
+    backup_payload = json.loads(service.export_codex_backup_json(selection).content)
+    any2api_payload = json.loads(service.export_any2api(selection).content)
+
+    codex_cpa = service.export_codex_cpa(selection)
+    with zipfile.ZipFile(codex_cpa.content) as archive:
+        codex_cpa_payload = json.loads(archive.read(archive.namelist()[0]))
+
+    flat_payloads = [
+        json_payload,
+        {
+            "access_token": csv_payload["Access Token"],
+            "refresh_token": csv_payload["Refresh Token"],
+            "id_token": csv_payload["ID Token"],
+            "account_id": csv_payload["Account ID"],
+        },
+        cpa_payload,
+        cockpit_payload,
+        codex_cpa_payload,
+        backup_payload["credentials"][0]["data"],
+    ]
+    for payload in flat_payloads:
+        assert payload["access_token"] == fresh_access_token
+        assert payload["refresh_token"] == "rotated-rt"
+        assert payload["id_token"] == fresh_access_token
+        assert payload["account_id"] == "acct-fresh"
+
+    for document in (sub2api_payload, codex_sub2api_payload):
+        credentials = document["accounts"][0]["credentials"]
+        assert credentials["access_token"] == fresh_access_token
+        assert credentials["refresh_token"] == "rotated-rt"
+        assert credentials["id_token"] == fresh_access_token
+        assert credentials["chatgpt_account_id"] == "acct-fresh"
+
+    assert any2api_payload["providers"]["chatgptConfig"]["token"] == fresh_access_token
+
+    assert service.export_chatgpt_tokens(selection).content.strip() == fresh_access_token
+    assert service.export_chatgpt_lines(selection).content.strip().endswith(f"----{fresh_access_token}")
+
+
 def test_parse_phone_bind_lines_accepts_multiple_phone_api_pairs():
     entries = parse_phone_bind_lines(
         "\n".join(
@@ -688,6 +772,10 @@ def test_codex_oauth_complete_url_updates_tokens(client):
         "id_token": "id_new",
         "account_id": "acct_new",
     }
+    assert any(
+        item["key"] == "expires_at" and item["value"] == "2026-06-06T03:47:30.000Z"
+        for item in detail["credentials"]
+    )
     assert detail["user_id"] == "acct_new"
 
 
