@@ -1709,6 +1709,22 @@ class WorkbenchesService:
                 if isinstance(overview_summary.get("legacy_extra"), dict)
                 else {}
             )
+            account_extra = dict(account.extra or {}) if isinstance(account.extra, dict) else {}
+            account_overview_extra = dict(account_extra.get("account_overview") or {}) if isinstance(account_extra.get("account_overview"), dict) else {}
+            account_overview_legacy_extra = dict(account_overview_extra.get("legacy_extra") or {}) if isinstance(account_overview_extra.get("legacy_extra"), dict) else {}
+            verification_session_token = str(
+                account_extra.get("session_token")
+                or account_extra.get("sessionToken")
+                or account_overview_legacy_extra.get("session_token")
+                or legacy_extra.get("session_token")
+                or ""
+            ).strip()
+            verification_cookies = str(
+                account_extra.get("cookies")
+                or account_overview_legacy_extra.get("cookies")
+                or legacy_extra.get("cookies")
+                or ""
+            ).strip()
         action_id = f"verify_subscription_{uuid.uuid4().hex[:12]}"
         self._record_account_action(
             normalized_account_id,
@@ -1787,6 +1803,8 @@ class WorkbenchesService:
             proxy_pool,
             max_attempts=max_attempts,
         )
+        if trial_proxy_pool:
+            random.shuffle(proxy_candidates)
         attempts: list[dict[str, Any]] = []
         successful_proxy = ""
         result: dict[str, Any] = {}
@@ -1803,7 +1821,11 @@ class WorkbenchesService:
                 result = legacy_engine_bridge.run(
                     "upi.subscription",
                     run_item_id=0,
-                    input_data={"access_token": token},
+                    input_data={
+                        "access_token": token,
+                        "session_token": verification_session_token,
+                        "cookies": verification_cookies,
+                    },
                     config=attempt_config,
                     timeout=max(
                         35.0,
@@ -1865,6 +1887,21 @@ class WorkbenchesService:
                     "account_deleted",
                 }:
                     break
+                if error_code in {
+                    "network_error",
+                    "proxy_unavailable",
+                    "timeout",
+                    "http_403",
+                    "rate_limited",
+                    "http_429",
+                    "http_500",
+                    "http_502",
+                    "http_503",
+                    "http_504",
+                } and attempt_index < len(proxy_candidates):
+                    time.sleep(min(8.0, 1.5 * attempt_index))
+                    continue
+                break
 
         if not successful_proxy:
             error_text = str(terminal_error or "所有订阅验证代理均不可用")

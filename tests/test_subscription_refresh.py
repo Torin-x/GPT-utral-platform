@@ -183,6 +183,11 @@ def test_subscription_verification_prefers_dedicated_trial_pool(monkeypatch):
 
 def test_post_registration_trial_check_rotates_dedicated_pool(monkeypatch):
     calls: list[str] = []
+    monkeypatch.setattr(
+        "application.workbench_pipeline.random.shuffle",
+        lambda values: values.reverse(),
+    )
+    monkeypatch.setattr("application.workbench_pipeline.time.sleep", lambda _seconds: None)
 
     def fake_verify(**kwargs):
         proxy = kwargs["config"].get("upi_inout_proxy_pool")
@@ -223,13 +228,57 @@ def test_post_registration_trial_check_rotates_dedicated_pool(monkeypatch):
     )
 
     assert calls == [
-        "socks5h://trial-jp-0.example:8080",
-        "socks5h://trial-jp-1.example:8080",
-        "socks5h://trial-jp-2.example:8080",
+        "socks5h://trial-jp-5.example:8080",
+        "socks5h://trial-jp-4.example:8080",
+        "socks5h://trial-jp-3.example:8080",
     ]
     assert checked["attempt_count"] == 3
     assert checked["proxy_source"] == "trial_pool"
     assert checked["trial_eligible"] is True
+
+
+def test_post_registration_check_reuses_session_and_marks_no_trial(monkeypatch):
+    calls: list[dict] = []
+
+    def fake_verify(**kwargs):
+        calls.append(kwargs)
+        return {
+            "plan": "free",
+            "source": "chatgpt_accounts_check",
+            "route": "channel_via_local",
+            "trial_eligible": False,
+            "trial_state": "ineligible",
+            "trial_offers": [],
+        }
+
+    marked: list[dict] = []
+    monkeypatch.setattr("application.workbench_pipeline._verify_upi_subscription", fake_verify)
+    monkeypatch.setattr("application.workbench_pipeline._mark_account_subscription", lambda _id, checked: marked.append(checked))
+    monkeypatch.setattr("application.workbench_pipeline._resolve_local_proxy", lambda _config: "")
+    monkeypatch.setattr("application.workbench_pipeline._handle_bridge_event", lambda *_a: None)
+
+    class Logger:
+        @staticmethod
+        def is_cancel_requested():
+            return False
+
+    checked = _verify_registered_account_subscription(
+        account_id=1,
+        token="token",
+        config={"trial_proxy_pool": "http://trial.example:8080"},
+        run_item_id=1,
+        logger=Logger(),
+        registration={
+            "session_token": "same-session",
+            "cookies": "oai-did=device; cf_clearance=clearance",
+        },
+    )
+
+    assert calls[0]["session_token"] == "same-session"
+    assert calls[0]["cookies"] == "oai-did=device; cf_clearance=clearance"
+    assert checked["trial_eligible"] is False
+    assert checked["trial_state"] == "ineligible"
+    assert marked[0]["trial_eligible"] is False
 
 
 def test_subscription_verification_keeps_plan_when_trial_probe_is_unavailable(monkeypatch):

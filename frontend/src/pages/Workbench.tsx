@@ -2823,22 +2823,28 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const subscriptionResult = subscriptionResults[id] || persistedSubscriptionResult
                 const subscriptionErrorCode = String(subscriptionResult.error_code || subscriptionResult.subscription_check?.error_code || '').trim().toLowerCase()
                 const subscriptionAtInvalid = subscriptionErrorCode === 'unauthorized' || item.validity_status === 'invalid'
+                const subscriptionSucceeded = subscriptionResult.ok === true || subscriptionResult.status === 'succeeded'
+                const trialEligibility = item.trial_eligibility && typeof item.trial_eligibility === 'object' ? item.trial_eligibility : {}
+                const trialEligible = subscriptionResult.trial_eligible === true || trialEligibility.eligible === true
                 const subscriptionPlanRaw = String(subscriptionResult.plan || item.plan_name || item.plan_state || '').trim().toLowerCase()
                 const subscriptionPlanLabel = subscriptionPlanRaw === 'plus' || subscriptionPlanRaw === 'subscribed'
                   ? 'Plus'
                   : ['team', 'business', 'enterprise'].includes(subscriptionPlanRaw)
                     ? 'Team'
                     : subscriptionPlanRaw === 'free' || subscriptionPlanRaw === 'trial'
-                      ? 'Free'
+                      ? subscriptionSucceeded
+                        ? trialEligible
+                          ? text(language, 'Free（有试用）', 'Free (trial)')
+                          : text(language, 'Free（已验证，无试用）', 'Free (verified, no trial)')
+                        : 'Free'
                       : String(subscriptionResult.plan || item.plan_name || item.plan_state || 'unknown')
-                const subscriptionSucceeded = subscriptionResult.ok === true || subscriptionResult.status === 'succeeded'
-                const trialEligibility = item.trial_eligibility && typeof item.trial_eligibility === 'object' ? item.trial_eligibility : {}
-                const trialEligible = subscriptionResult.trial_eligible === true || trialEligibility.eligible === true
                 const accountPlanLabel = String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus'
                   ? 'Plus'
                   : trialEligible && (String(item.plan_state || '').toLowerCase() === 'free' || String(item.plan_name || '').toLowerCase() === 'free')
                     ? text(language, 'Free（有试用）', 'Free (trial)')
-                    : String(item.plan_state || 'Unknown')
+                    : subscriptionSucceeded && (String(item.plan_state || '').toLowerCase() === 'free' || String(item.plan_name || '').toLowerCase() === 'free')
+                      ? text(language, 'Free（已验证，无试用）', 'Free (verified, no trial)')
+                      : String(item.plan_state || 'Unknown')
                 const latestWorkflow = item.latest_workflow && typeof item.latest_workflow === 'object' ? item.latest_workflow : {}
                 const workflowStatus = getUpiWorkflowStatus(latestWorkflow.status)
                 const workflowLabel = latestWorkflow.label || text(language, workflowStatus.zh, workflowStatus.en)

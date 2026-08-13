@@ -50,7 +50,14 @@ def _load_vendor_subscription_status():
 
 def _test_access_token() -> str:
     payload = base64.urlsafe_b64encode(
-        json.dumps({"exp": 4102444800}).encode("utf-8")
+        json.dumps(
+            {
+                "exp": 4102444800,
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "account-test",
+                },
+            }
+        ).encode("utf-8")
     ).decode("ascii").rstrip("=")
     return f"header.{payload}.signature"
 
@@ -122,6 +129,8 @@ def test_trial_eligibility_collects_eligible_coupon_and_proxy(monkeypatch):
     result = subscription_status.probe_trial_eligibility(
         _test_access_token(),
         proxy="socks5h://proxy.example:10000",
+        session_token="session-token",
+        cookies="oai-did=device; cf_clearance=clearance",
     )
 
     assert result["ok"] is True
@@ -129,6 +138,8 @@ def test_trial_eligibility_collects_eligible_coupon_and_proxy(monkeypatch):
     assert result["offers"] == ["plus-1-month-free"]
     assert len(result["probes"]) == 3
     assert all(call["proxy"] == "socks5h://proxy.example:10000" for call in calls)
+    assert all(call["headers"]["Cookie"] == "oai-did=device; cf_clearance=clearance" for call in calls)
+    assert all(call["headers"]["ChatGPT-Account-Id"] == "account-test" for call in calls)
 
 
 def test_roxy_registration_captures_session_token_and_cookie_jar():

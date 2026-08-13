@@ -3345,6 +3345,10 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             traffic_summary["cache_hits"] = int((static_cache or {}).get("cache_hits") or 0)
             traffic_summary["cache_misses"] = int((static_cache or {}).get("cache_misses") or 0)
             traffic_summary["cache_saved_bytes"] = int((static_cache or {}).get("cache_saved_bytes") or 0)
+            traffic_summary["cache_refreshes"] = int((static_cache or {}).get("cache_refreshes") or 0)
+            traffic_summary["cache_refresh_bytes_planned"] = int(
+                (static_cache or {}).get("cache_refresh_bytes_planned") or 0
+            )
         if proxy_chain is not None and callable(getattr(proxy_chain, "traffic_totals", None)):
             proxy_traffic_summary = dict(proxy_chain.traffic_totals())
             proxy_traffic_summary["source"] = "proxy_chain"
@@ -3468,6 +3472,10 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             traffic_summary["cache_hits"] = int((static_cache or {}).get("cache_hits") or 0)
             traffic_summary["cache_misses"] = int((static_cache or {}).get("cache_misses") or 0)
             traffic_summary["cache_saved_bytes"] = int((static_cache or {}).get("cache_saved_bytes") or 0)
+            traffic_summary["cache_refreshes"] = int((static_cache or {}).get("cache_refreshes") or 0)
+            traffic_summary["cache_refresh_bytes_planned"] = int(
+                (static_cache or {}).get("cache_refresh_bytes_planned") or 0
+            )
             registration_extra["browser_traffic"] = traffic_summary
         if proxy_traffic_summary:
             proxy_traffic_summary["source"] = "proxy_chain"
