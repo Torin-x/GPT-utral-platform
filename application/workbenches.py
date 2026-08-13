@@ -1251,7 +1251,7 @@ class WorkbenchesService:
             action_id=action_id,
             action="session_refresh",
             status="succeeded",
-            message="省流无头重新登录完成，新的 AT 和 Session 已入库",
+            message="AT/Session 刷新完成，新的凭证已入库",
             details=details,
         )
         return {

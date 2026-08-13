@@ -192,28 +192,22 @@ def _create_chatgpt_account(
 
 def test_workbench_refresh_uses_rt_before_session_browser_and_persists_rotated_rt(monkeypatch):
     account_id = _create_chatgpt_account(refresh_token="old-rt", session_token="saved-session")
-    oauth_calls = []
     bridge_calls = []
 
-    class FakeManager:
-        def __init__(self, proxy_url=None):
-            oauth_calls.append(("manager", proxy_url))
+    def fake_bridge_run(operation, **kwargs):
+        bridge_calls.append((operation, kwargs))
+        assert operation == "chatgpt.session.refresh_http"
+        assert kwargs["input_data"]["strategy"] == "oauth_refresh_token"
+        return {
+            "session_refresh": {
+                "success": True,
+                "access_token": "new-at",
+                "refresh_token": "rotated-rt",
+                "driver": "oauth_refresh_token",
+            }
+        }
 
-        def refresh_by_oauth_token(self, refresh_token, client_id=None):
-            oauth_calls.append((refresh_token, client_id))
-            return TokenRefreshResult(
-                success=True,
-                access_token="new-at",
-                refresh_token="rotated-rt",
-            )
-
-    monkeypatch.setattr("platforms.chatgpt.token_refresh.TokenRefreshManager", FakeManager)
-    monkeypatch.setattr(
-        workbench_pipeline.legacy_engine_bridge,
-        "run",
-        lambda *args, **kwargs: bridge_calls.append((args, kwargs))
-        or (_ for _ in ()).throw(AssertionError("browser refresh should not run after RT succeeds")),
-    )
+    monkeypatch.setattr(workbench_pipeline.legacy_engine_bridge, "run", fake_bridge_run)
 
     refreshed = workbench_pipeline._refresh_chatgpt_session_headless(
         account_id=account_id,
@@ -225,11 +219,11 @@ def test_workbench_refresh_uses_rt_before_session_browser_and_persists_rotated_r
 
     assert refreshed["access_token"] == "new-at"
     assert refreshed["refresh_token"] == "rotated-rt"
-    assert oauth_calls == [
-        ("manager", "http://proxy.example:8080"),
-        ("old-rt", None),
-    ]
-    assert bridge_calls == []
+    assert len(bridge_calls) == 1
+    assert bridge_calls[0][1]["input_data"]["refresh_token"] == "old-rt"
+    assert bridge_calls[0][1]["input_data"]["proxy"] == (
+        "http://proxy.example:8080"
+    )
     with Session(db_module.engine) as session:
         graph = load_account_graphs(session, [account_id])[account_id]
     credentials = {
@@ -258,21 +252,22 @@ def test_workbench_refresh_persists_one_oauth_credential_generation(monkeypatch)
         "https://api.openai.com/auth": {"chatgpt_account_id": "acct-fresh"},
     })
 
-    class FakeManager:
-        def __init__(self, proxy_url=None):
-            self.proxy_url = proxy_url
+    def fake_bridge_run(operation, **kwargs):
+        assert operation == "chatgpt.session.refresh_http"
+        assert kwargs["input_data"]["strategy"] == "oauth_refresh_token"
+        return {
+            "session_refresh": {
+                "success": True,
+                "access_token": new_access_token,
+                "refresh_token": "rotated-rt",
+                "id_token": new_id_token,
+                "account_id": "acct-fresh",
+                "expires_at": "2030-03-17T17:46:40Z",
+                "driver": "oauth_refresh_token",
+            }
+        }
 
-        def refresh_by_oauth_token(self, refresh_token, client_id=None):
-            return TokenRefreshResult(
-                success=True,
-                access_token=new_access_token,
-                refresh_token="rotated-rt",
-                id_token=new_id_token,
-                account_id="acct-fresh",
-                expires_at=datetime.fromtimestamp(1_900_000_000, tz=timezone.utc),
-            )
-
-    monkeypatch.setattr("platforms.chatgpt.token_refresh.TokenRefreshManager", FakeManager)
+    monkeypatch.setattr(workbench_pipeline.legacy_engine_bridge, "run", fake_bridge_run)
 
     refreshed = workbench_pipeline._refresh_chatgpt_session_headless(
         account_id=account_id,
@@ -301,30 +296,33 @@ def test_workbench_refresh_persists_one_oauth_credential_generation(monkeypatch)
     assert credentials["expires_at"].startswith("2030-")
 
 
-def test_workbench_refresh_falls_back_to_session_browser_after_rt_failure(monkeypatch):
+def test_workbench_refresh_uses_fast_session_http_after_rt_failure(monkeypatch):
     account_id = _create_chatgpt_account(refresh_token="expired-rt", session_token="saved-session")
     calls = []
 
-    class FakeManager:
-        def __init__(self, proxy_url=None):
-            calls.append(("manager", proxy_url))
-
-        def refresh_by_oauth_token(self, refresh_token, client_id=None):
-            calls.append(("oauth", refresh_token, client_id))
-            return TokenRefreshResult(success=False, error_message="expired")
-
     def fake_bridge_run(operation, **kwargs):
-        calls.append((operation, kwargs["input_data"]["session_token"]))
+        calls.append((operation, kwargs))
+        assert operation == "chatgpt.session.refresh_http"
+        strategy = kwargs["input_data"]["strategy"]
+        if strategy == "oauth_refresh_token":
+            return {
+                "session_refresh": {
+                    "success": False,
+                    "error_code": "invalid_grant",
+                    "error_message": "expired",
+                }
+            }
+        assert strategy == "session_token_http"
         return {
             "session_refresh": {
+                "success": True,
                 "access_token": "session-at",
                 "session_token": "renewed-session",
                 "cookies": "cookie=renewed",
-                "driver": "session_token_browser",
+                "driver": "session_token_http",
             }
         }
 
-    monkeypatch.setattr("platforms.chatgpt.token_refresh.TokenRefreshManager", FakeManager)
     monkeypatch.setattr(workbench_pipeline.legacy_engine_bridge, "run", fake_bridge_run)
 
     refreshed = workbench_pipeline._refresh_chatgpt_session_headless(
@@ -336,11 +334,341 @@ def test_workbench_refresh_falls_back_to_session_browser_after_rt_failure(monkey
     )
 
     assert refreshed["access_token"] == "session-at"
-    assert calls == [
-        ("manager", "http://proxy.example:8080"),
-        ("oauth", "expired-rt", None),
-        ("chatgpt.session.refresh_from_token", "saved-session"),
+    assert refreshed["driver"] == "session_token_http"
+    assert [call[0] for call in calls] == [
+        "chatgpt.session.refresh_http",
+        "chatgpt.session.refresh_http",
     ]
+    assert calls[0][1]["input_data"] == {
+        "strategy": "oauth_refresh_token",
+        "refresh_token": "expired-rt",
+        "client_id": "",
+        "proxy": "http://proxy.example:8080",
+        "timeout_seconds": 12.0,
+    }
+    assert calls[1][1]["input_data"]["strategy"] == "session_token_http"
+    assert calls[1][1]["input_data"]["session_token"] == "saved-session"
+    assert calls[1][1]["input_data"]["timeout_seconds"] == 12.0
+
+
+def test_workbench_refresh_bounds_session_browser_before_headless_login(monkeypatch):
+    account_id = _create_chatgpt_account(
+        refresh_token="expired-rt",
+        session_token="saved-session",
+    )
+    calls = []
+
+    def fake_bridge_run(operation, **kwargs):
+        calls.append((operation, kwargs))
+        if operation == "chatgpt.session.refresh_http":
+            strategy = kwargs["input_data"]["strategy"]
+            return {
+                "session_refresh": {
+                    "success": False,
+                    "error_message": (
+                        "expired"
+                        if strategy == "oauth_refresh_token"
+                        else "session unavailable"
+                    ),
+                    "error_code": (
+                        "invalid_grant"
+                        if strategy == "oauth_refresh_token"
+                        else "http_403"
+                    ),
+                }
+            }
+        if operation == "chatgpt.session.refresh_from_token":
+            raise RuntimeError("saved session unavailable")
+        if operation == "email.pool-material":
+            return {"mailbox": {}}
+        assert operation == "chatgpt.session.refresh_headless"
+        return {
+            "session_refresh": {
+                "access_token": "headless-at",
+                "driver": "headless_login",
+            }
+        }
+
+    monkeypatch.setattr(workbench_pipeline.legacy_engine_bridge, "run", fake_bridge_run)
+
+    refreshed = workbench_pipeline._refresh_chatgpt_session_headless(
+        account_id=account_id,
+        email="refresh-flow@example.com",
+        config={
+            "registration_proxy_pool": (
+                "http://proxy-1.example:8080\nhttp://proxy-2.example:8080"
+            ),
+        },
+        run_item_id=0,
+        logger=_RefreshLogger(),
+    )
+
+    assert refreshed["access_token"] == "headless-at"
+    session_browser_calls = [
+        call for call in calls if call[0] == "chatgpt.session.refresh_from_token"
+    ]
+    assert len(session_browser_calls) == 1
+    assert session_browser_calls[0][1]["input_data"]["proxy"] == (
+        "http://proxy-1.example:8080"
+    )
+    assert session_browser_calls[0][1]["config"]["session_token_refresh_timeout"] == 35
+    refresh_calls = [call for call in calls if call[0].startswith("chatgpt.session.")]
+    assert refresh_calls[-1][0] == "chatgpt.session.refresh_headless"
+
+
+def test_workbench_refresh_does_not_rotate_invalid_refresh_token(monkeypatch):
+    account_id = _create_chatgpt_account(refresh_token="invalid-rt")
+    calls = []
+
+    def fake_bridge_run(operation, **kwargs):
+        calls.append((operation, kwargs))
+        if operation == "chatgpt.session.refresh_http":
+            return {
+                "session_refresh": {
+                    "success": False,
+                    "error_code": "invalid_grant",
+                    "error_message": "refresh token expired",
+                }
+            }
+        if operation == "email.pool-material":
+            return {"mailbox": {}}
+        assert operation == "chatgpt.session.refresh_headless"
+        return {
+            "session_refresh": {
+                "access_token": "headless-at",
+                "driver": "headless_login",
+            }
+        }
+
+    monkeypatch.setattr(workbench_pipeline.legacy_engine_bridge, "run", fake_bridge_run)
+
+    refreshed = workbench_pipeline._refresh_chatgpt_session_headless(
+        account_id=account_id,
+        email="refresh-flow@example.com",
+        config={
+            "registration_proxy_pool": (
+                "http://proxy-1.example:8080\nhttp://proxy-2.example:8080"
+            ),
+        },
+        run_item_id=0,
+        logger=_RefreshLogger(),
+    )
+
+    assert refreshed["access_token"] == "headless-at"
+    oauth_calls = [
+        call
+        for call in calls
+        if call[0] == "chatgpt.session.refresh_http"
+        and call[1]["input_data"]["strategy"] == "oauth_refresh_token"
+    ]
+    assert len(oauth_calls) == 1
+    assert oauth_calls[0][1]["input_data"]["proxy"] == (
+        "http://proxy-1.example:8080"
+    )
+
+
+def test_workbench_refresh_rotates_proxy_for_oauth_transport_error(monkeypatch):
+    account_id = _create_chatgpt_account(refresh_token="saved-rt")
+    calls = []
+
+    def fake_bridge_run(operation, **kwargs):
+        calls.append((operation, kwargs))
+        if operation == "chatgpt.session.refresh_http":
+            proxy = kwargs["input_data"]["proxy"]
+            if proxy == "http://proxy-1.example:8080":
+                return {
+                    "session_refresh": {
+                        "success": False,
+                        "error_code": "proxy_connect",
+                        "error_message": "proxy unavailable",
+                    }
+                }
+            return {
+                "session_refresh": {
+                    "success": True,
+                    "access_token": "oauth-at",
+                    "refresh_token": "rotated-rt",
+                    "driver": "oauth_refresh_token",
+                }
+            }
+        raise AssertionError("fallback should not run after OAuth transport retry succeeds")
+
+    monkeypatch.setattr(workbench_pipeline.legacy_engine_bridge, "run", fake_bridge_run)
+
+    refreshed = workbench_pipeline._refresh_chatgpt_session_headless(
+        account_id=account_id,
+        email="refresh-flow@example.com",
+        config={
+            "registration_proxy_pool": (
+                "http://proxy-1.example:8080\nhttp://proxy-2.example:8080"
+            ),
+        },
+        run_item_id=0,
+        logger=_RefreshLogger(),
+    )
+
+    assert refreshed["access_token"] == "oauth-at"
+    assert [
+        call[1]["input_data"]["proxy"]
+        for call in calls
+        if call[0] == "chatgpt.session.refresh_http"
+    ] == [
+        "http://proxy-1.example:8080",
+        "http://proxy-2.example:8080",
+    ]
+
+
+def test_workbench_oauth_proxy_retries_share_one_timeout_budget(monkeypatch):
+    account_id = _create_chatgpt_account(refresh_token="saved-rt")
+    clock = {"now": 100.0}
+    timeouts = []
+
+    def fake_bridge_run(operation, **kwargs):
+        assert operation == "chatgpt.session.refresh_http"
+        timeouts.append(kwargs["input_data"]["timeout_seconds"])
+        if len(timeouts) == 1:
+            clock["now"] += 7.0
+            return {
+                "session_refresh": {
+                    "success": False,
+                    "error_code": "proxy_connect",
+                    "error_message": "proxy unavailable",
+                }
+            }
+        return {
+            "session_refresh": {
+                "success": True,
+                "access_token": "oauth-at",
+                "refresh_token": "rotated-rt",
+                "driver": "oauth_refresh_token",
+            }
+        }
+
+    monkeypatch.setattr(workbench_pipeline.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(workbench_pipeline.legacy_engine_bridge, "run", fake_bridge_run)
+
+    refreshed = workbench_pipeline._refresh_chatgpt_session_headless(
+        account_id=account_id,
+        email="refresh-flow@example.com",
+        config={
+            "registration_proxy_pool": (
+                "http://proxy-1.example:8080\nhttp://proxy-2.example:8080"
+            ),
+        },
+        run_item_id=0,
+        logger=_RefreshLogger(),
+    )
+
+    assert refreshed["access_token"] == "oauth-at"
+    assert timeouts == [12.0, 5.0]
+
+
+def test_workbench_refresh_does_not_rotate_on_bridge_internal_error(monkeypatch):
+    account_id = _create_chatgpt_account(refresh_token="saved-rt")
+    calls = []
+
+    def fake_bridge_run(operation, **kwargs):
+        calls.append((operation, kwargs))
+        if operation == "chatgpt.session.refresh_http":
+            raise RuntimeError("worker returned malformed refresh result")
+        if operation == "email.pool-material":
+            return {"mailbox": {}}
+        assert operation == "chatgpt.session.refresh_headless"
+        return {
+            "session_refresh": {
+                "access_token": "headless-at",
+                "driver": "headless_login",
+            }
+        }
+
+    monkeypatch.setattr(workbench_pipeline.legacy_engine_bridge, "run", fake_bridge_run)
+
+    refreshed = workbench_pipeline._refresh_chatgpt_session_headless(
+        account_id=account_id,
+        email="refresh-flow@example.com",
+        config={
+            "registration_proxy_pool": (
+                "http://proxy-1.example:8080\nhttp://proxy-2.example:8080"
+            ),
+        },
+        run_item_id=0,
+        logger=_RefreshLogger(),
+    )
+
+    assert refreshed["access_token"] == "headless-at"
+    oauth_calls = [
+        call
+        for call in calls
+        if call[0] == "chatgpt.session.refresh_http"
+    ]
+    assert len(oauth_calls) == 1
+
+
+def test_workbench_session_browser_reuses_last_reachable_proxy(monkeypatch):
+    account_id = _create_chatgpt_account(
+        refresh_token="invalid-rt",
+        session_token="saved-session",
+    )
+    calls = []
+
+    def fake_bridge_run(operation, **kwargs):
+        calls.append((operation, kwargs))
+        if operation == "chatgpt.session.refresh_http":
+            strategy = kwargs["input_data"]["strategy"]
+            proxy = kwargs["input_data"]["proxy"]
+            if strategy == "oauth_refresh_token":
+                return {
+                    "session_refresh": {
+                        "success": False,
+                        "error_code": "invalid_grant",
+                        "error_message": "refresh token expired",
+                    }
+                }
+            if proxy == "http://proxy-1.example:8080":
+                return {
+                    "session_refresh": {
+                        "success": False,
+                        "error_code": "proxy_connect",
+                        "error_message": "proxy unavailable",
+                    }
+                }
+            return {
+                "session_refresh": {
+                    "success": False,
+                    "error_code": "http_403",
+                    "error_message": "session rejected",
+                }
+            }
+        if operation == "chatgpt.session.refresh_from_token":
+            return {
+                "session_refresh": {
+                    "access_token": "browser-at",
+                    "driver": "session_token_browser",
+                }
+            }
+        raise AssertionError("headless login should not run")
+
+    monkeypatch.setattr(workbench_pipeline.legacy_engine_bridge, "run", fake_bridge_run)
+
+    refreshed = workbench_pipeline._refresh_chatgpt_session_headless(
+        account_id=account_id,
+        email="refresh-flow@example.com",
+        config={
+            "registration_proxy_pool": (
+                "http://proxy-1.example:8080\nhttp://proxy-2.example:8080"
+            ),
+        },
+        run_item_id=0,
+        logger=_RefreshLogger(),
+    )
+
+    assert refreshed["access_token"] == "browser-at"
+    browser_call = next(
+        call for call in calls if call[0] == "chatgpt.session.refresh_from_token"
+    )
+    assert browser_call[1]["input_data"]["proxy"] == (
+        "http://proxy-2.example:8080"
+    )
 
 
 def test_account_state_refresh_uses_rt_before_session(monkeypatch):

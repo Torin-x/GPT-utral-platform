@@ -52,11 +52,76 @@ def account_id_from_token(token: str) -> str:
     return ""
 
 
+def email_from_token(token: str) -> str:
+    payload = _decode_jwt_payload(token)
+    profile = payload.get("https://api.openai.com/profile", {})
+    if isinstance(profile, dict) and profile.get("email"):
+        return str(profile["email"]).strip()
+    return str(payload.get("email") or "").strip()
+
+
 def _token_expiration(token: str) -> Optional[datetime]:
     value = _decode_jwt_payload(token).get("exp")
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
         return datetime.fromtimestamp(value, tz=timezone.utc)
     return None
+
+
+def _parse_cookie_header(value: str) -> dict[str, str]:
+    cookies: dict[str, str] = {}
+    for raw_part in str(value or "").split(";"):
+        name, separator, cookie_value = raw_part.strip().partition("=")
+        if separator and name and cookie_value:
+            cookies[name] = cookie_value
+    return cookies
+
+
+def _session_token_from_cookies(cookies: dict[str, str]) -> str:
+    direct = str(
+        cookies.get("__Secure-next-auth.session-token")
+        or cookies.get("__Secure-authjs.session-token")
+        or ""
+    ).strip()
+    if direct:
+        return direct
+    for prefix in (
+        "__Secure-next-auth.session-token.",
+        "__Secure-authjs.session-token.",
+    ):
+        chunks = sorted(
+            (
+                (int(name[len(prefix):]), value)
+                for name, value in cookies.items()
+                if name.startswith(prefix) and name[len(prefix):].isdigit()
+            ),
+            key=lambda item: item[0],
+        )
+        if chunks:
+            return "".join(value for _, value in chunks)
+    return ""
+
+
+def _transport_error_code(error: Exception) -> str:
+    text = str(error or "").lower()
+    if "proxy connect" in text or "tunnel" in text or "could not connect to proxy" in text:
+        return "proxy_connect"
+    if "timed out" in text or "timeout" in text:
+        return "timeout"
+    if any(
+        marker in text
+        for marker in (
+            "failed to connect",
+            "could not resolve",
+            "name resolution",
+            "connection reset",
+            "connection refused",
+            "recv failure",
+            "send failure",
+            "ssl connect error",
+        )
+    ):
+        return "transport_error"
+    return "invalid_response"
 
 
 @dataclass
@@ -69,6 +134,13 @@ class TokenRefreshResult:
     error_message: str = ""
     id_token: str = ""
     account_id: str = ""
+    email: str = ""
+    session: str = ""
+    session_token: str = ""
+    cookies: str = ""
+    driver: str = ""
+    error_code: str = ""
+    status_code: Optional[int] = None
 
 
 class TokenRefreshManager:
@@ -100,7 +172,13 @@ class TokenRefreshManager:
         session = cffi_requests.Session(impersonate="chrome120", proxy=self.proxy_url)
         return session
 
-    def refresh_by_session_token(self, session_token: str) -> TokenRefreshResult:
+    def refresh_by_session_token(
+        self,
+        session_token: str,
+        cookies: str = "",
+        *,
+        timeout_seconds: float = 30,
+    ) -> TokenRefreshResult:
         """
         使用 Session Token 刷新
 
@@ -115,13 +193,11 @@ class TokenRefreshManager:
         try:
             session = self._create_session()
 
-            # 设置会话 Cookie
-            session.cookies.set(
-                "__Secure-next-auth.session-token",
-                session_token,
-                domain=".chatgpt.com",
-                path="/"
-            )
+            cookie_map = _parse_cookie_header(cookies)
+            if session_token and not _session_token_from_cookies(cookie_map):
+                cookie_map["__Secure-next-auth.session-token"] = session_token
+            for name, value in cookie_map.items():
+                session.cookies.set(name, value, domain=".chatgpt.com", path="/")
 
             # 请求会话端点
             response = session.get(
@@ -130,11 +206,13 @@ class TokenRefreshManager:
                     "accept": "application/json",
                     "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
                 },
-                timeout=30
+                timeout=max(1.0, float(timeout_seconds or 30))
             )
 
             if response.status_code != 200:
                 result.error_message = f"Session token 刷新失败: HTTP {response.status_code}"
+                result.error_code = f"http_{response.status_code}"
+                result.status_code = int(response.status_code)
                 logger.warning(result.error_message)
                 return result
 
@@ -144,6 +222,7 @@ class TokenRefreshManager:
             access_token = data.get("accessToken")
             if not access_token:
                 result.error_message = "Session token 刷新失败: 未找到 accessToken"
+                result.error_code = "missing_access_token"
                 logger.warning(result.error_message)
                 return result
 
@@ -159,28 +238,54 @@ class TokenRefreshManager:
                         expires_at = expires_at.replace(tzinfo=timezone.utc)
                     else:
                         expires_at = expires_at.astimezone(timezone.utc)
-                except:
+                except (TypeError, ValueError):
                     pass
             id_token = str(data.get("id_token") or data.get("idToken") or access_token).strip()
+            response_cookies = dict(cookie_map)
+            get_dict = getattr(session.cookies, "get_dict", None)
+            if callable(get_dict):
+                try:
+                    response_cookies.update(
+                        {
+                            str(name): str(value)
+                            for name, value in dict(get_dict()).items()
+                            if str(name) and str(value)
+                        }
+                    )
+                except Exception:
+                    pass
 
             result.success = True
             result.access_token = access_token
             result.id_token = id_token
             result.account_id = account_id_from_token(access_token)
+            user = data.get("user") if isinstance(data.get("user"), dict) else {}
+            result.email = str(user.get("email") or email_from_token(access_token)).strip()
             result.expires_at = expires_at or _token_expiration(access_token)
+            result.session = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+            result.session_token = (
+                _session_token_from_cookies(response_cookies) or session_token
+            )
+            result.cookies = "; ".join(
+                f"{name}={value}" for name, value in response_cookies.items()
+            )
+            result.driver = "session_token_http"
 
             logger.info(f"Session token 刷新成功，过期时间: {expires_at}")
             return result
 
         except Exception as e:
             result.error_message = f"Session token 刷新异常: {str(e)}"
+            result.error_code = _transport_error_code(e)
             logger.error(result.error_message)
             return result
 
     def refresh_by_oauth_token(
         self,
         refresh_token: str,
-        client_id: Optional[str] = None
+        client_id: Optional[str] = None,
+        *,
+        timeout_seconds: float = 30,
     ) -> TokenRefreshResult:
         """
         使用 OAuth Refresh Token 刷新
@@ -215,11 +320,36 @@ class TokenRefreshManager:
                     "accept": "application/json"
                 },
                 data=token_data,
-                timeout=30
+                timeout=max(1.0, float(timeout_seconds or 30))
             )
 
             if response.status_code != 200:
-                result.error_message = f"OAuth token 刷新失败: HTTP {response.status_code}"
+                try:
+                    error_payload = response.json()
+                except Exception:
+                    error_payload = {}
+                if not isinstance(error_payload, dict):
+                    error_payload = {}
+                error_code = str(
+                    error_payload.get("error")
+                    or error_payload.get("code")
+                    or f"http_{response.status_code}"
+                ).strip()
+                error_description = str(
+                    error_payload.get("error_description")
+                    or error_payload.get("message")
+                    or ""
+                ).strip()
+                result.error_code = error_code
+                result.status_code = int(response.status_code)
+                result.error_message = (
+                    f"OAuth token 刷新失败: HTTP {response.status_code}"
+                    + (
+                        f" ({error_code}: {error_description})"
+                        if error_description
+                        else f" ({error_code})"
+                    )
+                )
                 logger.warning(f"{result.error_message}, 响应: {response.text[:200]}")
                 return result
 
@@ -237,6 +367,7 @@ class TokenRefreshManager:
 
             if not access_token:
                 result.error_message = "OAuth token 刷新失败: 未找到 access_token"
+                result.error_code = "missing_access_token"
                 logger.warning(result.error_message)
                 return result
 
@@ -252,13 +383,16 @@ class TokenRefreshManager:
                 or account_id_from_token(id_token)
                 or account_id_from_token(access_token)
             )
+            result.email = email_from_token(id_token) or email_from_token(access_token)
             result.expires_at = _token_expiration(access_token) or expires_at
+            result.driver = "oauth_refresh_token"
 
             logger.info(f"OAuth token 刷新成功，过期时间: {expires_at}")
             return result
 
         except Exception as e:
             result.error_message = f"OAuth token 刷新异常: {str(e)}"
+            result.error_code = _transport_error_code(e)
             logger.error(result.error_message)
             return result
 

@@ -1244,20 +1244,21 @@ def test_session_refresh_prefers_saved_session_token_before_login(monkeypatch):
 
     def fake_bridge_run(operation, **kwargs):
         bridge_calls.append((operation, kwargs))
-        assert operation == "chatgpt.session.refresh_from_token"
+        assert operation == "chatgpt.session.refresh_http"
+        assert kwargs["input_data"]["strategy"] == "session_token_http"
         assert kwargs["input_data"]["session_token"] == "saved-session-token"
         assert kwargs["input_data"]["cookies"] == "oai-did=saved-device"
         return {
             "ok": True,
             "session_refresh": {
+                "success": True,
                 "access_token": new_token,
                 "session": '{"accessToken":"new"}',
                 "session_token": "renewed-session-token",
                 "cookies": "oai-did=renewed-device",
-                "driver": "session_token_browser",
+                "driver": "session_token_http",
                 "extra": {
-                    "registration_driver": "session_token_browser",
-                    "storage_state": {"cookies": []},
+                    "registration_driver": "session_token_http",
                 },
             },
         }
@@ -1281,9 +1282,9 @@ def test_session_refresh_prefers_saved_session_token_before_login(monkeypatch):
     )
 
     assert [item[0] for item in bridge_calls] == [
-        "chatgpt.session.refresh_from_token"
+        "chatgpt.session.refresh_http"
     ]
-    assert refreshed["driver"] == "session_token_browser"
+    assert refreshed["driver"] == "session_token_http"
     with Session(db_module.engine) as session:
         graph = load_account_graphs(session, [account_id])[account_id]
         credentials = {
@@ -1293,7 +1294,7 @@ def test_session_refresh_prefers_saved_session_token_before_login(monkeypatch):
         }
         assert credentials["session_token"] == "renewed-session-token"
         assert graph["overview"]["legacy_extra"]["session_refresh_driver"] == (
-            "session_token_browser"
+            "session_token_http"
         )
 
 

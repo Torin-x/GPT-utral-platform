@@ -3093,6 +3093,136 @@ def run_headless_session_refresh(request: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "session_refresh": refreshed}
 
 
+def _token_refresh_error_code(error: Exception) -> str:
+    text = str(error or "").lower()
+    if "timed out" in text or "timeout" in text:
+        return "timeout"
+    if any(
+        marker in text
+        for marker in (
+            "proxy",
+            "tunnel",
+            "connection failed",
+            "connection reset",
+            "could not connect",
+            "could not resolve",
+            "name resolution",
+        )
+    ):
+        return "proxy_connect"
+    return "internal_error"
+
+
+def _token_refresh_payload(result: Any, *, proxy: str, strategy: str) -> dict[str, Any]:
+    expires_at = getattr(result, "expires_at", None)
+    if hasattr(expires_at, "isoformat"):
+        expires_at = expires_at.isoformat().replace("+00:00", "Z")
+    driver = str(getattr(result, "driver", "") or strategy).strip()
+    return {
+        "success": bool(getattr(result, "success", False)),
+        "access_token": str(getattr(result, "access_token", "") or "").strip(),
+        "refresh_token": str(getattr(result, "refresh_token", "") or "").strip(),
+        "id_token": str(getattr(result, "id_token", "") or "").strip(),
+        "account_id": str(getattr(result, "account_id", "") or "").strip(),
+        "email": str(getattr(result, "email", "") or "").strip(),
+        "expires_at": expires_at or "",
+        "session": str(getattr(result, "session", "") or "").strip(),
+        "session_token": str(getattr(result, "session_token", "") or "").strip(),
+        "cookies": str(getattr(result, "cookies", "") or "").strip(),
+        "driver": driver,
+        "proxy_used": proxy,
+        "error_message": str(getattr(result, "error_message", "") or "").strip(),
+        "error_code": str(getattr(result, "error_code", "") or "").strip(),
+        "status_code": getattr(result, "status_code", None),
+        "extra": {"registration_driver": driver},
+    }
+
+
+def run_http_session_refresh(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    strategy = str(data.get("strategy") or "").strip().lower()
+    if strategy not in {"oauth_refresh_token", "session_token_http"}:
+        raise ValueError(f"不支持的快速 AT 刷新方式: {strategy or '-'}")
+
+    proxy = str(data.get("proxy") or "").strip()
+    if not proxy:
+        raise ValueError("快速 AT 刷新需要账号代理")
+
+    try:
+        timeout_seconds = max(
+            1.0,
+            min(60.0, float(data.get("timeout_seconds") or 12.0)),
+        )
+    except (TypeError, ValueError):
+        timeout_seconds = 12.0
+
+    emit(
+        "progress",
+        stage="session_refresh_http",
+        message=(
+            "正在通过 Refresh Token 快速刷新 AT"
+            if strategy == "oauth_refresh_token"
+            else "正在通过 Session Token/Cookie 快速刷新 AT"
+        ),
+        strategy=strategy,
+    )
+    from core.proxy_chain import BrowserProxyChain
+    from platforms.chatgpt.token_refresh import TokenRefreshManager, TokenRefreshResult
+
+    local_proxy = str(config.get("local_proxy") or "").strip()
+    proxy_chain = BrowserProxyChain(
+        upstream_proxy=proxy,
+        clash_proxy=local_proxy,
+    )
+    try:
+        request_proxy = proxy_chain.start()
+        manager = TokenRefreshManager(proxy_url=request_proxy)
+        if strategy == "oauth_refresh_token":
+            result = manager.refresh_by_oauth_token(
+                refresh_token=str(data.get("refresh_token") or "").strip(),
+                client_id=str(data.get("client_id") or "").strip() or None,
+                timeout_seconds=timeout_seconds,
+            )
+        else:
+            result = manager.refresh_by_session_token(
+                session_token=str(data.get("session_token") or "").strip(),
+                cookies=str(data.get("cookies") or "").strip(),
+                timeout_seconds=timeout_seconds,
+            )
+    except Exception as exc:
+        result = TokenRefreshResult(
+            success=False,
+            error_message=f"快速 AT 刷新异常: {safe_message(exc)}",
+            error_code=_token_refresh_error_code(exc),
+        )
+    finally:
+        proxy_chain.close()
+
+    payload = _token_refresh_payload(result, proxy=proxy, strategy=strategy)
+    if payload["success"] and strategy == "session_token_http":
+        expected_email = str(data.get("expected_email") or "").strip()
+        expected_account_id = str(data.get("expected_account_id") or "").strip()
+        actual_email = str(payload.get("email") or "").strip()
+        actual_account_id = str(payload.get("account_id") or "").strip()
+        if expected_email and expected_email.lower() != actual_email.lower():
+            payload.update(
+                success=False,
+                access_token="",
+                error_code="identity_mismatch",
+                error_message="Session Token/Cookie 返回了不同邮箱的账号",
+            )
+        elif expected_account_id and expected_account_id != actual_account_id:
+            payload.update(
+                success=False,
+                access_token="",
+                error_code="identity_mismatch",
+                error_message="Session Token/Cookie 返回了不同的 ChatGPT account_id",
+            )
+
+    return {"ok": bool(payload["success"]), "session_refresh": payload}
+
+
 def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
     data = dict(request.get("input") or {})
     config = dict(request.get("config") or {})
@@ -3121,6 +3251,7 @@ def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
     browser_proxy = proxy_chain.start()
     browser = None
     playwright = None
+    deadline = time.monotonic() + timeout_seconds
     try:
         playwright = sync_playwright().start()
         launch_options: dict[str, Any] = {
@@ -3136,11 +3267,23 @@ def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
         channel = str(config.get("headless_browser_channel") or "chrome").strip()
         if channel:
             launch_options["channel"] = channel
+        launch_options["timeout"] = max(
+            1000,
+            int((deadline - time.monotonic()) * 1000),
+        )
         try:
             browser = playwright.chromium.launch(**launch_options)
         except Exception:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Session Token 浏览器续签启动超时")
             launch_options.pop("channel", None)
+            launch_options["timeout"] = max(
+                1000,
+                int((deadline - time.monotonic()) * 1000),
+            )
             browser = playwright.chromium.launch(**launch_options)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Session Token 浏览器续签启动超时")
         context = browser.new_context(service_workers="block")
         context.route(
             re.compile(r"\.(?:png|jpe?g|gif|webp|svg|woff2?|ttf|mp4)(?:\?|$)", re.I),
@@ -3148,7 +3291,7 @@ def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
         )
         context.add_cookies(cookies)
         page = context.new_page()
-        timeout_ms = timeout_seconds * 1000
+        timeout_ms = max(1000, int((deadline - time.monotonic()) * 1000))
         page.set_default_timeout(timeout_ms)
         page.set_default_navigation_timeout(timeout_ms)
         emit(
@@ -3158,22 +3301,31 @@ def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
         )
         page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=timeout_ms)
 
-        deadline = time.monotonic() + timeout_seconds
         session_info: dict[str, Any] = {}
         last_status = 0
         while time.monotonic() < deadline:
             if _CANCEL_REQUESTED.is_set():
                 raise RuntimeError("Session Token 浏览器续签已取消")
+            remaining_ms = max(1000, int((deadline - time.monotonic()) * 1000))
+            page.set_default_timeout(remaining_ms)
             response = page.evaluate(
-                """async () => {
+                """async ({timeoutMs}) => {
+                    const controller = new AbortController();
+                    const timer = setTimeout(() => controller.abort(), timeoutMs);
                     try {
-                      const response = await fetch('/api/auth/session', {credentials: 'include'});
+                      const response = await fetch('/api/auth/session', {
+                        credentials: 'include',
+                        signal: controller.signal,
+                      });
                       const text = await response.text();
                       return {status: response.status, text};
                     } catch (error) {
                       return {status: 0, text: String(error)};
+                    } finally {
+                      clearTimeout(timer);
                     }
-                }"""
+                }""",
+                {"timeoutMs": remaining_ms},
             )
             last_status = int((response or {}).get("status") or 0)
             try:
@@ -3183,7 +3335,9 @@ def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
             if isinstance(payload, dict) and str(payload.get("accessToken") or "").strip():
                 session_info = payload
                 break
-            time.sleep(2)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(2.0, remaining))
         if not session_info:
             raise RuntimeError(
                 f"旧 Session Token/Cookie 未返回新的 AT，session_status={last_status or 'unknown'}"
@@ -3932,6 +4086,7 @@ OPERATIONS = {
     "register.headless": run_register,
     "register.roxy": run_register,
     "register.cloak": run_register,
+    "chatgpt.session.refresh_http": run_http_session_refresh,
     "chatgpt.session.refresh_from_token": run_session_refresh_from_token,
     "chatgpt.session.refresh_headless": run_headless_session_refresh,
 }
