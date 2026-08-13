@@ -649,22 +649,101 @@ def _refresh_chatgpt_session_headless(
         or registration.get("session")
         or ""
     ).strip()
+    registration_extra = dict(registration.get("extra") or {})
+    refresh_token = str(
+        platform_credentials.get("refresh_token")
+        or platform_credentials.get("refreshToken")
+        or registration.get("refresh_token")
+        or registration.get("refreshToken")
+        or registration_extra.get("refresh_token")
+        or registration_extra.get("refreshToken")
+        or ""
+    ).strip()
+    client_id = str(
+        platform_credentials.get("client_id")
+        or platform_credentials.get("clientId")
+        or registration.get("client_id")
+        or registration.get("clientId")
+        or registration_extra.get("client_id")
+        or registration_extra.get("clientId")
+        or ""
+    ).strip()
     expected_account_id = ""
     parsed_previous = parse_credentials(previous_token)
     if parsed_previous:
         expected_account_id = str(parsed_previous[0].account_id or "")
 
     refreshed: dict[str, Any] = {}
+    oauth_refresh_errors: list[str] = []
     token_refresh_errors: list[str] = []
-    if session_token or cookies:
+    if refresh_token:
         logger.log(
-            "检测到旧 Session Token/Cookie，优先通过浏览器续签新的 AT",
+            "检测到 Refresh Token，优先通过 OAuth 刷新新的 AT",
             event_type="state",
             detail={
                 "stage": "session_refresh",
                 "run_item_id": run_item_id,
                 "account_id": normalized_account_id,
-                "strategy": "session_token_browser",
+                "strategy": "oauth_refresh_token",
+                "attempt_limit": proxy_attempt_limit,
+            },
+        )
+        for candidate in proxy_candidates:
+            try:
+                from platforms.chatgpt.token_refresh import TokenRefreshManager
+
+                result = TokenRefreshManager(proxy_url=candidate).refresh_by_oauth_token(
+                    refresh_token=refresh_token,
+                    client_id=client_id or None,
+                )
+                token = str(result.access_token or "").strip()
+                if result.success and token:
+                    selected_proxy = candidate
+                    refreshed = {
+                        "access_token": token,
+                        "refresh_token": str(result.refresh_token or refresh_token).strip(),
+                        "id_token": str(result.id_token or token).strip(),
+                        "account_id": str(result.account_id or "").strip(),
+                        "expires_at": result.expires_at,
+                        "session": previous_session,
+                        "session_token": session_token,
+                        "cookies": cookies,
+                        "driver": "oauth_refresh_token",
+                        "proxy_used": candidate,
+                        "extra": {"registration_driver": "oauth_refresh_token"},
+                    }
+                    break
+                oauth_refresh_errors.append(
+                    str(result.error_message or "OAuth Refresh Token did not return an Access Token")[:1000]
+                )
+            except Exception as exc:
+                oauth_refresh_errors.append(f"{type(exc).__name__}: {exc}"[:1000])
+                if should_cancel and should_cancel():
+                    raise
+
+        if not refreshed:
+            logger.log(
+                "OAuth Refresh Token 刷新未成功，继续尝试其他 AT 获取方式",
+                level="warning",
+                event_type="state",
+                detail={
+                    "stage": "session_refresh_fallback",
+                    "run_item_id": run_item_id,
+                    "account_id": normalized_account_id,
+                    "strategy": "oauth_refresh_token_fallback",
+                    "attempts": len(oauth_refresh_errors),
+                },
+            )
+
+    if not refreshed and (session_token or cookies):
+        logger.log(
+            "检测到旧 Session Token/Cookie，继续通过浏览器续签新的 AT",
+            event_type="state",
+            detail={
+                "stage": "session_refresh",
+                "run_item_id": run_item_id,
+                "account_id": normalized_account_id,
+                "strategy": "session_token_browser_fallback",
                 "attempt_limit": proxy_attempt_limit,
             },
         )
@@ -788,6 +867,12 @@ def _refresh_chatgpt_session_headless(
     token = str(refreshed.get("access_token") or "").strip()
     if not token:
         raise RuntimeError("省流无头重新登录完成，但没有取得新的 Access Token")
+    refreshed_refresh_token = str(
+        refreshed.get("refresh_token") or refresh_token or ""
+    ).strip()
+    refreshed_id_token = str(
+        refreshed.get("id_token") or refreshed.get("idToken") or token
+    ).strip()
     session_json = str(refreshed.get("session") or "").strip()
     session_token = str(refreshed.get("session_token") or "").strip()
     cookies = str(refreshed.get("cookies") or "").strip()
@@ -827,12 +912,26 @@ def _refresh_chatgpt_session_headless(
         )
         parsed = parse_credentials(token)
         claims = parsed[0] if parsed else None
+        refreshed_account_id = str(
+            refreshed.get("account_id")
+            or (claims.account_id if claims else "")
+            or (claims.subject if claims else "")
+            or ""
+        ).strip()
+        expires_at = refreshed.get("expires_at")
+        if isinstance(expires_at, datetime):
+            expires_at = expires_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        elif not expires_at and claims and claims.expires_at:
+            expires_at = datetime.fromtimestamp(
+                claims.expires_at,
+                tz=timezone.utc,
+            ).isoformat().replace("+00:00", "Z")
         with Session(engine) as session:
             model = session.get(AccountModel, normalized_account_id)
             if not model:
                 raise RuntimeError("重新登录完成后账号记录已不存在")
-            if claims:
-                model.user_id = claims.account_id or claims.subject or model.user_id
+            if refreshed_account_id:
+                model.user_id = refreshed_account_id
             model.updated_at = _utcnow()
             patch_account_graph(
                 session,
@@ -844,6 +943,10 @@ def _refresh_chatgpt_session_headless(
                     "session": session_json,
                     "session_token": session_token,
                     "cookies": cookies,
+                    "refresh_token": refreshed_refresh_token,
+                    "id_token": refreshed_id_token,
+                    "account_id": refreshed_account_id,
+                    "expires_at": expires_at,
                 },
             )
             session.add(model)
@@ -859,11 +962,30 @@ def _refresh_chatgpt_session_headless(
             "token_changed": bool(previous_token and previous_token != token),
         },
     )
+    parsed_final = parse_credentials(token)
+    final_account_id = str(
+        refreshed.get("account_id")
+        or (parsed_final[0].account_id if parsed_final else "")
+        or (parsed_final[0].subject if parsed_final else "")
+        or ""
+    ).strip()
+    final_expires_at = refreshed.get("expires_at")
+    if isinstance(final_expires_at, datetime):
+        final_expires_at = final_expires_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    elif not final_expires_at and parsed_final and parsed_final[0].expires_at:
+        final_expires_at = datetime.fromtimestamp(
+            parsed_final[0].expires_at,
+            tz=timezone.utc,
+        ).isoformat().replace("+00:00", "Z")
     return {
         "access_token": token,
         "session": session_json,
         "session_token": session_token,
         "cookies": cookies,
+        "refresh_token": refreshed_refresh_token,
+        "id_token": refreshed_id_token,
+        "account_id": final_account_id,
+        "expires_at": str(final_expires_at or ""),
         "email": email,
         "proxy_used": selected_proxy,
         "refreshed_at": refreshed_at,

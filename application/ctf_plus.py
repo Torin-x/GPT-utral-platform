@@ -499,6 +499,25 @@ class CtfPlusAccountsService:
             }.items()
             if value
         }
+        access_token = str(credential_updates.get("access_token") or "").strip()
+        expires_at = str(
+            payload.get("expires_at")
+            or payload.get("expired")
+            or ""
+        ).strip()
+        if expires_at:
+            credential_updates["expires_at"] = expires_at
+        if access_token and not credential_updates.get("id_token"):
+            credential_updates["id_token"] = access_token
+        if access_token and not credential_updates.get("account_id"):
+            try:
+                from platforms.chatgpt.token_refresh import account_id_from_token
+
+                derived_account_id = account_id_from_token(access_token)
+            except Exception:
+                derived_account_id = ""
+            if derived_account_id:
+                credential_updates["account_id"] = derived_account_id
         if not credential_updates:
             raise ValueError("callback url did not contain usable tokens")
         codex_overview = dict((account.overview or {}).get("codex_oauth") or {})

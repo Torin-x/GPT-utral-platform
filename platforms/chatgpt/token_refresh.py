@@ -3,6 +3,7 @@ Token 刷新模块
 支持 Session Token 和 OAuth Refresh Token 两种刷新方式
 """
 
+import base64
 import logging
 import json
 import time
@@ -24,6 +25,40 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _decode_jwt_payload(token: str) -> dict:
+    """Decode JWT claims without verifying the signature for metadata only."""
+    try:
+        parts = str(token or "").split(".")
+        if len(parts) < 2:
+            return {}
+        payload = parts[1] + ("=" * (-len(parts[1]) % 4))
+        decoded = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8"))
+        return decoded if isinstance(decoded, dict) else {}
+    except Exception:
+        return {}
+
+
+def account_id_from_token(token: str) -> str:
+    payload = _decode_jwt_payload(token)
+    auth = payload.get("https://api.openai.com/auth", {})
+    if isinstance(auth, dict):
+        value = auth.get("chatgpt_account_id") or auth.get("account_id")
+        if value:
+            return str(value).strip()
+    for key in ("account_id", "user_id", "sub"):
+        value = payload.get(key)
+        if value:
+            return str(value).strip()
+    return ""
+
+
+def _token_expiration(token: str) -> Optional[datetime]:
+    value = _decode_jwt_payload(token).get("exp")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+    return None
+
+
 @dataclass
 class TokenRefreshResult:
     """Token 刷新结果"""
@@ -32,14 +67,16 @@ class TokenRefreshResult:
     refresh_token: str = ""
     expires_at: Optional[datetime] = None
     error_message: str = ""
+    id_token: str = ""
+    account_id: str = ""
 
 
 class TokenRefreshManager:
     """
     Token 刷新管理器
     支持两种刷新方式：
-    1. Session Token 刷新（优先）
-    2. OAuth Refresh Token 刷新
+    1. OAuth Refresh Token 刷新（优先）
+    2. Session Token 刷新
     """
 
     # OpenAI OAuth 端点
@@ -110,18 +147,27 @@ class TokenRefreshManager:
                 logger.warning(result.error_message)
                 return result
 
-            # 提取过期时间
+            # Session responses do not normally expose a standalone ID token;
+            # use the fresh access token as the same-generation compatibility
+            # value for exporters that require one.
             expires_at = None
             expires_str = data.get("expires")
             if expires_str:
                 try:
                     expires_at = datetime.fromisoformat(expires_str.replace("Z", "+00:00"))
+                    if expires_at.tzinfo is None:
+                        expires_at = expires_at.replace(tzinfo=timezone.utc)
+                    else:
+                        expires_at = expires_at.astimezone(timezone.utc)
                 except:
                     pass
+            id_token = str(data.get("id_token") or data.get("idToken") or access_token).strip()
 
             result.success = True
             result.access_token = access_token
-            result.expires_at = expires_at
+            result.id_token = id_token
+            result.account_id = account_id_from_token(access_token)
+            result.expires_at = expires_at or _token_expiration(access_token)
 
             logger.info(f"Session token 刷新成功，过期时间: {expires_at}")
             return result
@@ -179,10 +225,15 @@ class TokenRefreshManager:
 
             data = response.json()
 
-            # 提取令牌
+            # 提取令牌。 OAuth rotation may return a new ID token; keeping it
+            # alongside AT/RT is required for Codex/CPA-compatible exports.
             access_token = data.get("access_token")
-            new_refresh_token = data.get("refresh_token", refresh_token)
-            expires_in = data.get("expires_in", 3600)
+            new_refresh_token = str(data.get("refresh_token") or refresh_token).strip()
+            id_token = str(data.get("id_token") or data.get("idToken") or access_token or "").strip()
+            try:
+                expires_in = max(0, int(data.get("expires_in", 3600) or 3600))
+            except (TypeError, ValueError):
+                expires_in = 3600
 
             if not access_token:
                 result.error_message = "OAuth token 刷新失败: 未找到 access_token"
@@ -195,7 +246,13 @@ class TokenRefreshManager:
             result.success = True
             result.access_token = access_token
             result.refresh_token = new_refresh_token
-            result.expires_at = expires_at
+            result.id_token = id_token
+            result.account_id = (
+                str(data.get("account_id") or data.get("user_id") or "").strip()
+                or account_id_from_token(id_token)
+                or account_id_from_token(access_token)
+            )
+            result.expires_at = _token_expiration(access_token) or expires_at
 
             logger.info(f"OAuth token 刷新成功，过期时间: {expires_at}")
             return result
@@ -205,13 +262,13 @@ class TokenRefreshManager:
             logger.error(result.error_message)
             return result
 
-    def refresh_account(self, account: Account) -> TokenRefreshResult:
+    def refresh_account(self, account: Any) -> TokenRefreshResult:
         """
         刷新账号的 Token
 
         优先级：
-        1. Session Token 刷新
-        2. OAuth Refresh Token 刷新
+        1. OAuth Refresh Token 刷新
+        2. Session Token 刷新
 
         Args:
             account: 账号对象
@@ -219,22 +276,51 @@ class TokenRefreshManager:
         Returns:
             TokenRefreshResult: 刷新结果
         """
-        # 优先尝试 Session Token
-        if account.session_token:
-            logger.info(f"尝试使用 Session Token 刷新账号 {account.email}")
-            result = self.refresh_by_session_token(account.session_token)
+        # 优先尝试 OAuth Refresh Token
+        refresh_token = str(getattr(account, "refresh_token", "") or "").strip()
+        session_token = str(getattr(account, "session_token", "") or "").strip()
+        email = str(getattr(account, "email", "") or "").strip()
+        client_id = str(getattr(account, "client_id", "") or "").strip() or None
+
+        if refresh_token:
+            logger.info(f"尝试使用 OAuth Refresh Token 刷新账号 {email}")
+            result = self.refresh_by_oauth_token(
+                refresh_token=refresh_token,
+                client_id=client_id,
+            )
             if result.success:
                 return result
-            logger.warning(f"Session Token 刷新失败，尝试 OAuth 刷新")
+            logger.warning("OAuth Refresh Token 刷新失败，尝试 Session Token 刷新")
 
-        # 尝试 OAuth Refresh Token
-        if account.refresh_token:
-            logger.info(f"尝试使用 OAuth Refresh Token 刷新账号 {account.email}")
-            result = self.refresh_by_oauth_token(
-                refresh_token=account.refresh_token,
-                client_id=account.client_id
-            )
+            if session_token:
+                session_result = self.refresh_by_session_token(session_token)
+                if session_result.success:
+                    session_result.refresh_token = session_result.refresh_token or refresh_token
+                    session_result.id_token = session_result.id_token or session_result.access_token
+                    session_result.account_id = (
+                        session_result.account_id
+                        or account_id_from_token(session_result.access_token)
+                    )
+                    return session_result
+                if result.error_message and session_result.error_message:
+                    session_result.error_message = (
+                        f"OAuth refresh failed: {result.error_message}; "
+                        f"Session refresh failed: {session_result.error_message}"
+                    )
+                return session_result
             return result
+
+        # 没有 Refresh Token 时再尝试 Session Token
+        if session_token:
+            logger.info(f"尝试使用 Session Token 刷新账号 {email}")
+            session_result = self.refresh_by_session_token(session_token)
+            if session_result.success:
+                session_result.id_token = session_result.id_token or session_result.access_token
+                session_result.account_id = (
+                    session_result.account_id
+                    or account_id_from_token(session_result.access_token)
+                )
+            return session_result
 
         # 无可用刷新方式
         return TokenRefreshResult(
@@ -306,6 +392,12 @@ def refresh_account_token(account_id: int, proxy_url: Optional[str] = None) -> T
 
             if result.refresh_token:
                 update_data["refresh_token"] = result.refresh_token
+
+            if result.id_token:
+                update_data["id_token"] = result.id_token
+
+            if result.account_id:
+                update_data["account_id"] = result.account_id
 
             if result.expires_at:
                 update_data["expires_at"] = result.expires_at
