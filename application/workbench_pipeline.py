@@ -572,22 +572,98 @@ def _refresh_chatgpt_session_headless(
         or registration.get("session")
         or ""
     ).strip()
+    registration_extra = dict(registration.get("extra") or {})
+    refresh_token = str(
+        platform_credentials.get("refresh_token")
+        or platform_credentials.get("refreshToken")
+        or registration.get("refresh_token")
+        or registration.get("refreshToken")
+        or registration_extra.get("refresh_token")
+        or registration_extra.get("refreshToken")
+        or ""
+    ).strip()
+    client_id = str(
+        platform_credentials.get("client_id")
+        or platform_credentials.get("clientId")
+        or registration.get("client_id")
+        or registration.get("clientId")
+        or registration_extra.get("client_id")
+        or registration_extra.get("clientId")
+        or ""
+    ).strip()
     expected_account_id = ""
     parsed_previous = parse_credentials(previous_token)
     if parsed_previous:
         expected_account_id = str(parsed_previous[0].account_id or "")
 
     refreshed: dict[str, Any] = {}
+    oauth_refresh_errors: list[str] = []
     token_refresh_errors: list[str] = []
-    if session_token or cookies:
+    if refresh_token:
         logger.log(
-            "检测到旧 Session Token/Cookie，优先通过浏览器续签新的 AT",
+            "检测到 Refresh Token，优先通过 OAuth 刷新新的 AT",
             event_type="state",
             detail={
                 "stage": "session_refresh",
                 "run_item_id": run_item_id,
                 "account_id": normalized_account_id,
-                "strategy": "session_token_browser",
+                "strategy": "oauth_refresh_token",
+                "attempt_limit": proxy_attempt_limit,
+            },
+        )
+        for candidate in proxy_candidates:
+            try:
+                from platforms.chatgpt.token_refresh import TokenRefreshManager
+
+                result = TokenRefreshManager(proxy_url=candidate).refresh_by_oauth_token(
+                    refresh_token=refresh_token,
+                    client_id=client_id or None,
+                )
+                token = str(result.access_token or "").strip()
+                if result.success and token:
+                    selected_proxy = candidate
+                    refreshed = {
+                        "access_token": token,
+                        "refresh_token": str(result.refresh_token or refresh_token).strip(),
+                        "session": previous_session,
+                        "session_token": session_token,
+                        "cookies": cookies,
+                        "driver": "oauth_refresh_token",
+                        "proxy_used": candidate,
+                        "extra": {"registration_driver": "oauth_refresh_token"},
+                    }
+                    break
+                oauth_refresh_errors.append(
+                    str(result.error_message or "OAuth Refresh Token did not return an Access Token")[:1000]
+                )
+            except Exception as exc:
+                oauth_refresh_errors.append(f"{type(exc).__name__}: {exc}"[:1000])
+                if should_cancel and should_cancel():
+                    raise
+
+        if not refreshed:
+            logger.log(
+                "OAuth Refresh Token 刷新未成功，继续尝试其他 AT 获取方式",
+                level="warning",
+                event_type="state",
+                detail={
+                    "stage": "session_refresh_fallback",
+                    "run_item_id": run_item_id,
+                    "account_id": normalized_account_id,
+                    "strategy": "oauth_refresh_token_fallback",
+                    "attempts": len(oauth_refresh_errors),
+                },
+            )
+
+    if not refreshed and (session_token or cookies):
+        logger.log(
+            "检测到旧 Session Token/Cookie，继续通过浏览器续签新的 AT",
+            event_type="state",
+            detail={
+                "stage": "session_refresh",
+                "run_item_id": run_item_id,
+                "account_id": normalized_account_id,
+                "strategy": "session_token_browser_fallback",
                 "attempt_limit": proxy_attempt_limit,
             },
         )
@@ -711,6 +787,9 @@ def _refresh_chatgpt_session_headless(
     token = str(refreshed.get("access_token") or "").strip()
     if not token:
         raise RuntimeError("省流无头重新登录完成，但没有取得新的 Access Token")
+    refreshed_refresh_token = str(
+        refreshed.get("refresh_token") or refresh_token or ""
+    ).strip()
     session_json = str(refreshed.get("session") or "").strip()
     session_token = str(refreshed.get("session_token") or "").strip()
     cookies = str(refreshed.get("cookies") or "").strip()
@@ -767,6 +846,7 @@ def _refresh_chatgpt_session_headless(
                     "session": session_json,
                     "session_token": session_token,
                     "cookies": cookies,
+                    "refresh_token": refreshed_refresh_token,
                 },
             )
             session.add(model)
@@ -787,6 +867,7 @@ def _refresh_chatgpt_session_headless(
         "session": session_json,
         "session_token": session_token,
         "cookies": cookies,
+        "refresh_token": refreshed_refresh_token,
         "email": email,
         "proxy_used": selected_proxy,
         "refreshed_at": refreshed_at,

@@ -342,12 +342,12 @@ def refresh_and_sync_cpa(
             if c.get("scope") == "platform"
         }
         session_token = credentials.get("session_token", "")
-        if not session_token:
+        refresh_token = credentials.get("refresh_token", "")
+        if not refresh_token and not session_token:
             results["skipped"] += 1
             continue
 
         try:
-            # 1. 用 session_token 刷新 access_token
             proxy = credentials.get("proxy", None)
             if not proxy:
                 region = str((graph.get("overview") or {}).get("region") or "").strip()
@@ -356,31 +356,62 @@ def refresh_and_sync_cpa(
                 results["error"] += 1
                 log(f"  {acc.email}: no proxy available; liveness check skipped")
                 continue
-            s = cffi_requests.Session(impersonate="chrome120", proxy=proxy)
-            s.cookies.set("__Secure-next-auth.session-token", session_token,
-                          domain=".chatgpt.com", path="/")
-            resp = s.get("https://chatgpt.com/api/auth/session",
-                         headers={"accept": "application/json"}, timeout=30)
+            access_token = ""
+            rotated_refresh_token = ""
+            new_session = session_token
+            if refresh_token:
+                from platforms.chatgpt.token_refresh import TokenRefreshManager
 
-            if resp.status_code != 200:
-                log(f"  ✗ {acc.email}: session 刷新失败 HTTP {resp.status_code}")
-                results["error"] += 1
-                continue
+                class _Account:
+                    pass
 
-            data = resp.json()
-            access_token = data.get("accessToken", "")
-            if not access_token:
-                log(f"  ✗ {acc.email}: 无 accessToken")
-                results["error"] += 1
-                continue
+                account_for_refresh = _Account()
+                account_for_refresh.email = acc.email
+                account_for_refresh.session_token = session_token
+                account_for_refresh.refresh_token = refresh_token
+                account_for_refresh.client_id = credentials.get("client_id", "")
+                result = TokenRefreshManager(proxy_url=proxy).refresh_account(account_for_refresh)
+                if not result.success:
+                    log(f"  ✗ {acc.email}: RT 和其他刷新方式均失败: {result.error_message}")
+                    results["error"] += 1
+                    continue
+                access_token = result.access_token
+                rotated_refresh_token = result.refresh_token
+            else:
+                s = cffi_requests.Session(impersonate="chrome120", proxy=proxy)
+                s.cookies.set(
+                    "__Secure-next-auth.session-token",
+                    session_token,
+                    domain=".chatgpt.com",
+                    path="/",
+                )
+                resp = s.get(
+                    "https://chatgpt.com/api/auth/session",
+                    headers={"accept": "application/json"},
+                    timeout=30,
+                )
+
+                if resp.status_code != 200:
+                    log(f"  ✗ {acc.email}: session 刷新失败 HTTP {resp.status_code}")
+                    results["error"] += 1
+                    continue
+
+                data = resp.json()
+                access_token = data.get("accessToken", "")
+                if not access_token:
+                    log(f"  ✗ {acc.email}: 无 accessToken")
+                    results["error"] += 1
+                    continue
+                new_session = s.cookies.get("__Secure-next-auth.session-token") or session_token
 
             results["refreshed"] += 1
 
             # 更新 credential
-            new_session = s.cookies.get("__Secure-next-auth.session-token") or session_token
             credential_updates = {"access_token": access_token}
             if new_session != session_token:
                 credential_updates["session_token"] = new_session
+            if rotated_refresh_token:
+                credential_updates["refresh_token"] = rotated_refresh_token
             # id_token = access_token (NextAuth 没有独立 id_token)
             credential_updates["id_token"] = access_token
 

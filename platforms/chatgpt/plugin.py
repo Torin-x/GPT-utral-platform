@@ -533,8 +533,10 @@ class ChatGPTPlatform(BasePlatform):
 
             remote_state = fetch_chatgpt_account_state(
                 access_token=a.access_token,
+                refresh_token=a.refresh_token,
                 session_token=session_token,
                 cookies=a.cookies,
+                client_id=a.client_id,
                 proxy=proxy,
             )
             local_state = read_current_codex_account()
@@ -593,8 +595,10 @@ class ChatGPTPlatform(BasePlatform):
 
         data = fetch_chatgpt_account_state(
             access_token=a.access_token,
+            refresh_token=extra.get("refresh_token", ""),
             session_token=a.session_token,
             cookies=a.cookies,
+            client_id=extra.get("client_id", ""),
             proxy=proxy,
         )
         data["local_app_account"] = read_current_codex_account()
@@ -622,8 +626,10 @@ class ChatGPTPlatform(BasePlatform):
                 from platforms.chatgpt.switch import fetch_chatgpt_account_state
                 data["account_state"] = fetch_chatgpt_account_state(
                     access_token=result.access_token,
+                    refresh_token=result.refresh_token or a.refresh_token,
                     session_token=a.session_token,
                     cookies=a.cookies,
+                    client_id=a.client_id,
                     proxy=proxy,
                 )
             except Exception:

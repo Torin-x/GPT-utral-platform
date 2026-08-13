@@ -38,8 +38,8 @@ class TokenRefreshManager:
     """
     Token 刷新管理器
     支持两种刷新方式：
-    1. Session Token 刷新（优先）
-    2. OAuth Refresh Token 刷新
+    1. OAuth Refresh Token 刷新（优先）
+    2. Session Token 刷新
     """
 
     # OpenAI OAuth 端点
@@ -205,13 +205,13 @@ class TokenRefreshManager:
             logger.error(result.error_message)
             return result
 
-    def refresh_account(self, account: Account) -> TokenRefreshResult:
+    def refresh_account(self, account: Any) -> TokenRefreshResult:
         """
         刷新账号的 Token
 
         优先级：
-        1. Session Token 刷新
-        2. OAuth Refresh Token 刷新
+        1. OAuth Refresh Token 刷新
+        2. Session Token 刷新
 
         Args:
             account: 账号对象
@@ -219,22 +219,34 @@ class TokenRefreshManager:
         Returns:
             TokenRefreshResult: 刷新结果
         """
-        # 优先尝试 Session Token
-        if account.session_token:
-            logger.info(f"尝试使用 Session Token 刷新账号 {account.email}")
-            result = self.refresh_by_session_token(account.session_token)
-            if result.success:
-                return result
-            logger.warning(f"Session Token 刷新失败，尝试 OAuth 刷新")
-
-        # 尝试 OAuth Refresh Token
+        # 优先尝试 OAuth Refresh Token
         if account.refresh_token:
             logger.info(f"尝试使用 OAuth Refresh Token 刷新账号 {account.email}")
             result = self.refresh_by_oauth_token(
                 refresh_token=account.refresh_token,
                 client_id=account.client_id
             )
+            if result.success:
+                return result
+            logger.warning("OAuth Refresh Token 刷新失败，尝试 Session Token 刷新")
+
+            if account.session_token:
+                session_result = self.refresh_by_session_token(account.session_token)
+                if session_result.success:
+                    session_result.refresh_token = session_result.refresh_token or account.refresh_token
+                    return session_result
+                if result.error_message and session_result.error_message:
+                    session_result.error_message = (
+                        f"OAuth refresh failed: {result.error_message}; "
+                        f"Session refresh failed: {session_result.error_message}"
+                    )
+                return session_result
             return result
+
+        # 没有 Refresh Token 时再尝试 Session Token
+        if account.session_token:
+            logger.info(f"尝试使用 Session Token 刷新账号 {account.email}")
+            return self.refresh_by_session_token(account.session_token)
 
         # 无可用刷新方式
         return TokenRefreshResult(
