@@ -723,9 +723,19 @@ def _refresh_chatgpt_session_headless(
     refreshed: dict[str, Any] = {}
     oauth_refresh_errors: list[str] = []
     token_refresh_errors: list[str] = []
+    oauth_http_timeout = _bounded_refresh_timeout(
+        refresh_config,
+        "oauth_refresh_http_timeout",
+        12.0,
+    )
+    session_http_timeout = _bounded_refresh_timeout(
+        refresh_config,
+        "session_refresh_http_timeout",
+        12.0,
+    )
     if refresh_token:
         logger.log(
-            "检测到 Refresh Token，优先通过 OAuth 刷新新的 AT",
+            "检测到 Refresh Token，优先通过统一代理链快速刷新新的 AT",
             event_type="state",
             detail={
                 "stage": "session_refresh",
@@ -735,38 +745,87 @@ def _refresh_chatgpt_session_headless(
                 "attempt_limit": proxy_attempt_limit,
             },
         )
-        for candidate in proxy_candidates:
+        oauth_started = time.monotonic()
+        for attempt_index, candidate in enumerate(proxy_candidates):
+            remaining = oauth_http_timeout - (time.monotonic() - oauth_started)
+            if attempt_index > 0 and remaining < 1.0:
+                break
+            attempt_timeout = (
+                oauth_http_timeout
+                if attempt_index == 0
+                else max(1.0, remaining)
+            )
             try:
-                from platforms.chatgpt.token_refresh import TokenRefreshManager
-
-                result = TokenRefreshManager(proxy_url=candidate).refresh_by_oauth_token(
-                    refresh_token=refresh_token,
-                    client_id=client_id or None,
+                result = legacy_engine_bridge.run(
+                    "chatgpt.session.refresh_http",
+                    run_item_id=run_item_id,
+                    input_data={
+                        "strategy": "oauth_refresh_token",
+                        "refresh_token": refresh_token,
+                        "client_id": client_id,
+                        "proxy": candidate,
+                        "timeout_seconds": attempt_timeout,
+                    },
+                    config=refresh_config,
+                    on_event=lambda event: _handle_bridge_event(
+                        WorkbenchesRepository(),
+                        run_item_id,
+                        logger,
+                        event,
+                    ) if run_item_id > 0 else None,
+                    should_cancel=should_cancel,
+                    timeout=max(10.0, attempt_timeout + 5.0),
                 )
-                token = str(result.access_token or "").strip()
-                if result.success and token:
+                candidate_refresh = (
+                    dict(result.get("session_refresh") or {})
+                    if isinstance(result.get("session_refresh"), dict)
+                    else {}
+                )
+                token = str(candidate_refresh.get("access_token") or "").strip()
+                if candidate_refresh.get("success") and token:
                     selected_proxy = candidate
                     refreshed = {
+                        **candidate_refresh,
                         "access_token": token,
-                        "refresh_token": str(result.refresh_token or refresh_token).strip(),
-                        "id_token": str(result.id_token or token).strip(),
-                        "account_id": str(result.account_id or "").strip(),
-                        "expires_at": result.expires_at,
-                        "session": previous_session,
-                        "session_token": session_token,
-                        "cookies": cookies,
+                        "refresh_token": str(
+                            candidate_refresh.get("refresh_token") or refresh_token
+                        ).strip(),
+                        "id_token": str(
+                            candidate_refresh.get("id_token") or token
+                        ).strip(),
+                        "session": str(
+                            candidate_refresh.get("session") or previous_session
+                        ).strip(),
+                        "session_token": str(
+                            candidate_refresh.get("session_token") or session_token
+                        ).strip(),
+                        "cookies": str(
+                            candidate_refresh.get("cookies") or cookies
+                        ).strip(),
                         "driver": "oauth_refresh_token",
                         "proxy_used": candidate,
                         "extra": {"registration_driver": "oauth_refresh_token"},
                     }
                     break
+                error_code = str(candidate_refresh.get("error_code") or "").strip()
                 oauth_refresh_errors.append(
-                    str(result.error_message or "OAuth Refresh Token did not return an Access Token")[:1000]
+                    str(
+                        candidate_refresh.get("error_message")
+                        or "OAuth Refresh Token did not return an Access Token"
+                    )[:1000]
                 )
+                if not _is_retryable_http_refresh_error(error_code):
+                    if error_code and error_code != "internal_error":
+                        selected_proxy = candidate
+                    break
             except Exception as exc:
                 oauth_refresh_errors.append(f"{type(exc).__name__}: {exc}"[:1000])
                 if should_cancel and should_cancel():
                     raise
+                if not _is_retryable_http_refresh_error(
+                    _http_refresh_exception_code(exc)
+                ):
+                    break
 
         if not refreshed:
             logger.log(
@@ -784,22 +843,39 @@ def _refresh_chatgpt_session_headless(
 
     if not refreshed and (session_token or cookies):
         logger.log(
-            "检测到旧 Session Token/Cookie，继续通过浏览器续签新的 AT",
+            "检测到旧 Session Token/Cookie，先通过统一代理链快速刷新新的 AT",
             event_type="state",
             detail={
                 "stage": "session_refresh",
                 "run_item_id": run_item_id,
                 "account_id": normalized_account_id,
-                "strategy": "session_token_browser_fallback",
+                "strategy": "session_token_http",
                 "attempt_limit": proxy_attempt_limit,
             },
         )
-        for candidate in proxy_candidates:
+        session_proxy_candidates = [selected_proxy] + [
+            candidate
+            for candidate in proxy_candidates
+            if candidate != selected_proxy
+        ]
+        session_http_started = time.monotonic()
+        for attempt_index, candidate in enumerate(session_proxy_candidates):
+            remaining = session_http_timeout - (
+                time.monotonic() - session_http_started
+            )
+            if attempt_index > 0 and remaining < 1.0:
+                break
+            attempt_timeout = (
+                session_http_timeout
+                if attempt_index == 0
+                else max(1.0, remaining)
+            )
             try:
                 result = legacy_engine_bridge.run(
-                    "chatgpt.session.refresh_from_token",
+                    "chatgpt.session.refresh_http",
                     run_item_id=run_item_id,
                     input_data={
+                        "strategy": "session_token_http",
                         "account_id": normalized_account_id,
                         "expected_email": email,
                         "expected_account_id": expected_account_id,
@@ -807,6 +883,7 @@ def _refresh_chatgpt_session_headless(
                         "session_token": session_token,
                         "cookies": cookies,
                         "proxy": candidate,
+                        "timeout_seconds": attempt_timeout,
                     },
                     config=refresh_config,
                     on_event=lambda event: _handle_bridge_event(
@@ -816,16 +893,30 @@ def _refresh_chatgpt_session_headless(
                         event,
                     ) if run_item_id > 0 else None,
                     should_cancel=should_cancel,
-                    timeout=_session_refresh_bridge_timeout(refresh_config),
+                    timeout=max(10.0, attempt_timeout + 5.0),
                 )
                 candidate_refresh = (
                     dict(result.get("session_refresh") or {})
                     if isinstance(result.get("session_refresh"), dict)
                     else {}
                 )
-                if str(candidate_refresh.get("access_token") or "").strip():
+                if (
+                    candidate_refresh.get("success")
+                    and str(candidate_refresh.get("access_token") or "").strip()
+                ):
                     refreshed = candidate_refresh
                     selected_proxy = candidate
+                    break
+                error_code = str(candidate_refresh.get("error_code") or "").strip()
+                token_refresh_errors.append(
+                    str(
+                        candidate_refresh.get("error_message")
+                        or "Session Token/Cookie HTTP refresh did not return an Access Token"
+                    )[:500]
+                )
+                if not _is_retryable_http_refresh_error(error_code):
+                    if error_code and error_code != "internal_error":
+                        selected_proxy = candidate
                     break
             except Exception as exc:
                 token_refresh_errors.append(f"{type(exc).__name__}: {exc}"[:500])
@@ -833,6 +924,75 @@ def _refresh_chatgpt_session_headless(
                     raise
                 if should_cancel and should_cancel():
                     raise
+                if not _is_retryable_http_refresh_error(
+                    _http_refresh_exception_code(exc)
+                ):
+                    break
+
+    if not refreshed and (session_token or cookies):
+        try:
+            browser_timeout = max(
+                30,
+                min(
+                    90,
+                    int(refresh_config.get("session_token_refresh_timeout") or 35),
+                ),
+            )
+        except (TypeError, ValueError):
+            browser_timeout = 35
+        browser_config = dict(refresh_config)
+        browser_config["session_token_refresh_timeout"] = browser_timeout
+        candidate = selected_proxy
+        logger.log(
+            "快速 Session 刷新未成功，执行一次短时浏览器续签",
+            level="warning",
+            event_type="state",
+            detail={
+                "stage": "session_refresh_fallback",
+                "run_item_id": run_item_id,
+                "account_id": normalized_account_id,
+                "strategy": "session_token_browser",
+                "attempt_limit": 1,
+                "timeout_seconds": browser_timeout,
+            },
+        )
+        try:
+            result = legacy_engine_bridge.run(
+                "chatgpt.session.refresh_from_token",
+                run_item_id=run_item_id,
+                input_data={
+                    "account_id": normalized_account_id,
+                    "expected_email": email,
+                    "expected_account_id": expected_account_id,
+                    "session": previous_session,
+                    "session_token": session_token,
+                    "cookies": cookies,
+                    "proxy": candidate,
+                },
+                config=browser_config,
+                on_event=lambda event: _handle_bridge_event(
+                    WorkbenchesRepository(),
+                    run_item_id,
+                    logger,
+                    event,
+                ) if run_item_id > 0 else None,
+                should_cancel=should_cancel,
+                timeout=max(45.0, float(browser_timeout) + 15.0),
+            )
+            candidate_refresh = (
+                dict(result.get("session_refresh") or {})
+                if isinstance(result.get("session_refresh"), dict)
+                else {}
+            )
+            if str(candidate_refresh.get("access_token") or "").strip():
+                refreshed = candidate_refresh
+                selected_proxy = candidate
+        except Exception as exc:
+            token_refresh_errors.append(f"{type(exc).__name__}: {exc}"[:500])
+            if _is_terminal_session_refresh_error(exc):
+                raise
+            if should_cancel and should_cancel():
+                raise
 
     if not refreshed:
         if token_refresh_errors:
@@ -854,7 +1014,12 @@ def _refresh_chatgpt_session_headless(
         )
         headless_refresh_errors: list[str] = []
         last_headless_error: Exception | None = None
-        for candidate in proxy_candidates:
+        headless_proxy_candidates = [selected_proxy] + [
+            candidate
+            for candidate in proxy_candidates
+            if candidate != selected_proxy
+        ]
+        for candidate in headless_proxy_candidates:
             selected_proxy = candidate
             logger.log(
                 "正在通过省流无头浏览器重新登录并获取新的 AT/Session",
@@ -1000,7 +1165,7 @@ def _refresh_chatgpt_session_headless(
             session.commit()
 
     logger.log(
-        "省流无头重新登录完成，新的 AT/Session 已入库",
+        "AT 刷新完成，新的凭证已入库",
         event_type="state",
         detail={
             "stage": "session_refresh_ready",
@@ -1331,6 +1496,40 @@ def _is_terminal_session_refresh_error(error: Exception | str) -> bool:
             "account_banned",
         )
     )
+
+
+def _is_retryable_http_refresh_error(error_code: object) -> bool:
+    """Only rotate a provider proxy when the request itself could not travel."""
+    code = str(error_code or "").strip().lower()
+    return code in {"proxy_connect", "timeout", "transport_error"}
+
+
+def _http_refresh_exception_code(error: Exception | str) -> str:
+    text = str(error or "").strip().lower()
+    if any(marker in text for marker in ("timed out", "timeout", "超时")):
+        return "timeout"
+    if any(
+        marker in text
+        for marker in (
+            "proxy",
+            "tunnel",
+            "connection failed",
+            "connection reset",
+            "could not connect",
+            "could not resolve",
+            "name resolution",
+        )
+    ):
+        return "proxy_connect"
+    return ""
+
+
+def _bounded_refresh_timeout(config: dict[str, Any], key: str, default: float) -> float:
+    try:
+        configured = float(config.get(key) or default)
+    except (TypeError, ValueError):
+        configured = default
+    return max(3.0, min(configured, 60.0))
 
 
 def _upi_item_config(config: dict[str, Any]) -> dict[str, Any]:

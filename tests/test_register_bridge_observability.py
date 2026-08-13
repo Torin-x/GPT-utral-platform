@@ -202,6 +202,7 @@ def test_registration_session_material_accepts_direct_roxy_fields():
 def test_session_refresh_cookie_normalizer_reconstructs_chunked_token():
     from vendor.turb_gpt_free_register import bridge_runner
 
+    assert "chatgpt.session.refresh_http" in bridge_runner.OPERATIONS
     assert "chatgpt.session.refresh_from_token" in bridge_runner.OPERATIONS
     cookies = bridge_runner._session_refresh_browser_cookies(
         {
@@ -217,6 +218,147 @@ def test_session_refresh_cookie_normalizer_reconstructs_chunked_token():
         "__Secure-next-auth.session-token.1",
         "oai-did",
     }
+
+
+def test_http_session_refresh_uses_unified_proxy_chain(monkeypatch):
+    from vendor.turb_gpt_free_register import bridge_runner
+
+    calls = []
+
+    class Chain:
+        def __init__(self, upstream_proxy, clash_proxy):
+            calls.append(("chain", upstream_proxy, clash_proxy))
+
+        @staticmethod
+        def start():
+            calls.append(("start",))
+            return "http://127.0.0.1:32100"
+
+        @staticmethod
+        def close():
+            calls.append(("close",))
+
+    class Manager:
+        def __init__(self, proxy_url=None):
+            calls.append(("manager", proxy_url))
+
+        def refresh_by_oauth_token(
+            self,
+            refresh_token,
+            client_id=None,
+            *,
+            timeout_seconds=30,
+        ):
+            calls.append(("oauth", refresh_token, client_id, timeout_seconds))
+            from platforms.chatgpt.token_refresh import TokenRefreshResult
+
+            return TokenRefreshResult(
+                success=True,
+                access_token="fresh-at",
+                refresh_token="rotated-rt",
+                driver="oauth_refresh_token",
+            )
+
+    import platforms.chatgpt.token_refresh as token_refresh
+
+    monkeypatch.setitem(
+        sys.modules,
+        "core.proxy_chain",
+        SimpleNamespace(BrowserProxyChain=Chain),
+    )
+    monkeypatch.setattr(token_refresh, "TokenRefreshManager", Manager)
+    monkeypatch.setattr(bridge_runner, "emit", lambda *_args, **_kwargs: None)
+
+    result = bridge_runner.run_http_session_refresh(
+        {
+            "input": {
+                "strategy": "oauth_refresh_token",
+                "refresh_token": "saved-rt",
+                "client_id": "client-id",
+                "proxy": "http://account-proxy.example:8080",
+                "timeout_seconds": 12,
+            },
+            "config": {"local_proxy": "http://127.0.0.1:7897"},
+        }
+    )
+
+    assert result["session_refresh"]["access_token"] == "fresh-at"
+    assert calls == [
+        (
+            "chain",
+            "http://account-proxy.example:8080",
+            "http://127.0.0.1:7897",
+        ),
+        ("start",),
+        ("manager", "http://127.0.0.1:32100"),
+        ("oauth", "saved-rt", "client-id", 12.0),
+        ("close",),
+    ]
+
+
+def test_http_session_refresh_rejects_missing_expected_identity(monkeypatch):
+    from vendor.turb_gpt_free_register import bridge_runner
+
+    class Chain:
+        @staticmethod
+        def start():
+            return "http://127.0.0.1:32100"
+
+        @staticmethod
+        def close():
+            return None
+
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+    class Manager:
+        def __init__(self, proxy_url=None):
+            self.proxy_url = proxy_url
+
+        @staticmethod
+        def refresh_by_session_token(
+            session_token,
+            cookies="",
+            *,
+            timeout_seconds=30,
+        ):
+            from platforms.chatgpt.token_refresh import TokenRefreshResult
+
+            return TokenRefreshResult(
+                success=True,
+                access_token="opaque-at-without-identity",
+                session_token=session_token,
+                cookies=cookies,
+                driver="session_token_http",
+            )
+
+    import platforms.chatgpt.token_refresh as token_refresh
+
+    monkeypatch.setitem(
+        sys.modules,
+        "core.proxy_chain",
+        SimpleNamespace(BrowserProxyChain=Chain),
+    )
+    monkeypatch.setattr(token_refresh, "TokenRefreshManager", Manager)
+    monkeypatch.setattr(bridge_runner, "emit", lambda *_args, **_kwargs: None)
+
+    result = bridge_runner.run_http_session_refresh(
+        {
+            "input": {
+                "strategy": "session_token_http",
+                "session_token": "saved-session",
+                "cookies": "oai-did=device",
+                "expected_email": "expected@example.com",
+                "expected_account_id": "acct-expected",
+                "proxy": "http://account-proxy.example:8080",
+            },
+            "config": {"local_proxy": "http://127.0.0.1:7897"},
+        }
+    )
+
+    assert result["ok"] is False
+    assert result["session_refresh"]["access_token"] == ""
+    assert result["session_refresh"]["error_code"] == "identity_mismatch"
 
 
 def test_register_bridge_instrumentation_emits_core_phases_and_restores(monkeypatch):
