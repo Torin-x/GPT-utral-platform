@@ -10,11 +10,6 @@ from urllib.parse import parse_qs, urlparse
 from domain.accounts import AccountUpdateCommand
 from infrastructure.accounts_repository import AccountsRepository
 from platforms.chatgpt.constants import CODEX_CLIENT_ID, CODEX_REDIRECT_URI, CODEX_SCOPE, OAUTH_TOKEN_URL
-from platforms.chatgpt.credentials import (
-    account_id_from_token,
-    codex_credential_updates,
-    complete_codex_bundle,
-)
 from platforms.chatgpt.oauth import generate_oauth_url, submit_callback_url
 from workbenches.icloud_mailbox import (
     ICLOUD_API_BASE,
@@ -501,7 +496,6 @@ class CtfPlusAccountsService:
                 or payload.get("accountId")
                 or payload.get("chatgpt_account_id")
                 or "",
-                "client_id": payload.get("client_id") or payload.get("clientId") or CODEX_CLIENT_ID,
             }.items()
             if value
         }
@@ -513,21 +507,17 @@ class CtfPlusAccountsService:
         ).strip()
         if expires_at:
             credential_updates["expires_at"] = expires_at
+        if access_token and not credential_updates.get("id_token"):
+            credential_updates["id_token"] = access_token
         if access_token and not credential_updates.get("account_id"):
-            derived_account_id = account_id_from_token(access_token)
+            try:
+                from platforms.chatgpt.token_refresh import account_id_from_token
+
+                derived_account_id = account_id_from_token(access_token)
+            except Exception:
+                derived_account_id = ""
             if derived_account_id:
                 credential_updates["account_id"] = derived_account_id
-        codex_bundle = complete_codex_bundle(
-            access_token=credential_updates.get("access_token"),
-            refresh_token=credential_updates.get("refresh_token"),
-            id_token=credential_updates.get("id_token"),
-            client_id=credential_updates.get("client_id") or CODEX_CLIENT_ID,
-            account_id=credential_updates.get("account_id"),
-            expires_at=credential_updates.get("expires_at"),
-            last_refresh=_utcnow_iso(),
-        )
-        if codex_bundle:
-            credential_updates.update(codex_credential_updates(codex_bundle))
         if not credential_updates:
             raise ValueError("callback url did not contain usable tokens")
         codex_overview = dict((account.overview or {}).get("codex_oauth") or {})

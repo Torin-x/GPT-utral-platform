@@ -475,15 +475,7 @@ def _import_codex_credentials(source: Path) -> dict[str, int]:
                     "access_token": access_token,
                     "refresh_token": str(credential.get("refresh_token") or ""),
                     "id_token": id_token,
-                    "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
                     "account_id": account_id,
-                    "codex_access_token": access_token,
-                    "codex_refresh_token": str(credential.get("refresh_token") or ""),
-                    "codex_id_token": id_token,
-                    "codex_client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
-                    "codex_account_id": account_id,
-                    "codex_expires_at": str(credential.get("expired") or ""),
-                    "codex_last_refresh": last_refresh,
                 },
             )
             imported += 1

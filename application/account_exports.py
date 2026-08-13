@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from core.datetime_utils import serialize_datetime
 from domain.accounts import AccountExportSelection, AccountRecord
 from infrastructure.accounts_repository import AccountsRepository
-from platforms.chatgpt.credentials import codex_bundle_from_credentials
 
 
 CHATGPT_PLATFORM = "chatgpt"
@@ -133,43 +132,41 @@ def _parse_export_datetime(value: object) -> datetime | None:
 
 
 def _current_id_token(access_token: str, id_token: str) -> str:
-    """Return only a stored ID token; an access token is not an ID token."""
-    return str(id_token or "").strip()
+    """Avoid exporting an older ID token beside a newly refreshed access token."""
+    if not access_token:
+        return id_token
+    access_payload = _decode_jwt_payload(access_token)
+    id_payload = _decode_jwt_payload(id_token)
+    if not id_token or not id_payload:
+        return access_token
+
+    access_account_id = _chatgpt_account_id_from_payload(access_payload)
+    id_account_id = _chatgpt_account_id_from_payload(id_payload)
+    if access_account_id and id_account_id and access_account_id != id_account_id:
+        return access_token
+
+    access_issued_at = _jwt_timestamp(access_payload, "iat")
+    id_issued_at = _jwt_timestamp(id_payload, "iat")
+    if access_issued_at and id_issued_at and id_issued_at < access_issued_at:
+        return access_token
+    return id_token
 
 
 def _chatgpt_export_payload(item: AccountRecord) -> dict:
-    credential_values = {
-        str(credential.get("key") or ""): credential.get("value")
-        for credential in item.credentials or []
-        if credential.get("scope") == "platform"
-    }
-    codex_bundle = codex_bundle_from_credentials(credential_values)
-    access_token = str(
-        codex_bundle.get("access_token")
-        or _credential_value(item, "access_token", "accessToken", "legacy_token")
-    ).strip()
-    refresh_token = str(
-        codex_bundle.get("refresh_token")
-        or _credential_value(item, "refresh_token", "refreshToken")
-    ).strip()
-    id_token = str(
-        codex_bundle.get("id_token")
-        or _current_id_token(access_token, _credential_value(item, "id_token", "idToken"))
-    ).strip()
+    access_token = _credential_value(item, "access_token", "accessToken", "legacy_token")
+    refresh_token = _credential_value(item, "refresh_token", "refreshToken")
+    id_token = _current_id_token(
+        access_token,
+        _credential_value(item, "id_token", "idToken"),
+    )
     session_token = _credential_value(item, "session_token", "sessionToken")
     workspace_id = _credential_value(item, "workspace_id", "workspaceId")
     payload = _decode_jwt_payload(access_token) if access_token else {}
     auth_info = _chatgpt_auth_info(id_token, access_token)
-    client_id = str(
-        codex_bundle.get("client_id")
-        or _credential_value(item, "client_id", "clientId")
-        or payload.get("client_id", "")
-        or DEFAULT_CHATGPT_CLIENT_ID
-    ).strip()
+    client_id = _credential_value(item, "client_id", "clientId") or str(payload.get("client_id", "") or DEFAULT_CHATGPT_CLIENT_ID)
     cookies = _credential_value(item, "cookies", "cookie")
     account_id = (
-        codex_bundle.get("account_id")
-        or _chatgpt_account_id_from_payload(payload)
+        _chatgpt_account_id_from_payload(payload)
         or _credential_value(item, "account_id", "chatgpt_account_id")
         or item.user_id
         or ""
@@ -184,8 +181,6 @@ def _chatgpt_export_payload(item: AccountRecord) -> dict:
     exp_timestamp = _jwt_timestamp(payload, "exp")
     if exp_timestamp:
         expires_at = datetime.fromtimestamp(exp_timestamp, tz=timezone.utc)
-    if expires_at is None and codex_bundle.get("expires_at"):
-        expires_at = _parse_export_datetime(codex_bundle["expires_at"])
     if expires_at is None:
         expires_at = _parse_export_datetime(
             _credential_value(item, "expires_at", "expiresAt", "expired", "expires")

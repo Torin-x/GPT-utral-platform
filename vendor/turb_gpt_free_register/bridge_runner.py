@@ -3187,7 +3187,6 @@ def _token_refresh_payload(result: Any, *, proxy: str, strategy: str) -> dict[st
         "error_message": str(getattr(result, "error_message", "") or "").strip(),
         "error_code": str(getattr(result, "error_code", "") or "").strip(),
         "status_code": getattr(result, "status_code", None),
-        "client_id": str(getattr(result, "client_id", "") or "").strip(),
         "extra": {"registration_driver": driver},
     }
 

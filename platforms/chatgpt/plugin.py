@@ -497,22 +497,19 @@ class ChatGPTPlatform(BasePlatform):
         """Handle ChatGPT-specific actions."""
         proxy = self.config.proxy if self.config else None
         extra = account.extra or {}
-        from platforms.chatgpt.credentials import codex_bundle_from_credentials
-
-        codex_bundle = codex_bundle_from_credentials(extra)
 
         class _A: pass
         a = _A()
         a.email = account.email
-        a.access_token = codex_bundle.get("access_token") or extra.get("access_token") or account.token
-        a.refresh_token = codex_bundle.get("refresh_token") or extra.get("refresh_token", "")
-        a.id_token = codex_bundle.get("id_token") or extra.get("id_token", "")
+        a.access_token = extra.get("access_token") or account.token
+        a.refresh_token = extra.get("refresh_token", "")
+        a.id_token = extra.get("id_token", "")
         a.session_token = extra.get("session_token", "")
         from .constants import OAUTH_CLIENT_ID
-        a.client_id = codex_bundle.get("client_id") or extra.get("client_id", OAUTH_CLIENT_ID)
+        a.client_id = extra.get("client_id", OAUTH_CLIENT_ID)
         a.cookies = extra.get("cookies", "")
         a.user_id = account.user_id or ""
-        a.account_id = codex_bundle.get("account_id") or account.user_id or ""
+        a.account_id = account.user_id or ""
 
         if action_id == "switch_desktop":
             from platforms.chatgpt.switch import (
@@ -540,7 +537,6 @@ class ChatGPTPlatform(BasePlatform):
                 session_token=session_token,
                 cookies=a.cookies,
                 client_id=a.client_id,
-                id_token=a.id_token,
                 proxy=proxy,
             )
             local_state = read_current_codex_account()
@@ -565,17 +561,6 @@ class ChatGPTPlatform(BasePlatform):
                 data["refresh_token"] = remote_state["refresh_token"]
             for key in ("id_token", "account_id", "chatgpt_account_id", "expires_at", "expired"):
                 if remote_state.get(key):
-                    data[key] = remote_state[key]
-            for key in (
-                "codex_access_token",
-                "codex_refresh_token",
-                "codex_id_token",
-                "codex_client_id",
-                "codex_account_id",
-                "codex_expires_at",
-                "codex_last_refresh",
-            ):
-                if key in remote_state and remote_state.get(key):
                     data[key] = remote_state[key]
             return {"ok": True, "data": data}
 
@@ -602,32 +587,23 @@ class ChatGPTPlatform(BasePlatform):
         """Handle query_state capability for ChatGPT."""
         proxy = self.config.proxy if self.config else None
         extra = account.extra or {}
-        from platforms.chatgpt.credentials import codex_bundle_from_credentials
-
-        codex_bundle = codex_bundle_from_credentials(extra)
 
         class _A: pass
         a = _A()
-        a.access_token = codex_bundle.get("access_token") or extra.get("access_token") or account.token
-        a.refresh_token = codex_bundle.get("refresh_token") or extra.get("refresh_token", "")
-        a.id_token = codex_bundle.get("id_token") or extra.get("id_token", "")
+        a.access_token = extra.get("access_token") or account.token
+        a.refresh_token = extra.get("refresh_token", "")
         a.session_token = extra.get("session_token", "")
         a.cookies = extra.get("cookies", "")
-        a.client_id = codex_bundle.get("client_id") or extra.get("client_id", "")
-        a.codex_access_token = extra.get("codex_access_token", "")
-        a.codex_refresh_token = extra.get("codex_refresh_token", "")
-        a.codex_id_token = extra.get("codex_id_token", "")
-        a.codex_client_id = extra.get("codex_client_id", "")
+        a.client_id = extra.get("client_id", "")
 
         from platforms.chatgpt.switch import fetch_chatgpt_account_state, get_codex_desktop_state, read_current_codex_account
 
         data = fetch_chatgpt_account_state(
             access_token=a.access_token,
-            refresh_token=a.refresh_token,
+            refresh_token=extra.get("refresh_token", ""),
             session_token=a.session_token,
             cookies=a.cookies,
-            client_id=a.client_id,
-            id_token=a.id_token,
+            client_id=extra.get("client_id", ""),
             proxy=proxy,
         )
         data["local_app_account"] = read_current_codex_account()
@@ -638,18 +614,14 @@ class ChatGPTPlatform(BasePlatform):
         """Handle refresh_token capability for ChatGPT."""
         proxy = self.config.proxy if self.config else None
         extra = account.extra or {}
-        from platforms.chatgpt.credentials import codex_bundle_from_credentials
-
-        codex_bundle = codex_bundle_from_credentials(extra)
 
         class _A: pass
         a = _A()
-        a.access_token = codex_bundle.get("access_token") or extra.get("access_token") or account.token
-        a.refresh_token = codex_bundle.get("refresh_token") or extra.get("refresh_token", "")
-        a.id_token = codex_bundle.get("id_token") or extra.get("id_token", "")
+        a.access_token = extra.get("access_token") or account.token
+        a.refresh_token = extra.get("refresh_token", "")
         a.session_token = extra.get("session_token", "")
         a.cookies = extra.get("cookies", "")
-        a.client_id = codex_bundle.get("client_id") or extra.get("client_id", "")
+        a.client_id = extra.get("client_id", "")
 
         from platforms.chatgpt.token_refresh import TokenRefreshManager
         manager = TokenRefreshManager(proxy_url=proxy)
@@ -658,24 +630,10 @@ class ChatGPTPlatform(BasePlatform):
             data = {
                 "access_token": result.access_token,
                 "refresh_token": result.refresh_token or a.refresh_token,
+                "id_token": result.id_token or result.access_token,
                 "account_id": result.account_id,
                 "expires_at": result.expires_at.isoformat().replace("+00:00", "Z") if result.expires_at else "",
-                "client_id": result.client_id or a.client_id,
             }
-            if result.id_token:
-                data["id_token"] = result.id_token
-            from platforms.chatgpt.credentials import codex_credential_updates, complete_codex_bundle
-
-            codex_bundle = complete_codex_bundle(
-                access_token=result.access_token,
-                refresh_token=result.refresh_token or a.refresh_token,
-                id_token=result.id_token or a.id_token,
-                client_id=result.client_id or a.client_id,
-                account_id=result.account_id,
-                expires_at=result.expires_at,
-            )
-            if codex_bundle:
-                data.update(codex_credential_updates(codex_bundle))
             try:
                 from platforms.chatgpt.switch import fetch_chatgpt_account_state
                 data["account_state"] = fetch_chatgpt_account_state(
@@ -684,7 +642,6 @@ class ChatGPTPlatform(BasePlatform):
                     session_token=a.session_token,
                     cookies=a.cookies,
                     client_id=a.client_id,
-                    id_token=a.id_token,
                     proxy=proxy,
                 )
             except Exception:

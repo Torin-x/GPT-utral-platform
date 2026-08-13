@@ -382,8 +382,6 @@ def test_export_cockpit_uses_flat_codex_token_schema(client):
 
 
 def test_refreshed_credentials_are_consistent_across_all_chatgpt_exports():
-    from platforms.chatgpt.constants import CODEX_CLIENT_ID
-
     fresh_access_token = _make_jwt({
         "exp": 1_900_000_000,
         "iat": 1_899_996_400,
@@ -401,25 +399,6 @@ def test_refreshed_credentials_are_consistent_across_all_chatgpt_exports():
             "chatgpt_account_id": "acct-old",
         },
     })
-    codex_access_token = _make_jwt({
-        "exp": 1_910_000_000,
-        "iat": 1_909_996_400,
-        "client_id": CODEX_CLIENT_ID,
-        "email": "all-exports@test.com",
-        "https://api.openai.com/auth": {
-            "chatgpt_account_id": "acct-codex",
-            "chatgpt_plan_type": "plus",
-        },
-    })
-    codex_id_token = _make_jwt({
-        "exp": 1_910_000_000,
-        "iat": 1_909_996_400,
-        "aud": CODEX_CLIENT_ID,
-        "email": "all-exports@test.com",
-        "https://api.openai.com/auth": {
-            "chatgpt_account_id": "acct-codex",
-        },
-    })
     repository = AccountsRepository()
     account = repository.create(
         AccountCreateCommand(
@@ -432,12 +411,6 @@ def test_refreshed_credentials_are_consistent_across_all_chatgpt_exports():
                 "refresh_token": "rotated-rt",
                 "id_token": stale_id_token,
                 "account_id": "acct-old",
-                "codex_access_token": codex_access_token,
-                "codex_refresh_token": "codex-rotated-rt",
-                "codex_id_token": codex_id_token,
-                "codex_client_id": CODEX_CLIENT_ID,
-                "codex_account_id": "acct-codex",
-                "codex_expires_at": "2030-07-09T19:06:40Z",
             },
         )
     )
@@ -471,22 +444,22 @@ def test_refreshed_credentials_are_consistent_across_all_chatgpt_exports():
         backup_payload["credentials"][0]["data"],
     ]
     for payload in flat_payloads:
-        assert payload["access_token"] == codex_access_token
-        assert payload["refresh_token"] == "codex-rotated-rt"
-        assert payload["id_token"] == codex_id_token
-        assert payload["account_id"] == "acct-codex"
+        assert payload["access_token"] == fresh_access_token
+        assert payload["refresh_token"] == "rotated-rt"
+        assert payload["id_token"] == fresh_access_token
+        assert payload["account_id"] == "acct-fresh"
 
     for document in (sub2api_payload, codex_sub2api_payload):
         credentials = document["accounts"][0]["credentials"]
-        assert credentials["access_token"] == codex_access_token
-        assert credentials["refresh_token"] == "codex-rotated-rt"
-        assert credentials["id_token"] == codex_id_token
-        assert credentials["chatgpt_account_id"] == "acct-codex"
+        assert credentials["access_token"] == fresh_access_token
+        assert credentials["refresh_token"] == "rotated-rt"
+        assert credentials["id_token"] == fresh_access_token
+        assert credentials["chatgpt_account_id"] == "acct-fresh"
 
-    assert any2api_payload["providers"]["chatgptConfig"]["token"] == codex_access_token
+    assert any2api_payload["providers"]["chatgptConfig"]["token"] == fresh_access_token
 
-    assert service.export_chatgpt_tokens(selection).content.strip() == codex_access_token
-    assert service.export_chatgpt_lines(selection).content.strip().endswith(f"----{codex_access_token}")
+    assert service.export_chatgpt_tokens(selection).content.strip() == fresh_access_token
+    assert service.export_chatgpt_lines(selection).content.strip().endswith(f"----{fresh_access_token}")
 
 
 def test_parse_phone_bind_lines_accepts_multiple_phone_api_pairs():

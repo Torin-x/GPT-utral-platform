@@ -17,12 +17,6 @@ from sqlmodel import Session, select
 from core.base_platform import Account, AccountStatus
 from core.db import AccountModel, AccountOverviewModel, TaskModel, engine, save_account
 from core.task_limits import MAX_CODEX_OAUTH_CONCURRENCY, MAX_WORKBENCH_CONCURRENCY
-from platforms.chatgpt.credentials import (
-    codex_credential_updates,
-    codex_bundle_from_credentials,
-    complete_codex_bundle,
-    infer_oauth_client_id,
-)
 from infrastructure.config_repository import ConfigRepository
 from infrastructure.workbenches_repository import (
     WorkbenchesRepository,
@@ -559,7 +553,6 @@ def _refresh_chatgpt_session_headless(
     previous_token = ""
     overview_summary: dict[str, Any] = {}
     platform_credentials: dict[str, str] = {}
-    saved_codex_bundle: dict[str, str] = {}
 
     if normalized_account_id > 0:
         from core.account_graph import load_account_graphs
@@ -580,7 +573,6 @@ def _refresh_chatgpt_session_headless(
                 for item in graph.get("credentials") or []
                 if str(item.get("scope") or "") == "platform"
             }
-            saved_codex_bundle = codex_bundle_from_credentials(platform_credentials)
             previous_token = str(
                 platform_credentials.get("access_token")
                 or platform_credentials.get("legacy_token")
@@ -659,8 +651,7 @@ def _refresh_chatgpt_session_headless(
     ).strip()
     registration_extra = dict(registration.get("extra") or {})
     refresh_token = str(
-        saved_codex_bundle.get("refresh_token")
-        or platform_credentials.get("refresh_token")
+        platform_credentials.get("refresh_token")
         or platform_credentials.get("refreshToken")
         or registration.get("refresh_token")
         or registration.get("refreshToken")
@@ -668,22 +659,15 @@ def _refresh_chatgpt_session_headless(
         or registration_extra.get("refreshToken")
         or ""
     ).strip()
-    client_id = infer_oauth_client_id(
-        {
-            **platform_credentials,
-            "client_id": (
-                platform_credentials.get("client_id")
-                or platform_credentials.get("clientId")
-                or registration.get("client_id")
-                or registration.get("clientId")
-                or registration_extra.get("client_id")
-                or registration_extra.get("clientId")
-                or ""
-            ),
-        },
-        access_token=previous_token,
-        id_token=platform_credentials.get("id_token") or platform_credentials.get("idToken"),
-    )
+    client_id = str(
+        platform_credentials.get("client_id")
+        or platform_credentials.get("clientId")
+        or registration.get("client_id")
+        or registration.get("clientId")
+        or registration_extra.get("client_id")
+        or registration_extra.get("clientId")
+        or ""
+    ).strip()
     expected_account_id = ""
     parsed_previous = parse_credentials(previous_token)
     if parsed_previous:
@@ -759,8 +743,9 @@ def _refresh_chatgpt_session_headless(
                         "refresh_token": str(
                             candidate_refresh.get("refresh_token") or refresh_token
                         ).strip(),
-                        "id_token": str(candidate_refresh.get("id_token") or candidate_refresh.get("idToken") or "").strip(),
-                        "client_id": str(candidate_refresh.get("client_id") or client_id).strip(),
+                        "id_token": str(
+                            candidate_refresh.get("id_token") or token
+                        ).strip(),
                         "session": str(
                             candidate_refresh.get("session") or previous_session
                         ).strip(),
@@ -1051,16 +1036,8 @@ def _refresh_chatgpt_session_headless(
         refreshed.get("refresh_token") or refresh_token or ""
     ).strip()
     refreshed_id_token = str(
-        refreshed.get("id_token") or refreshed.get("idToken") or ""
+        refreshed.get("id_token") or refreshed.get("idToken") or token
     ).strip()
-    refreshed_client_id = str(
-        refreshed.get("client_id") or refreshed.get("clientId") or ""
-    ).strip()
-    refresh_driver = str(refreshed.get("driver") or "").strip()
-    if refresh_driver == "oauth_refresh_token" and not refreshed_client_id:
-        refreshed_client_id = client_id
-    if refresh_driver == "oauth_refresh_token" and not refreshed_id_token:
-        refreshed_id_token = saved_codex_bundle.get("id_token", "")
     session_json = str(refreshed.get("session") or "").strip()
     session_token = str(refreshed.get("session_token") or "").strip()
     cookies = str(refreshed.get("cookies") or "").strip()
@@ -1121,46 +1098,21 @@ def _refresh_chatgpt_session_headless(
             if refreshed_account_id:
                 model.user_id = refreshed_account_id
             model.updated_at = _utcnow()
-            credential_updates = {
-                "access_token": token,
-                "session": session_json,
-                "session_token": session_token,
-                "cookies": cookies,
-                "account_id": refreshed_account_id,
-                "expires_at": expires_at,
-            }
-            new_codex_bundle = complete_codex_bundle(
-                access_token=token,
-                refresh_token=refreshed_refresh_token,
-                id_token=refreshed_id_token,
-                client_id=refreshed_client_id or client_id,
-                account_id=refreshed_account_id,
-                expires_at=expires_at,
-                last_refresh=refreshed_at,
-            )
-            if new_codex_bundle:
-                credential_updates.update(
-                    {
-                        "refresh_token": new_codex_bundle["refresh_token"],
-                        "id_token": new_codex_bundle["id_token"],
-                        "client_id": new_codex_bundle["client_id"],
-                    }
-                )
-                credential_updates.update(codex_credential_updates(new_codex_bundle))
-            elif saved_codex_bundle:
-                credential_updates.update(codex_credential_updates(saved_codex_bundle))
-            elif refresh_driver == "oauth_refresh_token":
-                credential_updates["refresh_token"] = refreshed_refresh_token
-                if refreshed_id_token:
-                    credential_updates["id_token"] = refreshed_id_token
-                if refreshed_client_id:
-                    credential_updates["client_id"] = refreshed_client_id
             patch_account_graph(
                 session,
                 model,
                 primary_token=token,
                 summary_updates={"legacy_extra": legacy_extra},
-                credential_updates=credential_updates,
+                credential_updates={
+                    "access_token": token,
+                    "session": session_json,
+                    "session_token": session_token,
+                    "cookies": cookies,
+                    "refresh_token": refreshed_refresh_token,
+                    "id_token": refreshed_id_token,
+                    "account_id": refreshed_account_id,
+                    "expires_at": expires_at,
+                },
             )
             session.add(model)
             session.commit()

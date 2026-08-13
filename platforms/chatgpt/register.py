@@ -3368,7 +3368,7 @@ class RegistrationEngine:
 
                 # access_token JWT 包含 chatgpt_account_id 等同于 id_token 的 claims
 
-                result.id_token = ""
+                result.id_token = access_token
 
 
 
