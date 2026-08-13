@@ -141,6 +141,7 @@ class TokenRefreshResult:
     driver: str = ""
     error_code: str = ""
     status_code: Optional[int] = None
+    client_id: str = ""
 
 
 class TokenRefreshManager:
@@ -240,7 +241,7 @@ class TokenRefreshManager:
                         expires_at = expires_at.astimezone(timezone.utc)
                 except (TypeError, ValueError):
                     pass
-            id_token = str(data.get("id_token") or data.get("idToken") or access_token).strip()
+            id_token = str(data.get("id_token") or data.get("idToken") or "").strip()
             response_cookies = dict(cookie_map)
             get_dict = getattr(session.cookies, "get_dict", None)
             if callable(get_dict):
@@ -303,14 +304,17 @@ class TokenRefreshManager:
             session = self._create_session()
 
             # 使用配置的 client_id 或默认值
-            client_id = client_id or self._oauth_client_id
+            from .constants import CODEX_CLIENT_ID, CODEX_REDIRECT_URI
+
+            client_id = str(client_id or self._oauth_client_id).strip()
+            redirect_uri = CODEX_REDIRECT_URI if client_id == CODEX_CLIENT_ID else self._oauth_redirect_uri
 
             # 构建请求体
             token_data = {
                 "client_id": client_id,
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
-                "redirect_uri": self._oauth_redirect_uri
+                "redirect_uri": redirect_uri
             }
 
             response = session.post(
@@ -359,7 +363,7 @@ class TokenRefreshManager:
             # alongside AT/RT is required for Codex/CPA-compatible exports.
             access_token = data.get("access_token")
             new_refresh_token = str(data.get("refresh_token") or refresh_token).strip()
-            id_token = str(data.get("id_token") or data.get("idToken") or access_token or "").strip()
+            id_token = str(data.get("id_token") or data.get("idToken") or "").strip()
             try:
                 expires_in = max(0, int(data.get("expires_in", 3600) or 3600))
             except (TypeError, ValueError):
@@ -386,6 +390,7 @@ class TokenRefreshManager:
             result.email = email_from_token(id_token) or email_from_token(access_token)
             result.expires_at = _token_expiration(access_token) or expires_at
             result.driver = "oauth_refresh_token"
+            result.client_id = client_id
 
             logger.info(f"OAuth token 刷新成功，过期时间: {expires_at}")
             return result
@@ -414,7 +419,18 @@ class TokenRefreshManager:
         refresh_token = str(getattr(account, "refresh_token", "") or "").strip()
         session_token = str(getattr(account, "session_token", "") or "").strip()
         email = str(getattr(account, "email", "") or "").strip()
-        client_id = str(getattr(account, "client_id", "") or "").strip() or None
+        from .credentials import infer_oauth_client_id
+
+        client_id = infer_oauth_client_id(
+            {
+                "codex_client_id": getattr(account, "codex_client_id", ""),
+                "client_id": getattr(account, "client_id", ""),
+                "codex_id_token": getattr(account, "codex_id_token", ""),
+                "id_token": getattr(account, "id_token", ""),
+                "codex_access_token": getattr(account, "codex_access_token", ""),
+                "access_token": getattr(account, "access_token", ""),
+            },
+        )
 
         if refresh_token:
             logger.info(f"尝试使用 OAuth Refresh Token 刷新账号 {email}")
@@ -430,7 +446,6 @@ class TokenRefreshManager:
                 session_result = self.refresh_by_session_token(session_token)
                 if session_result.success:
                     session_result.refresh_token = session_result.refresh_token or refresh_token
-                    session_result.id_token = session_result.id_token or session_result.access_token
                     session_result.account_id = (
                         session_result.account_id
                         or account_id_from_token(session_result.access_token)
@@ -449,7 +464,6 @@ class TokenRefreshManager:
             logger.info(f"尝试使用 Session Token 刷新账号 {email}")
             session_result = self.refresh_by_session_token(session_token)
             if session_result.success:
-                session_result.id_token = session_result.id_token or session_result.access_token
                 session_result.account_id = (
                     session_result.account_id
                     or account_id_from_token(session_result.access_token)

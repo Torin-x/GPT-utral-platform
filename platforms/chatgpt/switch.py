@@ -340,6 +340,7 @@ def fetch_chatgpt_account_state(
     cookies: str = "",
     client_id: str = "",
     proxy: str | None = None,
+    id_token: str = "",
 ) -> dict:
     state = {
         "platform": "chatgpt",
@@ -347,6 +348,8 @@ def fetch_chatgpt_account_state(
         "session_token_present": bool(extract_session_token(session_token, cookies)),
         "quota_note": "ChatGPT 未公开稳定的剩余额度接口，当前返回订阅状态和账号 profile 信息。",
     }
+    if str(id_token or "").strip():
+        state["id_token"] = str(id_token).strip()
 
     resolved_session = extract_session_token(session_token, cookies)
     resolved_access = access_token
@@ -369,6 +372,8 @@ def fetch_chatgpt_account_state(
             account.session_token = resolved_session
             account.refresh_token = str(refresh_token or "").strip()
             account.client_id = str(client_id or "").strip()
+            account.id_token = str(id_token or "").strip()
+            account.access_token = resolved_access
             refresh = manager.refresh_account(account)
             if refresh.success:
                 resolved_access = refresh.access_token
@@ -379,7 +384,22 @@ def fetch_chatgpt_account_state(
                     state["account_id"] = refresh.account_id
                 if refresh.expires_at:
                     state["expires_at"] = refresh.expires_at.isoformat().replace("+00:00", "Z")
-                state["id_token"] = refresh.id_token or refresh.access_token
+                if refresh.id_token:
+                    state["id_token"] = refresh.id_token
+                if refresh.client_id:
+                    state["client_id"] = refresh.client_id
+                if refresh.expires_at:
+                    state["codex_expires_at"] = refresh.expires_at.isoformat().replace("+00:00", "Z")
+                if refresh.access_token and refresh.refresh_token and refresh.id_token:
+                    state.update(
+                        {
+                            "codex_access_token": refresh.access_token,
+                            "codex_refresh_token": refresh.refresh_token,
+                            "codex_id_token": refresh.id_token,
+                            "codex_client_id": refresh.client_id or client_id,
+                            "codex_account_id": refresh.account_id,
+                        }
+                    )
                 if refresh.account_id:
                     state["chatgpt_account_id"] = refresh.account_id
                 return True
@@ -393,8 +413,6 @@ def fetch_chatgpt_account_state(
         _refresh_access()
 
     if resolved_access:
-        if "id_token" not in state:
-            state["id_token"] = resolved_access
         ok, profile = _fetch_profile(resolved_access, proxy=proxy)
         if not ok and not token_refresh_attempted and (resolved_session or refresh_token):
             if _refresh_access():

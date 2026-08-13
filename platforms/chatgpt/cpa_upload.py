@@ -55,6 +55,39 @@ def _extract_credential(account, key: str) -> str:
     return ""
 
 
+def _codex_bundle(account) -> dict[str, str]:
+    credentials = getattr(account, "credentials", None) or {}
+    if isinstance(credentials, list):
+        values = {
+            str(item.get("key") or ""): item.get("value")
+            for item in credentials
+            if isinstance(item, dict) and item.get("key")
+        }
+    elif isinstance(credentials, dict):
+        values = dict(credentials)
+    else:
+        values = {}
+    for key in (
+        "codex_access_token",
+        "codex_refresh_token",
+        "codex_id_token",
+        "codex_client_id",
+        "codex_account_id",
+        "codex_expires_at",
+        "codex_last_refresh",
+    ):
+        if key not in values:
+            value = getattr(account, key, None)
+            if value not in (None, ""):
+                values[key] = value
+    try:
+        from platforms.chatgpt.credentials import codex_bundle_from_credentials
+
+        return codex_bundle_from_credentials(values)
+    except Exception:
+        return {}
+
+
 def _first_text(*values) -> str:
     for value in values:
         text = str(value or "").strip()
@@ -84,18 +117,22 @@ def _format_cpa_timestamp(value) -> str:
 def generate_token_json(account) -> dict:
     """生成 CPA 格式的 Token JSON。"""
     email = getattr(account, "email", "")
-    access_token = _extract_credential(account, "access_token")
-    refresh_token = _extract_credential(account, "refresh_token")
-    id_token = _extract_credential(account, "id_token")
+    codex_bundle = _codex_bundle(account)
+    access_token = codex_bundle.get("access_token") or _extract_credential(account, "access_token")
+    refresh_token = codex_bundle.get("refresh_token") or _extract_credential(account, "refresh_token")
+    id_token = codex_bundle.get("id_token") or _extract_credential(account, "id_token")
     session_token = _extract_credential(account, "session_token")
 
     logger.info(f"[CPA] email={email}, access_token={'有' if access_token else '空'}"
                 f"({len(access_token)}字符), user_id={getattr(account, 'user_id', '(无)')}")
 
     expired_str = _format_cpa_timestamp(
-        getattr(account, "expired", None) or getattr(account, "expires_at", None)
+        getattr(account, "expired", None)
+        or getattr(account, "expires_at", None)
+        or codex_bundle.get("expires_at")
     )
     account_id = _first_text(
+        codex_bundle.get("account_id"),
         getattr(account, "account_id", None),
         getattr(account, "chatgpt_account_id", None),
         getattr(account, "user_id", None),
@@ -166,7 +203,7 @@ def generate_token_json(account) -> dict:
                 if refresh.success and refresh.access_token:
                     access_token = refresh.access_token
                     refresh_token = refresh.refresh_token or refresh_token
-                    id_token = refresh.id_token or access_token
+                    id_token = refresh.id_token or id_token
                     payload = _decode_jwt_payload(access_token)
                     auth_info = payload.get("https://api.openai.com/auth", {})
                     account_id = refresh.account_id or auth_info.get("chatgpt_account_id", "")
@@ -204,7 +241,6 @@ def generate_token_json(account) -> dict:
                         account_id = ai2.get("chatgpt_account_id", "")
                         if account_id:
                             access_token = new_at  # 用新 token
-                            id_token = new_at
                             logger.info(f"[CPA] session 刷新成功: {account_id}")
                             exp2 = p2.get("exp")
                             if isinstance(exp2, int) and exp2 > 0:
@@ -216,30 +252,6 @@ def generate_token_json(account) -> dict:
 
     if not account_id:
         logger.warning("[CPA] ⚠️ account_id 最终为空! CPA 上传将失败")
-
-    # Direct CPA callers may bypass the shared export normalizer. Keep an
-    # older or opaque stored ID token from being paired with a newer access token.
-    if access_token:
-        access_payload = _decode_jwt_payload(access_token)
-        id_payload = _decode_jwt_payload(id_token)
-        if not id_token or not id_payload:
-            id_token = access_token
-        else:
-            access_auth = access_payload.get("https://api.openai.com/auth", {})
-            id_auth = id_payload.get("https://api.openai.com/auth", {})
-            access_account_id = access_auth.get("chatgpt_account_id") if isinstance(access_auth, dict) else ""
-            id_account_id = id_auth.get("chatgpt_account_id") if isinstance(id_auth, dict) else ""
-            access_iat = access_payload.get("iat")
-            id_iat = id_payload.get("iat")
-            if (
-                (access_account_id and id_account_id and access_account_id != id_account_id)
-                or (
-                    isinstance(access_iat, int)
-                    and isinstance(id_iat, int)
-                    and id_iat < access_iat
-                )
-            ):
-                id_token = access_token
 
     access_payload = _decode_jwt_payload(access_token) if access_token else {}
     access_auth = access_payload.get("https://api.openai.com/auth", {})
@@ -253,7 +265,9 @@ def generate_token_json(account) -> dict:
     if isinstance(exp_timestamp, (int, float)) and exp_timestamp > 0:
         expired_str = _format_cpa_timestamp(exp_timestamp)
 
-    last_refresh = _format_cpa_timestamp(getattr(account, "last_refresh", None))
+    last_refresh = _format_cpa_timestamp(
+        getattr(account, "last_refresh", None) or codex_bundle.get("last_refresh")
+    )
     iat_timestamp = access_payload.get("iat")
     if isinstance(iat_timestamp, (int, float)) and iat_timestamp > 0:
         last_refresh = _format_cpa_timestamp(iat_timestamp)
@@ -342,10 +356,13 @@ def upload_to_team_manager(
         return False, "Team Manager API Key 未配置"
 
     email = getattr(account, "email", "")
-    access_token = _extract_credential(account, "access_token")
+    codex_bundle = _codex_bundle(account)
+    access_token = codex_bundle.get("access_token") or _extract_credential(account, "access_token")
     if not access_token:
         return False, "账号缺少 access_token"
 
+    refresh_token = codex_bundle.get("refresh_token") or _extract_credential(account, "refresh_token")
+    client_id = codex_bundle.get("client_id") or getattr(account, "client_id", "")
     url = api_url.rstrip("/") + "/api/accounts/import"
     headers = {"X-API-Key": api_key, "Content-Type": "application/json"}
     payload = {
@@ -353,8 +370,10 @@ def upload_to_team_manager(
         "email": email,
         "access_token": access_token,
         "session_token": _extract_credential(account, "session_token"),
-        "refresh_token": _extract_credential(account, "refresh_token"),
-        "client_id": getattr(account, "client_id", ""),
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+        "id_token": codex_bundle.get("id_token") or _extract_credential(account, "id_token"),
+        "account_id": codex_bundle.get("account_id") or _extract_credential(account, "account_id"),
     }
     try:
         resp = cffi_requests.post(url, headers=headers, json=payload,

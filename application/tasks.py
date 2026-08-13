@@ -971,14 +971,18 @@ def _auto_upload_cpa(task_logger: TaskLogger, account) -> None:
             target = _AccountProxy()
             target.email = account.email
             extra = account.extra or {}
-            target.access_token = extra.get("access_token") or account.token
-            target.refresh_token = extra.get("refresh_token", "")
-            target.id_token = extra.get("id_token", "")
+            from platforms.chatgpt.credentials import codex_bundle_from_credentials
+
+            codex_bundle = codex_bundle_from_credentials(extra)
+            target.access_token = codex_bundle.get("access_token") or extra.get("access_token") or account.token
+            target.refresh_token = codex_bundle.get("refresh_token") or extra.get("refresh_token", "")
+            target.id_token = codex_bundle.get("id_token") or extra.get("id_token", "")
             target.session_token = extra.get("session_token", "")
             target.user_id = account.user_id or ""
-            target.account_id = account.user_id or ""
+            target.account_id = codex_bundle.get("account_id") or account.user_id or ""
             target.cookies = extra.get("cookies", "")
-            target.client_id = extra.get("client_id", "")
+            target.client_id = codex_bundle.get("client_id") or extra.get("client_id", "")
+            target.credentials = extra
 
             token_data = generate_token_json(target)
             ok, msg = upload_to_cpa(token_data)

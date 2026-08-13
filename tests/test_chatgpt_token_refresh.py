@@ -36,6 +36,36 @@ def _jwt(payload: dict) -> str:
     return f"header.{encoded}.signature"
 
 
+def test_complete_codex_bundle_rejects_web_access_token_generation():
+    from platforms.chatgpt.constants import CODEX_CLIENT_ID
+    from platforms.chatgpt.credentials import complete_codex_bundle
+
+    bundle = complete_codex_bundle(
+        access_token=_jwt({"client_id": "web-client"}),
+        refresh_token="codex-rt",
+        id_token=_jwt({"aud": CODEX_CLIENT_ID}),
+        client_id=CODEX_CLIENT_ID,
+    )
+
+    assert bundle == {}
+
+
+def test_codex_bundle_from_credentials_rejects_mixed_generation():
+    from platforms.chatgpt.constants import CODEX_CLIENT_ID
+    from platforms.chatgpt.credentials import codex_bundle_from_credentials
+
+    bundle = codex_bundle_from_credentials(
+        {
+            "codex_access_token": _jwt({"client_id": "web-client"}),
+            "codex_refresh_token": "codex-rt",
+            "codex_id_token": _jwt({"aud": CODEX_CLIENT_ID}),
+            "codex_client_id": CODEX_CLIENT_ID,
+        }
+    )
+
+    assert bundle == {}
+
+
 def test_oauth_refresh_keeps_rotated_id_token_and_account_claims(monkeypatch):
     access_token = _jwt({
         "exp": 1_900_000_000,
@@ -80,6 +110,44 @@ def test_oauth_refresh_keeps_rotated_id_token_and_account_claims(monkeypatch):
     assert result.account_id == "acct-fresh"
     assert result.expires_at is not None
     assert result.expires_at.tzinfo == timezone.utc
+
+
+def test_oauth_refresh_uses_codex_redirect_and_reports_selected_client(monkeypatch):
+    from platforms.chatgpt.constants import CODEX_CLIENT_ID, CODEX_REDIRECT_URI
+
+    calls = []
+
+    class Response:
+        status_code = 200
+        text = ""
+
+        @staticmethod
+        def json():
+            return {
+                "access_token": "codex-at",
+                "refresh_token": "rotated-rt",
+                "id_token": "codex-id",
+                "expires_in": 3600,
+            }
+
+    class Session:
+        def post(self, url, **kwargs):
+            calls.append((url, kwargs))
+            return Response()
+
+    manager = TokenRefreshManager()
+    monkeypatch.setattr(manager, "_create_session", lambda: Session())
+
+    result = manager.refresh_by_oauth_token("old-rt", client_id=CODEX_CLIENT_ID)
+
+    assert result.success is True
+    assert result.client_id == CODEX_CLIENT_ID
+    assert calls[0][1]["data"] == {
+        "client_id": CODEX_CLIENT_ID,
+        "grant_type": "refresh_token",
+        "refresh_token": "old-rt",
+        "redirect_uri": CODEX_REDIRECT_URI,
+    }
 
 
 def test_refresh_account_prefers_refresh_token_when_both_methods_are_available(monkeypatch):
@@ -164,6 +232,8 @@ def _create_chatgpt_account(
     access_token: str = "old-at",
     id_token: str = "old-id",
     account_id: str = "acct-old",
+    client_id: str = "",
+    credential_updates: dict | None = None,
 ) -> int:
     with Session(db_module.engine) as session:
         account = AccountModel(
@@ -174,17 +244,21 @@ def _create_chatgpt_account(
         session.add(account)
         session.commit()
         session.refresh(account)
+        credentials = {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "session_token": session_token,
+            "id_token": id_token,
+            "account_id": account_id,
+        }
+        if client_id:
+            credentials["client_id"] = client_id
+        credentials.update(credential_updates or {})
         patch_account_graph(
             session,
             account,
             primary_token="old-at",
-            credential_updates={
-                "access_token": access_token,
-                "refresh_token": refresh_token,
-                "session_token": session_token,
-                "id_token": id_token,
-                "account_id": account_id,
-            },
+            credential_updates=credentials,
         )
         session.commit()
         return int(account.id)
@@ -236,18 +310,22 @@ def test_workbench_refresh_uses_rt_before_session_browser_and_persists_rotated_r
 
 
 def test_workbench_refresh_persists_one_oauth_credential_generation(monkeypatch):
+    from platforms.chatgpt.constants import CODEX_CLIENT_ID
+
     account_id = _create_chatgpt_account(
         refresh_token="old-rt",
         session_token="saved-session",
-        id_token="old-id",
+        id_token=_jwt({"aud": CODEX_CLIENT_ID}),
         account_id="acct-old",
     )
     new_access_token = _jwt({
         "exp": 1_900_000_000,
         "iat": 1_899_996_400,
+        "client_id": CODEX_CLIENT_ID,
         "https://api.openai.com/auth": {"chatgpt_account_id": "acct-fresh"},
     })
     new_id_token = _jwt({
+        "aud": CODEX_CLIENT_ID,
         "email": "refresh-flow@example.com",
         "https://api.openai.com/auth": {"chatgpt_account_id": "acct-fresh"},
     })
@@ -294,6 +372,118 @@ def test_workbench_refresh_persists_one_oauth_credential_generation(monkeypatch)
     assert credentials["id_token"] == new_id_token
     assert credentials["account_id"] == "acct-fresh"
     assert credentials["expires_at"].startswith("2030-")
+    assert credentials["client_id"] == CODEX_CLIENT_ID
+    assert credentials["codex_access_token"] == new_access_token
+    assert credentials["codex_refresh_token"] == "rotated-rt"
+    assert credentials["codex_id_token"] == new_id_token
+    assert credentials["codex_client_id"] == CODEX_CLIENT_ID
+    assert credentials["codex_account_id"] == "acct-fresh"
+
+
+def test_workbench_infers_codex_client_from_saved_id_token_audience(monkeypatch):
+    from platforms.chatgpt.constants import CODEX_CLIENT_ID
+
+    codex_id_token = _jwt({
+        "aud": CODEX_CLIENT_ID,
+        "email": "refresh-flow@example.com",
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-codex"},
+    })
+    web_access_token = _jwt({
+        "client_id": "app-web-client",
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-codex"},
+    })
+    account_id = _create_chatgpt_account(
+        refresh_token="codex-rt",
+        access_token=web_access_token,
+        id_token=codex_id_token,
+        account_id="acct-codex",
+    )
+    calls = []
+
+    def fake_bridge_run(operation, **kwargs):
+        calls.append((operation, kwargs))
+        return {
+            "session_refresh": {
+                "success": True,
+                "access_token": "new-codex-at",
+                "refresh_token": "new-codex-rt",
+                "id_token": "new-codex-id",
+                "client_id": CODEX_CLIENT_ID,
+                "account_id": "acct-codex",
+                "driver": "oauth_refresh_token",
+            }
+        }
+
+    monkeypatch.setattr(workbench_pipeline.legacy_engine_bridge, "run", fake_bridge_run)
+
+    workbench_pipeline._refresh_chatgpt_session_headless(
+        account_id=account_id,
+        email="refresh-flow@example.com",
+        config={"registration_proxy_pool": "http://proxy.example:8080"},
+        run_item_id=0,
+        logger=_RefreshLogger(),
+    )
+
+    assert calls[0][1]["input_data"]["client_id"] == CODEX_CLIENT_ID
+
+
+def test_workbench_session_fallback_does_not_overwrite_saved_codex_bundle(monkeypatch):
+    from platforms.chatgpt.constants import CODEX_CLIENT_ID
+
+    account_id = _create_chatgpt_account(
+        refresh_token="expired-web-rt",
+        session_token="saved-session",
+        credential_updates={
+            "codex_access_token": "saved-codex-at",
+            "codex_refresh_token": "saved-codex-rt",
+            "codex_id_token": "saved-codex-id",
+            "codex_client_id": CODEX_CLIENT_ID,
+            "codex_account_id": "acct-codex",
+            "codex_expires_at": "2030-03-17T17:46:40Z",
+        },
+    )
+
+    def fake_bridge_run(operation, **kwargs):
+        strategy = kwargs["input_data"].get("strategy")
+        if strategy == "oauth_refresh_token":
+            return {
+                "session_refresh": {
+                    "success": False,
+                    "error_code": "invalid_grant",
+                    "error_message": "expired",
+                }
+            }
+        return {
+            "session_refresh": {
+                "success": True,
+                "access_token": "new-web-at",
+                "session_token": "new-session",
+                "driver": "session_token_http",
+            }
+        }
+
+    monkeypatch.setattr(workbench_pipeline.legacy_engine_bridge, "run", fake_bridge_run)
+
+    workbench_pipeline._refresh_chatgpt_session_headless(
+        account_id=account_id,
+        email="refresh-flow@example.com",
+        config={"registration_proxy_pool": "http://proxy.example:8080"},
+        run_item_id=0,
+        logger=_RefreshLogger(),
+    )
+
+    with Session(db_module.engine) as session:
+        graph = load_account_graphs(session, [account_id])[account_id]
+    credentials = {
+        item["key"]: item["value"]
+        for item in graph["credentials"]
+        if item["scope"] == "platform"
+    }
+    assert credentials["access_token"] == "new-web-at"
+    assert credentials["codex_access_token"] == "saved-codex-at"
+    assert credentials["codex_refresh_token"] == "saved-codex-rt"
+    assert credentials["codex_id_token"] == "saved-codex-id"
+    assert credentials["codex_client_id"] == CODEX_CLIENT_ID
 
 
 def test_workbench_refresh_uses_fast_session_http_after_rt_failure(monkeypatch):
@@ -342,7 +532,7 @@ def test_workbench_refresh_uses_fast_session_http_after_rt_failure(monkeypatch):
     assert calls[0][1]["input_data"] == {
         "strategy": "oauth_refresh_token",
         "refresh_token": "expired-rt",
-        "client_id": "",
+        "client_id": "app_X8zY6vW2pQ9tR3dE7nK1jL5gH",
         "proxy": "http://proxy.example:8080",
         "timeout_seconds": 12.0,
     }
@@ -713,6 +903,54 @@ def test_account_state_refresh_uses_rt_before_session(monkeypatch):
     ]
 
 
+def test_plugin_query_state_prefers_complete_codex_bundle(monkeypatch):
+    from core.base_platform import Account
+    from platforms.chatgpt.constants import CODEX_CLIENT_ID
+    from platforms.chatgpt.plugin import ChatGPTPlatform
+    from platforms.chatgpt import switch
+
+    codex_access_token = _jwt({
+        "client_id": CODEX_CLIENT_ID,
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-codex"},
+    })
+    codex_id_token = _jwt({"aud": CODEX_CLIENT_ID})
+    seen = {}
+
+    def fake_fetch(**kwargs):
+        seen.update(kwargs)
+        return {"email": "plugin@example.com"}
+
+    monkeypatch.setattr(switch, "fetch_chatgpt_account_state", fake_fetch)
+    monkeypatch.setattr(switch, "read_current_codex_account", lambda: {})
+    monkeypatch.setattr(switch, "get_codex_desktop_state", lambda: {})
+
+    result = ChatGPTPlatform()._handle_query_state(
+        Account(
+            platform="chatgpt",
+            email="plugin@example.com",
+            password="",
+            token="web-at",
+            extra={
+                "access_token": "web-at",
+                "refresh_token": "web-rt",
+                "id_token": "web-id",
+                "client_id": "web-client",
+                "codex_access_token": codex_access_token,
+                "codex_refresh_token": "codex-rt",
+                "codex_id_token": codex_id_token,
+                "codex_client_id": CODEX_CLIENT_ID,
+                "codex_account_id": "acct-codex",
+            },
+        ),
+        {},
+    )
+
+    assert result["ok"] is True
+    assert seen["access_token"] == codex_access_token
+    assert seen["refresh_token"] == "codex-rt"
+    assert seen["client_id"] == CODEX_CLIENT_ID
+
+
 def test_cpa_sync_uses_rt_refresh_and_persists_rotated_rt(monkeypatch):
     from core import lifecycle
 
@@ -849,6 +1087,166 @@ def test_cpa_sync_session_refresh_keeps_returned_id_token_and_expiration(monkeyp
     assert credentials["expires_at"] == "2030-03-17T17:46:40Z"
 
 
+def test_cpa_sync_session_refresh_uploads_saved_codex_bundle(monkeypatch):
+    from core import lifecycle
+    from core.config_store import config_store
+    from platforms.chatgpt.constants import CODEX_CLIENT_ID
+
+    web_access_token = _jwt({
+        "exp": 1_900_000_000,
+        "iat": 1_899_996_400,
+        "client_id": "web-client",
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-web"},
+    })
+    codex_access_token = _jwt({
+        "exp": 1_910_000_000,
+        "iat": 1_909_996_400,
+        "client_id": CODEX_CLIENT_ID,
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-codex"},
+    })
+    codex_id_token = _jwt({
+        "aud": CODEX_CLIENT_ID,
+        "https://api.openai.com/auth": {"chatgpt_account_id": "acct-codex"},
+    })
+    with Session(db_module.engine) as session:
+        account = AccountModel(
+            platform="chatgpt",
+            email="session-codex-bundle@example.com",
+            password="",
+        )
+        session.add(account)
+        session.commit()
+        session.refresh(account)
+        patch_account_graph(
+            session,
+            account,
+            primary_token="old-web-at",
+            credential_updates={
+                "session_token": "saved-session",
+                "codex_access_token": codex_access_token,
+                "codex_refresh_token": "codex-rt",
+                "codex_id_token": codex_id_token,
+                "codex_client_id": CODEX_CLIENT_ID,
+                "codex_account_id": "acct-codex",
+                "codex_expires_at": "2030-07-09T19:06:40Z",
+                "codex_last_refresh": "2030-07-09T18:06:40Z",
+            },
+        )
+        session.commit()
+
+    class SessionRefreshResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"accessToken": web_access_token, "expires": "2030-03-17T17:46:40Z"}
+
+    class SessionRefreshClient:
+        cookies = type(
+            "Cookies",
+            (),
+            {
+                "set": lambda *args, **kwargs: None,
+                "get": lambda *args, **kwargs: "saved-session",
+            },
+        )()
+
+        def get(self, url, **kwargs):
+            assert url.endswith("/api/auth/session")
+            return SessionRefreshResponse()
+
+    uploaded = []
+
+    class UploadResponse:
+        status_code = 200
+
+    from curl_cffi import requests as cffi_requests
+
+    monkeypatch.setattr(lifecycle.proxy_pool, "get_next", lambda region="": "http://proxy.example:8080")
+    monkeypatch.setattr(cffi_requests, "Session", lambda **kwargs: SessionRefreshClient())
+    monkeypatch.setattr(
+        cffi_requests,
+        "get",
+        lambda *args, **kwargs: type(
+            "Response",
+            (),
+            {"status_code": 200, "text": "", "json": staticmethod(lambda: {"id": "account"})},
+        )(),
+    )
+    monkeypatch.setattr(
+        cffi_requests,
+        "post",
+        lambda *args, **kwargs: (uploaded.append(json.loads(kwargs["data"])) or UploadResponse()),
+    )
+    monkeypatch.setattr(config_store, "get", lambda key, default="": {
+        "cpa_api_url": "https://cpa.example",
+        "cpa_api_key": "secret",
+    }.get(key, default))
+
+    result = lifecycle.refresh_and_sync_cpa(limit=10)
+
+    assert result["refreshed"] == 1
+    assert result["uploaded"] == 1
+    assert uploaded == [{
+        "access_token": codex_access_token,
+        "account_id": "acct-codex",
+        "email": "session-codex-bundle@example.com",
+        "expired": "2030-07-11T19:33:20+08:00",
+        "id_token": codex_id_token,
+        "last_refresh": "2030-07-11T18:33:20+08:00",
+        "refresh_token": "codex-rt",
+        "type": "codex",
+        "disabled": False,
+    }]
+
+
+def test_auto_cpa_upload_prefers_codex_bundle(monkeypatch):
+    from application import tasks
+    from core.config_store import config_store
+    from platforms.chatgpt.constants import CODEX_CLIENT_ID
+
+    codex_access_token = _jwt({"client_id": CODEX_CLIENT_ID})
+    codex_id_token = _jwt({"aud": CODEX_CLIENT_ID})
+    seen = {}
+
+    monkeypatch.setattr(
+        config_store,
+        "get",
+        lambda key, default="": "https://cpa.example" if key == "cpa_api_url" else default,
+    )
+    monkeypatch.setattr(
+        "platforms.chatgpt.cpa_upload.upload_to_cpa",
+        lambda payload: (seen.update(payload) or (True, "ok")),
+    )
+
+    class Logger:
+        def log(self, *args, **kwargs):
+            pass
+
+    account = SimpleNamespace(
+        platform="chatgpt",
+        email="auto-cpa@example.com",
+        token="web-at",
+        user_id="acct-web",
+        extra={
+            "access_token": "web-at",
+            "refresh_token": "web-rt",
+            "id_token": "web-id",
+            "codex_access_token": codex_access_token,
+            "codex_refresh_token": "codex-rt",
+            "codex_id_token": codex_id_token,
+            "codex_client_id": CODEX_CLIENT_ID,
+            "codex_account_id": "acct-codex",
+        },
+    )
+
+    tasks._auto_upload_cpa(Logger(), account)
+
+    assert seen["access_token"] == codex_access_token
+    assert seen["refresh_token"] == "codex-rt"
+    assert seen["id_token"] == codex_id_token
+
+
 def test_cpa_export_prefers_rt_when_access_token_has_no_account_id(monkeypatch):
     from platforms.chatgpt import cpa_upload
 
@@ -885,7 +1283,7 @@ def test_cpa_export_prefers_rt_when_access_token_has_no_account_id(monkeypatch):
     assert payload["refresh_token"] == "rotated-rt"
 
 
-def test_direct_cpa_export_uses_jwt_access_token_for_missing_or_opaque_id_token():
+def test_direct_cpa_export_does_not_fabricate_id_token_from_access_token():
     from platforms.chatgpt import cpa_upload
 
     access_token = _jwt({
@@ -906,7 +1304,7 @@ def test_direct_cpa_export_uses_jwt_access_token_for_missing_or_opaque_id_token(
         )
 
         assert payload["access_token"] == access_token
-        assert payload["id_token"] == access_token
+        assert payload["id_token"] == stored_id_token
         assert payload["account_id"] == "acct-direct"
 
 

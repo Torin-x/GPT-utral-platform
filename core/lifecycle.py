@@ -307,20 +307,16 @@ def refresh_and_sync_cpa(
 
     from curl_cffi import requests as cffi_requests
     import json
-    import base64
 
-    def _decode_jwt(token: str) -> dict:
-        try:
-            parts = token.split(".")
-            if len(parts) != 3:
-                return {}
-            payload = parts[1]
-            pad = 4 - len(payload) % 4
-            if pad != 4:
-                payload += "=" * pad
-            return json.loads(base64.urlsafe_b64decode(payload))
-        except Exception:
-            return {}
+    from platforms.chatgpt.credentials import (
+        account_id_from_token,
+        codex_bundle_from_credentials,
+        codex_credential_updates,
+        complete_codex_bundle,
+        decode_jwt_payload,
+        infer_oauth_client_id,
+    )
+    from platforms.chatgpt.cpa_upload import generate_token_json
 
     # 读取 CPA 配置
     try:
@@ -351,7 +347,12 @@ def refresh_and_sync_cpa(
             if c.get("scope") == "platform"
         }
         session_token = credentials.get("session_token", "")
-        refresh_token = credentials.get("refresh_token", "")
+        saved_codex_bundle = codex_bundle_from_credentials(credentials)
+        refresh_token = str(
+            saved_codex_bundle.get("refresh_token")
+            or credentials.get("refresh_token")
+            or ""
+        ).strip()
         if not refresh_token and not session_token:
             results["skipped"] += 1
             continue
@@ -370,6 +371,7 @@ def refresh_and_sync_cpa(
             refreshed_id_token = ""
             refreshed_account_id = ""
             refreshed_expires_at = None
+            refreshed_client_id = ""
             new_session = session_token
             if refresh_token:
                 from platforms.chatgpt.token_refresh import TokenRefreshManager
@@ -381,17 +383,36 @@ def refresh_and_sync_cpa(
                 account_for_refresh.email = acc.email
                 account_for_refresh.session_token = session_token
                 account_for_refresh.refresh_token = refresh_token
-                account_for_refresh.client_id = credentials.get("client_id", "")
+                account_for_refresh.access_token = (
+                    saved_codex_bundle.get("access_token")
+                    or credentials.get("access_token", "")
+                )
+                account_for_refresh.id_token = (
+                    saved_codex_bundle.get("id_token")
+                    or credentials.get("id_token", "")
+                )
+                account_for_refresh.client_id = infer_oauth_client_id(
+                    credentials,
+                    access_token=account_for_refresh.access_token,
+                    id_token=account_for_refresh.id_token,
+                )
+                account_for_refresh.codex_access_token = saved_codex_bundle.get("access_token", "")
+                account_for_refresh.codex_refresh_token = saved_codex_bundle.get("refresh_token", "")
+                account_for_refresh.codex_id_token = saved_codex_bundle.get("id_token", "")
+                account_for_refresh.codex_client_id = saved_codex_bundle.get("client_id", "")
                 result = TokenRefreshManager(proxy_url=proxy).refresh_account(account_for_refresh)
                 if not result.success:
                     log(f"  ✗ {acc.email}: RT 和其他刷新方式均失败: {result.error_message}")
                     results["error"] += 1
                     continue
                 access_token = result.access_token
-                rotated_refresh_token = result.refresh_token
-                refreshed_id_token = result.id_token or access_token
+                rotated_refresh_token = result.refresh_token or refresh_token
+                refreshed_id_token = result.id_token
                 refreshed_account_id = result.account_id
                 refreshed_expires_at = result.expires_at
+                refreshed_client_id = result.client_id or account_for_refresh.client_id
+                if not refreshed_id_token and refreshed_client_id == saved_codex_bundle.get("client_id"):
+                    refreshed_id_token = saved_codex_bundle.get("id_token", "")
             else:
                 s = cffi_requests.Session(impersonate="chrome120", proxy=proxy)
                 s.cookies.set(
@@ -434,11 +455,10 @@ def refresh_and_sync_cpa(
                         refreshed_expires_at = None
                 new_session = s.cookies.get("__Secure-next-auth.session-token") or session_token
 
-            token_payload = _decode_jwt(access_token)
+            token_payload = decode_jwt_payload(access_token)
             token_auth = token_payload.get("https://api.openai.com/auth", {})
             if not isinstance(token_auth, dict):
                 token_auth = {}
-            refreshed_id_token = refreshed_id_token or access_token
             refreshed_account_id = refreshed_account_id or str(
                 token_auth.get("chatgpt_account_id") or token_auth.get("account_id") or ""
             ).strip()
@@ -455,12 +475,29 @@ def refresh_and_sync_cpa(
                 credential_updates["session_token"] = new_session
             if rotated_refresh_token:
                 credential_updates["refresh_token"] = rotated_refresh_token
-            credential_updates["id_token"] = refreshed_id_token or access_token
+            if refreshed_id_token:
+                credential_updates["id_token"] = refreshed_id_token
+            if refreshed_client_id:
+                credential_updates["client_id"] = refreshed_client_id
             if refreshed_account_id:
                 credential_updates["account_id"] = refreshed_account_id
                 credential_updates["chatgpt_account_id"] = refreshed_account_id
             if refreshed_expires_at:
                 credential_updates["expires_at"] = refreshed_expires_at.isoformat().replace("+00:00", "Z")
+
+            refreshed_codex_bundle = complete_codex_bundle(
+                access_token=access_token,
+                refresh_token=rotated_refresh_token or refresh_token,
+                id_token=refreshed_id_token,
+                client_id=refreshed_client_id,
+                account_id=refreshed_account_id,
+                expires_at=refreshed_expires_at,
+                last_refresh=_utcnow_iso(),
+            )
+            if refreshed_codex_bundle:
+                credential_updates.update(codex_credential_updates(refreshed_codex_bundle))
+            elif saved_codex_bundle:
+                credential_updates.update(codex_credential_updates(saved_codex_bundle))
 
             with Session(engine) as sess:
                 model = sess.get(AccountModel, acc.id)
@@ -522,27 +559,32 @@ def refresh_and_sync_cpa(
 
             # 3. 上传到 CPA
             if cpa_api_url and cpa_api_key:
-                from datetime import timedelta
-                tz8 = timezone(timedelta(hours=8))
-                jwt_payload = _decode_jwt(access_token)
-                auth_info = jwt_payload.get("https://api.openai.com/auth", {})
-                account_id = refreshed_account_id or auth_info.get("chatgpt_account_id", "")
-                exp = jwt_payload.get("exp", 0)
-                iat = jwt_payload.get("iat", 0)
-                expired_str = datetime.fromtimestamp(exp, tz=tz8).strftime("%Y-%m-%dT%H:%M:%S+08:00") if exp else ""
-                last_refresh = datetime.fromtimestamp(iat, tz=tz8).strftime("%Y-%m-%dT%H:%M:%S+08:00") if iat else _utcnow_iso()
-
-                token_data = {
-                    "access_token": access_token,
-                    "account_id": account_id,
-                    "disabled": False,
-                    "email": acc.email,
-                    "expired": expired_str,
-                    "id_token": refreshed_id_token or access_token,
-                    "last_refresh": last_refresh,
-                    "refresh_token": rotated_refresh_token or refresh_token,
-                    "type": "codex",
-                }
+                cpa_bundle = refreshed_codex_bundle or saved_codex_bundle
+                if not cpa_bundle:
+                    results["error"] += 1
+                    log(f"  ✗ {acc.email}: 缺少完整 Codex 凭证，跳过 CPA 上传")
+                    continue
+                token_data = generate_token_json(
+                    type(
+                        "_CPAAccount",
+                        (),
+                        {
+                            "email": acc.email,
+                            "access_token": cpa_bundle["access_token"],
+                            "refresh_token": cpa_bundle["refresh_token"],
+                            "id_token": cpa_bundle["id_token"],
+                            "client_id": cpa_bundle["client_id"],
+                            "account_id": (
+                                cpa_bundle.get("account_id")
+                                or account_id_from_token(cpa_bundle["access_token"])
+                                or account_id_from_token(cpa_bundle["id_token"])
+                            ),
+                            "expires_at": cpa_bundle.get("expires_at", ""),
+                            "last_refresh": cpa_bundle.get("last_refresh", ""),
+                        },
+                    )()
+                )
+                token_data["disabled"] = False
 
                 from urllib.parse import quote
                 upload_url = f"{cpa_api_url.rstrip('/')}/v0/management/auth-files?name={quote(acc.email + '.json')}"
