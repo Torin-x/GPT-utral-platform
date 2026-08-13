@@ -1151,6 +1151,12 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
         codex_config.SMS_COUNTRY_POOL = country_pool
         legacy_config.SMS_COUNTRY_POOL = country_pool
     proxy_config._PROXY_STATE_FILE = runtime / "注册代理状态.json"
+    default_proxy_scheme = str(
+        config.get("registration_proxy_default_scheme")
+        or runtime_env.get("PROXY_POOL_DEFAULT_SCHEME")
+        or "http"
+    ).strip().lower()
+    proxy_config.PROXY_POOL_DEFAULT_SCHEME = default_proxy_scheme
     registration_pool = str(config.get("registration_proxy_pool") or "").strip()
     if not registration_pool:
         registration_pool = str(runtime_env.get("PROXY_POOL") or "").strip()
@@ -1492,13 +1498,36 @@ def run_subscription(request: dict[str, Any]) -> dict[str, Any]:
             chain = LocalProxyChain(channel_proxy, local_proxy)
             request_proxy = chain.start()
             route = "channel_via_local"
-        from core.subscription_status import verify_subscription
+        from core.subscription_status import (
+            SubscriptionStatusError,
+            probe_trial_eligibility,
+            verify_subscription,
+        )
 
         checked = verify_subscription(
             token,
             timeout=float(config.get("subscription_check_timeout") or 25),
             proxy=request_proxy,
         )
+        try:
+            trial = probe_trial_eligibility(
+                token,
+                timeout=float(config.get("subscription_check_timeout") or 25),
+                proxy=request_proxy,
+            )
+        except SubscriptionStatusError as exc:
+            # Plan verification remains authoritative when the optional coupon
+            # endpoint is blocked or rate-limited.
+            trial = {
+                "ok": False,
+                "eligible": None,
+                "state": "",
+                "offers": [],
+                "probes": [],
+                "source": "chatgpt_check_coupon",
+                "error_code": exc.error_code,
+                "error": str(exc)[:300],
+            }
     finally:
         if chain is not None:
             chain.close()
@@ -1510,6 +1539,10 @@ def run_subscription(request: dict[str, Any]) -> dict[str, Any]:
             "account_id": str(checked.get("account_id") or ""),
             "active": checked.get("active"),
             "route": route,
+            "trial_eligible": trial.get("eligible"),
+            "trial_state": str(trial.get("state") or ""),
+            "trial_offers": list(trial.get("offers") or []),
+            "trial_probe": trial,
         },
     }
 
@@ -2541,6 +2574,14 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
         if value:
             setattr(roxy_config, target_key, value)
 
+    # Set this on every invocation because the imported config module is
+    # process-global and is reused across workbench tasks.
+    roxy_config.ROXY_LOW_TRAFFIC = _config_bool(config.get("low_traffic", True))
+    roxy_config.ROXY_STATIC_CACHE = _config_bool(config.get("static_cache", True))
+    roxy_config.ROXY_VERIFY_PROXY_EXIT = _config_bool(
+        config.get("roxy_verify_proxy_exit", False)
+    )
+
     bool_settings = {
         "roxy_one_profile_per_account": "ROXY_ONE_PROFILE_PER_ACCOUNT",
         "roxy_delete_profile_after_run": "ROXY_DELETE_PROFILE_AFTER_RUN",
@@ -2549,7 +2590,6 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
         "roxy_create_use_proxy_pool": "ROXY_CREATE_USE_PROXY_POOL",
         "roxy_refresh_system_fallback": "ROXY_REFRESH_SYSTEM_FALLBACK",
         "roxy_proxy_chain_enabled": "ROXY_PROXY_CHAIN_ENABLED",
-        "roxy_verify_proxy_exit": "ROXY_VERIFY_PROXY_EXIT",
     }
     for source_key, target_key in bool_settings.items():
         if source_key in config:
@@ -2592,13 +2632,12 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
     local_proxy = str(config.get("local_proxy") or "").strip()
     if local_proxy:
         roxy_config.ROXY_PROXY_CHAIN_CLASH_URL = local_proxy
-        # The workbench resolves ``local_proxy`` from the project's global
-        # proxy setting before invoking the legacy bridge.  Treat that route
-        # as the default Roxy gateway so provider SOCKS/HTTP proxies are
-        # reached through the configured local port instead of being dialled
-        # directly.  Keep an explicit per-profile flag as an opt-out.
+        # Roxy profiles own their proxy route.  ``local_proxy`` is a shared
+        # workbench route used by other drivers and must not implicitly turn
+        # on a second local hop for Roxy.  Keep an explicit flag for legacy
+        # callers that deliberately opt into the chain.
         if "roxy_proxy_chain_enabled" not in config:
-            roxy_config.ROXY_PROXY_CHAIN_ENABLED = True
+            roxy_config.ROXY_PROXY_CHAIN_ENABLED = False
     elif "roxy_proxy_chain_enabled" not in config:
         # Config modules are process-global and reused by later registrations;
         # do not leak an earlier task's local chain into a task with no route.
@@ -2697,6 +2736,20 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     runtime = configure_legacy_runtime(config)
     from core import headless_registration
     from config import email as email_config
+
+    # Fingerprint registration must always use an explicitly configured
+    # registration proxy pool.  Do this check before claiming mailbox
+    # material or creating a Roxy profile so an empty pool can never fall
+    # through to BrowserSession's direct-connect behavior.
+    if registration_driver == "roxy":
+        configured_pool = str(config.get("registration_proxy_pool") or "").strip()
+        explicit_proxy = str(data.get("proxy") or "").strip()
+        from config import proxy as registration_proxy_config
+        if not configured_pool and not explicit_proxy and not any(
+            str(value or "").strip()
+            for value in (getattr(registration_proxy_config, "PROXY_POOL", []) or [])
+        ):
+            raise RuntimeError("Roxy 注册必须配置 registration_proxy_pool，已禁止本地 IP 直连")
 
     roxy_registration = None
     cloak_registration = None

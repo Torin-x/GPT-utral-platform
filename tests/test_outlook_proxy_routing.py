@@ -998,6 +998,43 @@ print(json.dumps({
     }
 
 
+def test_scheme_less_proxy_uses_configured_default_scheme():
+    result = _run_legacy(
+        """
+from config import proxy
+
+print(proxy.normalize_proxy_url("user:pass@proxy.example:1080"))
+""",
+        PROXY_POOL_DEFAULT_SCHEME="socks5h",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "socks5h://user:pass@proxy.example:1080"
+
+
+def test_runtime_resets_scheme_less_registration_pool_to_http():
+    result = _run_legacy(
+        """
+from types import SimpleNamespace
+import bridge_runner
+from config import proxy
+
+proxy.PROXY_POOL_DEFAULT_SCHEME = "socks5h"
+bridge_runner.configure_legacy_runtime({
+    "registration_proxy_pool": "user:pass@proxy.example:10000",
+})
+print(proxy.PROXY_POOL_DEFAULT_SCHEME)
+print(proxy.PROXY)
+""",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines() == [
+        "http",
+        "http://user:pass@proxy.example:10000",
+    ]
+
+
 def test_proxy_state_migrates_legacy_cursor_without_rewinding(tmp_path):
     result = _run_legacy(
         """

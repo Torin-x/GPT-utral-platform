@@ -41,6 +41,7 @@ from workbenches.kakao_workflow_status import classify_kakao_workflow_status
 from workbenches.proxy_config import (
     canonical_upi_config,
     normalize_proxy_lines,
+    normalize_upi_proxy_lines,
     normalized_paypal_proxy_pool,
 )
 from workbenches.registry import get_workbench, list_workbenches
@@ -234,13 +235,13 @@ def _subscription_proxy_candidates(
     *,
     max_attempts: int,
 ) -> list[str]:
-    """Keep the account proxy first and randomize shared-pool fallbacks."""
-    limit = max(1, min(int(max_attempts or 3), 10))
-    candidates = normalize_proxy_lines(account_proxy)[:limit]
+    """Normalize UPI proxy URLs, then prefer the account's previous proxy."""
+    limit = max(1, min(int(max_attempts or 5), 10))
+    candidates = normalize_upi_proxy_lines(account_proxy)[:limit]
     seen = set(candidates)
     pool = [
         candidate
-        for candidate in normalize_proxy_lines(proxy_pool)
+        for candidate in normalize_upi_proxy_lines(proxy_pool)
         if candidate not in seen
     ]
     slots = max(0, limit - len(candidates))
@@ -1754,8 +1755,10 @@ class WorkbenchesService:
             or legacy_extra.get("proxy_used")
             or ""
         ).strip()
-        proxy_pool = str(config.get("registration_proxy_pool") or "")
-        if not normalize_proxy_lines(proxy_used) and not normalize_proxy_lines(proxy_pool):
+        trial_proxy_pool = str(config.get("trial_proxy_pool") or "").strip()
+        proxy_pool = trial_proxy_pool or str(config.get("registration_proxy_pool") or "")
+        preferred_account_proxy = "" if trial_proxy_pool else proxy_used
+        if not normalize_proxy_lines(preferred_account_proxy) and not normalize_proxy_lines(proxy_pool):
             self._mark_subscription_verification_failure(
                 normalized_account_id,
                 error_code="proxy_pool_empty",
@@ -1773,13 +1776,14 @@ class WorkbenchesService:
                 error_code="proxy_pool_empty",
             )
         config["local_proxy"] = _resolve_local_proxy(config)
-        configured_attempts = config.get("subscription_proxy_attempts") or 3
+        configured_attempts = config.get("subscription_proxy_attempts") or 5
         try:
             max_attempts = max(1, min(int(configured_attempts), 10))
         except (TypeError, ValueError):
-            max_attempts = 3
+            max_attempts = 5
+        account_proxy_candidates = set(normalize_upi_proxy_lines(preferred_account_proxy))
         proxy_candidates = _subscription_proxy_candidates(
-            proxy_used,
+            preferred_account_proxy,
             proxy_pool,
             max_attempts=max_attempts,
         )
@@ -1895,6 +1899,9 @@ class WorkbenchesService:
             "account_id": str(subscription.get("account_id") or ""),
             "active": subscription.get("active"),
             "route": str(subscription.get("route") or result.get("route") or ""),
+            "trial_eligible": subscription.get("trial_eligible"),
+            "trial_state": str(subscription.get("trial_state") or ""),
+            "trial_offers": list(subscription.get("trial_offers") or []),
             "checked_at": checked_at,
         }
         _mark_account_subscription(normalized_account_id, checked)
@@ -1908,7 +1915,7 @@ class WorkbenchesService:
                     if isinstance(summary.get("legacy_extra"), dict)
                     else {}
                 )
-                refreshed_legacy_extra["proxy_used"] = successful_proxy
+                refreshed_legacy_extra["trial_proxy_used"] = successful_proxy
                 from core.account_graph import patch_account_graph
 
                 patch_account_graph(
@@ -1928,7 +1935,13 @@ class WorkbenchesService:
                 "source": checked["source"],
                 "route": checked["route"],
                 "attempt_count": len(attempts),
-                "proxy_source": "account" if proxy_used and successful_proxy == proxy_used else "pool",
+                "proxy_source": (
+                    "trial_pool"
+                    if trial_proxy_pool
+                    else "account"
+                    if successful_proxy in account_proxy_candidates
+                    else "pool"
+                ),
             },
         )
         return {
@@ -1940,9 +1953,18 @@ class WorkbenchesService:
             "checked_at": checked_at,
             "source": checked["source"],
             "route": checked["route"],
+            "trial_eligible": checked.get("trial_eligible"),
+            "trial_state": checked.get("trial_state"),
+            "trial_offers": checked.get("trial_offers"),
             "attempt_count": len(attempts),
             "attempts": attempts,
-            "proxy_source": "account" if proxy_used and successful_proxy == proxy_used else "pool",
+            "proxy_source": (
+                "trial_pool"
+                if trial_proxy_pool
+                else "account"
+                if successful_proxy in account_proxy_candidates
+                else "pool"
+            ),
         }
 
     def get_account_export_line(self, account_id: int) -> dict[str, Any]:
@@ -2866,6 +2888,9 @@ class WorkbenchesService:
                 subscription_check = overview_summary.get("subscription_check")
                 if not isinstance(subscription_check, dict):
                     subscription_check = {}
+                trial_eligibility = overview_summary.get("trial_eligibility")
+                if not isinstance(trial_eligibility, dict):
+                    trial_eligibility = {}
                 from application.oai_chain_audits import sanitize_oai_chain_audit
 
                 oai_chain_audit = sanitize_oai_chain_audit(
@@ -2882,6 +2907,7 @@ class WorkbenchesService:
                         "plan_name": str(getattr(overview, "plan_name", "") or ""),
                         "checked_at": getattr(overview, "checked_at", None),
                         "subscription_check": dict(subscription_check),
+                        "trial_eligibility": dict(trial_eligibility),
                         "oai_chain_audit": oai_chain_audit,
                         "plus_confirmed_at": plus_confirmed_at or None,
                         "has_token": int(model.id or 0) in has_token_by_id,
@@ -3140,9 +3166,7 @@ class WorkbenchesService:
                 raise ValueError("PayPal main proxy pool is required")
             if (
                 config_snapshot.get("paypal_extraction_mode") != "oaics"
-                and not str(
-                    config_snapshot.get("paypal_promotion_proxy_pool") or ""
-                ).strip()
+                and not str(config_snapshot.get("paypal_promotion_proxy_pool") or "").strip()
             ):
                 raise ValueError(
                     "PayPal promotion proxy pool is required for auto and classic modes"
@@ -3958,9 +3982,7 @@ class WorkbenchesService:
                 raise ValueError("PayPal main proxy pool is required before retrying")
             if (
                 config_snapshot.get("paypal_extraction_mode") != "oaics"
-                and not str(
-                    config_snapshot.get("paypal_promotion_proxy_pool") or ""
-                ).strip()
+                and not str(config_snapshot.get("paypal_promotion_proxy_pool") or "").strip()
             ):
                 raise ValueError("PayPal promotion proxy pool is required before retrying")
         response = self._create_prepared_run(

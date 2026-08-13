@@ -1712,6 +1712,10 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                   ? { ...item.subscription_check, ok: item.subscription_check.ok ?? item.subscription_check.status === 'succeeded' }
                   : {}
                 const subscriptionResult = subscriptionResults[id] || persistedSubscriptionResult
+                const persistedTrialEligibility = item.trial_eligibility && typeof item.trial_eligibility === 'object'
+                  ? item.trial_eligibility
+                  : {}
+                const trialEligible = subscriptionResult.trial_eligible === true || persistedTrialEligibility.eligible === true
                 const subscriptionErrorCode = String(subscriptionResult.error_code || subscriptionResult.subscription_check?.error_code || '').trim().toLowerCase()
                 const subscriptionAtInvalid = subscriptionErrorCode === 'unauthorized' || item.validity_status === 'invalid'
                 const subscriptionPlanRaw = String(subscriptionResult.plan || item.plan_name || item.plan_state || '').trim().toLowerCase()
@@ -1720,7 +1724,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                   : ['team', 'business', 'enterprise'].includes(subscriptionPlanRaw)
                     ? 'Team'
                     : subscriptionPlanRaw === 'free' || subscriptionPlanRaw === 'trial'
-                      ? 'Free'
+                      ? trialEligible ? text(language, 'Free（有试用）', 'Free (trial)') : 'Free'
                       : String(subscriptionResult.plan || item.plan_name || item.plan_state || 'unknown')
                 const subscriptionSucceeded = subscriptionResult.ok === true || subscriptionResult.status === 'succeeded'
                 const oaiAudit = item.oai_chain_audit && typeof item.oai_chain_audit === 'object' ? item.oai_chain_audit : {}
@@ -1737,7 +1741,14 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 const normalizedPlanState = String(item.plan_state || '').trim().toLowerCase()
                 const planIsTeam = ['team', 'business', 'enterprise'].some((value) => normalizedPlanName.includes(value) || normalizedPlanState === value)
                 const planIsPlus = !planIsTeam && (['subscribed', 'plus'].includes(normalizedPlanState) || normalizedPlanName.includes('plus'))
-                const planLabel = planIsTeam ? 'Team' : planIsPlus ? 'Plus' : planName || normalizedPlanState || 'unknown'
+                const planIsFree = !planIsTeam && !planIsPlus && (normalizedPlanState === 'free' || normalizedPlanName === 'free')
+                const planLabel = planIsTeam
+                  ? 'Team'
+                  : planIsPlus
+                    ? 'Plus'
+                    : planIsFree && trialEligible
+                      ? text(language, 'Free（有试用）', 'Free (trial)')
+                      : planName || normalizedPlanState || 'unknown'
                 const codexTime = codex.finished_at || codex.updated_at || codex.started_at || codex.queued_at
                 const codexActive = ['queued', 'running'].includes(codexState.value)
                 const sessionBusy = refreshingSessionIds.has(id)
@@ -1754,8 +1765,8 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                       <div className="mt-1 font-mono text-xs text-[var(--text-muted)]">ID {id}</div>
                     </td>
                     <td className="px-4 py-3.5">
-                      <Badge variant={planIsPlus || planIsTeam ? 'success' : 'secondary'}>{planLabel}</Badge>
-                      <div className="mt-1.5 text-xs text-[var(--text-muted)]">{item.plan_name || '-'}</div>
+                      <Badge variant={planIsPlus || planIsTeam ? 'success' : trialEligible ? 'default' : 'secondary'}>{planLabel}</Badge>
+                      <div className="mt-1.5 text-xs text-[var(--text-muted)]">{planLabel}</div>
                     </td>
                     <td className="px-4 py-3.5">
                       <Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge>

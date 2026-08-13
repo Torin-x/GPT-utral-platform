@@ -7,6 +7,7 @@ from sqlmodel import Session, select
 
 from application.oai_chain_audits import (
     OaiChainAuditsService,
+    sanitize_oai_chain_audit,
     schedule_registered_account_audit,
 )
 from application.tasks import execute_task
@@ -126,6 +127,14 @@ def test_extract_checkout_details_accepts_nested_checkout_envelope():
         "checkout_kind": "stripe",
         "payment_methods": ["card", "paypal"],
     }
+
+
+def test_missing_or_unknown_oai_chain_status_is_never_defaulted_to_stripe():
+    assert sanitize_oai_chain_audit(None)["status"] == "unverified"
+    assert sanitize_oai_chain_audit({})["status"] == "unverified"
+    assert sanitize_oai_chain_audit({"status": "queued"})["status"] == "unverified"
+    assert sanitize_oai_chain_audit({"status": "legacy-default"})["status"] == "unverified"
+    assert sanitize_oai_chain_audit({"status": "STRIPE"})["status"] == "stripe"
 
 
 def test_audit_account_returns_only_sanitized_persistable_fields():
@@ -433,6 +442,13 @@ def test_registered_account_auto_audit_accepts_fresh_or_free_but_skips_paid(monk
     assert free["queued_ids"] == [free_id]
     assert plus["queued_ids"] == []
     assert plus["skip_reasons"][str(plus_id)] == "not_free"
+    with Session(engine) as session:
+        fresh_audit = session.get(AccountOverviewModel, fresh_id).get_summary()["oai_chain_audit"]
+        free_audit = session.get(AccountOverviewModel, free_id).get_summary()["oai_chain_audit"]
+    assert fresh_audit["status"] == "unverified"
+    assert fresh_audit["task_status"] == "queued"
+    assert free_audit["status"] == "unverified"
+    assert free_audit["task_status"] == "queued"
 
 
 def test_account_list_exposes_and_filters_sanitized_oai_chain_status(client):

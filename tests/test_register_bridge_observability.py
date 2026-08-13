@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
+import json
 import os
 import sys
+import base64
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,6 +33,28 @@ def _load_vendor_roxy_registration():
         sys.path[:] = original_path
 
 
+def _load_vendor_subscription_status():
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "vendor"
+        / "turb_gpt_free_register"
+        / "core"
+        / "subscription_status.py"
+    )
+    spec = importlib.util.spec_from_file_location("vendor_subscription_status", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return module
+
+
+def _test_access_token() -> str:
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"exp": 4102444800}).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    return f"header.{payload}.signature"
+
+
 def test_roxy_driver_prefers_remote_webdriver_endpoint(monkeypatch):
     roxy_registration = _load_vendor_roxy_registration()
 
@@ -50,6 +75,60 @@ def test_roxy_driver_prefers_remote_webdriver_endpoint(monkeypatch):
     driver = roxy_registration._build_driver(opened)
 
     assert driver.command_executor == "http://127.0.0.1:4444/wd/hub"
+
+
+def test_roxy_human_typing_sends_one_character_with_variable_delays(monkeypatch):
+    roxy_registration = _load_vendor_roxy_registration()
+    sent = []
+    sleeps = []
+    random_values = iter([0.05, 0.11, 0.07, 0.19])
+    element = SimpleNamespace(send_keys=lambda value: sent.append(value))
+
+    monkeypatch.setattr(
+        roxy_registration.random,
+        "uniform",
+        lambda _minimum, _maximum: next(random_values),
+    )
+    monkeypatch.setattr(roxy_registration.random, "random", lambda: 1.0)
+    monkeypatch.setattr(roxy_registration.time, "sleep", lambda value: sleeps.append(value))
+
+    roxy_registration._send_keys_humanly(element, "abc")
+
+    assert sent == ["a", "b", "c"]
+    assert sleeps == [0.05, 0.11, 0.07, 0.19]
+    assert len(set(sleeps[:3])) == 3
+
+
+def test_trial_eligibility_collects_eligible_coupon_and_proxy(monkeypatch):
+    subscription_status = _load_vendor_subscription_status()
+    calls = []
+
+    class Response:
+        status_code = 200
+
+        def __init__(self, state):
+            self.state = state
+
+        def json(self):
+            return {"state": self.state}
+
+    def fake_get(_url, **kwargs):
+        calls.append(kwargs)
+        coupon = kwargs["params"]["coupon"]
+        return Response("eligible" if coupon == "plus-1-month-free" else "ineligible")
+
+    monkeypatch.setattr(subscription_status.curl_requests, "get", fake_get)
+
+    result = subscription_status.probe_trial_eligibility(
+        _test_access_token(),
+        proxy="socks5h://proxy.example:10000",
+    )
+
+    assert result["ok"] is True
+    assert result["eligible"] is True
+    assert result["offers"] == ["plus-1-month-free"]
+    assert len(result["probes"]) == 3
+    assert all(call["proxy"] == "socks5h://proxy.example:10000" for call in calls)
 
 
 def test_roxy_registration_captures_session_token_and_cookie_jar():
@@ -279,6 +358,9 @@ def test_roxy_registration_runtime_config_is_mapped_from_workbench_profile():
         ROXY_ONE_PROFILE_PER_ACCOUNT=True,
         ROXY_DELETE_PROFILE_AFTER_RUN=True,
         ROXY_KEEP_BROWSER_OPEN=False,
+        ROXY_LOW_TRAFFIC=False,
+        ROXY_STATIC_CACHE=False,
+        ROXY_VERIFY_PROXY_EXIT=True,
         ROXY_PROXY_CHAIN_ENABLED=False,
         ROXY_SELENIUM_TIMEOUT=90,
         ROXY_API_RETRIES=3,
@@ -301,6 +383,8 @@ def test_roxy_registration_runtime_config_is_mapped_from_workbench_profile():
             "roxy_create_wait_timeout": 1200,
             "roxy_create_retry_delay": 7,
             "headless": True,
+            "low_traffic": True,
+            "static_cache": True,
             "local_proxy": "http://127.0.0.1:8899",
         },
         roxy_config,
@@ -316,8 +400,13 @@ def test_roxy_registration_runtime_config_is_mapped_from_workbench_profile():
     assert roxy_config.ROXY_CREATE_WAIT_TIMEOUT == 1200
     assert roxy_config.ROXY_CREATE_RETRY_DELAY == 7
     assert roxy_config.ROXY_OPEN_HEADLESS is True
+    assert roxy_config.ROXY_LOW_TRAFFIC is True
+    assert roxy_config.ROXY_STATIC_CACHE is True
+    assert roxy_config.ROXY_VERIFY_PROXY_EXIT is False
     assert roxy_config.ROXY_PROXY_CHAIN_CLASH_URL == "http://127.0.0.1:8899"
-    assert roxy_config.ROXY_PROXY_CHAIN_ENABLED is True
+    # The shared workbench local proxy must not implicitly add a second hop
+    # to Roxy; only an explicit per-profile flag enables the legacy chain.
+    assert roxy_config.ROXY_PROXY_CHAIN_ENABLED is False
     assert bridge_runner.OPERATIONS["register.roxy"] is bridge_runner.run_register
 
 
@@ -343,6 +432,27 @@ def test_roxy_registration_allows_explicit_local_proxy_chain_opt_out():
 
     assert roxy_config.ROXY_PROXY_CHAIN_CLASH_URL == "http://127.0.0.1:45120"
     assert roxy_config.ROXY_PROXY_CHAIN_ENABLED is False
+
+
+def test_roxy_registration_allows_explicit_proxy_exit_verification():
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+    finally:
+        sys.path[:] = original_path
+
+    roxy_config = SimpleNamespace(
+        ROXY_VERIFY_PROXY_EXIT=False,
+        ROXY_PROXY_CHAIN_ENABLED=False,
+        ROXY_PROXY_CHAIN_CLASH_URL="",
+    )
+
+    bridge_runner._configure_roxy_registration(
+        {"roxy_verify_proxy_exit": True},
+        roxy_config,
+    )
+
+    assert roxy_config.ROXY_VERIFY_PROXY_EXIT is True
 
 
 def test_roxy_profile_create_waits_for_capacity_and_retries(monkeypatch):
@@ -449,6 +559,71 @@ def test_roxy_profile_payload_enables_random_fingerprint(monkeypatch):
     assert captured["randomFingerprint"] is True
 
 
+def test_roxy_fingerprint_summary_separates_profile_id_from_page_surface():
+    registration_module = _load_vendor_roxy_registration()
+
+    surface = {
+        "userAgent": "Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36",
+        "uaBrands": [{"brand": "Chromium", "version": "150"}],
+        "uaMobile": False,
+        "uaPlatform": "Windows",
+        "platform": "Win32",
+        "vendor": "Google Inc.",
+        "language": "en-US",
+        "languages": ["en-US", "en"],
+        "timezone": "Asia/Tokyo",
+        "hardwareConcurrency": 12,
+        "deviceMemory": 8,
+        "maxTouchPoints": 0,
+        "screen": {"width": 1536, "height": 864},
+        "viewport": {"width": 1536, "height": 776},
+        "devicePixelRatio": 1,
+        "canvasValue": "data:image/png;base64,surface-a",
+        "webglVendor": "Google Inc.",
+        "webglRenderer": "ANGLE renderer a",
+    }
+
+    class Driver:
+        def execute_script(self, _script):
+            return dict(surface)
+
+    first = registration_module._collect_roxy_fingerprint_summary(Driver(), "profile-a")
+    second = registration_module._collect_roxy_fingerprint_summary(Driver(), "profile-b")
+
+    assert first["fingerprint_hash"] == second["fingerprint_hash"]
+    assert first["profile_hash"] != second["profile_hash"]
+    assert first["ua_major"] == "150"
+    assert "canvasValue" not in first
+
+
+def test_roxy_fingerprint_summary_changes_with_page_surface():
+    registration_module = _load_vendor_roxy_registration()
+
+    class Driver:
+        def __init__(self, canvas_value):
+            self.canvas_value = canvas_value
+
+        def execute_script(self, _script):
+            return {
+                "userAgent": "Mozilla/5.0 Chrome/150.0.0.0 Safari/537.36",
+                "platform": "Win32",
+                "screen": {"width": 1440, "height": 900},
+                "viewport": {"width": 1440, "height": 812},
+                "hardwareConcurrency": 8,
+                "deviceMemory": 8,
+                "timezone": "Asia/Tokyo",
+                "canvasValue": self.canvas_value,
+                "webglVendor": "Google Inc.",
+                "webglRenderer": "ANGLE renderer",
+            }
+
+    first = registration_module._collect_roxy_fingerprint_summary(Driver("surface-a"), "profile-a")
+    second = registration_module._collect_roxy_fingerprint_summary(Driver("surface-b"), "profile-a")
+
+    assert first["canvas_hash"] != second["canvas_hash"]
+    assert first["fingerprint_hash"] != second["fingerprint_hash"]
+
+
 def test_gcash_request_proxy_reuses_registration_roxy_chain(monkeypatch):
     original_path = list(sys.path)
     try:
@@ -502,8 +677,8 @@ def test_roxy_registration_closes_proxy_chain_when_browser_exit_mismatches(monke
     events = []
 
     class FakeChain:
-        def __init__(self, upstream_proxy, clash_proxy):
-            events.append(("chain_init", upstream_proxy, clash_proxy))
+        def __init__(self, upstream_proxy, clash_proxy, **kwargs):
+            events.append(("chain_init", upstream_proxy, clash_proxy, kwargs))
 
         def start(self):
             events.append(("chain_start",))
@@ -533,6 +708,7 @@ def test_roxy_registration_closes_proxy_chain_when_browser_exit_mismatches(monke
         SimpleNamespace(BrowserProxyChain=FakeChain),
     )
     monkeypatch.setattr(registration_module, "RoxyBrowserClient", FakeClient)
+    monkeypatch.setattr(registration_module, "_roxy_proxy_advertise_host", lambda: "192.0.2.10")
     monkeypatch.setattr(registration_module, "_build_driver", lambda _opened: FakeDriver())
     monkeypatch.setattr(registration_module, "_center_browser_window", lambda _driver: None)
     def fake_preflight(proxy):
@@ -563,10 +739,12 @@ def test_roxy_registration_closes_proxy_chain_when_browser_exit_mismatches(monke
         )
 
     assert (
-        "open_profile",
+        "chain_init",
         "socks5h://provider-user:provider-pass@proxy.example:10000",
-        None,
+        "http://127.0.0.1:7897",
+        {"listen_host": "192.0.2.10", "advertise_host": "192.0.2.10"},
     ) in events
+    assert ("open_profile", "http://127.0.0.1:34567", None) in events
     assert ("preflight", "http://127.0.0.1:34567") in events
     assert ("driver_quit",) in events
     assert ("cleanup_profile", "profile-1") in events
@@ -593,6 +771,50 @@ def test_roxy_proxy_exit_accepts_gcash_rotating_ip_in_same_network(monkeypatch):
             object(),
             {"ip": "139.135.241.82", "country": "PH"},
         )
+
+
+def test_roxy_proxy_exit_parser_accepts_plain_text_ip():
+    registration_module = _load_vendor_roxy_registration()
+
+    assert registration_module._parse_proxy_exit_body("203.0.113.10\n") == {
+        "ip": "203.0.113.10",
+        "country": "",
+    }
+
+
+def test_roxy_preflight_proxy_exit_falls_back_to_plain_text_endpoint(monkeypatch):
+    registration_module = _load_vendor_roxy_registration()
+    monkeypatch.setattr(
+        registration_module,
+        "_proxy_exit_check_urls",
+        lambda: ["https://first.invalid/json", "https://second.invalid/ip"],
+    )
+
+    class Response:
+        text = "203.0.113.10\n"
+
+        @staticmethod
+        def raise_for_status():
+            return None
+
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append((url, kwargs))
+        if url.startswith("https://first"):
+            raise RuntimeError("reset")
+        return Response()
+
+    monkeypatch.setattr(registration_module.requests, "get", fake_get)
+
+    assert registration_module._preflight_proxy_exit("http://proxy.invalid:1") == {
+        "ip": "203.0.113.10",
+        "country": "",
+    }
+    assert [item[0] for item in calls] == [
+        "https://first.invalid/json",
+        "https://second.invalid/ip",
+    ]
 
 
 def test_roxy_proxy_mask_hides_scheme_less_credentials():

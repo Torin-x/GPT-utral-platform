@@ -8,6 +8,7 @@ from sqlmodel import Session, select
 
 from application.account_checks import AccountChecksService
 from application.tasks import create_subscription_verify_task, execute_task
+from application.workbench_pipeline import _verify_registered_account_subscription
 from application.workbenches import (
     SubscriptionVerificationError,
     WorkbenchesService,
@@ -70,6 +71,8 @@ def _create_account(
 def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
     stale_proxy = "http://stale.example:8080"
     pool_proxy = "http://pool.example:8080"
+    normalized_stale_proxy = "socks5h://stale.example:8080"
+    normalized_pool_proxy = "socks5h://pool.example:8080"
     WorkbenchesRepository().save_profile(
         "register",
         {
@@ -91,7 +94,7 @@ def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
         assert operation == "upi.subscription"
         calls.append(kwargs)
         proxy = kwargs["config"]["upi_inout_proxy_pool"]
-        if proxy == stale_proxy:
+        if proxy == normalized_stale_proxy:
             raise LegacyBridgeError("network_error: proxy connection failed")
         return {
             "ok": True,
@@ -99,6 +102,9 @@ def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
                 "status": "free",
                 "source": "chatgpt_accounts_check",
                 "route": "channel_via_local",
+                "trial_eligible": True,
+                "trial_state": "eligible",
+                "trial_offers": ["plus-1-month-free"],
             },
         }
 
@@ -111,8 +117,8 @@ def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
     result = WorkbenchesService().verify_account_subscription(account_id)
 
     assert [call["config"]["upi_inout_proxy_pool"] for call in calls] == [
-        stale_proxy,
-        pool_proxy,
+        normalized_stale_proxy,
+        normalized_pool_proxy,
     ]
     assert all(call["config"]["local_proxy"] == "http://127.0.0.1:7890" for call in calls)
     assert result["plan"] == "free"
@@ -122,12 +128,143 @@ def test_subscription_verification_falls_back_from_account_proxy(monkeypatch):
         overview = session.get(AccountOverviewModel, account_id)
         assert overview is not None
         assert overview.validity_status == "valid"
-        assert overview.get_summary()["legacy_extra"]["proxy_used"] == pool_proxy
+        assert overview.get_summary()["legacy_extra"]["proxy_used"] == stale_proxy
+        assert overview.get_summary()["legacy_extra"]["trial_proxy_used"] == normalized_pool_proxy
         assert overview.get_summary()["subscription_check"]["status"] == "succeeded"
     listed = WorkbenchesService().list_accounts(platform="chatgpt", page=1, page_size=50)
     listed_item = next(item for item in listed["items"] if item["id"] == account_id)
     assert listed_item["subscription_check"]["ok"] is True
     assert listed_item["subscription_check"]["plan"] == "free"
+    assert listed_item["subscription_check"]["trial_eligible"] is True
+    assert listed_item["trial_eligibility"]["eligible"] is True
+    assert listed_item["trial_eligibility"]["offers"] == ["plus-1-month-free"]
+
+
+def test_subscription_verification_prefers_dedicated_trial_pool(monkeypatch):
+    WorkbenchesRepository().save_profile(
+        "register",
+        {
+            "registration_proxy_pool": "http://register-us.example:8080",
+            "trial_proxy_pool": "http://trial-jp.example:8080",
+        },
+    )
+    account_id = _create_account(
+        "dedicated-trial-proxy@example.com",
+        proxy_used="http://account-us.example:8080",
+    )
+    calls: list[str] = []
+
+    def fake_bridge(operation, **kwargs):
+        assert operation == "upi.subscription"
+        calls.append(kwargs["config"]["upi_inout_proxy_pool"])
+        return {
+            "ok": True,
+            "subscription": {
+                "status": "free",
+                "source": "chatgpt_accounts_check",
+                "route": "channel_via_local",
+                "trial_eligible": True,
+                "trial_state": "eligible",
+                "trial_offers": ["plus-1-month-free"],
+            },
+        }
+
+    monkeypatch.setattr("application.workbenches.legacy_engine_bridge.run", fake_bridge)
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "http://127.0.0.1:7890",
+    )
+
+    result = WorkbenchesService().verify_account_subscription(account_id)
+
+    assert calls == ["socks5h://trial-jp.example:8080"]
+    assert result["proxy_source"] == "trial_pool"
+
+
+def test_post_registration_trial_check_rotates_dedicated_pool(monkeypatch):
+    calls: list[str] = []
+
+    def fake_verify(**kwargs):
+        proxy = kwargs["config"].get("upi_inout_proxy_pool")
+        calls.append(proxy)
+        if len(calls) < 3:
+            raise LegacyBridgeError("http_403: rejected")
+        return {
+            "plan": "free",
+            "source": "chatgpt_accounts_check",
+            "route": "channel_via_local",
+            "trial_eligible": True,
+            "trial_state": "eligible",
+            "trial_offers": ["plus-1-month-free"],
+        }
+
+    monkeypatch.setattr("application.workbench_pipeline._verify_upi_subscription", fake_verify)
+    monkeypatch.setattr("application.workbench_pipeline._mark_account_subscription", lambda *_a: None)
+    monkeypatch.setattr("application.workbench_pipeline._resolve_local_proxy", lambda _config: "")
+    monkeypatch.setattr("application.workbench_pipeline._handle_bridge_event", lambda *_a: None)
+
+    class Logger:
+        @staticmethod
+        def is_cancel_requested():
+            return False
+
+    checked = _verify_registered_account_subscription(
+        account_id=1,
+        token="token",
+        config={
+            "trial_proxy_pool": "\n".join(
+                f"http://trial-jp-{index}.example:8080" for index in range(6)
+            ),
+            "subscription_proxy_attempts": 5,
+        },
+        run_item_id=6,
+        logger=Logger(),
+        registration={"proxy_used": "http://register-us.example:8080"},
+    )
+
+    assert calls == [
+        "socks5h://trial-jp-0.example:8080",
+        "socks5h://trial-jp-1.example:8080",
+        "socks5h://trial-jp-2.example:8080",
+    ]
+    assert checked["attempt_count"] == 3
+    assert checked["proxy_source"] == "trial_pool"
+    assert checked["trial_eligible"] is True
+
+
+def test_subscription_verification_keeps_plan_when_trial_probe_is_unavailable(monkeypatch):
+    WorkbenchesRepository().save_profile(
+        "register",
+        {"registration_proxy_pool": "http://pool.example:8080"},
+    )
+    account_id = _create_account("trial-probe-unavailable@example.com")
+
+    monkeypatch.setattr(
+        "application.workbenches.legacy_engine_bridge.run",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "subscription": {
+                "status": "free",
+                "source": "chatgpt_accounts_check",
+                "route": "channel_via_local",
+                "trial_eligible": None,
+                "trial_state": "",
+                "trial_offers": [],
+            },
+        },
+    )
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "http://127.0.0.1:7890",
+    )
+
+    result = WorkbenchesService().verify_account_subscription(account_id)
+
+    assert result["plan"] == "free"
+    assert result["trial_eligible"] is None
+    listed = WorkbenchesService().list_accounts(platform="chatgpt", page=1, page_size=50)
+    item = next(row for row in listed["items"] if row["id"] == account_id)
+    assert item["trial_eligibility"]["status"] == "unknown"
 
 
 def test_account_list_filters_by_subscription_verification_state():
@@ -348,19 +485,70 @@ def test_subscription_proxy_fallbacks_are_sampled_from_pool(monkeypatch):
     )
 
     assert result == [
-        "http://account.example:8080",
-        "http://pool-4.example:8080",
-        "http://pool-5.example:8080",
+        "socks5h://account.example:8080",
+        "socks5h://pool-4.example:8080",
+        "socks5h://pool-5.example:8080",
     ]
     assert sampled["count"] == 2
     assert sampled["values"] == [
-        "http://pool-0.example:8080",
-        "http://pool-1.example:8080",
-        "http://pool-2.example:8080",
-        "http://pool-3.example:8080",
-        "http://pool-4.example:8080",
-        "http://pool-5.example:8080",
+        "socks5h://pool-0.example:8080",
+        "socks5h://pool-1.example:8080",
+        "socks5h://pool-2.example:8080",
+        "socks5h://pool-3.example:8080",
+        "socks5h://pool-4.example:8080",
+        "socks5h://pool-5.example:8080",
     ]
+
+
+def test_subscription_proxy_candidates_normalize_four_part_provider_exports(monkeypatch):
+    monkeypatch.setattr(
+        "application.workbenches.random.sample",
+        lambda values, count: list(values)[:count],
+    )
+
+    result = _subscription_proxy_candidates(
+        "",
+        "user-one:secret-one:proxy.example:10000\n"
+        "user-two:secret-two:proxy.example:10001",
+        max_attempts=5,
+    )
+
+    assert result == [
+        "socks5h://user-one:secret-one@proxy.example:10000",
+        "socks5h://user-two:secret-two@proxy.example:10001",
+    ]
+
+
+def test_subscription_verification_defaults_to_five_proxy_attempts(monkeypatch):
+    WorkbenchesRepository().save_profile(
+        "register",
+        {
+            "registration_proxy_pool": "\n".join(
+                f"user-{index}:secret:proxy.example:{10000 + index}"
+                for index in range(10)
+            ),
+        },
+    )
+    account_id = _create_account("five-proxy-attempts@example.com")
+    calls: list[str] = []
+
+    def fake_bridge(operation, **kwargs):
+        assert operation == "upi.subscription"
+        calls.append(kwargs["config"]["upi_inout_proxy_pool"])
+        raise LegacyBridgeError("network_error: proxy connection failed")
+
+    monkeypatch.setattr("application.workbenches.legacy_engine_bridge.run", fake_bridge)
+    monkeypatch.setattr(
+        "application.workbench_pipeline._resolve_local_proxy",
+        lambda _config: "http://127.0.0.1:7890",
+    )
+
+    with pytest.raises(SubscriptionVerificationError) as caught:
+        WorkbenchesService().verify_account_subscription(account_id)
+
+    assert caught.value.attempts == 5
+    assert len(calls) == 5
+    assert all(proxy.startswith("socks5h://") for proxy in calls)
 
 
 def test_subscription_route_failures_preserve_last_known_state(monkeypatch):
