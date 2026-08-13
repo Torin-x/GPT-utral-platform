@@ -4325,7 +4325,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     if (!String(config.paypal_main_proxy_pool || '').trim()) {
       errors.push(text(language, 'PayPal 主代理池未配置', 'PayPal main proxy pool is not configured'))
     }
-    if (!paypalOaicsOnly && !String(config.paypal_promotion_proxy_pool || '').trim()) {
+    if (!String(config.paypal_promotion_proxy_pool || '').trim()) {
       errors.push(text(language, 'Promotion 跨区代理池未配置', 'Cross-region promotion proxy pool is not configured'))
     }
     if (mode === 'manual_token' && selectedCredentials.size === 0) {
@@ -5396,7 +5396,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       testKind={paypalMode === 'oaics' ? 'paypal_oaics_main' : paypalMode === 'auto' ? 'paypal_auto_main' : 'paypal_main'}
                       onSave={(value) => saveProxyPool('paypal_main_proxy_pool', value)}
                     />
-                    {!paypalOaicsOnly ? <CompactProxyPoolRow
+                    <CompactProxyPoolRow
                       label={text(language, '优惠代理池', 'Promotion proxy pool')}
                       description={text(language, '仅用于 checkout/update Promotion 到 0；源码内依次尝试 standard、page-route、full-profile、custom-ui 四种回退', 'Used only for checkout/update promotion to zero, with standard, page-route, full-profile, and custom-ui fallbacks from the source')}
                       routeLabel="Promotion"
@@ -5407,7 +5407,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       language={language}
                       testKind="paypal_promotion"
                       onSave={(value) => saveProxyPool('paypal_promotion_proxy_pool', value)}
-                    /> : null}
+                    />
                     <div className="border-t border-[var(--border)] px-3 py-2.5 text-xs text-[var(--text-secondary)]">
                       <div className="flex flex-wrap items-center gap-2">
                         <Route className="h-3.5 w-3.5 text-[var(--accent)]" />
