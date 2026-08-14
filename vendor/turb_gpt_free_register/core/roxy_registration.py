@@ -1638,6 +1638,16 @@ def _click_resend_email_otp(driver, timeout: int = 20) -> dict:
     end = time.time() + timeout
     last = None
     while time.time() < end:
+        # OTP validation can finish asynchronously after the caller's wait
+        # expires. In that race the resend button disappears because the page
+        # has already advanced to /about-you; that is success, not a resend
+        # failure.
+        if not _is_email_verification_page(driver):
+            return {
+                "ok": True,
+                "reason": "verification_already_completed",
+                "confirmation": "page_left_email_verification",
+            }
         try:
             result = driver.execute_script(r"""
             const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
@@ -1680,6 +1690,12 @@ def _click_resend_email_otp(driver, timeout: int = 20) -> dict:
             window.__roxy_resend_email_otp = {at:Date.now(), clickFired, submitFired, before};
             return {ok:clickFired, reason:submitFired ? 'submit_event' : 'click_event', clickFired, submitFired, before, text};
             """) or {}
+            if not _is_email_verification_page(driver):
+                return {
+                    "ok": True,
+                    "reason": "verification_already_completed",
+                    "confirmation": "page_left_email_verification",
+                }
             if result.get("ok"):
                 confirmation = None
                 confirm_end = min(end, time.time() + 8.0)
@@ -1711,6 +1727,12 @@ def _click_resend_email_otp(driver, timeout: int = 20) -> dict:
                       reason:navigation ? 'navigation' : stateChanged ? 'button_state_changed' : message ? 'confirmation_message' : network ? 'network_request' : debug.submitFired ? 'submit_event' : 'unconfirmed',
                       navigation, stateChanged, message, network, submitFired:!!debug.submitFired, currentText};
                     """, result.get("before") or {}) or {}
+                    if not _is_email_verification_page(driver):
+                        return {
+                            "ok": True,
+                            "reason": "verification_already_completed",
+                            "confirmation": "page_left_email_verification",
+                        }
                     if confirmation.get("ok"):
                         logger.info("%s[OTP] 已触发重新发送验证码：text=%s confirmation=%s", _log_prefix(driver), result.get("text") or "-", confirmation.get("reason"))
                         return {"ok": True, "text": result.get("text") or "", "confirmation": confirmation.get("reason")}
@@ -1735,6 +1757,12 @@ def _click_resend_email_otp(driver, timeout: int = 20) -> dict:
         except Exception as exc:
             last = exc
         time.sleep(0.5)
+    if not _is_email_verification_page(driver):
+        return {
+            "ok": True,
+            "reason": "verification_already_completed",
+            "confirmation": "page_left_email_verification",
+        }
     raise RuntimeError(f"重新发送验证码未成功触发或未得到页面确认: last={last}, state={_email_otp_page_state(driver)}")
 
 
@@ -2925,7 +2953,10 @@ def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str 
                     otp_attempt + 1, max_otp_attempts, type(exc).__name__, str(exc)[:180],
                 )
                 otp_after_ts = time.time()
-                _click_resend_email_otp(driver, timeout=25)
+                resend = _click_resend_email_otp(driver, timeout=25)
+                if resend.get("reason") == "verification_already_completed":
+                    logger.info("[Roxy注册][OTP] 重发前检测到验证码已通过，继续资料页")
+                    return openai_password
                 human_delay("api")
                 current_otp = None
                 continue
@@ -2982,7 +3013,10 @@ def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str 
             retry_reason, otp_attempt + 1, max_otp_attempts, _email_otp_page_state(driver),
         )
         otp_after_ts = time.time()
-        _click_resend_email_otp(driver, timeout=25)
+        resend = _click_resend_email_otp(driver, timeout=25)
+        if resend.get("reason") == "verification_already_completed":
+            logger.info("[Roxy注册][OTP] 重发期间页面已进入下一阶段，继续资料页")
+            return openai_password
         human_delay("api")
         current_otp = None
     return openai_password

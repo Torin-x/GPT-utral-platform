@@ -140,6 +140,8 @@ def test_resend_click_without_toast_is_not_treated_as_fatal(monkeypatch):
     clock = [0.0]
 
     class Driver:
+        current_url = "https://auth.openai.com/email-verification"
+
         def execute_script(self, script, *_args):
             if "target.scrollIntoView" in script:
                 return {
@@ -176,6 +178,67 @@ def test_resend_click_without_toast_is_not_treated_as_fatal(monkeypatch):
         "text": "メールを再送信する",
         "confirmation": "click_event_unconfirmed",
     }
+
+
+def test_resend_treats_about_you_transition_as_completed(monkeypatch):
+    module = _load_roxy_registration()
+
+    class Driver:
+        current_url = "https://auth.openai.com/about-you"
+
+        def execute_script(self, *_args):
+            raise AssertionError("resend must not be clicked after OTP validation completed")
+
+    result = module._click_resend_email_otp(Driver(), timeout=10)
+
+    assert result == {
+        "ok": True,
+        "reason": "verification_already_completed",
+        "confirmation": "page_left_email_verification",
+    }
+
+
+def test_registration_continues_when_page_advances_during_resend(monkeypatch):
+    module = _load_roxy_registration()
+    wait_calls = []
+    outcomes = iter(["pending", "pending"])
+
+    monkeypatch.setattr(module, "_open_chatgpt_signup_entry", lambda *_args: {})
+    monkeypatch.setattr(module, "_maybe_accept", lambda *_args: None)
+    monkeypatch.setattr(module, "_check_manual_stop", lambda: None)
+    monkeypatch.setattr(module, "_is_email_verification_page", lambda _driver: True)
+    monkeypatch.setattr(module, "_wait_for_cloudflare_exit", lambda *_args: None)
+    monkeypatch.setattr(module, "_install_email_otp_response_hook", lambda *_args: None)
+    monkeypatch.setattr(module, "_clear_email_otp_validate_responses", lambda *_args: None)
+    monkeypatch.setattr(module, "_clear_otp_inputs", lambda *_args: None)
+    monkeypatch.setattr(module, "_type_otp", lambda *_args: None)
+    monkeypatch.setattr(module, "_click_continue", lambda *_args: None)
+    monkeypatch.setattr(module, "_email_otp_page_state", lambda *_args: {"url": "email-verification"})
+    monkeypatch.setattr(module, "human_delay", lambda *_args: None)
+    monkeypatch.setattr(
+        module,
+        "wait_for_otp",
+        lambda email, **_kwargs: wait_calls.append(email) or "696956",
+    )
+    monkeypatch.setattr(
+        module,
+        "_wait_after_email_otp_submit",
+        lambda *_args, **_kwargs: next(outcomes),
+    )
+    monkeypatch.setattr(
+        module,
+        "_click_resend_email_otp",
+        lambda *_args, **_kwargs: {
+            "ok": True,
+            "reason": "verification_already_completed",
+            "confirmation": "page_left_email_verification",
+        },
+    )
+
+    result = module._run_direct_roxy_email_otp(object(), "race@example.com", None)
+
+    assert result is None
+    assert wait_calls == ["race@example.com"]
 
 
 def test_renderer_timeout_is_treated_as_retryable_profile_loss():
