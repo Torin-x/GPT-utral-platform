@@ -299,8 +299,9 @@ def test_paypal_oaics_run_allows_a_main_only_profile(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["auto", "global_rotation"])
-def test_paypal_non_oaics_run_requires_the_classic_promotion_pool(monkeypatch, mode):
+def test_paypal_non_oaics_run_allows_a_single_main_proxy_pool(monkeypatch, mode):
     service = WorkbenchesService()
+    captured: dict[str, object] = {}
     profile = {
         "id": 24,
         "config": {
@@ -310,9 +311,21 @@ def test_paypal_non_oaics_run_requires_the_classic_promotion_pool(monkeypatch, m
         },
     }
     monkeypatch.setattr(service, "_resolve_profile", lambda *_args: profile)
+    monkeypatch.setattr(
+        service,
+        "_prepare_inputs",
+        lambda *_args: [{"email": "classic@example.com", "credential": {}}],
+    )
+    monkeypatch.setattr(
+        service,
+        "_create_prepared_run",
+        lambda **kwargs: captured.update(kwargs) or {"ok": True},
+    )
 
-    with pytest.raises(ValueError, match="promotion proxy pool"):
-        service.create_run("paypal", {"entry_mode": "manual_token"})
+    result = service.create_run("paypal", {"entry_mode": "manual_token"})
+
+    assert result["ok"] is True
+    assert captured["config_snapshot"]["paypal_promotion_proxy_pool"] == ""
 
 
 def test_paypal_promotion_proxy_test_accepts_cross_region_preflight(monkeypatch):
@@ -443,7 +456,7 @@ def test_paypal_proxy_test_normalizes_four_field_export(monkeypatch):
     assert captured["proxy_pool"] == "user:pass@jp.example:10000"
 
 
-def test_paypal_allocator_reserves_separate_main_and_promotion_windows():
+def test_paypal_allocator_reuses_each_main_window_for_all_stages():
     repository = FakeCursorRepository()
     assignments, usage = reserve_paypal_proxy_assignments(
         17,
@@ -461,21 +474,17 @@ def test_paypal_allocator_reserves_separate_main_and_promotion_windows():
     )
 
     assert repository.module_key == "paypal"
-    assert repository.roles == ["channel", "promotion"]
+    assert repository.roles == ["channel"]
     assert assignments[0]["paypal_main_proxy_pool"].splitlines()[0] == _proxy(
         "GB", 0
     )
     assert assignments[1]["paypal_main_proxy_pool"].splitlines()[0] == _proxy(
         "GB", 3
     )
-    assert assignments[0]["paypal_promotion_proxy_pool"].splitlines()[0] == _proxy(
-        "JP", 0
-    )
-    assert assignments[1]["paypal_promotion_proxy_pool"].splitlines()[0] == _proxy(
-        "JP", 3
-    )
+    assert assignments[0]["paypal_promotion_proxy_pool"] == assignments[0]["paypal_main_proxy_pool"]
+    assert assignments[1]["paypal_promotion_proxy_pool"] == assignments[1]["paypal_main_proxy_pool"]
     assert usage["main"]["nodes_per_account"] == 3
-    assert usage["promotion"]["nodes_per_account"] == 3
+    assert usage["promotion"] == {}
 
 
 def test_paypal_oaics_allocator_reserves_only_main_proxy_windows():
@@ -503,7 +512,7 @@ def test_paypal_oaics_allocator_reserves_only_main_proxy_windows():
     assert assignments[1]["paypal_main_proxy_pool"].splitlines()[0] == _proxy(
         "BR", 3
     )
-    assert assignments[0]["paypal_promotion_proxy_pool"] == ""
+    assert assignments[0]["paypal_promotion_proxy_pool"] == assignments[0]["paypal_main_proxy_pool"]
     assert usage["promotion"] == {}
 
 
@@ -527,6 +536,18 @@ def test_711proxy_builder_rewrites_region_and_sticky_session_without_exposing_de
     assert "-region-GB-session-gb-session-sessTime-180-sessAuto-1" in username
     assert "-region-JP-session-jp-session-sessTime-180-sessAuto-1" in proxy
     assert proxy.startswith("http://")
+
+
+def test_711proxy_builder_replaces_a_trailing_region_before_adding_sticky_session():
+    username = regional_711_username(
+        "USER-demo-zone-custom-region-JP",
+        "JP",
+        session_id="jp-session",
+        session_minutes=180,
+    )
+
+    assert username.count("-region-JP-") == 1
+    assert username.endswith("-session-jp-session-sessTime-180-sessAuto-1")
 
 
 @pytest.mark.parametrize(
@@ -596,7 +617,7 @@ def test_paypal_adapter_invokes_exact_source_flow_and_accepts_ba_or_pm(
     assert captured["access_token"] == "AT-TEST"
     assert captured["mode"] == "PAYPAL全球轮转"
     assert captured["country_proxy"] == "http://user:pass@gb.example:10000"
-    assert captured["promo_proxy"] == "http://user:pass@jp.example:10000"
+    assert captured["promo_proxy"] == "http://user:pass@gb.example:10000"
     assert captured["paypal_billing_country"] == "GB"
     assert captured["paypal_payment_locale"] == "en"
     assert captured["paypal_billing_email"] == "billing@example.com"
@@ -604,7 +625,7 @@ def test_paypal_adapter_invokes_exact_source_flow_and_accepts_ba_or_pm(
     assert result["link"] == link
     assert result["extraction"]["paypal_result_kind"] == result_kind
     assert result["extraction"]["source_flow_build"] == PAYPAL_GLOBAL_FLOW_BUILD
-    assert result["extraction"]["route"] == "main -> promotion -> main"
+    assert result["extraction"]["route"] == "single-ip main -> promotion -> confirm"
     assert result["extraction"]["run_item_id"] == 42
     assert ("paypal_global_checkout", "checkout created") in progress
 
@@ -768,8 +789,8 @@ def test_paypal_adapter_explicit_global_rotation_overrides_oaics_audit(monkeypat
     )
 
     assert captured["mode"] == "PAYPAL全球轮转"
-    assert captured["provider_proxy_url"] == "http://promotion.example:10000"
-    assert result["extraction"]["route"] == "main -> promotion -> main"
+    assert captured["provider_proxy_url"] == "http://br.example:10000"
+    assert result["extraction"]["route"] == "single-ip main -> promotion -> confirm"
     assert result["extraction"]["extraction_mode"] == "global_rotation"
 
 

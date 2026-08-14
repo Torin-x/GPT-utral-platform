@@ -13,7 +13,7 @@ import requests
 
 # Keep the default configurable through the import form. Existing and new
 # records may supply an explicit Base URL, including the new server address.
-ICLOUD_API_BASE = "https://mail.98104.cn"
+ICLOUD_API_BASE = "http://47.77.231.76"
 _VERIFICATION_CODE_PATH = "/api/v1/verification-code"
 _INBOX_PATH = "/api/inbox"
 _PICKUP_PATH = "/pickup"
@@ -333,11 +333,17 @@ def fetch_inbox_verification_code(
             "received_at": None,
             "retry_after": max(1.0, retry_after or 20.0),
         }
+    if response.status_code in {401, 404}:
+        raise ICloudMailboxError(
+            "access_key_invalid",
+            "iCloud 取件密钥不可用或邮箱订单已失效",
+            status_code=int(response.status_code),
+        )
     raise ICloudMailboxError(
         "inbox_http_error",
         f"iCloud 收件箱历史接口返回 HTTP {response.status_code}",
         status_code=int(response.status_code),
-        retryable=True,
+        retryable=response.status_code >= 500,
     )
 
 
@@ -377,6 +383,11 @@ def wait_for_verification_code(
             else:
                 last_error = "验证码尚未送达"
         except ICloudMailboxError as exc:
+            # The API contract makes 401 terminal. Only a 404 is allowed to
+            # fall back to the inbox endpoint to distinguish endpoint lag
+            # from an invalid mailbox key.
+            if exc.status_code == 401:
+                raise
             if not exc.retryable:
                 terminal_error = exc
             last_error = str(exc)
@@ -401,6 +412,8 @@ def wait_for_verification_code(
                 log(f"iCloud 收件箱历史兜底暂不可用: {exc}")
             if terminal_error is not None:
                 raise terminal_error
+            if not exc.retryable:
+                raise
 
         delay = max(interval, float(result.get("retry_after") or 0.0))
 

@@ -18,7 +18,7 @@ def regional_711_username(
         raise ValueError("711Proxy username is required")
     if not re.fullmatch(r"[A-Z]{2}", region):
         raise ValueError("711Proxy country must be an ISO-2 code")
-    value = re.sub(r"-region-[A-Za-z]{2}(?=-)", "", value, flags=re.I)
+    value = re.sub(r"-region-[A-Za-z]{2}(?=-|$)", "", value, flags=re.I)
     if "-session-" not in value:
         value += "-session-placeholder-sessTime-5-sessAuto-1"
     value = value.replace("-session-", f"-region-{region}-session-", 1)
@@ -63,4 +63,3 @@ def build_711proxy_url(
         f"http://{quote(regional_username, safe='-_.')}:{quote(str(password or ''), safe='')}"
         f"@{hostname}:{int(port)}"
     )
-

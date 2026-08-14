@@ -165,8 +165,8 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
             "source": "icloud",
             "email": account.email,
             "access_key": "icloud-secret",
-            "base_url": "https://mail.98104.cn",
-            "code_url": "https://mail.98104.cn/api/v1/verification-code",
+            "base_url": "http://47.77.231.76",
+            "code_url": "http://47.77.231.76/api/v1/verification-code",
         },
     }
     assert bridge_calls[0][1]["config"] == {

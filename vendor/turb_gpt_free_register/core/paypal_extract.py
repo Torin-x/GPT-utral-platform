@@ -238,12 +238,6 @@ def run_paypal_extract(
             "PAYPAL global rotation requires a main proxy pool",
             error_code="paypal_main_proxy_empty",
         )
-    if not use_oaics and not promotion_pool:
-        raise PaypalExtractError(
-            "PAYPAL global rotation requires a promotion proxy pool",
-            error_code="paypal_promotion_proxy_empty",
-        )
-
     core = load_paypal_global_source_core()
     normalized_country = core.normalize_paypal_global_billing_country(
         str(billing_country or "JP")
@@ -253,9 +247,7 @@ def run_paypal_extract(
     )
     attempts = max(1, min(500, int(max_attempts or 100)))
     main_candidates = list(main_pool)
-    promotion_candidates = list(promotion_pool or main_pool)
     random.shuffle(main_candidates)
-    random.shuffle(promotion_candidates)
     failures: list[str] = []
 
     def cancelled() -> bool:
@@ -282,26 +274,14 @@ def run_paypal_extract(
                 selected_main_proxy,
                 default_scheme=_default_proxy_scheme(selected_main_proxy),
             )
-            promotion_proxy = (
-                core.normalize_proxy_url(
-                    selected_promotion_proxy,
-                    default_scheme=_default_proxy_scheme(selected_promotion_proxy),
-                )
-                if (
-                    promotion_pool
-                    and (
-                        selected_promotion_proxy := promotion_candidates[
-                            (attempt - 1) % len(promotion_candidates)
-                        ]
-                    )
-                )
-                else ""
-            )
             # Match the standalone source app's _build_stage_proxy path. Some
             # providers expose a sid token in userinfo/query which must rotate
             # once per attempt while remaining sticky within that attempt.
             main_proxy = core.randomize_proxy_sid(main_proxy)
-            promotion_proxy = core.randomize_proxy_sid(promotion_proxy)
+            # The current classic checkout contract rejects cross-IP promotion
+            # updates. Reuse the exact main proxy identity for checkout,
+            # promotion, Stripe confirmation, approval, and redirect resolution.
+            promotion_proxy = main_proxy if not use_oaics else ""
             def emit(payload: dict[str, Any]) -> None:
                 report(
                     str(payload.get("stage_key") or payload.get("event") or "extracting"),
@@ -315,16 +295,13 @@ def run_paypal_extract(
                     )
                     runtime_promotion_proxy = ""
                     if not use_oaics:
-                        runtime_promotion_proxy = stack.enter_context(
-                            _proxy_route(promotion_proxy, outer_proxy)
-                        )
+                        runtime_promotion_proxy = runtime_main_proxy
                     route_label = (
                         f"oaics main {core.mask_proxy_url(main_proxy)}"
                         if use_oaics
                         else (
                             f"main {core.mask_proxy_url(main_proxy)} | "
-                            f"promotion {core.mask_proxy_url(promotion_proxy)} | "
-                            "final reuses main"
+                            "promotion/final reuse the same IP"
                         )
                     )
                     if str(outer_proxy or "").strip():
@@ -384,7 +361,7 @@ def run_paypal_extract(
                         "source_flow_build": str(core.PAYPAL_GLOBAL_FLOW_BUILD),
                         "main_proxy": str(core.mask_proxy_url(main_proxy)),
                         "promotion_proxy": str(core.mask_proxy_url(promotion_proxy)),
-                        "route": "oaics-main" if use_oaics else "main -> promotion -> main",
+                        "route": "oaics-main" if use_oaics else "single-ip main -> promotion -> confirm",
                         "extraction_mode": resolved_mode,
                         "configured_extraction_mode": configured_mode,
                         "oai_chain_status": route_status,

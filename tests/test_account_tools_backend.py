@@ -297,6 +297,34 @@ def test_email_import_auto_detects_icloud_account_key_format_and_hides_key(clien
     assert legacy_row["code_url"] == f"{base_url}/api/v1/verification-code"
 
 
+@pytest.mark.parametrize("delimiter", ["----", "===="])
+def test_icloud_import_preserves_key_with_historical_delimiters(client, delimiter):
+    suffix = "dashes" if delimiter == "----" else "equals"
+    email = f"icloud-{suffix}@icloud.com"
+    access_key = f"PRIVATE-{suffix}-KEY"
+    base_url = "http://47.77.231.76"
+
+    response = client.post(
+        "/api/account-tools/email-import",
+        json={
+            "source": "icloud",
+            "text": f"{email}{delimiter}{access_key}",
+            "as_registered": False,
+            "icloud_base_url": base_url,
+        },
+    )
+
+    assert response.status_code == 200
+    with Session(engine) as session:
+        model = session.exec(
+            select(AccountModel)
+            .where(AccountModel.platform == "mailbox")
+            .where(AccountModel.email == email)
+        ).one()
+        graph = load_account_graphs(session, [int(model.id or 0)])[int(model.id or 0)]
+    assert graph["provider_accounts"][0]["credentials"]["access_key"] == access_key
+
+
 def test_icloud_import_requires_a_valid_base_url(client):
     payload = {
         "source": "icloud",

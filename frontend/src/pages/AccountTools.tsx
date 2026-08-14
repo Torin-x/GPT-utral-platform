@@ -535,7 +535,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const [bulkMailStatus, setBulkMailStatus] = useState<Exclude<MailStatus, 'all'>>('available')
   const [asRegistered, setAsRegistered] = useState(false)
   const [importText, setImportText] = useState('')
-  const [icloudBaseUrl, setIcloudBaseUrl] = useState('')
+  const [icloudBaseUrl, setIcloudBaseUrl] = useState('http://47.77.231.76')
   const [importResult, setImportResult] = useState<Record<string, any> | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const loadRequestRef = useRef(0)
@@ -1919,7 +1919,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                 value={icloudBaseUrl}
                 onChange={(event) => setIcloudBaseUrl(event.target.value)}
                 className="control-surface"
-                placeholder="https://mail.example.com"
+                placeholder="http://47.77.231.76"
                 aria-required="true"
               />
             </label>

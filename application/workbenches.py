@@ -3201,13 +3201,6 @@ class WorkbenchesService:
             config_snapshot = canonical_paypal_config(config_snapshot)
             if not str(config_snapshot.get("paypal_main_proxy_pool") or "").strip():
                 raise ValueError("PayPal main proxy pool is required")
-            if (
-                config_snapshot.get("paypal_extraction_mode") != "oaics"
-                and not str(config_snapshot.get("paypal_promotion_proxy_pool") or "").strip()
-            ):
-                raise ValueError(
-                    "PayPal promotion proxy pool is required for auto and classic modes"
-                )
 
         def prepare_and_create() -> dict:
             if client_request_id:

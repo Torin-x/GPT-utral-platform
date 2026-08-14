@@ -27,10 +27,22 @@ from workbenches.icloud_mailbox import (
 EMAIL_IMPORT_SOURCES = {"outlook", "generic_api", "icloud"}
 MAX_EMAIL_IMPORT_LINES = 5000
 _EMAIL_IMPORT_LOCK = threading.Lock()
-_ICLOUD_LINE_RE = re.compile(
-    r"^(?P<email>[^\s@]+@icloud\.com)\s*-\s*(?P<access_key>\S+)\s*$",
+_ICLOUD_LEGACY_LINE_RE = re.compile(
+    r"^(?P<email>[^\s@]+@icloud\.com)\s*(?P<delimiter>----|====)\s*(?P<access_key>\S+)\s*$",
     re.IGNORECASE,
 )
+_ICLOUD_LINE_RE = re.compile(
+    r"^(?P<email>[^\s@]+@icloud\.com)\s*(?P<delimiter>-)\s*(?P<access_key>\S+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _match_icloud_line(raw: str) -> re.Match[str] | None:
+    # Check the historical four-character delimiters first. The single-dash
+    # expression would otherwise treat the remaining three dashes as key data.
+    return _ICLOUD_LEGACY_LINE_RE.fullmatch(raw) or _ICLOUD_LINE_RE.fullmatch(raw)
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -53,7 +65,7 @@ def _parse_line(
     *,
     icloud_base_url: str | None = None,
 ) -> tuple[dict[str, str] | None, str, str]:
-    icloud_match = _ICLOUD_LINE_RE.fullmatch(raw)
+    icloud_match = _match_icloud_line(raw)
     if icloud_match:
         email = icloud_match.group("email").strip()
         access_key = icloud_match.group("access_key").strip()
@@ -68,7 +80,7 @@ def _parse_line(
             "base_url": resolved_base_url,
             "code_url": build_icloud_verification_code_url(resolved_base_url),
             "provider_type": "icloud",
-            "delimiter": "-",
+            "delimiter": icloud_match.group("delimiter"),
             "original_line": raw,
             "_source": "icloud",
         }, "", ""
@@ -510,7 +522,7 @@ class AccountToolsService:
         skipped = 0
         seen: set[str] = set()
         contains_icloud = source == "icloud" or any(
-            _ICLOUD_LINE_RE.fullmatch(value.strip())
+            _match_icloud_line(value.strip())
             for value in source_lines
             if value.strip() and not value.strip().startswith("#")
         )

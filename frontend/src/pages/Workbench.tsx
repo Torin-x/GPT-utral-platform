@@ -8,6 +8,8 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   CircleStop,
   Clipboard,
   Clock3,
@@ -2208,6 +2210,8 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   const [cancellingSubscriptionId, setCancellingSubscriptionId] = useState('')
   const [exportFormat, setExportFormat] = useState<'cpa' | 'sub2api'>('cpa')
   const [exporting, setExporting] = useState<'' | 'selected' | 'filtered'>('')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
   const [error, setError] = useState('')
   const [actionMessage, setActionMessage] = useState('')
   const codexStatusCacheRef = useRef(new Map<string, string>())
@@ -2219,7 +2223,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       setError('')
     }
     try {
-      const params = new URLSearchParams({ page: '1', page_size: '200' })
+      const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) })
       if (search.trim()) params.set('search', search.trim())
       if (planFilter) params.set('plan', planFilter)
       if (validityFilter) params.set('validity_status', validityFilter)
@@ -2250,12 +2254,16 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
     } finally {
       if (!quiet) setLoading(false)
     }
-  }, [activityModule, allowCodexFollowup, codexStatusFilter, oaiChainStatusFilter, planFilter, search, showOaiChainAudit, showUpiWorkflow, sortBy, statusFilter, validityFilter, workflowStatusFilter])
+  }, [activityModule, allowCodexFollowup, codexStatusFilter, oaiChainStatusFilter, page, pageSize, planFilter, search, showOaiChainAudit, showUpiWorkflow, sortBy, statusFilter, validityFilter, workflowStatusFilter])
 
   useEffect(() => {
     const timer = window.setTimeout(load, 250)
     return () => window.clearTimeout(timer)
   }, [load])
+
+  useEffect(() => {
+    setPage(1)
+  }, [search, planFilter, validityFilter, statusFilter, workflowStatusFilter, oaiChainStatusFilter, codexStatusFilter, sortBy])
 
   const hasActiveDirectoryCodex = allowCodexFollowup && items.some((item) => ['queued', 'running'].includes(getCodexFollowupStatus(item?.latest_codex?.status).value))
   const hasActiveDirectoryOai = showOaiChainAudit && items.some((item) => ['queued', 'claimed', 'running'].includes(String(item?.oai_chain_audit?.task_status || '').trim().toLowerCase()))
@@ -2272,7 +2280,13 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
     return () => window.clearInterval(timer)
   }, [hasActiveDirectoryOai, load, showOaiChainAudit])
 
-  const visibleIds = items.map((item) => String(item.id))
+  const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  const visibleItems = items
+  useEffect(() => {
+    setPage((current) => Math.min(current, totalPages))
+  }, [totalPages])
+
+  const visibleIds = visibleItems.map((item) => String(item.id))
   const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id))
   const visibleSelectedCount = visibleIds.filter((id) => selected.has(id)).length
   const hiddenSelectedCount = Math.max(0, selected.size - visibleSelectedCount)
@@ -2776,9 +2790,10 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       ) : null}
       {actionMessage ? <div className="text-[11px] text-[var(--text-secondary)]">{actionMessage}</div> : null}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
-        {selectable ? <button type="button" onClick={toggleAll} disabled={disabled || items.length === 0} className="hover:text-[var(--accent)]">
-          {allVisibleSelected ? text(language, '取消当前页', 'Clear visible') : text(language, '选择当前页', 'Select visible')}
-        </button> : <span>{text(language, '账号目录只读', 'Read-only account directory')}</span>}
+        {selectable ? <Button type="button" variant="outline" size="sm" onClick={toggleAll} disabled={disabled || visibleItems.length === 0}>
+          {allVisibleSelected ? <Check className="mr-1.5 h-3.5 w-3.5" /> : null}
+          {allVisibleSelected ? text(language, '取消当前页', 'Clear page') : text(language, '选择当前页', 'Select page')}
+        </Button> : <span>{text(language, '账号目录只读', 'Read-only account directory')}</span>}
         <div className="flex flex-wrap items-center justify-end gap-2">
           {enhanced && selectable ? (
             <span className="text-right">{text(language, `已选总数 ${selected.size} · 当前可见已选 ${visibleSelectedCount}/${items.length} · 隐藏已选 ${hiddenSelectedCount}`, `${selected.size} selected · ${visibleSelectedCount}/${items.length} visible selected · ${hiddenSelectedCount} selected hidden`)}</span>
@@ -2799,7 +2814,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
               <tr className="border-b border-[var(--border)]">
                 <th className="w-9 px-3 py-2 text-left">
-                  {selectable ? <input type="checkbox" checked={allVisibleSelected} disabled={disabled || items.length === 0} onChange={toggleAll} className="checkbox-accent" aria-label={allVisibleSelected ? text(language, '取消选择当前页账号', 'Clear visible accounts') : text(language, '选择当前页账号', 'Select visible accounts')} /> : null}
+                  {selectable ? <input ref={(input) => { if (input) input.indeterminate = visibleSelectedCount > 0 && !allVisibleSelected }} type="checkbox" checked={allVisibleSelected} disabled={disabled || visibleItems.length === 0} onChange={toggleAll} className="checkbox-accent h-4 w-4" aria-label={allVisibleSelected ? text(language, '取消选择当前页账号', 'Clear current page accounts') : text(language, '选择当前页账号', 'Select current page accounts')} /> : null}
                 </th>
                 <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '账号', 'Account')}</th>
                 {enhanced ? <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '套餐', 'Plan')}</th> : null}
@@ -2815,7 +2830,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
               </tr>
             </thead>
             <tbody>
-              {items.map((item) => {
+              {visibleItems.map((item) => {
                 const id = String(item.id)
                 const persistedSubscriptionResult = item.subscription_check && typeof item.subscription_check === 'object'
                   ? { ...item.subscription_check, ok: item.subscription_check.ok ?? item.subscription_check.status === 'succeeded' }
@@ -2904,7 +2919,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                         checked={selected.has(id)}
                         disabled={disabled || !selectable || selectionBlocked}
                         onChange={() => toggle(id)}
-                        className="checkbox-accent"
+                        className="checkbox-accent h-4 w-4"
                         aria-label={text(language, `选择账号 ${item.email || id}`, `Select account ${item.email || id}`)}
                       />
                     </td>
@@ -2992,6 +3007,31 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             </tbody>
           </table>
         )}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] px-3 py-3 text-xs text-[var(--text-muted)]">
+        <div className="flex items-center gap-2">
+          <span>{text(language, '每页', 'Rows per page')}</span>
+          <select
+            value={pageSize}
+            onChange={(event) => {
+              setPageSize(Number(event.target.value))
+              setPage(1)
+            }}
+            className="control-surface control-surface-compact h-7 w-auto min-w-16"
+            aria-label={text(language, '每页显示数量', 'Rows per page')}
+          >
+            {[10, 20, 50, 100].map((size) => <option key={size} value={size}>{size}</option>)}
+          </select>
+          <span>{text(language, `第 ${page}/${totalPages} 页 · 共 ${total} 条`, `Page ${page}/${totalPages} · ${total} total`)}</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.max(1, current - 1))} disabled={page <= 1 || loading} aria-label={text(language, '上一页', 'Previous page')}>
+            <ChevronLeft className="h-3.5 w-3.5" />
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.min(totalPages, current + 1))} disabled={page >= totalPages || loading} aria-label={text(language, '下一页', 'Next page')}>
+            <ChevronRight className="h-3.5 w-3.5" />
+          </Button>
+        </div>
       </div>
     </div>
   )
@@ -4338,9 +4378,6 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     if (!String(config.paypal_main_proxy_pool || '').trim()) {
       errors.push(text(language, 'PayPal 主代理池未配置', 'PayPal main proxy pool is not configured'))
     }
-    if (!String(config.paypal_promotion_proxy_pool || '').trim()) {
-      errors.push(text(language, 'Promotion 跨区代理池未配置', 'Cross-region promotion proxy pool is not configured'))
-    }
     if (mode === 'manual_token' && selectedCredentials.size === 0) {
       errors.push(text(language, '尚未选择有效的手动凭证', 'No valid manual credential is selected'))
     }
@@ -4348,7 +4385,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       errors.push(text(language, '请至少选择一个已有账号', 'Select at least one account'))
     }
     return { ready: errors.length === 0, errors }
-  }, [config.paypal_main_proxy_pool, config.paypal_promotion_proxy_pool, language, mode, moduleKey, paypalOaicsOnly, selectedAccounts.size, selectedCredentials.size])
+  }, [config.paypal_main_proxy_pool, language, mode, moduleKey, selectedAccounts.size, selectedCredentials.size])
   const startDisabled = starting
     || saveState === 'loading'
     || (moduleKey === 'upi' && !upiReadiness.ready)
@@ -5411,9 +5448,9 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       language={language}
                     />
                     <CompactProxyPoolRow
-                      label={paypalOaicsOnly ? text(language, '巴西 BR 全程代理池', 'Brazil BR end-to-end proxy pool') : text(language, `${paypalCountryName} ${paypalCountry} 主代理池`, `${paypalCountryName} ${paypalCountry} main proxy pool`)}
-                      description={paypalOaicsOnly ? text(language, '同一尝试全程复用一个 BR 出口', 'Reuse one BR exit for the complete attempt') : text(language, '同一次尝试内固定复用，贯穿 Checkout、Stripe init/tax、PayPal confirm、OpenAI approve 与最终解析', 'Held sticky within an attempt and reused for checkout, Stripe init/tax, PayPal confirm, OpenAI approve, and final resolution')}
-                      routeLabel={paypalOaicsOnly ? 'BR Checkout / Promotion / Sentinel / Confirm / PayPal' : `${paypalCountry} Checkout / Stripe / Confirm / Approve / Resolve`}
+                      label={paypalOaicsOnly ? text(language, '巴西 BR 全程代理池', 'Brazil BR end-to-end proxy pool') : text(language, `${paypalCountryName} ${paypalCountry} 全程单 IP 代理池`, `${paypalCountryName} ${paypalCountry} end-to-end single-IP proxy pool`)}
+                      description={paypalOaicsOnly ? text(language, '同一尝试全程复用一个 BR 出口', 'Reuse one BR exit for the complete attempt') : text(language, '同一次尝试内固定复用，贯穿 Checkout、Promotion、Stripe init/tax、PayPal confirm、OpenAI approve 与最终解析', 'Held sticky within an attempt and reused for checkout, promotion, Stripe init/tax, PayPal confirm, OpenAI approve, and final resolution')}
+                      routeLabel={paypalOaicsOnly ? 'BR Checkout / Promotion / Sentinel / Confirm / PayPal' : `${paypalCountry} Checkout / Promotion / Stripe / Confirm / Approve / Resolve`}
                       value={String(config.paypal_main_proxy_pool || '')}
                       savedAt={proxySavedAt.paypal_main_proxy_pool || profile?.updated_at}
                       disabled={runActive}
@@ -5422,24 +5459,11 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       testKind={paypalMode === 'oaics' ? 'paypal_oaics_main' : paypalMode === 'auto' ? 'paypal_auto_main' : 'paypal_main'}
                       onSave={(value) => saveProxyPool('paypal_main_proxy_pool', value)}
                     />
-                    <CompactProxyPoolRow
-                      label={text(language, '优惠代理池', 'Promotion proxy pool')}
-                      description={text(language, '仅用于 checkout/update Promotion 到 0；源码内依次尝试 standard、page-route、full-profile、custom-ui 四种回退', 'Used only for checkout/update promotion to zero, with standard, page-route, full-profile, and custom-ui fallbacks from the source')}
-                      routeLabel="Promotion"
-                      value={String(config.paypal_promotion_proxy_pool || '')}
-                      savedAt={proxySavedAt.paypal_promotion_proxy_pool || profile?.updated_at}
-                      disabled={runActive}
-                      placeholder="http://user-region-TR-session-id:pass@host:10000"
-                      language={language}
-                      testKind="paypal_promotion"
-                      onSave={(value) => saveProxyPool('paypal_promotion_proxy_pool', value)}
-                    />
                     <div className="border-t border-[var(--border)] px-3 py-2.5 text-xs text-[var(--text-secondary)]">
                       <div className="flex flex-wrap items-center gap-2">
                         <Route className="h-3.5 w-3.5 text-[var(--accent)]" />
                         <span className="font-semibold text-[var(--text-primary)]">{paypalOaicsOnly ? text(language, 'OAI 九步路由', 'OAI nine-step route') : text(language, '轮转路由', 'Rotation route')}</span>
-                        <Badge variant="secondary">{paypalOaicsOnly ? 'BR End-to-end' : `${paypalCountry} Checkout`}</Badge>
-                        {!paypalOaicsOnly ? <><span>→</span><Badge variant="secondary">Promotion</Badge><span>→</span><Badge variant="secondary">{paypalCountry} Stripe / Approve</Badge></> : null}
+                        <Badge variant="secondary">{paypalOaicsOnly ? 'BR End-to-end' : `${paypalCountry} Single IP`}</Badge>
                         <Badge variant="success">{paypalDisplayedCountry} / {paypalDisplayedCurrency}</Badge>
                         <Badge variant="default">{paypalOaicsOnly ? 'BA' : 'BA / PM'}</Badge>
                       </div>
