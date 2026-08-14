@@ -124,17 +124,18 @@ def test_extract_checkout_details_accepts_nested_checkout_envelope():
     )
 
     assert result == {
-        "checkout_kind": "stripe",
+        "checkout_kind": "cs",
         "payment_methods": ["card", "paypal"],
     }
 
 
-def test_missing_or_unknown_oai_chain_status_is_never_defaulted_to_stripe():
+def test_missing_or_unknown_oai_chain_status_is_never_defaulted_to_a_link_kind():
     assert sanitize_oai_chain_audit(None)["status"] == "unverified"
     assert sanitize_oai_chain_audit({})["status"] == "unverified"
     assert sanitize_oai_chain_audit({"status": "queued"})["status"] == "unverified"
     assert sanitize_oai_chain_audit({"status": "legacy-default"})["status"] == "unverified"
-    assert sanitize_oai_chain_audit({"status": "STRIPE"})["status"] == "stripe"
+    assert sanitize_oai_chain_audit({"status": "CS"})["status"] == "cs"
+    assert sanitize_oai_chain_audit({"status": "STRIPE"})["status"] == "cs"
 
 
 def test_audit_account_returns_only_sanitized_persistable_fields():
@@ -208,7 +209,19 @@ def test_coupon_probe_failure_does_not_prevent_checkout_classification():
 
     assert result["status"] == "oaics"
     assert result["checkout_http"] == 200
+    assert result["trial_eligible"] is None
     assert [call[0] for call in session.calls[:2]] == ["GET", "POST"]
+
+
+def test_audit_account_reports_cs_link_format_without_stripe_alias():
+    session = _AuditSession(
+        _Response(200, {"checkout_session_id": "cs_fixture_checkout"})
+    )
+
+    result = audit_account("header.payload.current-token", session=session)
+
+    assert result["status"] == "cs"
+    assert result["checkout_kind"] == "cs"
 
 
 def test_audit_account_classifies_auth_failure_without_response_body():
@@ -395,8 +408,8 @@ def test_audit_queue_deduplicates_current_and_active_token_fingerprints(monkeypa
     monkeypatch.setattr(
         "application.oai_chain_audits.audit_account",
         lambda token, **_kwargs: {
-            "status": "stripe",
-            "checkout_kind": "stripe",
+            "status": "cs",
+            "checkout_kind": "cs",
             "payment_methods": ["card"],
             "trial_state": "ineligible",
             "trial_eligible": False,
@@ -479,10 +492,10 @@ def test_registered_account_auto_audit_accepts_fresh_or_free_but_skips_paid(monk
 
 def test_account_list_exposes_and_filters_sanitized_oai_chain_status(client):
     oaics_id, access_token = _save_free_account("listed-oaics@example.com")
-    stripe_id, _ = _save_free_account("listed-stripe@example.com")
+    cs_id, _ = _save_free_account("listed-cs@example.com")
     unverified_id, _ = _save_free_account("listed-unverified@example.com")
     with Session(engine) as session:
-        for account_id, status in ((oaics_id, "oaics"), (stripe_id, "stripe")):
+        for account_id, status in ((oaics_id, "oaics"), (cs_id, "cs")):
             overview = session.get(AccountOverviewModel, account_id)
             assert overview is not None
             summary = overview.get_summary()
@@ -503,6 +516,10 @@ def test_account_list_exposes_and_filters_sanitized_oai_chain_status(client):
         "/api/workbenches/accounts",
         params={"oai_chain_status": "oaics", "page_size": 50},
     )
+    cs = client.get(
+        "/api/workbenches/accounts",
+        params={"oai_chain_status": "cs", "page_size": 50},
+    )
     unverified = client.get(
         "/api/workbenches/accounts",
         params={"oai_chain_status": "unverified", "page_size": 50},
@@ -518,6 +535,9 @@ def test_account_list_exposes_and_filters_sanitized_oai_chain_status(client):
     assert access_token not in serialized
     assert "oaics_private_identifier" not in serialized
     assert payload["summary"]["oai_oaics"] == 1
+    cs_payload = cs.json()
+    assert [item["id"] for item in cs_payload["items"]] == [cs_id]
+    assert cs_payload["summary"]["oai_cs"] == 1
     assert [item["id"] for item in unverified.json()["items"]] == [unverified_id]
 
     invalid = client.get(

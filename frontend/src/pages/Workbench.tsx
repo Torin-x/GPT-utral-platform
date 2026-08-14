@@ -2007,7 +2007,7 @@ const CODEX_FOLLOWUP_STATUS_OPTIONS = [
 
 const OAI_CHAIN_STATUS_OPTIONS = [
   { value: 'oaics', zh: 'OAI 链', en: 'OAI chain', variant: 'success', summaryKey: 'oai_oaics' },
-  { value: 'stripe', zh: 'Stripe 链', en: 'Stripe chain', variant: 'default', summaryKey: 'oai_stripe' },
+  { value: 'cs', zh: 'CS 链', en: 'CS chain', variant: 'default', summaryKey: 'oai_cs' },
   { value: 'error', zh: '检测异常', en: 'Audit error', variant: 'danger', summaryKey: 'oai_error' },
   { value: 'unverified', zh: '未检测', en: 'Not audited', variant: 'secondary', summaryKey: 'oai_unverified' },
 ] as const
@@ -2595,7 +2595,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       const completed = Number(progress.current || 0)
       const totalCount = Number(progress.total || 0) || expectedTotal
       if (!terminal) {
-        setActionMessage(text(language, `OAI 链检测中：${completed}/${totalCount}`, `Auditing OAI chain: ${completed}/${totalCount}`))
+        setActionMessage(text(language, `试用 / 链接检测中：${completed}/${totalCount}`, `Auditing trial / link format: ${completed}/${totalCount}`))
         if (attempt % 2 === 0) await load({ quiet: true })
         await new Promise((resolve) => window.setTimeout(resolve, 1000))
         continue
@@ -2610,8 +2610,8 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       }, {})
       const failedTask = String(task?.status || '').toLowerCase() !== 'succeeded'
       setActionMessage(failedTask
-        ? text(language, `OAI 链检测任务结束：${task?.error || task?.status || 'failed'}`, `OAI chain audit ended: ${task?.error || task?.status || 'failed'}`)
-        : text(language, `OAI 链检测完成：OAI 链 ${Number(counts.oaics || 0)}，Stripe 链 ${Number(counts.stripe || 0)}，异常 ${Number(counts.error || 0)}`, `OAI chain audit finished: ${Number(counts.oaics || 0)} OAI, ${Number(counts.stripe || 0)} Stripe, ${Number(counts.error || 0)} errors`))
+        ? text(language, `试用 / 链接检测任务结束：${task?.error || task?.status || 'failed'}`, `Trial / link audit ended: ${task?.error || task?.status || 'failed'}`)
+        : text(language, `试用 / 链接检测完成：OAI 链 ${Number(counts.oaics || 0)}，CS 链 ${Number(counts.cs || 0)}，异常 ${Number(counts.error || 0)}`, `Trial / link audit finished: ${Number(counts.oaics || 0)} OAI, ${Number(counts.cs || 0)} CS, ${Number(counts.error || 0)} errors`))
       await load({ quiet: true })
       return
     }
@@ -2718,7 +2718,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             {UPI_WORKFLOW_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{text(language, option.zh, option.en)}</option>)}
           </select> : null}
           {showOaiChainAudit ? <select value={oaiChainStatusFilter} onChange={(event) => setOaiChainStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-32 flex-1">
-            <option value="">{text(language, '全部 OAI 链状态', 'All OAI chain status')}</option>
+            <option value="">{text(language, '全部链接检测状态', 'All link audit status')}</option>
             {OAI_CHAIN_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{text(language, option.zh, option.en)}</option>)}
           </select> : null}
           {allowCodexFollowup ? <select value={codexStatusFilter} onChange={(event) => setCodexStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-32 flex-1">
@@ -2737,7 +2737,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             <Badge variant={Number(summary.invalid || 0) ? 'danger' : 'secondary'}>{text(language, `失效 ${summary.invalid ?? 0}`, `Invalid ${summary.invalid ?? 0}`)}</Badge>
             {showOaiChainAudit ? <>
               <Badge variant="success">{text(language, `OAI 链 ${summary.oai_oaics ?? 0}`, `OAI chain ${summary.oai_oaics ?? 0}`)}</Badge>
-              <Badge variant="default">{text(language, `Stripe 链 ${summary.oai_stripe ?? 0}`, `Stripe chain ${summary.oai_stripe ?? 0}`)}</Badge>
+              <Badge variant="default">{text(language, `CS 链 ${summary.oai_cs ?? 0}`, `CS chain ${summary.oai_cs ?? 0}`)}</Badge>
               <Badge variant={Number(summary.oai_error || 0) ? 'danger' : 'secondary'}>{text(language, `检测异常 ${summary.oai_error ?? 0}`, `Audit errors ${summary.oai_error ?? 0}`)}</Badge>
               <Badge variant="secondary">{text(language, `未检测 ${summary.oai_unverified ?? 0}`, `Not audited ${summary.oai_unverified ?? 0}`)}</Badge>
             </> : null}
@@ -2821,7 +2821,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 {enhanced ? <th className="min-w-32 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '订阅验证', 'Subscription check')}</th> : null}
                 {enhanced ? <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '有效性', 'Validity')}</th> : null}
                 <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '状态', 'Status')}</th>
-                {showOaiChainAudit ? <th className="min-w-52 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, 'OAI 链', 'OAI chain')}</th> : null}
+                {showOaiChainAudit ? <th className="min-w-52 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '试用 / 链接检测', 'Trial / link audit')}</th> : null}
                 {allowCodexFollowup ? <th className="min-w-56 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, 'Codex 补跑', 'Codex follow-up')}</th> : null}
                 {showUpiWorkflow ? <th className="min-w-52 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '最近 UPI 自动化', 'Latest UPI workflow')}</th> : null}
                 <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{enhanced ? text(language, '汇总', 'Summary') : 'Token'}</th>
@@ -2874,6 +2874,22 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const oaiChainStatus = getOaiChainStatus(oaiChainAudit.status)
                 const oaiChainTaskStatus = String(oaiChainAudit.task_status || '').trim().toLowerCase()
                 const accountOaiChainActive = ['queued', 'claimed', 'running'].includes(oaiChainTaskStatus)
+                const oaiChainCompleted = Boolean(oaiChainAudit.checked_at)
+                  && ['oaics', 'cs'].includes(oaiChainStatus.value)
+                  && !accountOaiChainActive
+                const oaiTrialChecked = oaiChainCompleted
+                  && Number(oaiChainAudit.trial_http || 0) === 200
+                  && typeof oaiChainAudit.trial_eligible === 'boolean'
+                const subscriptionTrialChecked = subscriptionSucceeded
+                  && typeof subscriptionResult.trial_eligible === 'boolean'
+                const persistedTrialChecked = Boolean(trialEligibility.checked_at)
+                  && typeof trialEligibility.eligible === 'boolean'
+                const displayedTrialChecked = subscriptionTrialChecked || persistedTrialChecked || oaiTrialChecked
+                const displayedTrialEligible = subscriptionTrialChecked
+                  ? subscriptionResult.trial_eligible
+                  : persistedTrialChecked
+                    ? trialEligibility.eligible
+                    : oaiChainAudit.trial_eligible
                 const oaiPaymentMethods = Array.isArray(oaiChainAudit.payment_methods)
                   ? oaiChainAudit.payment_methods.map((method: unknown) => String(method || '').trim()).filter(Boolean)
                   : []
@@ -2934,10 +2950,20 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                     {showOaiChainAudit ? (
                       <td className="px-3 py-2.5 align-top">
                         <div className="flex items-center gap-1.5">
-                          <Badge variant={oaiChainStatus.variant}>{text(language, oaiChainStatus.zh, oaiChainStatus.en)}</Badge>
+                          <Badge variant={accountOaiChainActive ? 'warning' : oaiChainCompleted || oaiChainStatus.value === 'error' ? oaiChainStatus.variant : 'secondary'}>
+                            {accountOaiChainActive
+                              ? text(language, '检测中', 'Auditing')
+                              : oaiChainCompleted || oaiChainStatus.value === 'error'
+                                ? text(language, oaiChainStatus.zh, oaiChainStatus.en)
+                                : text(language, '未检测', 'Not audited')}
+                          </Badge>
                           {accountOaiChainActive ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" aria-label={text(language, '检测中', 'Auditing')} /> : null}
                         </div>
-                        {oaiPaymentMethods.length > 0 ? <div className="mt-1 max-w-56 truncate text-[10px] text-[var(--text-secondary)]" title={oaiPaymentMethods.join(', ')}>{text(language, '支付方式', 'Methods')} · {oaiPaymentMethods.join(' · ')}</div> : null}
+                        {oaiChainCompleted ? <div className="mt-1 space-y-0.5 text-[10px] text-[var(--text-secondary)]">
+                          <div>{text(language, '试用', 'Trial')} · {displayedTrialChecked ? displayedTrialEligible ? text(language, '可试用', 'Eligible') : text(language, '不可试用', 'Not eligible') : text(language, '未检测', 'Not audited')}</div>
+                          <div>{text(language, '链接格式', 'Link format')} · {text(language, oaiChainStatus.zh, oaiChainStatus.en)}</div>
+                          {oaiPaymentMethods.length > 0 ? <div className="max-w-56 truncate" title={oaiPaymentMethods.join(', ')}>{text(language, '支付方式', 'Methods')} · {oaiPaymentMethods.join(' · ')}</div> : null}
+                        </div> : null}
                         {oaiChainAudit.error ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(oaiChainAudit.error)}>{String(oaiChainAudit.error)}</div> : null}
                         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                           <span>{oaiChainAudit.checked_at ? formatTime(oaiChainAudit.checked_at) : accountOaiChainActive ? text(language, '检测中', 'Auditing') : text(language, '暂无检测记录', 'No audit yet')}</span>
@@ -2980,7 +3006,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                           <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
                             <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
                             <ResultActionMenuItem icon={accountAction === `verify-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />} title={text(language, '验证订阅', 'Verify subscription')} description={text(language, '实时显示 AT 失效、Free、Plus 或 Team', 'Show AT invalid, Free, Plus, or Team in real time')} tone="sky" disabled={!item.has_token || Boolean(accountAction) || codexRunning || oaiChainRunning} onSelect={() => { void verifyAccountSubscription(item) }} />
-                            {showOaiChainAudit ? <ResultActionMenuItem icon={accountOaiChainActive || accountAction === `oai-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />} title={accountOaiChainActive ? text(language, 'OAI 链检测中', 'OAI chain audit running') : oaiChainStatus.value === 'unverified' ? text(language, '检测 OAI 链', 'Audit OAI chain') : text(language, '重新检测 OAI 链', 'Audit OAI chain again')} description={accountOaiChainActive ? text(language, '检测状态会自动同步', 'Audit status refreshes automatically') : text(language, '使用德国账单环境更新链路分类', 'Refresh the chain classification with German billing')} tone="emerald" disabled={!item.has_token || Boolean(accountAction) || oaiChainRunning || codexRunning || accountOaiChainActive} onSelect={() => { void auditOaiChain([Number(id)], `oai-${id}`) }} /> : null}
+                            {showOaiChainAudit ? <ResultActionMenuItem icon={accountOaiChainActive || accountAction === `oai-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />} title={accountOaiChainActive ? text(language, '试用 / 链接检测中', 'Trial / link audit running') : oaiChainStatus.value === 'unverified' ? text(language, '检测链接格式', 'Audit link format') : text(language, '重新检测链接格式', 'Audit link format again')} description={accountOaiChainActive ? text(language, '检测状态会自动同步', 'Audit status refreshes automatically') : text(language, '检测 Free 试用资格和 OAI / CS 链接格式', 'Audit Free trial eligibility and the OAI / CS link format')} tone="emerald" disabled={!item.has_token || Boolean(accountAction) || oaiChainRunning || codexRunning || accountOaiChainActive} onSelect={() => { void auditOaiChain([Number(id)], `oai-${id}`) }} /> : null}
                             {allowCodexFollowup ? <ResultActionMenuItem icon={accountCodexActive || codexRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : accountCodexRetry ? <RotateCcw className="h-4 w-4" /> : <FileKey2 className="h-4 w-4" />} title={accountCodexActive ? text(language, 'Codex 补跑中', 'Codex follow-up running') : accountCodexRetry ? text(language, '重新补跑 Codex', 'Retry Codex follow-up') : text(language, '补跑 Codex', 'Run Codex follow-up')} description={accountCodexActive ? text(language, '状态会自动刷新', 'Status refreshes automatically') : text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!item.has_token || Boolean(accountAction) || codexRunning || oaiChainRunning || accountCodexActive} onSelect={() => { void submitCodex([Number(id)], accountCodexRetry) }} /> : null}
                           </DropdownMenu.Content>
                         </DropdownMenu.Portal>

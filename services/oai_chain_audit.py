@@ -78,7 +78,7 @@ def extract_checkout_details(payload: Any) -> dict[str, Any]:
     if checkout_id.startswith("oaics_"):
         kind = "oaics"
     elif checkout_id.startswith("cs_"):
-        kind = "stripe"
+        kind = "cs"
     else:
         kind = ""
     return {
@@ -109,7 +109,7 @@ def _base_result(access_token: str) -> dict[str, Any]:
         "checkout_kind": "",
         "payment_methods": [],
         "trial_state": "",
-        "trial_eligible": False,
+        "trial_eligible": None,
         "trial_offers": [],
         "trial_http": 0,
         "checkout_http": 0,
@@ -180,7 +180,8 @@ def audit_account(
         )
         result["trial_http"] = trial_http
         result["trial_state"] = trial_state
-        result["trial_eligible"] = trial_http == 200 and trial_state == "eligible"
+        if trial_http == 200 and trial_state:
+            result["trial_eligible"] = trial_state == "eligible"
 
         checkout_headers = {
             **headers,
@@ -220,8 +221,8 @@ def audit_account(
             )
         elif result["checkout_kind"] == "oaics":
             result["status"] = "oaics"
-        elif result["checkout_kind"] == "stripe":
-            result["status"] = "stripe"
+        elif result["checkout_kind"] == "cs":
+            result["status"] = "cs"
         else:
             result.update(
                 status="error",

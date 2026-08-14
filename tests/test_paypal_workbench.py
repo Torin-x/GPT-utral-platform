@@ -152,7 +152,7 @@ def test_paypal_account_directory_wires_oai_chain_audit_controls():
     assert "showOaiChainAudit?: boolean" in selector
     assert "params.set('oai_chain_status', oaiChainStatusFilter)" in selector
     assert "'/accounts/oai-chain/audit'" in selector
-    assert "text(language, 'OAI 链', 'OAI chain')" in selector
+    assert "text(language, '试用 / 链接检测', 'Trial / link audit')" in selector
     assert "showOaiChainAudit={moduleKey === 'paypal'}" in source
 
 

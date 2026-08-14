@@ -15,7 +15,7 @@ from services.oai_chain_audit import audit_account, token_fingerprint
 
 TASK_TYPE_OAI_CHAIN_AUDIT = "oai_chain_audit"
 ACTIVE_STATUSES = {"pending", "claimed", "running", "cancel_requested"}
-OAI_CHAIN_RESULT_STATUSES = {"oaics", "stripe", "error"}
+OAI_CHAIN_RESULT_STATUSES = {"oaics", "cs", "error"}
 
 
 def _ids(values: list[int] | None) -> list[int]:
@@ -332,7 +332,7 @@ class OaiChainAuditsService:
 
                 results[result_index] = item
                 status = str(item.get("status") or "error")
-                if status in {"oaics", "stripe"}:
+                if status in {"oaics", "cs"}:
                     logger.record_success()
                 elif status == "cancelled":
                     cancelled = True
@@ -341,7 +341,7 @@ class OaiChainAuditsService:
                 logger.set_progress(completed, len(account_ids))
                 logger.log(
                     f"OAI 链检测完成: account {account_id} ({status})",
-                    level="success" if status in {"oaics", "stripe"} else "error",
+                    level="success" if status in {"oaics", "cs"} else "error",
                 )
 
         final_results = [item for item in results if item is not None]
@@ -365,6 +365,13 @@ def sanitize_oai_chain_audit(
     source = result if isinstance(result, dict) else {}
     output = {key: source.get(key) for key in allowed if key in source}
     normalized_status = str(output.get("status") or "").strip().lower()
+    # Older audits called a ``cs_`` checkout a Stripe chain. Preserve those
+    # completed results while exposing the actual link format everywhere.
+    if normalized_status == "stripe":
+        normalized_status = "cs"
+    normalized_kind = str(output.get("checkout_kind") or "").strip().lower()
+    if normalized_kind == "stripe":
+        output["checkout_kind"] = "cs"
     output["status"] = (
         normalized_status
         if normalized_status in OAI_CHAIN_RESULT_STATUSES

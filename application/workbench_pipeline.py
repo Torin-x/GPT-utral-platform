@@ -216,7 +216,9 @@ def _paypal_oai_chain_route_status(access_token: str, audit: Any) -> str:
     if str(source.get("task_status") or "").strip().lower() != "succeeded":
         return "unverified"
     status = str(source.get("status") or "unverified").strip().lower()
-    return status if status in {"oaics", "stripe"} else "unverified"
+    if status == "stripe":
+        status = "cs"
+    return status if status in {"oaics", "cs"} else "unverified"
 
 
 def _paypal_oai_chain_status_for_account(account_id: int | None, access_token: str) -> str:

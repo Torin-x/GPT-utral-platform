@@ -131,7 +131,8 @@ def test_paypal_oai_chain_route_requires_the_current_access_token_fingerprint():
 
     assert _paypal_oai_chain_route_status(token, matching) == "oaics"
     assert _paypal_oai_chain_route_status("ROTATED_ACCESS_TOKEN", matching) == "unverified"
-    assert _paypal_oai_chain_route_status(token, {**matching, "status": "stripe"}) == "stripe"
+    assert _paypal_oai_chain_route_status(token, {**matching, "status": "cs"}) == "cs"
+    assert _paypal_oai_chain_route_status(token, {**matching, "status": "stripe"}) == "cs"
     assert _paypal_oai_chain_route_status(token, {**matching, "task_status": "queued"}) == "unverified"
     assert _paypal_oai_chain_route_status(token, {"status": "oaics"}) == "unverified"
 
