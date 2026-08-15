@@ -137,6 +137,46 @@ def test_paypal_oai_chain_route_requires_the_current_access_token_fingerprint():
     assert _paypal_oai_chain_route_status(token, {"status": "oaics"}) == "unverified"
 
 
+def test_standard_registration_post_checks_are_opt_in(monkeypatch):
+    from application.tasks import _run_chatgpt_post_registration_checks
+    from application.workbenches import WorkbenchesService
+
+    trial_checks: list[int] = []
+    oai_audits: list[int] = []
+    monkeypatch.setattr(
+        WorkbenchesService,
+        "verify_account_subscription",
+        lambda _self, account_id: trial_checks.append(account_id)
+        or {"plan": "free", "trial_eligible": True},
+    )
+    monkeypatch.setattr(
+        "application.oai_chain_audits.schedule_registered_account_audit",
+        lambda account_id: oai_audits.append(account_id) or {},
+    )
+
+    logger = FakeLogger()
+    _run_chatgpt_post_registration_checks(
+        "unchecked@example.com",
+        {},
+        logger,
+        account_id=41,
+    )
+    assert trial_checks == []
+    assert oai_audits == []
+
+    _run_chatgpt_post_registration_checks(
+        "checked@example.com",
+        {
+            "post_registration_trial_check": True,
+            "post_registration_oai_chain_audit": True,
+        },
+        logger,
+        account_id=42,
+    )
+    assert trial_checks == [42]
+    assert oai_audits == [42]
+
+
 def test_concurrency_slot_covers_complete_account_flow(monkeypatch):
     from application.workbench_pipeline import execute_workbench_pipeline
     from services import workbench_backup
@@ -554,12 +594,76 @@ def test_auto_register_extracts_before_next_account_gets_slot(monkeypatch):
     second_id = stored[1]["id"]
     assert operations == [
         ("register.headless", first_id),
-        ("upi.subscription", first_id),
         ("pix.extract", first_id),
         ("register.headless", second_id),
-        ("upi.subscription", second_id),
         ("pix.extract", second_id),
     ]
+    assert logger.finished == "succeeded"
+
+
+def test_auto_register_runs_only_selected_post_registration_checks(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import workbench_backup
+    from services import legacy_engine_bridge as bridge_module
+
+    repository, run, stored = _seed_run("pix", "auto_register", 1)
+    item = stored[0]
+    operations: list[str] = []
+    scheduled_audits: list[int] = []
+
+    def fake_bridge(operation, *, run_item_id, **_kwargs):
+        operations.append(operation)
+        if operation == "register.headless":
+            return {
+                "ok": True,
+                "registration": {
+                    "success": True,
+                    "email": f"selected-checks-{run_item_id}@example.com",
+                    "access_token": f"SELECTED_CHECKS_TOKEN_{run_item_id}",
+                    "extra": {"registration_password": "pw"},
+                },
+            }
+        if operation == "upi.subscription":
+            return {
+                "ok": True,
+                "subscription": {
+                    "status": "free",
+                    "source": "test",
+                    "trial_eligible": True,
+                    "trial_state": "eligible",
+                    "trial_offers": ["plus-1-month-free"],
+                },
+            }
+        return {"ok": True, "link": f"https://example.test/{run_item_id}"}
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(
+        "application.oai_chain_audits.schedule_registered_account_audit",
+        lambda account_id: scheduled_audits.append(account_id)
+        or {"task": {"task_id": "audit-task-1"}},
+    )
+    monkeypatch.setattr(workbench_backup.workbench_backup, "request_snapshot", lambda *_a, **_k: None)
+
+    logger = FakeLogger()
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "pix",
+            "entry_mode": "auto_register",
+            "concurrency": 1,
+            "config_snapshot": {
+                "post_registration_trial_check": True,
+                "post_registration_oai_chain_audit": True,
+            },
+            "items": [
+                {"run_item_id": item["id"], "sequence": item["sequence"]}
+            ],
+        },
+        logger,
+    )
+
+    assert operations == ["register.headless", "upi.subscription", "pix.extract"]
+    assert len(scheduled_audits) == 1
     assert logger.finished == "succeeded"
 
 
@@ -643,7 +747,7 @@ def test_kakao_workbench_reuses_registration_queue_and_dispatches_kakao_extract(
         logger,
     )
 
-    assert operations == ["register.headless", "upi.subscription", "kakao.extract"]
+    assert operations == ["register.headless", "kakao.extract"]
     completed = repository.list_items(run.id, include_secret=True)[0]
     assert completed["status"] == "succeeded"
     assert completed["result"]["link"].startswith("https://pay.nicepay.co.kr/")

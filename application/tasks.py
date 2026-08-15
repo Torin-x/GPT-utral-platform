@@ -1424,6 +1424,70 @@ def _auto_followup_chatgpt_plus_payment(
     return ""
 
 
+def _run_chatgpt_post_registration_checks(
+    email: str,
+    extra: dict[str, Any],
+    logger: TaskLogger,
+    *,
+    account_id: int = 0,
+    label: str = "",
+) -> None:
+    check_trial = _bool_config(extra.get("post_registration_trial_check"), False)
+    audit_oai_chain = _bool_config(
+        extra.get("post_registration_oai_chain_audit"),
+        False,
+    )
+    if not (check_trial or audit_oai_chain):
+        return
+
+    resolved_account_id = int(account_id or 0)
+    if resolved_account_id <= 0:
+        with Session(engine) as session:
+            saved = session.exec(
+                select(AccountModel)
+                .where(AccountModel.platform == "chatgpt")
+                .where(AccountModel.email == str(email or "").strip())
+                .order_by(AccountModel.id.desc())
+            ).first()
+            resolved_account_id = int(saved.id or 0) if saved else 0
+    if resolved_account_id <= 0:
+        logger.log(
+            f"注册成功，但未找到已保存账号，跳过注册后检测{label}",
+            level="warning",
+        )
+        return
+
+    if check_trial:
+        try:
+            from application.workbenches import WorkbenchesService
+
+            result = WorkbenchesService().verify_account_subscription(
+                resolved_account_id
+            )
+            logger.log(
+                f"注册后试用资格检测完成{label}: "
+                f"plan={result.get('plan') or 'unknown'}, "
+                f"trial_eligible={result.get('trial_eligible')}",
+            )
+        except Exception as exc:
+            logger.log(
+                f"注册成功，但试用资格检测失败{label}: {str(exc)[:300]}",
+                level="warning",
+            )
+
+    if audit_oai_chain:
+        try:
+            from application.oai_chain_audits import schedule_registered_account_audit
+
+            schedule_registered_account_audit(resolved_account_id)
+            logger.log(f"已提交注册后 OAI 链接检测{label}")
+        except Exception as exc:
+            logger.log(
+                f"注册成功，但 OAI 链接检测排队失败{label}: {str(exc)[:300]}",
+                level="warning",
+            )
+
+
 def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
     from core.proxy_pool import proxy_pool
 
@@ -1663,20 +1727,14 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             _auto_upload_cpa(logger, account)
             _auto_push_any2api(logger, account)
             if platform_name == "chatgpt":
-                try:
-                    from application.oai_chain_audits import (
-                        schedule_registered_account_audit_by_email,
-                    )
-
-                    schedule_registered_account_audit_by_email(account.email)
-                except Exception as exc:
-                    logger.log(
-                        f"OAI 链自动检测排队失败: {str(exc)[:300]}",
-                        level="warning",
-                    )
-            extra = dict(account.extra or {})
-            overview = dict(extra.get("account_overview") or {})
-            cashier_url = str(extra.get("cashier_url") or overview.get("cashier_url") or "")
+                _run_chatgpt_post_registration_checks(
+                    account.email,
+                    extra,
+                    logger,
+                )
+            account_extra = dict(account.extra or {})
+            overview = dict(account_extra.get("account_overview") or {})
+            cashier_url = str(account_extra.get("cashier_url") or overview.get("cashier_url") or "")
             if cashier_url:
                 logger.log(f"  [升级链接] {cashier_url}")
                 logger.add_cashier_url(cashier_url)
@@ -2529,17 +2587,13 @@ def _register_chatgpt_accounts_for_gopay(
                 if fresh:
                     with new_ids_lock:
                         new_ids.append(int(fresh.id))
-                    try:
-                        from application.oai_chain_audits import (
-                            schedule_registered_account_audit,
-                        )
-
-                        schedule_registered_account_audit(int(fresh.id))
-                    except Exception as exc:
-                        logger.log(
-                            f"ChatGPT OAI 链自动检测排队失败 #{seq + 1}: {str(exc)[:300]}",
-                            level="warning",
-                        )
+                    _run_chatgpt_post_registration_checks(
+                        account.email,
+                        register_extra,
+                        logger,
+                        account_id=int(fresh.id),
+                        label=f" #{seq + 1}",
+                    )
             logger.log(f"ChatGPT 注册成功 #{seq + 1}: {account.email}")
         except Exception as exc:
             logger.log(f"ChatGPT 注册失败 #{seq + 1}: {exc}", level="error")

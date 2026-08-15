@@ -207,6 +207,8 @@ function RegisterModal({
   // chatgpt 平台特定：注册成功后是否自动获取支付链接（保存到账号 cashier_url 字段，
   // 后续点"打开支付链接"直接复用）。仅当 platform === 'chatgpt' 时显示开关。
   const [autoPaymentLink, setAutoPaymentLink] = useState(false)
+  const [postRegistrationTrialCheck, setPostRegistrationTrialCheck] = useState(false)
+  const [postRegistrationOaiChainAudit, setPostRegistrationOaiChainAudit] = useState(false)
   // GoPay 专属：PIN（6 位数字）、Hero-SMS API key、注册代理。仅当
   // platform === 'gopay' 时显示，未填时后端走环境变量回退。
   const [gopayPin, setGopayPin] = useState('147258')
@@ -352,6 +354,10 @@ function RegisterModal({
           throw new Error(t('accounts.missingDefaultMailbox'))
         }
         extra.mail_provider = defaultMailboxProvider.provider_key
+      }
+      if (platform === 'chatgpt') {
+        extra.post_registration_trial_check = postRegistrationTrialCheck
+        extra.post_registration_oai_chain_audit = postRegistrationOaiChainAudit
       }
       // GoPay 专属：手机号接码注册需要 PIN / API key / 代理
       if (platform === 'gopay') {
@@ -548,6 +554,36 @@ function RegisterModal({
                     <div className="text-xs text-[var(--text-muted)]">
                       留空时分别回退到环境变量 OPAI_HEROSMS_API_KEY / OPAI_GOPAY_DEFAULT_PIN / OPAI_GOPAY_REGISTER_PROXY / OPAI_HEROSMS_MAX_PRICE_USD。maxPrice 设 0 不限价。
                     </div>
+                  </div>
+                )}
+
+                {/* chatgpt 平台特定：注册后检测均为用户显式选择 */}
+                {platform === 'chatgpt' && (
+                  <div className="grid gap-2 md:grid-cols-2">
+                    <label className="flex items-start gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-hover)] px-4 py-3 cursor-pointer hover:border-[var(--accent)]/60">
+                      <input
+                        type="checkbox"
+                        checked={postRegistrationTrialCheck}
+                        onChange={(e) => setPostRegistrationTrialCheck(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 cursor-pointer accent-[var(--accent)]"
+                      />
+                      <div className="flex-1 text-xs text-[var(--text-secondary)]">
+                        <div className="text-sm font-medium text-[var(--text-primary)]">试用资格检测</div>
+                        <div className="mt-0.5">可选；注册后验证套餐和 Free 试用优惠。</div>
+                      </div>
+                    </label>
+                    <label className="flex items-start gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-hover)] px-4 py-3 cursor-pointer hover:border-[var(--accent)]/60">
+                      <input
+                        type="checkbox"
+                        checked={postRegistrationOaiChainAudit}
+                        onChange={(e) => setPostRegistrationOaiChainAudit(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 cursor-pointer accent-[var(--accent)]"
+                      />
+                      <div className="flex-1 text-xs text-[var(--text-secondary)]">
+                        <div className="text-sm font-medium text-[var(--text-primary)]">OAI 链接检测</div>
+                        <div className="mt-0.5">可选；注册后排队检测 OAI / CS 链接格式。</div>
+                      </div>
+                    </label>
                   </div>
                 )}
 

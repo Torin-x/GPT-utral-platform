@@ -27,6 +27,8 @@ const DEFAULT_FORM: Record<string, any> = {
   chrome_cdp_url: '',
   mail_provider: '',
   sms_provider: '',
+  post_registration_trial_check: false,
+  post_registration_oai_chain_audit: false,
 }
 
 function getProviderSetting(settings: ProviderSetting[] = [], providerKey: string) {
@@ -251,6 +253,8 @@ export default function Register() {
       oauth_email_hint: form.oauth_email_hint,
       chrome_user_data_dir: form.chrome_user_data_dir || undefined,
       chrome_cdp_url: form.chrome_cdp_url || undefined,
+      post_registration_trial_check: Boolean(form.post_registration_trial_check),
+      post_registration_oai_chain_audit: Boolean(form.post_registration_oai_chain_audit),
     }
     if (form.mail_provider) {
       extra.mail_provider = form.mail_provider
@@ -454,6 +458,38 @@ export default function Register() {
               )}
             </CardContent>
           </Card>
+
+          {form.platform === 'chatgpt' && (
+            <Card>
+              <CardHeader><CardTitle>{language === 'zh-CN' ? '注册后检测' : 'Post-registration checks'}</CardTitle></CardHeader>
+              <CardContent className="grid gap-3 md:grid-cols-2">
+                <label className="flex min-h-20 cursor-pointer items-start gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-pane)]/45 px-4 py-3 hover:border-[var(--accent)]/60">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.post_registration_trial_check)}
+                    onChange={event => set('post_registration_trial_check', event.target.checked)}
+                    className="checkbox-accent mt-0.5 h-4 w-4 shrink-0"
+                  />
+                  <span>
+                    <span className="block text-sm font-medium text-[var(--text-primary)]">{language === 'zh-CN' ? '试用资格检测' : 'Trial eligibility check'}</span>
+                    <span className="mt-1 block text-xs leading-5 text-[var(--text-muted)]">{language === 'zh-CN' ? '可选；验证新账号套餐和 Free 试用优惠。' : 'Optional; verify the new account plan and Free trial offers.'}</span>
+                  </span>
+                </label>
+                <label className="flex min-h-20 cursor-pointer items-start gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg-pane)]/45 px-4 py-3 hover:border-[var(--accent)]/60">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(form.post_registration_oai_chain_audit)}
+                    onChange={event => set('post_registration_oai_chain_audit', event.target.checked)}
+                    className="checkbox-accent mt-0.5 h-4 w-4 shrink-0"
+                  />
+                  <span>
+                    <span className="block text-sm font-medium text-[var(--text-primary)]">{language === 'zh-CN' ? 'OAI 链接检测' : 'OAI link audit'}</span>
+                    <span className="mt-1 block text-xs leading-5 text-[var(--text-muted)]">{language === 'zh-CN' ? '可选；为新账号排队检测 OAI / CS 链接格式。' : 'Optional; queue an OAI / CS link-format audit for the new account.'}</span>
+                  </span>
+                </label>
+              </CardContent>
+            </Card>
+          )}
 
           {form.identity_provider === 'mailbox' && (
             <Card>

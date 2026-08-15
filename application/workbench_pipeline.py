@@ -448,13 +448,6 @@ def _persist_chatgpt_credential(
         except Exception:
             # Mailbox export material must not turn a successful registration into a failure.
             pass
-    try:
-        from application.oai_chain_audits import schedule_registered_account_audit
-
-        schedule_registered_account_audit(account_id)
-    except Exception:
-        # Audit scheduling is a post-registration background concern.
-        pass
     return account_id
 
 
@@ -3856,37 +3849,58 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             name=str(item.get("name") or ""),
             registration=registration,
         )
-        repository.update_item(item_id, stage="subscription_check")
-        try:
-            registration_check = _verify_registered_account_subscription(
-                account_id=account_id,
-                token=token,
-                config=config,
-                run_item_id=item_id,
-                logger=logger,
-                registration=registration,
-            )
-            registration["subscription_check"] = registration_check
-            logger.log(
-                "注册后套餐与试用资格检查完成",
-                detail={
-                    "stage": "subscription_check",
-                    "run_item_id": item_id,
-                    "plan": registration_check.get("plan"),
-                    "trial_eligible": registration_check.get("trial_eligible"),
-                },
-            )
-        except Exception as check_exc:
-            registration["subscription_check"] = {
-                "status": "failed",
-                "error": f"{type(check_exc).__name__}: {str(check_exc)[:300]}",
-                "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
-            }
-            logger.log(
-                f"注册后套餐与试用资格检查失败：{type(check_exc).__name__}: {check_exc}",
-                level="warning",
-                detail={"stage": "subscription_check", "run_item_id": item_id},
-            )
+        if _bool_from_payload(config.get("post_registration_trial_check")):
+            repository.update_item(item_id, stage="subscription_check")
+            try:
+                registration_check = _verify_registered_account_subscription(
+                    account_id=account_id,
+                    token=token,
+                    config=config,
+                    run_item_id=item_id,
+                    logger=logger,
+                    registration=registration,
+                )
+                registration["subscription_check"] = registration_check
+                logger.log(
+                    "注册后套餐与试用资格检查完成",
+                    detail={
+                        "stage": "subscription_check",
+                        "run_item_id": item_id,
+                        "plan": registration_check.get("plan"),
+                        "trial_eligible": registration_check.get("trial_eligible"),
+                    },
+                )
+            except Exception as check_exc:
+                registration["subscription_check"] = {
+                    "status": "failed",
+                    "error": f"{type(check_exc).__name__}: {str(check_exc)[:300]}",
+                    "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
+                }
+                logger.log(
+                    f"注册后套餐与试用资格检查失败：{type(check_exc).__name__}: {check_exc}",
+                    level="warning",
+                    detail={"stage": "subscription_check", "run_item_id": item_id},
+                )
+        if _bool_from_payload(config.get("post_registration_oai_chain_audit")):
+            try:
+                from application.oai_chain_audits import schedule_registered_account_audit
+
+                audit = schedule_registered_account_audit(account_id)
+                logger.log(
+                    "已提交注册后 OAI 链接检测",
+                    detail={
+                        "stage": "oai_chain_audit",
+                        "run_item_id": item_id,
+                        "account_id": account_id,
+                        "task_id": str(dict(audit or {}).get("task", {}).get("task_id") or ""),
+                    },
+                )
+            except Exception as audit_exc:
+                logger.log(
+                    f"注册成功，但 OAI 链接检测提交失败：{type(audit_exc).__name__}: {audit_exc}",
+                    level="warning",
+                    detail={"stage": "oai_chain_audit", "run_item_id": item_id},
+                )
         credential = {
             key: value
             for key, value in _credential_from_payload(item).items()

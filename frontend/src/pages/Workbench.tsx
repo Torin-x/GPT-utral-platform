@@ -224,6 +224,11 @@ const MODULE_META: Record<WorkbenchKey, {
   },
 }
 
+const DEFAULT_POST_REGISTRATION_CONFIG = {
+  post_registration_trial_check: false,
+  post_registration_oai_chain_audit: false,
+}
+
 const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
   register: {
     count: 1,
@@ -4255,7 +4260,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       : ['upi', 'kakao', 'gopay', 'ideal', 'gcash', 'paypal'].includes(moduleKey) ? 'existing_accounts' : 'auto_register'
   })
   const [profile, setProfile] = useState<any>(null)
-  const [config, setConfig] = useState<Record<string, any>>(DEFAULT_CONFIG[moduleKey])
+  const [config, setConfig] = useState<Record<string, any>>({
+    ...DEFAULT_POST_REGISTRATION_CONFIG,
+    ...DEFAULT_CONFIG[moduleKey],
+  })
   const [saveState, setSaveState] = useState<SaveState>('loading')
   const lastSavedRef = useRef('')
   const [manualValue, setManualValue] = useState('')
@@ -4557,7 +4565,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     ]).then(([profileResponse, activeResponse, poolResponse]) => {
       if (!alive) return
       const nextProfile = normalizeProfile(profileResponse)
-      const merged = { ...DEFAULT_CONFIG[moduleKey], ...(nextProfile?.config || {}) }
+      const merged = { ...DEFAULT_POST_REGISTRATION_CONFIG, ...DEFAULT_CONFIG[moduleKey], ...(nextProfile?.config || {}) }
       setProfile(nextProfile)
       setConfig(merged)
       if (poolResponse) setFoargePool(poolResponse)
@@ -4670,7 +4678,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       .then((response) => {
         const nextProfile = normalizeProfile(response)
         if (!nextProfile) return
-        const merged = { ...DEFAULT_CONFIG[moduleKey], ...(nextProfile.config || {}) }
+        const merged = { ...DEFAULT_POST_REGISTRATION_CONFIG, ...DEFAULT_CONFIG[moduleKey], ...(nextProfile.config || {}) }
         setProfile(nextProfile)
         setConfig(merged)
         lastSavedRef.current = JSON.stringify(merged)
@@ -5287,6 +5295,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                   <Checkbox checked={Boolean(config.static_cache)} disabled={runActive || registrationDriver === 'cloak'} onChange={(value) => updateConfig('static_cache', value)} label={text(language, '共享 JS/CSS 缓存', 'Shared JS/CSS cache')} description={registrationDriver === 'roxy' ? text(language, '仅复用公开 JS/CSS；不共享 Cookie、登录态或每个账号的随机指纹。', 'Reuse public JS/CSS only; cookies, sessions, and each account fingerprint remain isolated.') : registrationDriver === 'cloak' ? text(language, 'Cloak 每个账号使用独立临时持久化画像，不复用工作台静态缓存。', 'Cloak uses a separate temporary persistent profile per account and does not reuse the workbench cache.') : text(language, '跨任务复用公开 JS/CSS；不共享 Cookie、登录态或指纹上下文。', 'Reuse public JS/CSS across tasks; never share cookies, sessions, or fingerprint context.')} />
                   <Checkbox checked={registrationDriver === 'cloak' ? Boolean(config.cloak_headless) : Boolean(config.headless)} disabled={runActive} onChange={(value) => updateConfig(registrationDriver === 'cloak' ? 'cloak_headless' : 'headless', value)} label={registrationDriver === 'roxy' ? text(language, 'Roxy 无头启动', 'Open Roxy headless') : registrationDriver === 'cloak' ? text(language, 'Cloak 无头启动', 'Open Cloak headless') : text(language, '无头浏览器', 'Headless')} description={registrationDriver === 'roxy' ? text(language, '由 Roxy /browser/open 的 headless 参数控制。', 'Controls the headless flag sent to Roxy /browser/open.') : registrationDriver === 'cloak' ? text(language, '控制 CloakBrowser 后台运行；默认关闭以便观察首次运行和依赖下载。', 'Run CloakBrowser in the background; disabled by default so the first run and dependency download remain visible.') : text(language, '后台运行；每个账号独立启动浏览器和上下文。', 'Run in background with a fresh browser and context per account.')} />
                 </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <Checkbox checked={Boolean(config.post_registration_trial_check)} disabled={runActive} onChange={(value) => updateConfig('post_registration_trial_check', value)} label={text(language, '注册后检测试用资格', 'Check trial eligibility after registration')} description={text(language, '可选。开启后才会验证套餐和 Free 试用优惠。', 'Optional. Verify the plan and Free trial offers only when enabled.')} />
+                  <Checkbox checked={Boolean(config.post_registration_oai_chain_audit)} disabled={runActive} onChange={(value) => updateConfig('post_registration_oai_chain_audit', value)} label={text(language, '注册后检测 OAI 链接', 'Audit OAI link after registration')} description={text(language, '可选。开启后会为新账号提交 OAI / CS 链接格式检测任务。', 'Optional. Queue an OAI / CS link-format audit for each new account.')} />
+                </div>
                 <div className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-input)]">
                   <CompactProxyPoolRow
                     label={text(language, '自动注册代理', 'Registration proxy')}
@@ -5300,7 +5312,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     testKind="registration"
                     onSave={(value) => saveProxyPool('registration_proxy_pool', value)}
                   />
-                  <CompactProxyPoolRow
+                  {Boolean(config.post_registration_trial_check) ? <CompactProxyPoolRow
                     label={text(language, '试用检测代理（日本）', 'Trial check proxy (Japan)')}
                     description={text(language, '注册后检测 Free 试用优惠；留空时回退注册代理', 'Checks Free trial offers after registration; falls back to the registration proxy when empty')}
                     routeLabel={text(language, '日本出口 → 套餐与优惠资格检测', 'Japan exit → plan and trial eligibility')}
@@ -5311,7 +5323,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     language={language}
                     testKind="registration"
                     onSave={(value) => saveProxyPool('trial_proxy_pool', value)}
-                  />
+                  /> : null}
                 </div>
               </div>
             ) : mode === 'existing_accounts' ? (
