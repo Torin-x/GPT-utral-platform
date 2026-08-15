@@ -2320,7 +2320,7 @@ def test_retry_failed_paypal_run_uses_current_profile_instead_of_old_country():
             "paypal_billing_country": "US",
             "paypal_payment_locale": "en",
             "paypal_max_attempts": 3,
-            "paypal_extraction_mode": "global_rotation",
+            "paypal_extraction_mode": "cs",
         },
         expected_revision=0,
     )
@@ -2382,7 +2382,7 @@ def test_retry_failed_paypal_run_uses_current_profile_instead_of_old_country():
     assert retry_run["config_snapshot"]["paypal_billing_country"] == "US"
     assert "paypal_promotion_country" not in retry_run["config_snapshot"]
     assert retry_run["config_snapshot"]["paypal_max_attempts"] == 3
-    assert retry_run["config_snapshot"]["paypal_extraction_mode"] == "global_rotation"
+    assert retry_run["config_snapshot"]["paypal_extraction_mode"] == "cs"
     assert retry_run["config_snapshot"]["paypal_flow_build"] == PAYPAL_GLOBAL_FLOW_BUILD
     retry_items = service.repository.list_items(
         retried["run"]["id"], include_secret=True

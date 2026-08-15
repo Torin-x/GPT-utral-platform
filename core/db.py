@@ -1,4 +1,5 @@
 """数据库模型 - SQLite via SQLModel"""
+import hashlib
 import json
 import os
 from datetime import datetime, timezone
@@ -43,14 +44,32 @@ if DATABASE_URL.startswith("sqlite") and ":memory:" not in DATABASE_URL:
 engine = create_engine(DATABASE_URL, **_engine_options)
 
 
+def register_sqlite_functions(dbapi_connection, _connection_record=None):
+    def _oai_token_fingerprint(value):
+        token = str(value or "").strip()
+        if not token:
+            return ""
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()[:24]
+
+    dbapi_connection.create_function(
+        "oai_token_fingerprint",
+        1,
+        _oai_token_fingerprint,
+        deterministic=True,
+    )
+
+
+def configure_sqlite_connection(dbapi_connection, _connection_record=None):
+    register_sqlite_functions(dbapi_connection)
+    cursor = dbapi_connection.cursor()
+    cursor.execute("PRAGMA foreign_keys=ON")
+    cursor.execute("PRAGMA busy_timeout=30000")
+    cursor.execute("PRAGMA synchronous=NORMAL")
+    cursor.close()
+
+
 if DATABASE_URL.startswith("sqlite"):
-    @event.listens_for(engine, "connect")
-    def _configure_sqlite_connection(dbapi_connection, _connection_record):
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.execute("PRAGMA busy_timeout=30000")
-        cursor.execute("PRAGMA synchronous=NORMAL")
-        cursor.close()
+    event.listen(engine, "connect", configure_sqlite_connection)
 
 
 class AccountModel(SQLModel, table=True):

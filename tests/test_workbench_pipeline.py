@@ -312,22 +312,32 @@ def test_paypal_pipeline_dispatches_extract_and_saves_ba_link(monkeypatch):
     from services import workbench_backup
     from workbenches import paypal_proxy_allocator
 
-    repository, run, stored = _seed_run("paypal", "manual_token", 1)
+    repository, run, stored = _seed_run("paypal", "manual_token", 2)
     operations = []
+    routed_modes = []
 
     def fake_bridge(operation, *, config, input_data, **_kwargs):
         operations.append(operation)
-        assert config["paypal_main_proxy_pool"] == "http://gb.example:10000"
-        assert config["paypal_promotion_proxy_pool"] == "http://jp.example:10000"
+        expected_proxy = (
+            "http://gb.example:10000"
+            if input_data["access_token"] == "TOKEN_1"
+            else "http://us.example:10000"
+        )
+        assert config["paypal_main_proxy_pool"] == expected_proxy
+        assert config["paypal_promotion_proxy_pool"] == expected_proxy
         assert config["paypal_billing_country"] == "GB"
         assert config["paypal_payment_locale"] == "en"
         assert config["paypal_extraction_mode"] == "auto"
         assert "paypal_gb_proxy_pool" not in config
         assert "paypal_jp_proxy_pool" not in config
-        assert input_data["oai_chain_status"] == "oaics"
+        assert input_data["oai_chain_status"] in {"oaics", "cs"}
+        routed_modes.append(input_data["oai_chain_status"])
         return {
             "ok": True,
-            "link": "https://www.paypal.com/agreements/approve?ba_token=BA-TEST",
+            "link": (
+                "https://www.paypal.com/agreements/approve?ba_token="
+                f"BA-{input_data['oai_chain_status'].upper()}"
+            ),
             "extraction": {"payment_method": "paypal"},
         }
 
@@ -335,7 +345,7 @@ def test_paypal_pipeline_dispatches_extract_and_saves_ba_link(monkeypatch):
     monkeypatch.setattr(
         pipeline_module,
         "_paypal_oai_chain_status_for_account",
-        lambda _account_id, _token: "oaics",
+        lambda _account_id, token: "oaics" if token == "TOKEN_1" else "cs",
     )
     monkeypatch.setattr(
         paypal_proxy_allocator,
@@ -344,10 +354,16 @@ def test_paypal_pipeline_dispatches_extract_and_saves_ba_link(monkeypatch):
             [
                 {
                     "paypal_main_proxy_pool": "http://gb.example:10000",
-                    "paypal_promotion_proxy_pool": "http://jp.example:10000",
+                    "paypal_promotion_proxy_pool": "http://gb.example:10000",
                     "paypal_billing_country": "GB",
                     "paypal_payment_locale": "en",
-                }
+                },
+                {
+                    "paypal_main_proxy_pool": "http://us.example:10000",
+                    "paypal_promotion_proxy_pool": "http://us.example:10000",
+                    "paypal_billing_country": "GB",
+                    "paypal_payment_locale": "en",
+                },
             ],
             {"main": {}, "promotion": {}},
         ),
@@ -377,19 +393,27 @@ def test_paypal_pipeline_dispatches_extract_and_saves_ba_link(monkeypatch):
                     "sequence": stored[0]["sequence"],
                     "email": stored[0]["email"],
                     "access_token": stored[0]["credential"]["access_token"],
-                }
+                },
+                {
+                    "run_item_id": stored[1]["id"],
+                    "sequence": stored[1]["sequence"],
+                    "email": stored[1]["email"],
+                    "access_token": stored[1]["credential"]["access_token"],
+                },
             ],
         },
         logger,
     )
 
-    assert operations == ["paypal.extract"]
-    assert logger.success == 1
+    assert operations == ["paypal.extract", "paypal.extract"]
+    assert sorted(routed_modes) == ["cs", "oaics"]
+    assert logger.success == 2
     assert logger.finished == "succeeded"
-    saved = repository.list_items(run.id, include_secret=True)[0]
-    assert saved["result"]["link"] == (
-        "https://www.paypal.com/agreements/approve?ba_token=BA-TEST"
-    )
+    saved = repository.list_items(run.id, include_secret=True)
+    assert {item["result"]["paypal_extraction_mode"] for item in saved} == {
+        "oaics",
+        "cs",
+    }
 
 
 def test_kakao_stop_request_drains_running_item_and_cancels_unstarted(monkeypatch):

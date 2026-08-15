@@ -3758,7 +3758,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             )
             assignment["local_proxy"] = config.get("local_proxy") or ""
         logger.log(
-            "PayPal main/promotion proxy cursors reserved",
+            "PayPal Checkout proxy cursor reserved",
             detail={"run_id": run_id, "proxy_usage": proxy_usage},
         )
 
@@ -4507,6 +4507,27 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     if module_key == "paypal"
                     else "unverified"
                 )
+                if module_key == "paypal":
+                    configured_paypal_mode = str(
+                        item_config.get("paypal_extraction_mode") or "auto"
+                    ).strip().lower()
+                    if configured_paypal_mode == "global_rotation":
+                        configured_paypal_mode = "cs"
+                    selected_paypal_mode = (
+                        configured_paypal_mode
+                        if configured_paypal_mode in {"oaics", "cs"}
+                        else "cs"
+                        if paypal_oai_chain_status in {"cs", "stripe"}
+                        else "oaics"
+                        if paypal_oai_chain_status == "oaics"
+                        else "unverified"
+                    )
+                    final_result["paypal_extraction_mode"] = selected_paypal_mode
+                    repository.update_item(
+                        item_id,
+                        result=final_result,
+                        stage="extracting",
+                    )
                 operation = {
                     "upi": "upi.extract",
                     "pix": "pix.extract",

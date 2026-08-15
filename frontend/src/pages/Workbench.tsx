@@ -76,7 +76,7 @@ type WorkbenchProps = {
 type SaveState = 'loading' | 'saved' | 'dirty' | 'saving' | 'failed'
 type LogConnection = 'idle' | 'connecting' | 'connected' | 'polling' | 'closed'
 type LogAccountScope = 'all' | 'selected'
-type PaypalExtractionMode = 'auto' | 'oaics' | 'global_rotation'
+type PaypalExtractionMode = 'auto' | 'oaics' | 'cs'
 
 type MailboxPoolItem = {
   id: number
@@ -217,8 +217,8 @@ const MODULE_META: Record<WorkbenchKey, {
   paypal: {
     titleZh: 'PayPal 提链工作台',
     titleEn: 'PayPal link workbench',
-    descriptionZh: '可按账号检测自动选择、强制 OAI 九步 BA，或切回经典 PayPal 全球轮转提链',
-    descriptionEn: 'Select the flow from account audit status, force the OAI nine-step BA flow, or use classic PayPal global rotation',
+    descriptionZh: '按账号检测结果自动选择 OAI 或 CS 提链，也可强制指定其中一种模式',
+    descriptionEn: 'Select OAI or CS extraction from the account audit, or force either flow',
     actionZh: '开始 PayPal 提链',
     actionEn: 'Extract PayPal links',
   },
@@ -420,7 +420,7 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     paypal_billing_email: '',
     paypal_chatgpt_cookie: '',
     paypal_main_country: 'JP',
-    paypal_result_mode: 'ba_or_pm',
+    paypal_result_mode: 'ba',
   },
 }
 
@@ -451,7 +451,12 @@ function text(language: string, zh: string, en: string) {
 
 function paypalExtractionMode(value: unknown): PaypalExtractionMode {
   const normalized = String(value || 'auto').trim().toLowerCase()
-  return normalized === 'oaics' || normalized === 'global_rotation' ? normalized : 'auto'
+  if (normalized === 'global_rotation') return 'cs'
+  return normalized === 'oaics' || normalized === 'cs' ? normalized : 'auto'
+}
+
+function isProfileRevisionConflict(error: unknown) {
+  return error instanceof Error && error.message.includes('profile_revision_conflict')
 }
 
 function activityWorkbenchName(moduleKey: WorkbenchKey | undefined, language: string) {
@@ -1314,7 +1319,7 @@ function PaypalExtractionModeSwitch({ mode, onChange, disabled, language }: {
   }> = [
     { key: 'auto', icon: Cpu, zh: '自动选择', en: 'Automatic', badge: 'Audit' },
     { key: 'oaics', icon: Fingerprint, zh: 'OAI 九步 BA', en: 'OAI nine-step BA', badge: 'BA' },
-    { key: 'global_rotation', icon: RotateCcw, zh: '经典全球轮转', en: 'Classic rotation', badge: 'BA / PM' },
+    { key: 'cs', icon: Route, zh: 'CS 提链', en: 'CS extraction', badge: 'BA' },
   ]
 
   return (
@@ -3986,6 +3991,14 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
               const rawPlan = String(verifiedPlans[accountId] || item.plan_name || item.plan_state || runItemResult(item).preflight_plan || 'unknown').toLowerCase()
               const planLabel = rawPlan === 'plus' || rawPlan === 'subscribed' ? 'Plus' : rawPlan === 'free' ? 'Free' : rawPlan === 'team' ? 'Team' : text(language, '待验证', 'Unverified')
               const followup = runItemResult(item).codex_followup
+              const rawPaypalItemMode = String(
+                runItemResult(item).paypal_extraction_mode
+                  || runItemResult(item).extraction?.extraction_mode
+                  || '',
+              ).trim().toLowerCase()
+              const paypalItemMode = rawPaypalItemMode === 'global_rotation' || rawPaypalItemMode === 'stripe'
+                ? 'cs'
+                : rawPaypalItemMode
               const cachedCodex = codexByAccount[accountId]
               const cachedStatus = getCodexFollowupStatus(cachedCodex?.status).value
               const latestCodex = followup?.queued && followup?.task_id && ['not_run', 'skipped'].includes(cachedStatus)
@@ -4016,7 +4029,7 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
                   )}
                 >
                   <td className="px-4 py-3 font-mono text-[var(--text-muted)]"><span className="inline-flex items-center gap-2">{progressSelectable ? <span className={cn('h-2 w-2 rounded-full border', progressSelected ? 'border-[var(--accent)] bg-[var(--accent)]' : 'border-[var(--text-muted)]')} /> : null}{moduleKey === 'kakao' ? index + 1 : item.sequence || index + 1}</span></td>
-                  <td className="px-4 py-3"><div className="max-w-56 truncate font-medium text-[var(--text-primary)]">{item.email || item.account_email || item.subject || '-'}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{shortId(item.account_id || item.credential_input_id || id)}</div></td>
+                  <td className="px-4 py-3"><div className="max-w-56 truncate font-medium text-[var(--text-primary)]">{item.email || item.account_email || item.subject || '-'}</div>{moduleKey === 'paypal' && ['oaics', 'cs'].includes(paypalItemMode) ? <div className="mt-1"><Badge variant={paypalItemMode === 'oaics' ? 'success' : 'secondary'}>{paypalItemMode === 'oaics' ? text(language, 'OAI 提链', 'OAI extraction') : text(language, 'CS 提链', 'CS extraction')}</Badge></div> : null}<div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{shortId(item.account_id || item.credential_input_id || id)}</div></td>
                   {moduleKey === 'kakao' ? <td className="px-4 py-3"><Badge variant={planLabel === 'Plus' ? 'success' : planLabel === 'Free' ? 'secondary' : 'warning'}>{planLabel}</Badge>{item.plan_checked_at ? <div className="mt-1 whitespace-nowrap text-[10px] text-[var(--text-muted)]">{formatTime(item.plan_checked_at)}</div> : null}</td> : null}
                   {moduleKey !== 'kakao' ? <td className="px-4 py-3"><Badge variant="secondary">{item.entry_mode || item.mode || '-'}</Badge></td> : null}
                   <td className="px-4 py-3 text-[var(--text-secondary)]">
@@ -4420,7 +4433,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     if (moduleKey !== 'paypal') return { ready: true, errors }
 
     if (!String(config.paypal_main_proxy_pool || '').trim()) {
-      errors.push(text(language, 'PayPal 主代理池未配置', 'PayPal main proxy pool is not configured'))
+      errors.push(text(language, 'Checkout 代理池未配置', 'Checkout proxy pool is not configured'))
     }
     if (mode === 'manual_token' && selectedCredentials.size === 0) {
       errors.push(text(language, '尚未选择有效的手动凭证', 'No valid manual credential is selected'))
@@ -4506,6 +4519,33 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     }
   }, [config, moduleKey, profile])
 
+  const saveProfilePatchAfterConflict = useCallback(async (patch: Record<string, any>) => {
+    let lastError: unknown = new Error('profile_revision_conflict')
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const latest = normalizeProfile(await apiFetch(`/workbenches/${moduleKey}/profile`))
+      const rebasedConfig = { ...(latest?.config || {}), ...patch }
+      try {
+        const response = await apiFetch(`/workbenches/${moduleKey}/profile`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            config: rebasedConfig,
+            expected_revision: Number(latest?.revision || 0),
+          }),
+        })
+        const next = normalizeProfile(response)
+        setProfile(next)
+        setConfig(next?.config || rebasedConfig)
+        lastSavedRef.current = JSON.stringify(next?.config || rebasedConfig)
+        setSaveState('saved')
+        return next
+      } catch (caught) {
+        lastError = caught
+        if (!isProfileRevisionConflict(caught)) throw caught
+      }
+    }
+    throw lastError
+  }, [moduleKey])
+
   const saveProxyPool = useCallback(async (key: string, value: string) => {
     const nextConfig = { ...config, [key]: value }
     setConfig(nextConfig)
@@ -4519,10 +4559,23 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       }))
       return true
     } catch (caught) {
-      setPageError(caught instanceof Error ? caught.message : String(caught))
+      let finalError = caught
+      if (isProfileRevisionConflict(caught)) {
+        try {
+          const savedProfile = await saveProfilePatchAfterConflict({ [key]: value })
+          setProxySavedAt((current) => ({
+            ...current,
+            [key]: String(savedProfile.updated_at || new Date().toISOString()),
+          }))
+          return true
+        } catch (retryError) {
+          finalError = retryError
+        }
+      }
+      setPageError(finalError instanceof Error ? finalError.message : String(finalError))
       return false
     }
-  }, [config, saveProfile])
+  }, [config, saveProfile, saveProfilePatchAfterConflict])
 
   const saveSettingsSection = useCallback(async (key: string, value: Record<string, any>) => {
     const nextConfig = { ...config, [key]: value }
@@ -4534,10 +4587,23 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       setProxySavedAt((current) => ({ ...current, [key]: String(savedProfile.updated_at || new Date().toISOString()) }))
       return true
     } catch (caught) {
-      setPageError(caught instanceof Error ? caught.message : String(caught))
+      let finalError = caught
+      if (isProfileRevisionConflict(caught)) {
+        try {
+          const savedProfile = await saveProfilePatchAfterConflict({ [key]: value })
+          setProxySavedAt((current) => ({
+            ...current,
+            [key]: String(savedProfile.updated_at || new Date().toISOString()),
+          }))
+          return true
+        } catch (retryError) {
+          finalError = retryError
+        }
+      }
+      setPageError(finalError instanceof Error ? finalError.message : String(finalError))
       return false
     }
-  }, [config, saveProfile])
+  }, [config, saveProfile, saveProfilePatchAfterConflict])
 
   const loadRun = useCallback(async (
     id: string,
@@ -5027,8 +5093,6 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   }
 
   const paypalCountry = String(config.paypal_billing_country || 'JP').toUpperCase()
-  const paypalCountryOption = PAYPAL_BILLING_COUNTRIES.find(([code]) => code === paypalCountry) || PAYPAL_BILLING_COUNTRIES.find(([code]) => code === 'JP')!
-  const paypalCountryName = language === 'zh-CN' ? paypalCountryOption[1] : paypalCountryOption[2]
   const paypalCurrency = PAYPAL_COUNTRY_CURRENCIES[paypalCountry] || 'USD'
   const paypalDisplayedCountry = paypalOaicsOnly ? 'DE' : paypalCountry
   const paypalDisplayedCurrency = paypalOaicsOnly ? 'EUR' : paypalCurrency
@@ -5322,7 +5386,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     testKind="registration"
                     onSave={(value) => saveProxyPool('registration_proxy_pool', value)}
                   />
-                  {Boolean(config.post_registration_trial_check) ? <CompactProxyPoolRow
+                  {config.post_registration_trial_check ? <CompactProxyPoolRow
                     label={text(language, '试用检测代理（日本）', 'Trial check proxy (Japan)')}
                     description={text(language, '注册后检测 Free 试用优惠；留空时回退注册代理', 'Checks Free trial offers after registration; falls back to the registration proxy when empty')}
                     routeLabel={text(language, '日本出口 → 套餐与优惠资格检测', 'Japan exit → plan and trial eligibility')}
@@ -5496,13 +5560,13 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       language={language}
                     />
                     <CompactProxyPoolRow
-                      label={paypalOaicsOnly ? text(language, '巴西 BR 全程代理池', 'Brazil BR end-to-end proxy pool') : text(language, `${paypalCountryName} ${paypalCountry} 全程单 IP 代理池`, `${paypalCountryName} ${paypalCountry} end-to-end single-IP proxy pool`)}
-                      description={paypalOaicsOnly ? text(language, '同一尝试全程复用一个 BR 出口', 'Reuse one BR exit for the complete attempt') : text(language, '同一次尝试内固定复用，贯穿 Checkout、Promotion、Stripe init/tax、PayPal confirm、OpenAI approve 与最终解析', 'Held sticky within an attempt and reused for checkout, promotion, Stripe init/tax, PayPal confirm, OpenAI approve, and final resolution')}
-                      routeLabel={paypalOaicsOnly ? 'BR Checkout / Promotion / Sentinel / Confirm / PayPal' : `${paypalCountry} Checkout / Promotion / Stripe / Confirm / Approve / Resolve`}
+                      label={text(language, 'Checkout 代理池', 'Checkout proxy pool')}
+                      description={text(language, 'OAI 和 CS 均从此池取一个代理，并在 Checkout、更新、Stripe、PayPal 确认、Approve 和最终解析全程复用', 'OAI and CS each take one proxy from this pool and reuse it for checkout, update, Stripe, PayPal confirmation, approval, and final resolution')}
+                      routeLabel="Checkout / Update / Stripe / Confirm / Approve / Resolve"
                       value={String(config.paypal_main_proxy_pool || '')}
                       savedAt={proxySavedAt.paypal_main_proxy_pool || profile?.updated_at}
                       disabled={runActive}
-                      placeholder={`http://user-region-${paypalOaicsOnly ? 'BR' : paypalCountry}-session-id:pass@host:10000`}
+                      placeholder="http://user-region-XX-session-id:pass@host:10000"
                       language={language}
                       testKind={paypalMode === 'oaics' ? 'paypal_oaics_main' : paypalMode === 'auto' ? 'paypal_auto_main' : 'paypal_main'}
                       onSave={(value) => saveProxyPool('paypal_main_proxy_pool', value)}
@@ -5510,10 +5574,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     <div className="border-t border-[var(--border)] px-3 py-2.5 text-xs text-[var(--text-secondary)]">
                       <div className="flex flex-wrap items-center gap-2">
                         <Route className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        <span className="font-semibold text-[var(--text-primary)]">{paypalOaicsOnly ? text(language, 'OAI 九步路由', 'OAI nine-step route') : text(language, '轮转路由', 'Rotation route')}</span>
-                        <Badge variant="secondary">{paypalOaicsOnly ? 'BR End-to-end' : `${paypalCountry} Single IP`}</Badge>
+                        <span className="font-semibold text-[var(--text-primary)]">{paypalOaicsOnly ? text(language, 'OAI 九步路由', 'OAI nine-step route') : paypalMode === 'cs' ? text(language, 'CS 提链路由', 'CS extraction route') : text(language, '自动 OAI / CS 路由', 'Automatic OAI / CS route')}</span>
+                        <Badge variant="secondary">Checkout End-to-end</Badge>
                         <Badge variant="success">{paypalDisplayedCountry} / {paypalDisplayedCurrency}</Badge>
-                        <Badge variant="default">{paypalOaicsOnly ? 'BA' : 'BA / PM'}</Badge>
+                        <Badge variant="default">BA</Badge>
                       </div>
                     </div>
                   </>
@@ -5560,7 +5624,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                   <div><FieldLabel>{text(language, '账单币种', 'Billing currency')}</FieldLabel><input type="text" value={paypalDisplayedCurrency} readOnly className="control-surface opacity-75" /></div>
                   <div><FieldLabel>{text(language, '付款邮箱（可选）', 'Billing email (optional)')}</FieldLabel><input type="email" value={String(config.paypal_billing_email || '')} disabled={runActive} onChange={(event) => updateConfig('paypal_billing_email', event.target.value)} placeholder={text(language, '留空则每次随机生成', 'Randomly generated when empty')} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, 'ChatGPT Cookie（可选）', 'ChatGPT cookie (optional)')}</FieldLabel><input type="password" value={String(config.paypal_chatgpt_cookie || '')} disabled={runActive} onChange={(event) => updateConfig('paypal_chatgpt_cookie', event.target.value)} placeholder={text(language, 'Access Token approve 受限时使用', 'Used when access-token approve is restricted')} className="control-surface" /></div>
-                  <div className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-[11px] leading-5 text-[var(--text-muted)]">{paypalOaicsOnly ? text(language, 'OAI 九步模式固定使用 BR 全程出口和 DE/EUR 账单，结果只接受严格 PayPal BA 链接。', 'OAI nine-step mode uses a BR exit end to end with DE/EUR billing and accepts only a strict PayPal BA link.') : text(language, `账单国家由此处直接指定，不读取代理地区。每次尝试从 ${paypalCountry} 资料池随机生成完整账单并全程复用；GB 保留源码的 PayPal 早期可用性门控，其他国家使用显式 PayPal PaymentMethod 回退。`, `Billing country is selected here rather than inferred from the proxy. Each attempt generates one ${paypalCountry} billing profile and reuses it throughout. GB keeps the source's early PayPal availability gate; other countries use the explicit PayPal PaymentMethod fallback.`)}</div>
+                  <div className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-[11px] leading-5 text-[var(--text-muted)]">{text(language, `自动模式按每个账号的检测结果分别选择 OAI 或 CS。两种提链都只使用 Checkout 代理池中的一个代理，并在整条链路中保持不变。账单国家 ${paypalDisplayedCountry} 与代理出口国家相互独立。`, `Automatic mode selects OAI or CS separately for each account. Both flows use one proxy from the Checkout pool and keep it unchanged throughout the complete chain. Billing country ${paypalDisplayedCountry} is independent of the proxy exit country.`)}</div>
                 </> : null}
                 </> : null}
                 <div className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-[11px] text-[var(--text-muted)]">

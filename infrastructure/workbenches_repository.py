@@ -45,6 +45,74 @@ def _utcnow():
     return datetime.now(timezone.utc)
 
 
+_OAI_TOKEN_KEYS = ("access_token", "accessToken", "legacy_token", "session_token", "sessionToken")
+
+
+def _verified_oai_status(summary_json, account_id, validity_status):
+    status = func.lower(
+        func.coalesce(func.json_extract(summary_json, "$.oai_chain_audit.status"), "")
+    )
+    checkout_kind = func.lower(
+        func.coalesce(func.json_extract(summary_json, "$.oai_chain_audit.checkout_kind"), "")
+    )
+    checkout_http = cast(
+        func.coalesce(func.json_extract(summary_json, "$.oai_chain_audit.checkout_http"), 0),
+        Integer,
+    )
+    task_status = func.lower(
+        func.coalesce(func.json_extract(summary_json, "$.oai_chain_audit.task_status"), "")
+    )
+    checked_at = func.coalesce(
+        func.json_extract(summary_json, "$.oai_chain_audit.checked_at"), ""
+    )
+    fingerprint = func.coalesce(
+        func.json_extract(
+            summary_json,
+            "$.oai_chain_audit.access_token_fingerprint",
+        ),
+        "",
+    )
+    current_token_matches = (
+        select(AccountCredentialModel.id)
+        .where(AccountCredentialModel.account_id == account_id)
+        .where(AccountCredentialModel.scope == "platform")
+        .where(AccountCredentialModel.key.in_(_OAI_TOKEN_KEYS))
+        .where(func.trim(AccountCredentialModel.value) != "")
+        .where(func.oai_token_fingerprint(AccountCredentialModel.value) == fingerprint)
+        .exists()
+    )
+    completed = and_(
+        task_status == "succeeded",
+        checked_at != "",
+        fingerprint != "",
+        current_token_matches,
+    )
+    account_is_current = func.lower(func.coalesce(validity_status, "unknown")) != "invalid"
+    verified_oaics = and_(
+        completed,
+        account_is_current,
+        status == "oaics",
+        checkout_kind == "oaics",
+        checkout_http >= 200,
+        checkout_http < 300,
+    )
+    verified_cs = and_(
+        completed,
+        account_is_current,
+        status.in_(["cs", "stripe"]),
+        checkout_kind.in_(["cs", "stripe"]),
+        checkout_http >= 200,
+        checkout_http < 300,
+    )
+    completed_error = and_(completed, status == "error")
+    return case(
+        (verified_oaics, "oaics"),
+        (verified_cs, "cs"),
+        (completed_error, "error"),
+        else_="unverified",
+    )
+
+
 _TERMINAL_ITEM_STATUSES = frozenset({"succeeded", "failed", "cancelled", "interrupted"})
 _TERMINAL_RUN_STATUSES = _TERMINAL_ITEM_STATUSES | {"partially_succeeded"}
 _KAKAO_TIMED_STAGES = frozenset(
@@ -2083,22 +2151,17 @@ class WorkbenchesRepository:
                 raise ValueError(f"unsupported OAI chain status: {normalized_oai}")
             if normalized_oai == "all":
                 normalized_oai = ""
-            oai_state = func.json_extract(
+            oai_state = _verified_oai_status(
                 AccountOverviewModel.summary_json,
-                "$.oai_chain_audit.status",
+                AccountModel.id,
+                AccountOverviewModel.validity_status,
             )
             if normalized_oai in {"oaics", "cs", "error"}:
-                oai_condition = (
-                    oai_state.in_(["cs", "stripe"])
-                    if normalized_oai == "cs"
-                    else oai_state == normalized_oai
-                )
+                oai_condition = oai_state == normalized_oai
                 query = query.where(oai_condition)
                 total_query = total_query.where(oai_condition)
             elif normalized_oai == "unverified":
-                oai_condition = func.coalesce(oai_state, "").not_in(
-                    ["oaics", "cs", "stripe", "error"]
-                )
+                oai_condition = oai_state == "unverified"
                 query = query.where(oai_condition)
                 total_query = total_query.where(oai_condition)
 
@@ -2539,20 +2602,15 @@ class WorkbenchesRepository:
             raise ValueError(f"unsupported OAI chain status: {normalized_oai}")
         if normalized_oai == "all":
             normalized_oai = ""
-        oai_state = func.json_extract(
+        oai_state = _verified_oai_status(
             AccountOverviewModel.summary_json,
-            "$.oai_chain_audit.status",
+            AccountModel.id,
+            AccountOverviewModel.validity_status,
         )
         if normalized_oai in {"oaics", "cs", "error"}:
-            filtered = filtered.where(
-                oai_state.in_(["cs", "stripe"])
-                if normalized_oai == "cs"
-                else oai_state == normalized_oai
-            )
+            filtered = filtered.where(oai_state == normalized_oai)
         elif normalized_oai == "unverified":
-            filtered = filtered.where(
-                func.coalesce(oai_state, "").not_in(["oaics", "cs", "stripe", "error"])
-            )
+            filtered = filtered.where(oai_state == "unverified")
         normalized_codex = str(codex_status or "").strip().lower()
         if normalized_codex == "not_run":
             filtered = filtered.where(
@@ -2601,11 +2659,10 @@ class WorkbenchesRepository:
             required_keys
         )
         is_plus = or_(plan_state == "subscribed", plan_name == "plus")
-        oai_status = func.lower(
-            func.coalesce(
-                func.json_extract(filtered_rows.c.summary_json, "$.oai_chain_audit.status"),
-                "unverified",
-            )
+        oai_status = _verified_oai_status(
+            filtered_rows.c.summary_json,
+            filtered_rows.c.account_id,
+            filtered_rows.c.validity_status,
         )
         total_accounts = (
             select(func.count()).select_from(canonical_ids).scalar_subquery()
@@ -2623,11 +2680,9 @@ class WorkbenchesRepository:
             count_if(validity == "valid").label("valid"),
             count_if(validity == "invalid").label("invalid"),
             count_if(oai_status == "oaics").label("oai_oaics"),
-            count_if(oai_status.in_(["cs", "stripe"])).label("oai_cs"),
+            count_if(oai_status == "cs").label("oai_cs"),
             count_if(oai_status == "error").label("oai_error"),
-            count_if(~oai_status.in_(["oaics", "cs", "stripe", "error"])).label(
-                "oai_unverified"
-            ),
+            count_if(oai_status == "unverified").label("oai_unverified"),
             count_if(exported_count > 0).label("exported"),
             count_if(exported_count <= 0).label("unexported"),
             count_if(and_(codex == "succeeded", exportable)).label(

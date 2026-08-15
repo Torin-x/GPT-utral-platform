@@ -73,7 +73,7 @@ def reserve_paypal_proxy_assignments(
     }
     plans = {
         role: _plan(
-            "PayPal main" if role == "main" else "PayPal promotion",
+            "PayPal Checkout" if role == "main" else "PayPal promotion",
             pools[role],
             count,
             attempts,
@@ -107,6 +107,8 @@ def reserve_paypal_proxy_assignments(
     for index in range(count):
         item = dict(canonical)
         item["paypal_main_proxy_pool"] = views["main"][index]
+        # Keep the legacy key populated for older bridge contracts, but never
+        # allocate or rotate a second proxy identity.
         item["paypal_promotion_proxy_pool"] = views["main"][index]
         assignments.append(item)
     usage = {

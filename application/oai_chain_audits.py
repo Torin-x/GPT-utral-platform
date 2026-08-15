@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlmodel import Session, select
@@ -16,6 +17,10 @@ from services.oai_chain_audit import audit_account, token_fingerprint
 TASK_TYPE_OAI_CHAIN_AUDIT = "oai_chain_audit"
 ACTIVE_STATUSES = {"pending", "claimed", "running", "cancel_requested"}
 OAI_CHAIN_RESULT_STATUSES = {"oaics", "cs", "error"}
+
+
+def _utcnow_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _ids(values: list[int] | None) -> list[int]:
@@ -170,8 +175,14 @@ class OaiChainAuditsService:
                 skip_reasons[account_id] = "active"
                 continue
             existing = current_by_id.get(account_id, {}).get("oai_chain_audit")
-            existing_fp = str(existing.get("access_token_fingerprint") or "") if isinstance(existing, dict) else ""
-            if not force and existing_fp and existing_fp == fingerprints[account_id]:
+            current_audit = sanitize_oai_chain_audit(
+                existing if isinstance(existing, dict) else {},
+                access_token=snapshots[account_id][1],
+                account_validity_status=str(
+                    snapshots[account_id][2].get("validity_status") or "unknown"
+                ),
+            )
+            if not force and current_audit.get("status") in {"oaics", "cs"}:
                 skipped_ids.append(account_id)
                 skip_reasons[account_id] = "current"
                 continue
@@ -210,16 +221,16 @@ class OaiChainAuditsService:
                 current = session.get(AccountModel, account_id)
                 if not current:
                     continue
-                existing = current_by_id.get(account_id, {}).get("oai_chain_audit")
-                queued = sanitize_oai_chain_audit(existing if isinstance(existing, dict) else {})
-                queued.update(
-                    {
-                        "status": str(queued.get("status") or "unverified"),
-                        "task_status": "queued",
-                        "task_id": task_id,
-                        "access_token_fingerprint": fingerprints[account_id],
-                    }
-                )
+                queued = {
+                    "status": "unverified",
+                    "checkout_kind": "",
+                    "payment_methods": [],
+                    "access_token_fingerprint": fingerprints[account_id],
+                    "error_code": "",
+                    "error": "",
+                    "task_status": "queued",
+                    "task_id": task_id,
+                }
                 patch_account_graph(
                     session,
                     current,
@@ -265,18 +276,30 @@ class OaiChainAuditsService:
             logger.set_subtask(f"account_{account_id}", model.email)
             try:
                 if logger.is_cancel_requested():
+                    cancelled_audit = sanitize_oai_chain_audit({
+                        "status": "unverified",
+                        "access_token_fingerprint": token_fingerprint(token),
+                        "error_code": "cancelled",
+                        "error": "audit cancelled",
+                        "checked_at": _utcnow_iso(),
+                    }, task_status="cancelled")
                     return index, {
                         "account_id": account_id,
+                        **cancelled_audit,
                         "status": "cancelled",
-                        "error_code": "cancelled",
-                    }, None
+                    }, cancelled_audit
                 logger.set_current_email(model.email)
                 if not token:
-                    return index, {
-                        "account_id": account_id,
+                    missing_token_audit = sanitize_oai_chain_audit({
                         "status": "error",
                         "error_code": "missing_token",
-                    }, None
+                        "error": "missing access token",
+                        "checked_at": _utcnow_iso(),
+                    }, task_status="succeeded")
+                    return index, {
+                        "account_id": account_id,
+                        **missing_token_audit,
+                    }, missing_token_audit
 
                 audit = audit_account(
                     token,
@@ -286,12 +309,17 @@ class OaiChainAuditsService:
                 sanitized = sanitize_oai_chain_audit(audit, task_status="succeeded")
                 return index, {"account_id": account_id, **sanitized}, sanitized
             except Exception as exc:
-                return index, {
-                    "account_id": account_id,
+                failed_audit = sanitize_oai_chain_audit({
                     "status": "error",
+                    "access_token_fingerprint": token_fingerprint(token),
                     "error_code": "request_failed",
                     "error": f"{type(exc).__name__}: audit execution failed",
-                }, None
+                    "checked_at": _utcnow_iso(),
+                }, task_status="succeeded")
+                return index, {
+                    "account_id": account_id,
+                    **failed_audit,
+                }, failed_audit
             finally:
                 logger.clear_current_email()
                 logger.clear_subtask()
@@ -356,6 +384,8 @@ def sanitize_oai_chain_audit(
     result: dict[str, Any] | None,
     *,
     task_status: str = "",
+    access_token: str = "",
+    account_validity_status: str = "",
 ) -> dict[str, Any]:
     allowed = {
         "status", "checkout_kind", "payment_methods", "trial_state", "trial_eligible",
@@ -371,18 +401,40 @@ def sanitize_oai_chain_audit(
         normalized_status = "cs"
     normalized_kind = str(output.get("checkout_kind") or "").strip().lower()
     if normalized_kind == "stripe":
+        normalized_kind = "cs"
         output["checkout_kind"] = "cs"
-    output["status"] = (
-        normalized_status
-        if normalized_status in OAI_CHAIN_RESULT_STATUSES
-        else "unverified"
+    effective_task_status = str(task_status or source.get("task_status") or "").strip().lower()
+    try:
+        checkout_http = int(output.get("checkout_http") or 0)
+    except (TypeError, ValueError):
+        checkout_http = 0
+    fingerprint = str(output.get("access_token_fingerprint") or "").strip()
+    checked_at = str(output.get("checked_at") or "").strip()
+    expected_fingerprint = token_fingerprint(access_token) if access_token else ""
+    token_matches = not expected_fingerprint or fingerprint == expected_fingerprint
+    account_is_current = str(account_validity_status or "").strip().lower() != "invalid"
+    verified_link = (
+        normalized_status in {"oaics", "cs"}
+        and normalized_kind == normalized_status
+        and 200 <= checkout_http < 300
+        and bool(fingerprint and checked_at)
+        and effective_task_status == "succeeded"
+        and token_matches
+        and account_is_current
     )
+    completed_error = (
+        normalized_status == "error"
+        and bool(checked_at)
+        and effective_task_status in {"succeeded", "failed"}
+        and token_matches
+    )
+    output["status"] = normalized_status if verified_link or completed_error else "unverified"
     output["payment_methods"] = [str(item).strip().lower() for item in output.get("payment_methods") or [] if str(item).strip()]
     output["trial_offers"] = [str(item).strip() for item in output.get("trial_offers") or [] if str(item).strip()]
     output["error_code"] = str(output.get("error_code") or "")[:120]
     output["error"] = str(output.get("error") or "")[:500]
     if task_status:
-        output["task_status"] = task_status
+        output["task_status"] = effective_task_status
     elif str(source.get("task_status") or "") in {
         "queued", "claimed", "running", "succeeded", "failed", "cancelled", "interrupted"
     }:

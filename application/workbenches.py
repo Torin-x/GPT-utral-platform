@@ -2515,10 +2515,8 @@ class WorkbenchesService:
                     if kind == "ideal_nl"
                     else "VN"
                     if kind == "ideal_vn"
-                    else "BR"
-                    if kind == "paypal_oaics_main"
                     else ""
-                    if kind == "paypal_auto_main"
+                    if kind in {"paypal_auto_main", "paypal_oaics_main"}
                     else str(config.get("paypal_billing_country") or "JP")
                     if kind in {"paypal_main", "paypal_gb"}
                     else ""
@@ -2536,7 +2534,14 @@ class WorkbenchesService:
                     else "VN"
                 ),
                 allow_any_country=kind
-                in {"paypal_auto_main", "paypal_promotion", "paypal_jp"},
+                in {
+                    "paypal_main",
+                    "paypal_auto_main",
+                    "paypal_oaics_main",
+                    "paypal_promotion",
+                    "paypal_gb",
+                    "paypal_jp",
+                },
                 on_progress=progress_callback,
             )
             result["token_account"] = str(result.get("token_account") or token_account)
@@ -2850,6 +2855,7 @@ class WorkbenchesService:
                 if account_id is not None
             } if page_account_ids else {}
             credential_keys_by_id: dict[int, set[str]] = {}
+            platform_credentials_by_id: dict[int, list[dict[str, Any]]] = {}
             has_token_by_id: set[int] = set()
             credential_rows = (
                 session.exec(
@@ -2861,6 +2867,15 @@ class WorkbenchesService:
                 else []
             )
             for credential in credential_rows:
+                platform_credentials_by_id.setdefault(int(credential.account_id), []).append(
+                    {
+                        "scope": credential.scope,
+                        "key": credential.key,
+                        "value": credential.value,
+                        "credential_type": credential.credential_type,
+                        "is_primary": credential.is_primary,
+                    }
+                )
                 if str(credential.value or "").strip():
                     credential_keys_by_id.setdefault(int(credential.account_id), set()).add(
                         str(credential.key or "")
@@ -2929,9 +2944,17 @@ class WorkbenchesService:
                 if not isinstance(trial_eligibility, dict):
                     trial_eligibility = {}
                 from application.oai_chain_audits import sanitize_oai_chain_audit
+                from core.platform_accounts import resolve_primary_token
 
                 oai_chain_audit = sanitize_oai_chain_audit(
-                    overview_summary.get("oai_chain_audit")
+                    overview_summary.get("oai_chain_audit"),
+                    access_token=resolve_primary_token(
+                        model,
+                        {"credentials": platform_credentials_by_id.get(int(model.id or 0), [])},
+                    ),
+                    account_validity_status=str(
+                        getattr(overview, "validity_status", "") or "unknown"
+                    ),
                 )
                 items.append(
                     {
@@ -4015,11 +4038,6 @@ class WorkbenchesService:
             config_snapshot = canonical_paypal_config(config_snapshot)
             if not str(config_snapshot.get("paypal_main_proxy_pool") or "").strip():
                 raise ValueError("PayPal main proxy pool is required before retrying")
-            if (
-                config_snapshot.get("paypal_extraction_mode") != "oaics"
-                and not str(config_snapshot.get("paypal_promotion_proxy_pool") or "").strip()
-            ):
-                raise ValueError("PayPal promotion proxy pool is required before retrying")
         response = self._create_prepared_run(
             module_key=source["module_key"],
             entry_mode=source["entry_mode"],
