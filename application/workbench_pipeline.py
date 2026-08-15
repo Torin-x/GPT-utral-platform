@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import threading
 import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -65,6 +66,46 @@ from workbenches.upi_state_machine import (
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+class _RegistrationStartGate:
+    """Stagger only the initial wave of registration starts."""
+
+    def __init__(
+        self,
+        interval: float,
+        jitter: float,
+        initial_start_count: int,
+    ) -> None:
+        self.interval = max(0.0, float(interval or 0.0))
+        self.jitter = max(0.0, float(jitter or 0.0))
+        self.initial_start_count = max(0, int(initial_start_count or 0))
+        self._lock = threading.Lock()
+        self._claimed_initial_starts = 0
+        self._next_start = 0.0
+
+    def wait(self, should_cancel: Callable[[], bool]) -> float:
+        if should_cancel():
+            raise LegacyBridgeError("任务在等待注册启动间隔时被取消")
+        started_waiting = time.monotonic()
+        with self._lock:
+            if self._claimed_initial_starts >= self.initial_start_count:
+                return 0.0
+            now = time.monotonic()
+            scheduled_start = max(now, self._next_start)
+            self._claimed_initial_starts += 1
+            spacing = self.interval
+            if self.jitter:
+                spacing += random.uniform(0.0, self.jitter)
+            self._next_start = scheduled_start + spacing
+
+        while True:
+            if should_cancel():
+                raise LegacyBridgeError("任务在等待注册启动间隔时被取消")
+            remaining = scheduled_start - time.monotonic()
+            if remaining <= 0:
+                return max(0.0, time.monotonic() - started_waiting)
+            time.sleep(min(remaining, 0.25))
 
 
 def _app_data_dir() -> Path:
@@ -3574,6 +3615,34 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             },
         )
 
+    try:
+        configured_inventory_target = int(config.get("account_inventory_target") or concurrency)
+    except (TypeError, ValueError):
+        configured_inventory_target = concurrency
+    registration_initial_start_count = concurrency
+    if module_key in {"upi", "kakao"}:
+        registration_initial_start_count = max(concurrency, configured_inventory_target)
+        registration_initial_start_count = min(registration_initial_start_count, 10)
+        if (
+            _registration_operation(config) == "register.cloak"
+            and not _cloak_license_configured(config)
+        ):
+            registration_initial_start_count = 1
+    registration_start_interval = float(
+        config.get("registration_start_interval", 5.0) or 0.0
+    )
+    registration_start_jitter = float(
+        config.get("registration_start_jitter", 5.0) or 0.0
+    )
+    if registration_initial_start_count <= 1:
+        registration_start_interval = 0.0
+        registration_start_jitter = 0.0
+    registration_start_gate = _RegistrationStartGate(
+        registration_start_interval,
+        registration_start_jitter,
+        registration_initial_start_count,
+    )
+
     initial_run = repository.mark_run_started(
         run_id,
         preserve_cancel_requested=module_key == "kakao",
@@ -3820,6 +3889,19 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             and not registration_proxies
         ):
             raise RuntimeError("自动注册需要注册代理池，禁止使用本地 IP 直连")
+        waited_for_start = registration_start_gate.wait(logger.is_cancel_requested)
+        if waited_for_start >= 0.05:
+            logger.log(
+                f"注册启动已错峰等待 {waited_for_start:.1f} 秒",
+                detail={
+                    "stage": "registration_start_gate",
+                    "run_item_id": item_id,
+                    "waited_seconds": round(waited_for_start, 3),
+                    "minimum_interval_seconds": registration_start_interval,
+                    "jitter_seconds": registration_start_jitter,
+                    "initial_start_count": registration_initial_start_count,
+                },
+            )
         registration_result = legacy_engine_bridge.run(
             registration_operation,
             run_item_id=item_id,
@@ -3890,13 +3972,14 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 from application.oai_chain_audits import schedule_registered_account_audit
 
                 audit = schedule_registered_account_audit(account_id)
+                audit_task = dict(dict(audit or {}).get("task") or {})
                 logger.log(
                     "已提交注册后 OAI 链接检测",
                     detail={
                         "stage": "oai_chain_audit",
                         "run_item_id": item_id,
                         "account_id": account_id,
-                        "task_id": str(dict(audit or {}).get("task", {}).get("task_id") or ""),
+                        "task_id": str(audit_task.get("task_id") or ""),
                     },
                 )
             except Exception as audit_exc:

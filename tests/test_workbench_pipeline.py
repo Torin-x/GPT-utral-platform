@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from sqlmodel import Session
@@ -48,6 +49,67 @@ class FakeLogger:
 
     def finish(self, status, *, error=""):
         self.finished = status
+
+
+def test_registration_start_gate_spaces_starts_without_serializing_work():
+    from application.workbench_pipeline import _RegistrationStartGate
+
+    gate = _RegistrationStartGate(0.04, 0.0, 3)
+    starts: list[float] = []
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def run_one():
+        nonlocal active, peak
+        gate.wait(lambda: False)
+        started = time.monotonic()
+        with lock:
+            starts.append(started)
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.12)
+        with lock:
+            active -= 1
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        list(executor.map(lambda _index: run_one(), range(3)))
+
+    ordered = sorted(starts)
+    assert len(ordered) == 3
+    assert all(later - earlier >= 0.03 for earlier, later in zip(ordered, ordered[1:]))
+    assert peak >= 2
+
+
+def test_registration_start_gate_only_staggers_initial_wave():
+    from application.workbench_pipeline import _RegistrationStartGate
+
+    gate = _RegistrationStartGate(0.04, 0.0, 2)
+    gate.wait(lambda: False)
+    assert gate.wait(lambda: False) >= 0.03
+
+    started = time.monotonic()
+    assert gate.wait(lambda: False) == 0.0
+    assert time.monotonic() - started < 0.02
+
+
+def test_registration_start_gate_honors_cancellation_while_waiting():
+    from application import workbench_pipeline as pipeline
+
+    gate = pipeline._RegistrationStartGate(0.5, 0.0, 2)
+    gate.wait(lambda: False)
+    cancelled = threading.Event()
+
+    def wait_for_cancelled_slot():
+        with pytest.raises(pipeline.LegacyBridgeError, match="取消"):
+            gate.wait(cancelled.is_set)
+
+    thread = threading.Thread(target=wait_for_cancelled_slot)
+    thread.start()
+    time.sleep(0.04)
+    cancelled.set()
+    thread.join(timeout=0.4)
+    assert not thread.is_alive()
 
 
 def _seed_run(module_key: str, entry_mode: str, total: int):
@@ -664,11 +726,13 @@ def test_auto_register_runs_only_selected_post_registration_checks(monkeypatch):
     monkeypatch.setattr(
         "application.oai_chain_audits.schedule_registered_account_audit",
         lambda account_id: scheduled_audits.append(account_id)
-        or {"task": {"task_id": "audit-task-1"}},
+        or {"task": None},
     )
     monkeypatch.setattr(workbench_backup.workbench_backup, "request_snapshot", lambda *_a, **_k: None)
 
     logger = FakeLogger()
+    log_messages: list[str] = []
+    logger.log = lambda message, *_args, **_kwargs: log_messages.append(str(message))
     execute_workbench_pipeline(
         {
             "run_id": run.id,
@@ -688,6 +752,7 @@ def test_auto_register_runs_only_selected_post_registration_checks(monkeypatch):
 
     assert operations == ["register.headless", "upi.subscription", "pix.extract"]
     assert len(scheduled_audits) == 1
+    assert not any("NoneType" in message for message in log_messages)
     assert logger.finished == "succeeded"
 
 

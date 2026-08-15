@@ -3,15 +3,26 @@
 from __future__ import annotations
 
 import logging
+import json
 import random
 import time
 from contextvars import ContextVar
+from pathlib import Path
 from urllib.parse import urlparse
 
 import pyotp
 
+from config import codex as _codex_cfg
 from config import roxybrowser as _roxy_cfg
 from core.codex_timing import timed_codex_result
+from core.browser_traffic import (
+    finalize_selenium_traffic_meter,
+    install_playwright_low_traffic,
+    install_selenium_low_traffic,
+    install_selenium_static_cache,
+    install_selenium_traffic_meter,
+    traffic_budget_status,
+)
 from core.email_provider import wait_for_otp
 from core.humanize import delay as human_delay
 from core import sms_provider
@@ -31,6 +42,7 @@ from core.roxy_registration import (
     _click_resend_email_otp,
     _email_input_value_state,
     _email_otp_page_state,
+    _format_bytes,
     _is_cloudflare_challenge_state,
     _click_passwordless_signup_if_present,
 )
@@ -85,6 +97,115 @@ class _CodexLogger:
 
 
 logger = _CodexLogger(_base_logger)
+
+
+def _install_codex_traffic_controls(
+    driver,
+    *,
+    reuse_existing_filters: bool = False,
+) -> dict:
+    """Install the registration flow's conservative filters before OAuth."""
+    capture = bool(getattr(_codex_cfg, "CODEX_TRAFFIC_CAPTURE", True))
+    low_traffic = bool(getattr(_codex_cfg, "CODEX_LOW_TRAFFIC", True))
+    static_cache_enabled = bool(getattr(_codex_cfg, "CODEX_STATIC_CACHE", True))
+    state = {
+        "meter": install_selenium_traffic_meter(driver) if capture else None,
+        "filter": {"enabled": False},
+        "cache": {"enabled": False},
+    }
+    if reuse_existing_filters:
+        state["filter"] = {"enabled": low_traffic, "reused": True}
+        state["cache"] = {"enabled": low_traffic and static_cache_enabled, "reused": True}
+        logger.info("[Codex][Browser][省流] 复用注册阶段已安装的请求拦截和静态缓存")
+        return state
+
+    context = getattr(driver, "context", None)
+    if context is not None and callable(getattr(context, "route", None)):
+        cache_urls = getattr(driver, "_roxy_static_cache_fulfilled_urls", None)
+        if not isinstance(cache_urls, dict):
+            cache_urls = {}
+            setattr(driver, "_roxy_static_cache_fulfilled_urls", cache_urls)
+        shared = install_playwright_low_traffic(
+            context,
+            enabled=low_traffic,
+            static_cache=static_cache_enabled,
+            cache_url_counter=cache_urls,
+            cache_max_age=30 * 24 * 60 * 60,
+        )
+        state["filter"] = shared
+        state["cache"] = shared
+        if low_traffic:
+            logger.info(
+                "[Codex][Browser][省流] 已启用请求拦截和公开 JS/CSS 共享缓存；安全验证资源保持放行"
+            )
+    else:
+        state["filter"] = install_selenium_low_traffic(driver, enabled=low_traffic)
+        state["cache"] = install_selenium_static_cache(
+            driver,
+            enabled=low_traffic and static_cache_enabled,
+            cache_max_age=30 * 24 * 60 * 60,
+        )
+        if state["filter"].get("enabled"):
+            logger.info(
+                "[Codex][Browser][省流] 已启用 CDP 请求拦截：patterns=%s；安全验证资源保持放行",
+                state["filter"].get("patterns", 0),
+            )
+        elif state["filter"].get("error"):
+            logger.warning(
+                "[Codex][Browser][省流] 请求拦截不可用，继续正常加载：%s",
+                state["filter"]["error"],
+            )
+    return state
+
+
+def _finalize_codex_traffic_controls(driver, state: dict | None) -> dict:
+    if not state or not state.get("meter"):
+        return {}
+    summary = finalize_selenium_traffic_meter(driver, state["meter"])
+    cache = dict(state.get("cache") or {})
+    summary.update(
+        blocked=int(dict(state.get("filter") or {}).get("blocked") or 0),
+        cache_hits=int(cache.get("cache_hits") or 0),
+        cache_misses=int(cache.get("cache_misses") or 0),
+        cache_saved_bytes=int(cache.get("cache_saved_bytes") or 0),
+    )
+    budget = traffic_budget_status(summary)
+    logger.info(
+        "[Codex][Browser][流量] 下载=%s 请求=%s 网络请求=%s 拦截=%s 缓存命中=%s 节省=%s 预算=%s",
+        _format_bytes(int(summary.get("downloaded") or 0)),
+        summary.get("requests", 0),
+        summary.get("network_requests", 0),
+        summary.get("blocked", 0),
+        summary.get("cache_hits", 0),
+        _format_bytes(int(summary.get("cache_saved_bytes") or 0)),
+        "正常" if budget["within_budget"] else f"超出 {_format_bytes(int(budget['over_by']))}",
+    )
+    top_hosts = sorted(
+        dict(summary.get("by_host") or {}).items(),
+        key=lambda item: int(item[1].get("downloaded") or 0),
+        reverse=True,
+    )[:8]
+    if top_hosts:
+        logger.info(
+            "[Codex][Browser][流量域名] %s",
+            "，".join(
+                f"{host}={_format_bytes(int(values.get('downloaded') or 0))}"
+                for host, values in top_hosts
+            ),
+        )
+    output_path = str(getattr(_codex_cfg, "CODEX_TRAFFIC_OUTPUT", "") or "").strip()
+    if output_path:
+        try:
+            target = Path(output_path).expanduser().resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            logger.info("[Codex][Browser][流量] 逐路径摘要已保存：%s", target)
+        except Exception as exc:
+            logger.warning("[Codex][Browser][流量] 保存逐路径摘要失败：%s", str(exc)[:160])
+    return summary
 
 
 def _raise_if_codex_cancelled() -> None:
@@ -1862,9 +1983,6 @@ def _sleep_before_phone_retry(attempt: int, max_retries: int, *, prefix: str = "
 
 def _do_phone_verification_if_present(driver) -> None:
     """如果页面要求手机号验证，则用当前 sms_provider 自动完成。"""
-    provider = str(getattr(sms_provider._cfg, "SMS_PROVIDER", "") or "").strip().lower() if hasattr(sms_provider, "_cfg") else ""
-    http = sms_provider._http()
-    max_retries = int(getattr(sms_provider._cfg, "SMS_MAX_RETRIES", 10) or 10) if hasattr(sms_provider, "_cfg") else 10
     try:
         # 如果页面没有手机号输入框，直接返回。
         classification, oauth_state = _wait_for_oauth_page_state(driver, timeout=12)
@@ -1883,6 +2001,16 @@ def _do_phone_verification_if_present(driver) -> None:
                 "手机号步骤前的授权页状态不明确，停止等待 callback："
                 + _oauth_state_for_log(oauth_state, classification)
             )
+        if bool(getattr(_codex_cfg, "CODEX_STOP_BEFORE_PHONE", False)):
+            logger.info(
+                "[Codex][Browser][检查点] 已确认到达手机号步骤，按安全开关停止；未创建接码客户端、未取号、未提交手机号：%s",
+                _oauth_state_for_log(oauth_state, classification),
+            )
+            raise RuntimeError("CODEX_PHONE_CHECKPOINT_REACHED")
+
+        provider = str(getattr(sms_provider._cfg, "SMS_PROVIDER", "") or "").strip().lower() if hasattr(sms_provider, "_cfg") else ""
+        http = sms_provider._http()
+        max_retries = int(getattr(sms_provider._cfg, "SMS_MAX_RETRIES", 10) or 10) if hasattr(sms_provider, "_cfg") else 10
 
         last_err = None
         last_number_err = None
@@ -2095,6 +2223,7 @@ def _run_roxy_codex_oauth_once(
     driver = existing_driver if reuse_existing_profile else None
     owns_driver = not reuse_existing_profile
     unregister_cancel = lambda: None
+    traffic_controls = None
     try:
         proto.raise_if_codex_cancelled()
         auth_source = proto._codex_auth_url_source()
@@ -2114,6 +2243,12 @@ def _run_roxy_codex_oauth_once(
 
         if not driver:
             driver = _build_driver(opened)
+        traffic_controls = _install_codex_traffic_controls(
+            driver,
+            reuse_existing_filters=(
+                reuse_existing_profile and _detect_browser_kind(opened) == "Roxy"
+            ),
+        )
         unregister_cancel = proto.register_codex_cancel_callback(lambda: driver.quit())
         proto.raise_if_codex_cancelled()
         driver.set_page_load_timeout(int(_roxy_cfg.ROXY_SELENIUM_TIMEOUT))
@@ -2181,6 +2316,11 @@ def _run_roxy_codex_oauth_once(
         return proto._codex_result(status="failed", email=email, message=f"{type(exc).__name__}: {str(exc)[:220]}")
     finally:
         unregister_cancel()
+        if driver is not None:
+            try:
+                _finalize_codex_traffic_controls(driver, traffic_controls)
+            except Exception as exc:
+                logger.info("[Codex][Browser][流量] 汇总失败：%s", str(exc)[:160])
         # 注册后复用窗口时，driver/profile 生命周期由注册流程统一清理，
         # 这里不能 quit/delete，否则会提前销毁注册环境。
         if owns_driver and driver and not bool(_roxy_cfg.ROXY_KEEP_BROWSER_OPEN):

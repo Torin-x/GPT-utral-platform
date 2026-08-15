@@ -154,6 +154,7 @@ def test_roxy_and_headless_fill_missing_identity_independently(monkeypatch):
                 "name": "Olivia Parker",
                 "birthday": "1992-04-18",
                 "proxy": "http://proxy.example:8080",
+                "release_email_on_failure": False,
             },
         ),
         (

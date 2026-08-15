@@ -322,3 +322,16 @@ def test_roxy_low_traffic_blocks_product_analytics_but_not_security_hosts():
     assert "*://www.googletagmanager.com/*" in patterns
     assert not any("sentinel.openai.com" in pattern for pattern in patterns)
     assert not any("challenges.cloudflare.com" in pattern for pattern in patterns)
+
+
+def test_playwright_low_traffic_blocks_auth_rum_but_not_sentinel():
+    module = _load_browser_traffic()
+
+    assert module.low_traffic_block_reason(
+        "https://auth.openai.com/awe/api/v2/rum?batch=1",
+        "fetch",
+    ) == "telemetry"
+    assert module.low_traffic_block_reason(
+        "https://sentinel.openai.com/backend-api/sentinel/req",
+        "fetch",
+    ) == ""

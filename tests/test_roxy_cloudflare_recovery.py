@@ -4,6 +4,8 @@ import sys
 import importlib
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR_ROOT = ROOT / "vendor" / "turb_gpt_free_register"
@@ -32,6 +34,7 @@ def _load_roxy_registration():
 def test_roxy_registration_rotates_after_explicit_proxy_challenge(monkeypatch):
     module = _load_roxy_registration()
     calls: list[str] = []
+    release_modes: list[bool] = []
     proxies = iter(["http://proxy-b.example:8080"])
 
     monkeypatch.setattr(module._cfg, "ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS", 3)
@@ -46,6 +49,7 @@ def test_roxy_registration_rotates_after_explicit_proxy_challenge(monkeypatch):
 
     def fake_run_once(**kwargs):
         calls.append(str(kwargs.get("proxy") or ""))
+        release_modes.append(bool(kwargs.get("release_email_on_failure")))
         if len(calls) == 1:
             raise module.RoxyChallengeError("fixture challenge")
         return {"success": True, "email": kwargs["email"], "access_token": "TOKEN"}
@@ -57,6 +61,7 @@ def test_roxy_registration_rotates_after_explicit_proxy_challenge(monkeypatch):
         name="Fixture User",
         birthday="1990-01-01",
         proxy="http://proxy-a.example:8080",
+        release_email_on_failure=False,
     )
 
     assert result["success"] is True
@@ -64,6 +69,7 @@ def test_roxy_registration_rotates_after_explicit_proxy_challenge(monkeypatch):
         "http://proxy-a.example:8080",
         "http://proxy-b.example:8080",
     ]
+    assert release_modes == [False, False]
 
 
 def test_fetch_chatgpt_csrf_parses_same_origin_json():
@@ -135,6 +141,38 @@ def test_signin_cloudflare_waits_and_retries_in_same_profile(monkeypatch):
     assert recoveries == [(driver, 403)]
 
 
+def test_roxy_signup_entry_defaults_to_k12_and_visible_ui_is_explicit(monkeypatch):
+    module = _load_roxy_registration()
+
+    monkeypatch.setattr(module._cfg, "ROXY_SIGNUP_ENTRY_MODE", "k12_bootstrap", raising=False)
+    assert module._roxy_signup_entry_mode() == "k12_bootstrap"
+    monkeypatch.setattr(module._cfg, "ROXY_SIGNUP_ENTRY_MODE", "ui", raising=False)
+    assert module._roxy_signup_entry_mode() == "ui"
+
+
+def test_visible_ui_entry_only_navigates_browser(monkeypatch):
+    module = _load_roxy_registration()
+    navigations = []
+
+    class Driver:
+        current_url = ""
+
+        def get(self, url):
+            navigations.append(url)
+            self.current_url = url
+
+        def execute_async_script(self, *_args):
+            raise AssertionError("visible UI entry must not synthesize auth requests")
+
+    monkeypatch.setattr(module, "_wait_for_cloudflare_exit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(module, "human_delay", lambda *_args, **_kwargs: None)
+
+    state = module._open_chatgpt_signup_ui(Driver())
+
+    assert navigations == ["https://chatgpt.com/auth/login"]
+    assert state["entry"] == "visible_ui"
+
+
 def test_resend_click_without_toast_is_not_treated_as_fatal(monkeypatch):
     module = _load_roxy_registration()
     clock = [0.0]
@@ -203,7 +241,15 @@ def test_registration_continues_when_page_advances_during_resend(monkeypatch):
     wait_calls = []
     outcomes = iter(["pending", "pending"])
 
+    monkeypatch.setattr(module._cfg, "ROXY_SIGNUP_ENTRY_MODE", "k12_bootstrap", raising=False)
     monkeypatch.setattr(module, "_open_chatgpt_signup_entry", lambda *_args: {})
+    monkeypatch.setattr(
+        module,
+        "_open_chatgpt_signup_ui",
+        lambda *_args: (_ for _ in ()).throw(
+            AssertionError("default K12 flow must not call the visible UI entry")
+        ),
+    )
     monkeypatch.setattr(module, "_maybe_accept", lambda *_args: None)
     monkeypatch.setattr(module, "_check_manual_stop", lambda: None)
     monkeypatch.setattr(module, "_is_email_verification_page", lambda _driver: True)
@@ -241,6 +287,46 @@ def test_registration_continues_when_page_advances_during_resend(monkeypatch):
     assert wait_calls == ["race@example.com"]
 
 
+def test_visible_ui_otp_landing_stays_on_otp_branch(monkeypatch):
+    module = _load_roxy_registration()
+    calls = []
+    outcomes = iter(["accepted"])
+
+    monkeypatch.setattr(module._cfg, "ROXY_SIGNUP_ENTRY_MODE", "ui", raising=False)
+    monkeypatch.setattr(module, "_open_chatgpt_signup_ui", lambda *_args: {})
+    monkeypatch.setattr(module, "_maybe_accept", lambda *_args: None)
+    monkeypatch.setattr(module, "_check_manual_stop", lambda: None)
+    monkeypatch.setattr(module, "_is_email_verification_page", lambda _driver: False)
+    monkeypatch.setattr(module, "_is_signup_password_page", lambda _driver: False)
+    monkeypatch.setattr(module, "_submit_email_and_wait_next", lambda *_args, **_kwargs: "otp")
+    monkeypatch.setattr(
+        module,
+        "_click_signup_password_link_if_present",
+        lambda _driver: calls.append("switch_to_password") or True,
+    )
+    monkeypatch.setattr(
+        module,
+        "_fill_password_page_if_present",
+        lambda *_args, **_kwargs: calls.append("fill_password") or "Fixed-Password1!",
+    )
+    monkeypatch.setattr(module, "_wait_for_cloudflare_exit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(module, "_install_email_otp_response_hook", lambda *_args: None)
+    monkeypatch.setattr(module, "_clear_email_otp_validate_responses", lambda *_args: None)
+    monkeypatch.setattr(module, "_clear_otp_inputs", lambda *_args: None)
+    monkeypatch.setattr(module, "_type_otp", lambda *_args: calls.append("type_otp"))
+    monkeypatch.setattr(module, "_wait_after_email_otp_submit", lambda *_args, **_kwargs: next(outcomes))
+    monkeypatch.setattr(module, "human_delay", lambda *_args: None)
+
+    result = module._run_direct_roxy_email_otp(
+        object(),
+        "password-branch@example.com",
+        "123456",
+    )
+
+    assert result is None
+    assert calls == ["type_otp"]
+
+
 def test_renderer_timeout_is_treated_as_retryable_profile_loss():
     module = _load_roxy_registration()
 
@@ -249,3 +335,84 @@ def test_renderer_timeout_is_treated_as_retryable_profile_loss():
     )
 
     assert module._is_browser_session_lost(error) is True
+
+
+def test_japanese_operation_timeout_is_a_retryable_auth_error():
+    module = _load_roxy_registration()
+
+    snapshot = {
+        "title": "不明なエラーが発生しました - OpenAI",
+        "text": "不明なエラーが発生しました\nOperation timed out\nもう一度試す",
+        "url": "https://auth.openai.com/create-account/password",
+    }
+
+    assert module._auth_transient_error_kind(snapshot) == "operation_timed_out"
+    assert module._auth_transient_error_kind(
+        {"title": "自己紹介", "text": "氏名 年齢"}
+    ) == ""
+
+
+def test_profile_wait_retries_operation_timeout_then_rotates_profile(monkeypatch):
+    module = _load_roxy_registration()
+    snapshot = {
+        "title": "不明なエラーが発生しました - OpenAI",
+        "text": "不明なエラーが発生しました\nOperation timed out\nもう一度試す",
+        "url": "https://auth.openai.com/create-account/password",
+        "inputs": [],
+        "buttons": [{"text": "もう一度試す", "visible": True}],
+        "widgets": [],
+    }
+    retries = []
+
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(module, "_has_access_token", lambda _driver: False)
+    monkeypatch.setattr(module, "_page_snapshot", lambda _driver: snapshot)
+    monkeypatch.setattr(
+        module,
+        "_retry_profile_failed_fetch_if_present",
+        lambda _driver: retries.append("clicked") or True,
+    )
+
+    with pytest.raises(module.RoxyChallengeError, match="operation_timed_out"):
+        module._complete_profile_page(object(), "Fixture User", "1990-01-01", timeout=5)
+
+    assert retries == ["clicked", "clicked"]
+
+
+def test_otp_returning_to_password_form_reuses_original_password(monkeypatch):
+    module = _load_roxy_registration()
+    calls = []
+
+    monkeypatch.setattr(
+        module,
+        "_password_page_state",
+        lambda _driver: {
+            "url": "https://auth.openai.com/create-account/password",
+            "inputs": [
+                {
+                    "visible": True,
+                    "type": "password",
+                    "name": "new-password",
+                    "autocomplete": "new-password",
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(module, "_is_login_password_page", lambda _driver: False)
+    monkeypatch.setattr(
+        module,
+        "_fill_password_page_if_present",
+        lambda _driver, email, timeout, password: calls.append(
+            (email, timeout, password)
+        )
+        or password,
+    )
+
+    result = module._finish_signup_password_after_otp(
+        object(),
+        "fixture@example.com",
+        "Fixed-Password1!",
+    )
+
+    assert result == "Fixed-Password1!"
+    assert calls == [("fixture@example.com", 20, "Fixed-Password1!")]

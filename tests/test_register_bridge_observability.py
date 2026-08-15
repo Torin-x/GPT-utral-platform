@@ -912,6 +912,8 @@ def test_roxy_registration_runtime_config_is_mapped_from_workbench_profile():
         ROXY_LOW_TRAFFIC=False,
         ROXY_STATIC_CACHE=False,
         ROXY_VERIFY_PROXY_EXIT=True,
+        ROXY_SIGNUP_ENTRY_MODE="k12_bootstrap",
+        ROXY_USE_K12_OTP_PRELUDE=True,
         ROXY_PROXY_CHAIN_ENABLED=False,
         ROXY_SELENIUM_TIMEOUT=90,
         ROXY_API_RETRIES=3,
@@ -954,6 +956,8 @@ def test_roxy_registration_runtime_config_is_mapped_from_workbench_profile():
     assert roxy_config.ROXY_LOW_TRAFFIC is True
     assert roxy_config.ROXY_STATIC_CACHE is True
     assert roxy_config.ROXY_VERIFY_PROXY_EXIT is False
+    assert roxy_config.ROXY_SIGNUP_ENTRY_MODE == "k12_bootstrap"
+    assert roxy_config.ROXY_USE_K12_OTP_PRELUDE is False
     assert roxy_config.ROXY_PROXY_CHAIN_CLASH_URL == "http://127.0.0.1:8899"
     # The shared workbench local proxy must not implicitly add a second hop
     # to Roxy; only an explicit per-profile flag enables the legacy chain.

@@ -2587,7 +2587,9 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
     roxy_config.ROXY_VERIFY_PROXY_EXIT = _config_bool(
         config.get("roxy_verify_proxy_exit", False)
     )
-
+    roxy_config.ROXY_SIGNUP_ENTRY_MODE = str(
+        config.get("roxy_signup_entry_mode") or "k12_bootstrap"
+    ).strip().lower()
     bool_settings = {
         "roxy_one_profile_per_account": "ROXY_ONE_PROFILE_PER_ACCOUNT",
         "roxy_delete_profile_after_run": "ROXY_DELETE_PROFILE_AFTER_RUN",
@@ -2980,6 +2982,7 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
                         name=name,
                         birthday=birthday,
                         proxy=resolved_registration_proxy or None,
+                        release_email_on_failure=False,
                     )
             elif cloak_registration is not None:
                 reporter.transition("cloak_browser_starting", "正在启动 Cloak 随机指纹浏览器")

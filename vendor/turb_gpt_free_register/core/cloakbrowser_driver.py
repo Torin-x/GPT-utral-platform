@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import json
 import re
 import tempfile
 import threading
@@ -119,10 +120,6 @@ class CloakElement:
         # 兼容 Selenium: el.send_keys(Keys.COMMAND, 'a')。
         text = "".join(str(v or "") for v in values)
         lower = text.lower()
-        try:
-            self.click()
-        except Exception:
-            pass
         if "\ue03d" in text or "\ue009" in text or "command" in lower or "control" in lower:
             # Selenium Keys.CONTROL/COMMAND 编码可能传入私有区字符；这里按全选处理。
             try:
@@ -130,13 +127,26 @@ class CloakElement:
             except Exception:
                 self.page.keyboard.press("Control+A")
             return
-        try:
-            if self.locator is not None:
-                self.locator.fill(text, timeout=10000)
-            else:
-                self.handle.fill(text, timeout=10000)
-        except Exception:
-            self.page.keyboard.type(text, delay=35)
+        special_keys = {
+            "\ue003": "Backspace",
+            "\ue004": "Tab",
+            "\ue006": "Enter",
+            "\ue007": "Enter",
+            "\ue00c": "Escape",
+            "\ue012": "ArrowLeft",
+            "\ue013": "ArrowUp",
+            "\ue014": "ArrowRight",
+            "\ue015": "ArrowDown",
+            "\ue017": "Delete",
+        }
+        if text in special_keys:
+            self.page.keyboard.press(special_keys[text])
+            return
+        # Selenium send_keys appends at the current caret.  The shared Roxy
+        # human-typing helper calls it once per character; using locator.fill
+        # here replaced the previous character and clicking on every call
+        # moved the caret.  clear()/the typing helper already focuses the input.
+        self.page.keyboard.type(text, delay=35)
 
     def get_attribute(self, name: str) -> str | None:
         try:
@@ -164,6 +174,10 @@ class CloakSeleniumDriver:
         self.page = page
         self._resources = list(resources or [])
         self._page_load_timeout_ms = int(getattr(_cfg, "CLOAK_SELENIUM_TIMEOUT", 90) or 90) * 1000
+        self._cdp_session = None
+        self._cdp_page = None
+        self._performance_log: list[dict[str, str]] = []
+        self._performance_log_lock = threading.Lock()
         self.switch_to = _SwitchTo(self)
 
     @property
@@ -262,11 +276,50 @@ class CloakSeleniumDriver:
     def execute_cdp_cmd(self, cmd: str, params: dict | None = None) -> Any:
         params = params or {}
         try:
-            client = self.context.new_cdp_session(self.page) if self.context is not None else self.page.context.new_cdp_session(self.page)
+            client = self._get_cdp_session()
             return client.send(cmd, params)
         except Exception as exc:
             logger.debug("[Cloak] CDP 命令失败 %s: %s", cmd, exc)
             return None
+
+    def _get_cdp_session(self):
+        if self._cdp_session is not None and self._cdp_page is self.page:
+            return self._cdp_session
+        context = self.context if self.context is not None else self.page.context
+        client = context.new_cdp_session(self.page)
+        for method in (
+            "Network.requestWillBeSent",
+            "Network.dataSent",
+            "Network.loadingFinished",
+            "Network.loadingFailed",
+        ):
+            client.on(method, lambda params, method=method: self._record_cdp_event(method, params))
+        client.send("Network.enable", {})
+        self._cdp_session = client
+        self._cdp_page = self.page
+        return client
+
+    def _record_cdp_event(self, method: str, params: dict) -> None:
+        entry = {
+            "message": json.dumps(
+                {"message": {"method": method, "params": params or {}}},
+                separators=(",", ":"),
+            )
+        }
+        with self._performance_log_lock:
+            self._performance_log.append(entry)
+
+    def get_log(self, log_type: str) -> list[dict[str, str]]:
+        if str(log_type or "").lower() != "performance":
+            return []
+        try:
+            self._get_cdp_session()
+        except Exception:
+            return []
+        with self._performance_log_lock:
+            entries = list(self._performance_log)
+            self._performance_log.clear()
+        return entries
 
     def _serialize_args(self, args: tuple[Any, ...]) -> tuple[CloakElement | None, list[Any]]:
         """拆分 Selenium 脚本参数。

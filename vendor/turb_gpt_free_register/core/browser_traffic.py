@@ -487,6 +487,9 @@ def low_traffic_block_reason(
     if _is_security_request(host, path):
         return ""
 
+    if host == "auth.openai.com" and path.startswith("/awe/api/v2/rum"):
+        return "telemetry"
+
     if any(host == suffix or host.endswith(f".{suffix}") for suffix in _TELEMETRY_HOST_SUFFIXES):
         return "telemetry"
     if host in _OPTIONAL_HOSTS:
@@ -617,6 +620,7 @@ def install_playwright_low_traffic(
     *,
     enabled: bool,
     static_cache: bool = True,
+    cache_url_counter: dict[str, int] | None = None,
     cache_max_age: int = 7 * 24 * 60 * 60,
     cache_max_item_bytes: int = 8 * 1024 * 1024,
     cache_refresh_budget_bytes: int = _DEFAULT_CACHE_REFRESH_BUDGET_BYTES,
@@ -688,6 +692,10 @@ def install_playwright_low_traffic(
                     except Exception as exc:
                         logger.debug("[Headless low traffic] cache refresh fell back to shared copy: %s", exc)
                 route.fulfill(status=status, headers=headers, body=body)
+                if isinstance(cache_url_counter, dict):
+                    cache_url_counter[request.url] = (
+                        int(cache_url_counter.get(request.url) or 0) + 1
+                    )
                 stats["cache_hits"] = int(stats.get("cache_hits") or 0) + 1
                 stats["cache_saved_bytes"] = int(stats.get("cache_saved_bytes") or 0) + len(body)
                 return
