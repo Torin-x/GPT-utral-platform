@@ -2742,6 +2742,10 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     runtime = configure_legacy_runtime(config)
     from core import headless_registration
     from config import email as email_config
+    from config import twofa as twofa_config
+
+    if registration_driver == "roxy":
+        twofa_config.ENABLE_2FA = _config_bool(config.get("enable_2fa", True))
 
     # Fingerprint registration must always use an explicitly configured
     # registration proxy pool.  Do this check before claiming mailbox
@@ -4069,6 +4073,23 @@ def run_codex_oauth(request: dict[str, Any]) -> dict[str, Any]:
         mailbox["email"] = email
         with legacy_email_pool_lock(runtime):
             _upsert_email_pool_records(legacy_db, [mailbox], source=source)
+    from config import codex as codex_config
+
+    requested_driver = str(config.get("codex_oauth_driver") or "").strip().lower()
+    if requested_driver:
+        codex_config.CODEX_OAUTH_DRIVER = requested_driver
+    requested_auth_source = str(config.get("codex_auth_url_source") or "").strip().lower()
+    if requested_auth_source:
+        codex_config.CODEX_AUTH_URL_SOURCE = requested_auth_source
+    if str(codex_config.CODEX_OAUTH_DRIVER or "").strip().lower() in {
+        "roxy",
+        "roxybrowser",
+        "fingerprint",
+        "browser",
+    }:
+        from config import roxybrowser as roxy_config
+
+        _configure_roxy_registration(config, roxy_config)
     _apply_codex_sms_safety_defaults(config)
     _install_icloud_mailbox_adapter()
     explicit_otp_provider = _explicit_mailbox_otp_provider(mailbox, email)
@@ -4080,6 +4101,16 @@ def run_codex_oauth(request: dict[str, Any]) -> dict[str, Any]:
             "force": True,
             "cancel_event": _CANCEL_REQUESTED,
         }
+        if "proxy" in data or "codex_proxy" in config:
+            oauth_kwargs["proxy"] = str(
+                data.get("proxy") if "proxy" in data else config.get("codex_proxy") or ""
+            ).strip()
+        password = str(data.get("password") or "").strip()
+        totp_secret = str(data.get("totp_secret") or "").strip()
+        if password and totp_secret:
+            oauth_kwargs.update(
+                {"password": password, "totp_secret": totp_secret}
+            )
         if explicit_otp_provider is not None:
             oauth_kwargs["otp_provider"] = explicit_otp_provider
         result = source_run_codex_oauth(email, **oauth_kwargs)
@@ -4118,6 +4149,80 @@ def run_codex_oauth(request: dict[str, Any]) -> dict[str, Any]:
     return public
 
 
+def run_chatgpt_web_login(request: dict[str, Any]) -> dict[str, Any]:
+    """Log into ChatGPT in a visible Roxy profile without starting OAuth follow-ups."""
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    configure_legacy_runtime(config)
+    from config import proxy as proxy_config
+    from config import roxybrowser as roxy_config
+
+    _configure_roxy_registration(config, roxy_config)
+    email = str(data.get("email") or "").strip()
+    if not email:
+        raise ValueError("ChatGPT web login requires an email")
+    password = str(data.get("password") or "").strip()
+    totp_secret = str(data.get("totp_secret") or "").strip()
+    mailbox = dict(data.get("mailbox") or {})
+    otp_provider = _explicit_mailbox_otp_provider(mailbox, email)
+    explicit_proxy = str(data.get("proxy") or "").strip()
+    proxy = (
+        proxy_config.normalize_proxy_url(explicit_proxy)
+        if explicit_proxy
+        else proxy_config.pick_proxy()
+    )
+    if not proxy:
+        raise RuntimeError(
+            "ChatGPT web login requires an available registration proxy; direct connection is disabled"
+        )
+
+    from core import roxy_registration
+    from core.roxy_codex_oauth import login_existing_chatgpt_account
+    from core.roxybrowser_client import RoxyBrowserClient
+
+    client = RoxyBrowserClient()
+    client.preflight(proxy_url=proxy)
+    opened = client.open_profile(
+        proxy_url=proxy or None,
+        headless=_config_bool(data.get("headless", config.get("headless", False))),
+    )
+    driver = None
+    keep_open = bool(getattr(roxy_config, "ROXY_KEEP_BROWSER_OPEN", False))
+    succeeded = False
+    try:
+        driver = roxy_registration._build_driver(opened)
+        roxy_registration._center_browser_window(driver)
+        driver.set_page_load_timeout(int(roxy_config.ROXY_SELENIUM_TIMEOUT))
+        with _forward_legacy_logging("chatgpt_web_login"):
+            session = login_existing_chatgpt_account(
+                driver,
+                email,
+                otp_provider=otp_provider,
+                session_timeout=max(30, int(config.get("session_timeout") or 120)),
+                password=password,
+                totp_secret=totp_secret,
+            )
+            driver.get("https://chatgpt.com/")
+            log("ChatGPT 网页端登录成功，已停留在主页", stage="chatgpt_web_login")
+        succeeded = True
+        return {
+            "ok": True,
+            "status": "succeeded",
+            "email": email,
+            "profile_id": str(opened.profile_id or ""),
+            "access_token_present": bool(str(session.get("accessToken") or "").strip()),
+            "browser_kept_open": keep_open,
+        }
+    finally:
+        if not keep_open or not succeeded:
+            if driver is not None:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+            client.cleanup_profile(opened)
+
+
 OPERATIONS = {
     "bridge.ping": run_bridge_ping,
     "email.import": run_email_import,
@@ -4127,6 +4232,7 @@ OPERATIONS = {
     "email.pool-status": run_email_pool_status,
     "email.pool-delete": run_email_pool_delete,
     "codex.oauth": run_codex_oauth,
+    "chatgpt.web_login": run_chatgpt_web_login,
     "upi.extract": run_upi,
     "upi.subscription": run_subscription,
     "upi.payment_status": run_upi_payment_status,

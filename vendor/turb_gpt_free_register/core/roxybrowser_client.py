@@ -405,6 +405,24 @@ class RoxyBrowserClient:
 
         return {"ok": False, "items": [], "errors": errors}
 
+    def preflight(self, proxy_url: str | None = None) -> dict:
+        """Validate the local API, workspace, and optional proxy before opening a profile."""
+        if not self.api_base:
+            raise RuntimeError("Roxy API base is empty")
+        workspace_id = str(_workspace_id_value() or "").strip()
+        if not workspace_id:
+            raise RuntimeError("Roxy workspaceId is empty")
+        if str(proxy_url or "").strip():
+            _proxy_url_to_roxy_info(str(proxy_url).strip())
+
+        workspaces = self.list_workspaces()
+        if not workspaces.get("ok"):
+            raise RuntimeError("Roxy API 预检失败，无法读取工作区列表")
+        if not any(str(item.get("id") or "").strip() == workspace_id for item in workspaces.get("items") or []):
+            raise RuntimeError(f"Roxy API 预检失败，未找到 workspaceId={workspace_id}")
+        logger.info("[Roxy] API 预检通过：workspaceId=%s", workspace_id)
+        return {"ok": True, "workspace_id": workspace_id}
+
     def create_profile(
         self,
         payload: dict | None = None,

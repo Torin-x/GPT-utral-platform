@@ -178,6 +178,50 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
     assert repository.updates
 
 
+def test_legacy_codex_oauth_passes_password_and_totp_together(monkeypatch):
+    account = AccountRecord(
+        id=28,
+        platform="chatgpt",
+        email="password-totp@example.com",
+        password="platform-password",
+        credentials=[
+            {
+                "scope": "platform",
+                "key": "totp_secret",
+                "value": "JBSWY3DPEHPK3PXP",
+            }
+        ],
+    )
+
+    class Repository:
+        def get(self, account_id):
+            return account if int(account_id) == account.id else None
+
+        def update(self, *_args, **_kwargs):
+            return None
+
+    calls = []
+    monkeypatch.setattr(
+        "services.legacy_engine_bridge.legacy_engine_bridge.run",
+        lambda operation, **kwargs: calls.append((operation, kwargs)) or {
+            "ok": True,
+            "status": "succeeded",
+            "credentials": {"access_token": "codex-at"},
+        },
+    )
+
+    CtfPlusAccountsService(repository=Repository()).run_codex_oauth_browser(
+        account_id=account.id,
+        browser_mode="legacy_cloak",
+    )
+
+    assert calls[0][1]["input_data"] == {
+        "email": account.email,
+        "password": account.password,
+        "totp_secret": "JBSWY3DPEHPK3PXP",
+    }
+
+
 def test_legacy_codex_oauth_passes_sms_provider_overrides(monkeypatch):
     account = AccountRecord(
         id=18,

@@ -15,6 +15,7 @@ from sqlmodel import SQLModel, create_engine
 from application.workbenches import WorkbenchesService, _serialize_latest_upi_workflow
 from core.base_platform import Account, AccountStatus
 from core.db import (
+    AccountCredentialModel,
     AccountModel,
     AccountOverviewModel,
     ExtractedLinkModel,
@@ -1165,6 +1166,33 @@ def test_account_list_can_sort_by_latest_workbench_activity():
     assert listed["items"][0]["id"] == older["id"]
     assert listed["items"][0]["last_activity_at"] is not None
     assert listed["items"][0]["id"] != newer["id"]
+
+
+def test_account_list_reports_two_factor_state():
+    enabled = _save_chatgpt_account("workbench-2fa-enabled@example.com")
+    disabled = _save_chatgpt_account("workbench-2fa-disabled@example.com")
+    with Session(engine) as session:
+        session.add(
+            AccountCredentialModel(
+                account_id=enabled["id"],
+                scope="platform",
+                provider_name="chatgpt",
+                credential_type="secret",
+                key="totp_secret",
+                value="JBSWY3DPEHPK3PXP",
+            )
+        )
+        session.commit()
+
+    listed = WorkbenchesService().list_accounts(
+        search="workbench-2fa-",
+        page=1,
+        page_size=20,
+    )
+
+    items = {item["id"]: item for item in listed["items"]}
+    assert items[enabled["id"]]["two_factor_enabled"] is True
+    assert items[disabled["id"]]["two_factor_enabled"] is False
 
 
 def test_account_list_can_sort_by_plus_confirmation_time():

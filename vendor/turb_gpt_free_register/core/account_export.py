@@ -29,6 +29,114 @@ _ACCOUNTS_DIR = _PROJECT_ROOT / "accounts"
 _BATCH_ARCHIVE_LOCK = threading.RLock()
 
 
+def _selenium_authenticated_json_post(
+    driver,
+    path: str,
+    payload: dict,
+    *,
+    access_token: str = "",
+) -> dict:
+    """POST authenticated JSON inside the live Roxy browser network stack."""
+    script = """
+        const path = arguments[0];
+        const payload = arguments[1];
+        const suppliedAccessToken = arguments.length > 3 ? String(arguments[2] || '') : '';
+        const done = arguments[arguments.length - 1];
+        (async () => {
+          let accessToken = suppliedAccessToken;
+          let email = '';
+          if (!accessToken) {
+            const sessionResponse = await fetch('/api/auth/session', {
+              cache: 'no-store',
+              credentials: 'same-origin',
+            });
+            const session = await sessionResponse.json();
+            accessToken = String(session?.accessToken || '');
+            email = String(session?.user?.email || '');
+            if (!accessToken) {
+              done({status: 0, error: 'missing_access_token'});
+              return;
+            }
+          }
+          const response = await fetch(path, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: {
+              authorization: `Bearer ${accessToken}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify(payload),
+          });
+          let body = {};
+          try {
+            body = await response.json();
+          } catch (_) {}
+          done({
+            status: response.status,
+            body,
+            email,
+          });
+        })().catch((error) => done({status: 0, error: String(error)}));
+        """
+    args = (path, payload, access_token) if access_token else (path, payload)
+    result = driver.execute_async_script(script, *args) or {}
+    status = int(result.get("status") or 0)
+    if status != 200:
+        error = str(result.get("error") or "")[:160]
+        suffix = f": {error}" if error else ""
+        raise RuntimeError(f"MFA request failed HTTP {status}{suffix}")
+    body = result.get("body")
+    if not isinstance(body, dict):
+        raise RuntimeError("MFA request returned a non-object JSON body")
+    return {"body": body, "email": str(result.get("email") or "")}
+
+
+def setup_2fa_from_selenium(
+    driver,
+    email: str,
+    *,
+    proxy: str | None = None,
+    otp_code: str | None = None,
+    access_token: str = "",
+    authenticated_email: str = "",
+) -> str:
+    """Enable TOTP with the two endpoints captured from the Roxy browser."""
+    del proxy, otp_code
+    expected_email = str(email or "").strip().casefold()
+    known_email = str(authenticated_email or "").strip().casefold()
+    if known_email and known_email != expected_email:
+        raise RuntimeError("Roxy browser session belongs to a different account")
+    enroll_result = _selenium_authenticated_json_post(
+        driver,
+        "/backend-api/accounts/mfa/enroll",
+        {"factor_type": "totp"},
+        access_token=access_token,
+    )
+    response_email = enroll_result["email"].strip().casefold()
+    if response_email and response_email != expected_email:
+        raise RuntimeError("Roxy browser session belongs to a different account")
+
+    enroll = enroll_result["body"]
+    secret = str(enroll.get("secret") or "").strip()
+    session_id = str(enroll.get("session_id") or "").strip()
+    if not secret or not session_id:
+        raise RuntimeError("MFA enroll response is missing secret or session_id")
+
+    activation = _selenium_authenticated_json_post(
+        driver,
+        "/backend-api/accounts/mfa/user/activate_enrollment",
+        {
+            "code": pyotp.TOTP(secret).now(),
+            "factor_type": "totp",
+            "session_id": session_id,
+        },
+        access_token=access_token,
+    )["body"]
+    if not activation.get("success"):
+        raise RuntimeError("MFA activation returned success=false")
+    return secret
+
+
 def _account_material_line(email: str, row: dict | None = None) -> str:
     """优先输出 Outlook 原始素材；没有素材时退回邮箱地址。"""
     if row:
@@ -238,7 +346,7 @@ def _validate_reauth_otp(session: BrowserSession, code: str) -> str:
     headers = session.get_auth_headers(referer="https://auth.openai.com/email-verification")
     body = json.dumps({"code": code})
 
-    logger.info(f"[2FA] 提交重认证 OTP: {code}")
+    logger.info("[2FA] 提交重认证 OTP")
     resp = session.post(url, headers=headers, data=body)
     resp.raise_for_status()
     data = resp.json()
@@ -312,7 +420,7 @@ def _activate_totp(
         "session_id": session_id,
     })
 
-    logger.info(f"[2FA] 激活 enrollment, code={totp_code}")
+    logger.info("[2FA] 激活 TOTP enrollment")
     resp = session.post(url, headers=headers, data=body)
     if resp.status_code != 200:
         logger.error(f"[2FA] activate 失败 {resp.status_code}: {resp.text}")

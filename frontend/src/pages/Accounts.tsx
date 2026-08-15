@@ -13,7 +13,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { getTaskStatusText, TASK_STATUS_VARIANTS } from '@/lib/tasks'
-import { RefreshCw, Copy, ExternalLink, Download, Upload, Plus, X, Mail, Trash2, Zap } from 'lucide-react'
+import { RefreshCw, Copy, ExternalLink, Download, Upload, Plus, X, Mail, Trash2, Zap, ShieldCheck } from 'lucide-react'
 
 const STATUS_VARIANT: Record<string, any> = {
   registered: 'default', trial: 'success', subscribed: 'success',
@@ -115,6 +115,13 @@ function getProviderAccounts(acc: any) {
 
 function getCredentials(acc: any) {
   return Array.isArray(acc?.credentials) ? acc.credentials : []
+}
+
+function hasTwoFactor(acc: any) {
+  if (typeof acc?.two_factor_enabled === 'boolean') return acc.two_factor_enabled
+  return getCredentials(acc).some((item: any) =>
+    ['totp', 'totp_secret'].includes(String(item?.key || '').toLowerCase()) && Boolean(item?.value),
+  )
 }
 
 function getCashierUrl(acc: any) {
@@ -2014,6 +2021,7 @@ export default function Accounts() {
               <th className="px-3 py-2 text-left">{t('common.email')}</th>
               <th className="px-3 py-2 text-left">{t('common.password')}</th>
               <th className="px-3 py-2 text-left">{t('common.status')}</th>
+              {tab === 'chatgpt' && <th className="px-3 py-2 text-left">2FA</th>}
               <th className="px-3 py-2 text-left">{t('accounts.link')}</th>
               <th className="px-3 py-2 text-left">{t('accounts.registeredAt')}</th>
               <th className="px-3 py-2 text-right">{t('common.actions')}</th>
@@ -2022,7 +2030,7 @@ export default function Accounts() {
           <tbody>
             {accounts.length === 0 && (
               <tr>
-                <td colSpan={7} className="px-4 py-24 text-center">
+                <td colSpan={tab === 'chatgpt' ? 8 : 7} className="px-4 py-24 text-center">
                   <div className="flex flex-col items-center justify-center space-y-3">
                     <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--bg-pane)] border border-[var(--border)] shadow-sm">
                       <svg className="h-6 w-6 text-[var(--text-muted)]" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4" /></svg>
@@ -2127,6 +2135,19 @@ export default function Accounts() {
                     )}
                   </div>
                 </td>
+                {tab === 'chatgpt' && (
+                  <td className="px-3 py-2.5 align-top">
+                    <span
+                      className={hasTwoFactor(acc)
+                        ? 'inline-flex items-center gap-1.5 text-emerald-500'
+                        : 'inline-flex items-center gap-1.5 text-[var(--text-muted)] opacity-45'}
+                      title={hasTwoFactor(acc) ? 'TOTP 2FA 已启用' : 'TOTP 2FA 未启用'}
+                    >
+                      <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                      <span className="text-xs">{hasTwoFactor(acc) ? '已启用' : '未启用'}</span>
+                    </span>
+                  </td>
+                )}
                 <td className="px-3 py-2.5 align-top">
                   {getCashierUrl(acc) ? (
                     <div className="flex items-center gap-1.5 whitespace-nowrap opacity-70 group-hover:opacity-100 transition-opacity">

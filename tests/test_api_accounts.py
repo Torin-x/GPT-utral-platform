@@ -55,6 +55,42 @@ def test_list_accounts_after_create(client):
     assert data["items"][0]["email"] == "test@example.com"
 
 
+def test_account_list_reports_two_factor_state(client):
+    enabled = _create_account(
+        client,
+        email="enabled@example.com",
+        credentials={"totp_secret": "JBSWY3DPEHPK3PXP"},
+    )
+    disabled = _create_account(client, email="disabled@example.com")
+    missing_password = _create_account(
+        client,
+        email="missing-password@example.com",
+        password="",
+        credentials={"totp_secret": "JBSWY3DPEHPK3PXP"},
+    )
+    missing_totp = _create_account(
+        client,
+        email="missing-totp@example.com",
+        password="TestPass123!",
+    )
+
+    assert enabled.status_code == 200
+    assert enabled.json()["two_factor_enabled"] is True
+    assert disabled.status_code == 200
+    assert disabled.json()["two_factor_enabled"] is False
+    assert missing_password.json()["two_factor_enabled"] is False
+    assert missing_totp.json()["two_factor_enabled"] is False
+
+    items = {
+        item["email"]: item
+        for item in client.get("/api/accounts", params={"platform": "chatgpt"}).json()["items"]
+    }
+    assert items["enabled@example.com"]["two_factor_enabled"] is True
+    assert items["disabled@example.com"]["two_factor_enabled"] is False
+    assert items["missing-password@example.com"]["two_factor_enabled"] is False
+    assert items["missing-totp@example.com"]["two_factor_enabled"] is False
+
+
 def test_get_account_by_id(client):
     create_resp = _create_account(client)
     account_id = create_resp.json()["id"]

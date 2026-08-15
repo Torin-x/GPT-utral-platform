@@ -33,6 +33,27 @@ def _load_vendor_roxy_registration():
         sys.path[:] = original_path
 
 
+def _load_vendor_roxy_codex_oauth():
+    vendor_root = Path(__file__).resolve().parents[1] / "vendor" / "turb_gpt_free_register"
+    original_path = list(sys.path)
+    displaced = {
+        key: value
+        for key, value in list(sys.modules.items())
+        if key == "core" or key.startswith("core.") or key == "config" or key.startswith("config.")
+    }
+    try:
+        for key in displaced:
+            sys.modules.pop(key, None)
+        sys.path.insert(0, str(vendor_root))
+        return importlib.import_module("core.roxy_codex_oauth")
+    finally:
+        for key in list(sys.modules):
+            if key == "core" or key.startswith("core.") or key == "config" or key.startswith("config."):
+                sys.modules.pop(key, None)
+        sys.modules.update(displaced)
+        sys.path[:] = original_path
+
+
 def _load_vendor_subscription_status():
     path = (
         Path(__file__).resolve().parents[1]
@@ -181,6 +202,383 @@ def test_roxy_registration_captures_session_token_and_cookie_jar():
     assert material["session_token"] == "PART_APART_B"
     assert "oai-did=device-id" in material["cookies"]
     assert len(material["storage_state"]["cookies"]) == 3
+
+
+def test_roxy_two_factor_uses_live_browser_for_captured_protocol(monkeypatch):
+    roxy_registration = _load_vendor_roxy_registration()
+    account_export_globals = roxy_registration.setup_2fa_from_selenium.__globals__
+    calls = []
+
+    class Driver:
+        def execute_async_script(self, _script, path, payload):
+            calls.append((path, payload))
+            if path.endswith("/enroll"):
+                return {
+                    "status": 200,
+                    "email": "fixture@example.invalid",
+                    "body": {
+                        "secret": "JBSWY3DPEHPK3PXP",
+                        "session_id": "enrollment-session",
+                    },
+                }
+            return {"status": 200, "body": {"success": True}}
+
+    class FixedTotp:
+        def __init__(self, secret):
+            assert secret == "JBSWY3DPEHPK3PXP"
+
+        @staticmethod
+        def now():
+            return "123456"
+
+    monkeypatch.setattr(account_export_globals["pyotp"], "TOTP", FixedTotp)
+
+    secret = roxy_registration.setup_2fa_from_selenium(
+        Driver(),
+        "fixture@example.invalid",
+        proxy="http://proxy.example:8080",
+    )
+
+    assert secret == "JBSWY3DPEHPK3PXP"
+    assert calls == [
+        ("/backend-api/accounts/mfa/enroll", {"factor_type": "totp"}),
+        (
+            "/backend-api/accounts/mfa/user/activate_enrollment",
+            {
+                "code": "123456",
+                "factor_type": "totp",
+                "session_id": "enrollment-session",
+            },
+        ),
+    ]
+
+
+def test_roxy_two_factor_rejects_wrong_browser_account():
+    roxy_registration = _load_vendor_roxy_registration()
+
+    class Driver:
+        @staticmethod
+        def execute_async_script(_script, _path, _payload):
+            return {
+                "status": 200,
+                "email": "other@example.invalid",
+                "body": {
+                    "secret": "JBSWY3DPEHPK3PXP",
+                    "session_id": "enrollment-session",
+                },
+            }
+
+    with pytest.raises(RuntimeError, match="different account"):
+        roxy_registration.setup_2fa_from_selenium(
+            Driver(),
+            "fixture@example.invalid",
+        )
+
+
+def test_roxy_two_factor_reuses_existing_access_token(monkeypatch):
+    roxy_registration = _load_vendor_roxy_registration()
+    account_export_globals = roxy_registration.setup_2fa_from_selenium.__globals__
+    calls = []
+
+    class Driver:
+        def execute_async_script(self, _script, path, payload, access_token):
+            calls.append((path, payload, access_token))
+            if path.endswith("/enroll"):
+                return {
+                    "status": 200,
+                    "email": "",
+                    "body": {
+                        "secret": "JBSWY3DPEHPK3PXP",
+                        "session_id": "enrollment-session",
+                    },
+                }
+            return {"status": 200, "body": {"success": True}}
+
+    class FixedTotp:
+        def __init__(self, _secret):
+            pass
+
+        @staticmethod
+        def now():
+            return "123456"
+
+    monkeypatch.setattr(account_export_globals["pyotp"], "TOTP", FixedTotp)
+
+    secret = roxy_registration.setup_2fa_from_selenium(
+        Driver(),
+        "fixture@example.invalid",
+        access_token="existing-access-token",
+        authenticated_email="fixture@example.invalid",
+    )
+
+    assert secret == "JBSWY3DPEHPK3PXP"
+    assert len(calls) == 2
+    assert all(call[2] == "existing-access-token" for call in calls)
+
+
+def test_roxy_two_factor_rejects_known_wrong_account_without_network():
+    roxy_registration = _load_vendor_roxy_registration()
+
+    class Driver:
+        @staticmethod
+        def execute_async_script(*_args):
+            raise AssertionError("network should not run for a mismatched session")
+
+    with pytest.raises(RuntimeError, match="different account"):
+        roxy_registration.setup_2fa_from_selenium(
+            Driver(),
+            "fixture@example.invalid",
+            access_token="existing-access-token",
+            authenticated_email="other@example.invalid",
+        )
+
+
+def test_roxy_profile_submit_installs_post_auth_filter_before_click(monkeypatch):
+    roxy_registration = _load_vendor_roxy_registration()
+    calls = []
+
+    class Driver:
+        current_url = "https://auth.openai.com/about-you"
+
+    driver = Driver()
+
+    monkeypatch.setattr(roxy_registration, "_reset_create_account_activity", lambda _driver: None)
+    monkeypatch.setattr(roxy_registration, "_check_manual_stop", lambda: None)
+    monkeypatch.setattr(roxy_registration.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        roxy_registration,
+        "_enable_roxy_post_auth_low_traffic",
+        lambda _driver: calls.append("filter") or {"enabled": True},
+    )
+
+    def click(_driver):
+        calls.append("click")
+        return True
+
+    def activity(_driver):
+        if "click" in calls:
+            return {
+                "requests": 1,
+                "responses": [{"status": 200, "contentType": "application/json", "body": "{}"}],
+                "failures": [],
+            }
+        return {"requests": 0, "responses": [], "failures": []}
+
+    monkeypatch.setattr(roxy_registration, "_click_if_enabled_submit", click)
+    monkeypatch.setattr(roxy_registration, "_read_create_account_activity", activity)
+
+    assert roxy_registration._submit_profile_and_wait(driver, timeout=10) is True
+    assert calls[:2] == ["filter", "click"]
+
+
+def test_roxy_signup_password_is_preferred_over_passwordless(monkeypatch):
+    roxy_registration = _load_vendor_roxy_registration()
+    verification_states = iter([False, True])
+    passwordless_calls = []
+
+    monkeypatch.setattr(
+        roxy_registration,
+        "_is_email_verification_page",
+        lambda _driver: next(verification_states),
+    )
+    monkeypatch.setattr(roxy_registration, "_has_access_token", lambda _driver: False)
+    monkeypatch.setattr(roxy_registration, "_password_page_state", lambda _driver: {})
+    monkeypatch.setattr(roxy_registration, "_is_signup_password_page", lambda _driver: True)
+    monkeypatch.setattr(roxy_registration, "_is_login_password_page", lambda _driver: False)
+    monkeypatch.setattr(roxy_registration, "_registration_password", lambda: "Fixed-Password1!")
+    monkeypatch.setattr(
+        roxy_registration,
+        "_click_passwordless_signup_if_present",
+        lambda _driver: passwordless_calls.append(True) or {"ok": False},
+    )
+
+    class Driver:
+        submitted_password = ""
+
+        def execute_script(self, _script, password):
+            self.submitted_password = password
+            return {"ok": True, "reason": "submitted_password"}
+
+    driver = Driver()
+    result = roxy_registration._fill_password_page_if_present(
+        driver,
+        "fixture@example.invalid",
+    )
+
+    assert result == "Fixed-Password1!"
+    assert driver.submitted_password == "Fixed-Password1!"
+    assert passwordless_calls == []
+
+
+def test_roxy_clicks_signup_password_link_from_email_verification(monkeypatch):
+    roxy_registration = _load_vendor_roxy_registration()
+    states = iter([False, True])
+
+    monkeypatch.setattr(roxy_registration, "_is_email_verification_page", lambda _driver: True)
+    monkeypatch.setattr(
+        roxy_registration,
+        "_is_signup_password_page",
+        lambda _driver: next(states),
+    )
+    monkeypatch.setattr(roxy_registration.time, "sleep", lambda _seconds: None)
+
+    class Driver:
+        @staticmethod
+        def execute_script(script):
+            assert "/create-account/password" in script
+            return True
+
+    assert roxy_registration._click_signup_password_link_if_present(Driver()) is True
+
+
+def test_roxy_retries_profile_failed_fetch_shell():
+    roxy_registration = _load_vendor_roxy_registration()
+
+    class Driver:
+        @staticmethod
+        def execute_script(script):
+            assert "failed to fetch" in script
+            assert "buttons.length === 1" in script
+            return True
+
+    assert roxy_registration._retry_profile_failed_fetch_if_present(Driver()) is True
+
+
+def test_codex_switches_email_otp_to_exact_password_login(monkeypatch):
+    roxy_codex = _load_vendor_roxy_codex_oauth()
+    email_state = {"url": "https://auth.openai.com/email-verification", "inputs": []}
+    password_state = {"url": "https://auth.openai.com/log-in/password", "inputs": []}
+
+    monkeypatch.setattr(roxy_codex, "_phone_page_state", lambda _driver: email_state)
+    monkeypatch.setattr(
+        roxy_codex,
+        "_wait_for_oauth_page_state",
+        lambda _driver, timeout: ("login_password", password_state),
+    )
+
+    class Driver:
+        @staticmethod
+        def execute_script(script):
+            assert "/log-in/password" in script
+            return True
+
+    classification, state = roxy_codex._switch_email_otp_to_login_password(Driver())
+
+    assert classification == "login_password"
+    assert state == password_state
+
+
+def test_codex_waits_past_stale_password_dom(monkeypatch):
+    roxy_codex = _load_vendor_roxy_codex_oauth()
+    states = iter(
+        [
+            {"url": "https://auth.openai.com/log-in/password", "inputs": []},
+            {"url": "https://auth.openai.com/mfa-challenge/session", "inputs": [{"name": "code", "autocomplete": "one-time-code"}]},
+        ]
+    )
+
+    monkeypatch.setattr(roxy_codex, "_phone_page_state", lambda _driver: next(states))
+    monkeypatch.setattr(roxy_codex, "_extract_callback_url_from_any_window", lambda _driver: "")
+    monkeypatch.setattr(roxy_codex, "_raise_if_codex_cancelled", lambda: None)
+    monkeypatch.setattr(roxy_codex.time, "sleep", lambda _seconds: None)
+
+    classification, state = roxy_codex._wait_after_auth_form_submit(
+        object(),
+        "login_password",
+        timeout=5,
+    )
+
+    assert classification == "totp_otp"
+    assert "/mfa-challenge/" in state["url"]
+
+
+def test_codex_password_login_falls_back_to_email_otp(monkeypatch):
+    roxy_codex = _load_vendor_roxy_codex_oauth()
+    email_state = {
+        "url": "https://auth.openai.com/email-verification",
+        "inputs": [{"name": "code", "autocomplete": "one-time-code"}],
+    }
+    monkeypatch.setattr(roxy_codex, "_type_any", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(roxy_codex, "_click_if_present", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        roxy_codex,
+        "_wait_after_auth_form_submit",
+        lambda *_args, **_kwargs: ("email_otp", email_state),
+    )
+
+    classification, state = roxy_codex._submit_password_and_totp_login(
+        object(),
+        "password",
+        "JBSWY3DPEHPK3PXP",
+    )
+
+    assert classification == "email_otp"
+    assert state == email_state
+
+
+def test_codex_totp_login_falls_back_to_email_otp(monkeypatch):
+    roxy_codex = _load_vendor_roxy_codex_oauth()
+    totp_state = {
+        "url": "https://auth.openai.com/mfa-challenge/session",
+        "inputs": [{"name": "code", "autocomplete": "one-time-code"}],
+    }
+    email_state = {
+        "url": "https://auth.openai.com/email-verification",
+        "inputs": [{"name": "code", "autocomplete": "one-time-code"}],
+    }
+    states = iter((("totp_otp", totp_state), ("email_otp", email_state)))
+    monkeypatch.setattr(roxy_codex, "_type_any", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(roxy_codex, "_type_otp", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(roxy_codex, "_clear_otp_inputs", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(roxy_codex, "_click_if_present", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        roxy_codex,
+        "_wait_after_auth_form_submit",
+        lambda *_args, **_kwargs: next(states),
+    )
+
+    classification, state = roxy_codex._submit_password_and_totp_login(
+        object(),
+        "password",
+        "JBSWY3DPEHPK3PXP",
+    )
+
+    assert classification == "email_otp"
+    assert state == email_state
+
+
+def test_chatgpt_web_login_accepts_home_after_totp(monkeypatch):
+    roxy_codex = _load_vendor_roxy_codex_oauth()
+    totp_state = {
+        "url": "https://auth.openai.com/mfa-challenge/session",
+        "inputs": [{"name": "code", "autocomplete": "one-time-code"}],
+    }
+    home_state = {
+        "url": "https://chatgpt.com/",
+        "title": "ChatGPT",
+        "inputs": [{"type": "file"}],
+        "actions": ["ChatGPT"],
+    }
+    states = iter((("totp_otp", totp_state), ("unknown", home_state)))
+    monkeypatch.setattr(roxy_codex, "_type_any", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(roxy_codex, "_type_otp", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(roxy_codex, "_clear_otp_inputs", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(roxy_codex, "_click_if_present", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        roxy_codex,
+        "_wait_after_auth_form_submit",
+        lambda *_args, **_kwargs: next(states),
+    )
+
+    classification, state = roxy_codex._submit_password_and_totp_login(
+        object(),
+        "password",
+        "JBSWY3DPEHPK3PXP",
+        allow_chatgpt_home=True,
+    )
+
+    assert classification == "chatgpt_home"
+    assert state == home_state
 
 
 def test_registration_session_material_accepts_direct_roxy_fields():

@@ -62,6 +62,12 @@ def _to_record(model: AccountModel, graph: dict | None = None) -> AccountRecord:
     plan_name = graph.get("plan_name") or ""
     display_status = graph.get("display_status") or "registered"
     provider_resources = list(graph.get("provider_resources") or [])
+    credentials = list(graph.get("credentials") or [])
+    two_factor_enabled = bool(str(model.password or "").strip()) and any(
+        str(item.get("key") or "").lower() in {"totp", "totp_secret"}
+        and bool(str(item.get("value") or "").strip())
+        for item in credentials
+    )
     return AccountRecord(
         id=int(model.id or 0),
         platform=model.platform,
@@ -76,6 +82,7 @@ def _to_record(model: AccountModel, graph: dict | None = None) -> AccountRecord:
         plan_state=plan_state,
         plan_name=plan_name,
         display_status=display_status,
+        two_factor_enabled=two_factor_enabled,
         overview=overview,
         display_summary=build_account_display_summary(
             platform=model.platform,
@@ -88,7 +95,7 @@ def _to_record(model: AccountModel, graph: dict | None = None) -> AccountRecord:
             overview=overview,
             provider_resources=provider_resources,
         ),
-        credentials=list(graph.get("credentials") or []),
+        credentials=credentials,
         provider_accounts=list(graph.get("provider_accounts") or []),
         provider_resources=provider_resources,
         created_at=model.created_at,

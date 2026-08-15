@@ -2949,7 +2949,17 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                       <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{shortId(id)}</div>
                     </td>
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={accountPlanLabel === 'Plus' ? 'success' : trialEligible ? 'default' : 'secondary'}>{accountPlanLabel}</Badge></td> : null}
-                    {enhanced ? <td className="px-3 py-2.5 align-top"><Badge variant={subscriptionResult.checking ? 'warning' : subscriptionAtInvalid ? 'danger' : subscriptionSucceeded ? subscriptionPlanLabel === 'Plus' || subscriptionPlanLabel === 'Team' ? 'success' : 'default' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionAtInvalid ? text(language, 'AT 失效', 'AT invalid') : subscriptionSucceeded ? subscriptionPlanLabel : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge>{subscriptionResult.checked_at ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}{subscriptionResult.error ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}</td> : null}
+                    {enhanced ? <td className="px-3 py-2.5 align-top">
+                      <Badge variant={subscriptionResult.checking ? 'warning' : subscriptionAtInvalid ? 'danger' : subscriptionSucceeded ? subscriptionPlanLabel === 'Plus' || subscriptionPlanLabel === 'Team' ? 'success' : 'default' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionAtInvalid ? text(language, 'AT 失效', 'AT invalid') : subscriptionSucceeded ? subscriptionPlanLabel : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge>
+                      <div className="mt-1 flex items-center gap-1">
+                        <ShieldCheck className={cn('h-3 w-3', item.two_factor_enabled ? 'text-emerald-500' : 'text-[var(--text-muted)]')} aria-hidden="true" />
+                        <span className={cn('text-[10px]', item.two_factor_enabled ? 'text-emerald-500' : 'text-[var(--text-muted)]')}>
+                          {item.two_factor_enabled ? text(language, '2FA 已开启', '2FA enabled') : text(language, '2FA 未开启', '2FA disabled')}
+                        </span>
+                      </div>
+                      {subscriptionResult.checked_at ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}
+                      {subscriptionResult.error ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}
+                    </td> : null}
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge></td> : null}
                     <td className="px-3 py-2.5"><Badge variant={selectionBlocked ? 'danger' : 'secondary'}>{selectionBlocked ? upiPoolLabel || text(language, '提链失败', 'Link failed') : item.display_status || item.plan_state || '-'}</Badge>{selectionBlocked ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={selectionReason}>{selectionReason || text(language, '当前不可选择', 'Selection disabled')}</div> : null}</td>
                     {showOaiChainAudit ? (

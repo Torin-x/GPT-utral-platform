@@ -29,6 +29,7 @@ PLATFORM_CREDENTIAL_TYPES: dict[str, str] = {
     "id_token": "token",
     "client_id": "identifier",
     "client_secret": "secret",
+    "totp_secret": "secret",
     "workspace_id": "identifier",
     "workspace_slug": "identifier",
     "customer_id": "identifier",

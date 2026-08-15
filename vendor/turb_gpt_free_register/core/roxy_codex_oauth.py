@@ -8,6 +8,8 @@ import time
 from contextvars import ContextVar
 from urllib.parse import urlparse
 
+import pyotp
+
 from config import roxybrowser as _roxy_cfg
 from core.codex_timing import timed_codex_result
 from core.email_provider import wait_for_otp
@@ -104,6 +106,14 @@ def _is_callback_url(url: str) -> bool:
     )
 
 
+def _is_chatgpt_home_state(state: dict) -> bool:
+    try:
+        parsed = urlparse(str(state.get("url") or ""))
+    except Exception:
+        return False
+    return parsed.hostname in {"chatgpt.com", "www.chatgpt.com"} and parsed.path in {"", "/"}
+
+
 def _classify_oauth_page_state(state: dict) -> str:
     """Classify the current OAuth page using positive evidence.
 
@@ -180,6 +190,20 @@ def _classify_oauth_page_state(state: dict) -> str:
         or str(item.get("name") or "").lower() in ("code", "otp", "verification_code")
         for item in normalized_inputs
     )
+    if has_otp_input and (
+        any(marker in lower_url for marker in ("/mfa", "totp", "authenticator"))
+        or any(
+            marker in body
+            for marker in (
+                "authenticator app",
+                "two-factor authentication",
+                "two factor authentication",
+                "verification code from your authenticator",
+                "authentication code",
+            )
+        )
+    ):
+        return "totp_otp"
     if "email-verification" in lower_url or (
         has_otp_input and any(marker in body for marker in ("email", "邮箱", "電子郵件", "メール"))
     ):
@@ -490,7 +514,7 @@ def _wait_after_oauth_email_submit(driver, timeout: int = 20) -> tuple[str, dict
         if last_classification == "cloudflare_challenge":
             return _wait_for_oauth_page_state(driver, timeout=15)
         if last_classification in (
-            "email_otp", "login_password", "callback", "phone_input", "phone_otp", "consent_workspace", "auth_error",
+            "email_otp", "login_password", "totp_otp", "callback", "phone_input", "phone_otp", "consent_workspace", "auth_error",
         ):
             return last_classification, last_state
         # email_login/unknown are common SPA intermediate states immediately
@@ -595,7 +619,164 @@ def _switch_login_password_to_email_otp(driver, timeout: int = 25) -> tuple[str,
     )
 
 
-def _prepare_oauth_email_login(driver, email: str, max_attempts: int = 4) -> str:
+def _switch_email_otp_to_login_password(driver, timeout: int = 20) -> tuple[str, dict]:
+    """Use the exact password-login branch without consuming an email OTP."""
+    state = _phone_page_state(driver)
+    if _classify_oauth_page_state(state) != "email_otp":
+        return _classify_oauth_page_state(state), state
+    clicked = bool(driver.execute_script(r"""
+    const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+      && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+    const link = [...document.querySelectorAll('a[href]')].find(el => {
+      try {
+        return visible(el) && new URL(el.href, location.href).pathname === '/log-in/password';
+      } catch (_) {
+        return false;
+      }
+    });
+    if (!link) return false;
+    link.scrollIntoView({block:'center'});
+    link.click();
+    return true;
+    """))
+    if not clicked:
+        return "email_otp", state
+    classification, state = _wait_for_oauth_page_state(driver, timeout=timeout)
+    if classification != "login_password":
+        raise RuntimeError(
+            "Codex email OTP page did not switch to password login: "
+            + _oauth_state_for_log(state, classification)
+        )
+    logger.info("[Codex][Browser] switched email OTP page to /log-in/password")
+    return classification, state
+
+
+def _wait_after_auth_form_submit(
+    driver,
+    stale_classification: str,
+    *,
+    timeout: int,
+) -> tuple[str, dict]:
+    """Wait until React leaves the just-submitted auth form's stale DOM."""
+    end = time.time() + max(5, int(timeout))
+    last_classification = stale_classification
+    last_state: dict = {}
+    while time.time() < end:
+        _raise_if_codex_cancelled()
+        callback = _extract_callback_url_from_any_window(driver)
+        if callback:
+            return "callback", {"url": callback, "title": "", "inputs": [], "actions": [], "bodyText": ""}
+        last_state = _phone_page_state(driver)
+        last_classification = _classify_oauth_page_state(last_state)
+        if last_classification == "cloudflare_challenge":
+            return _wait_for_oauth_page_state(driver, timeout=timeout)
+        if last_classification not in (stale_classification, "unknown"):
+            return last_classification, last_state
+        time.sleep(0.35)
+    return last_classification, last_state
+
+
+def _submit_password_and_totp_login(
+    driver,
+    password: str,
+    totp_secret: str,
+    *,
+    timeout: int = 30,
+    allow_chatgpt_home: bool = False,
+) -> tuple[str, dict]:
+    """Complete password and authenticator-code login without email OTP."""
+    if not str(password or "").strip() or not str(totp_secret or "").strip():
+        raise ValueError("password and totp_secret are both required")
+
+    _type_any(
+        driver,
+        [
+            "input[type='password']",
+            "input[name='password']",
+            "input[autocomplete='current-password']",
+        ],
+        password,
+        timeout=10,
+    )
+    if not _click_if_present(
+        driver,
+        [
+            "button[type='submit']",
+            "input[type='submit']",
+            "//button[contains(., 'Continue')]",
+            "//button[contains(., 'Log in')]",
+            "//button[contains(., 'Sign in')]",
+        ],
+        timeout=8,
+    ):
+        raise RuntimeError("Codex password login submit control was not found")
+    logger.info("[Codex][Browser] 已提交账号密码，等待身份验证器验证码页")
+
+    classification, page_state = _wait_after_auth_form_submit(
+        driver,
+        "login_password",
+        timeout=timeout,
+    )
+    if classification == "email_otp":
+        logger.info("[Codex][Browser] 密码提交后服务端仍要求邮箱验证码，回退邮箱 OTP 流程")
+        return classification, page_state
+    if classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+        return classification, page_state
+    if classification != "totp_otp":
+        raise RuntimeError(
+            "Codex password login did not reach the authenticator step: "
+            + _oauth_state_for_log(page_state, classification)
+        )
+
+    _clear_otp_inputs(driver)
+    _type_otp(driver, pyotp.TOTP(totp_secret).now())
+    if not _click_if_present(
+        driver,
+        [
+            "button[type='submit']",
+            "input[type='submit']",
+            "//button[contains(., 'Continue')]",
+            "//button[contains(., 'Verify')]",
+        ],
+        timeout=8,
+    ):
+        logger.info("[Codex][Browser] TOTP 页面未找到显式提交按钮，等待自动提交")
+    else:
+        logger.info("[Codex][Browser] 已提交身份验证器动态验证码")
+
+    classification, page_state = _wait_after_auth_form_submit(
+        driver,
+        "totp_otp",
+        timeout=timeout,
+    )
+    if classification == "unknown" and allow_chatgpt_home and _is_chatgpt_home_state(page_state):
+        classification = "chatgpt_home"
+    if classification == "email_otp":
+        logger.info("[Codex][Browser] TOTP 提交后服务端仍要求邮箱验证码，回退邮箱 OTP 流程")
+        return classification, page_state
+    if classification not in (
+        "callback",
+        "phone_input",
+        "phone_otp",
+        "consent_workspace",
+        "chatgpt_home",
+    ):
+        raise RuntimeError(
+            "Codex TOTP login did not reach an authorized step: "
+            + _oauth_state_for_log(page_state, classification)
+        )
+    return classification, page_state
+
+
+def _prepare_oauth_email_login(
+    driver,
+    email: str,
+    max_attempts: int = 4,
+    *,
+    password: str = "",
+    totp_secret: str = "",
+    allow_chatgpt_home: bool = False,
+) -> str:
     """Prepare the OAuth email step and return submitted/email_otp/downstream."""
     last_error: Exception | None = None
     for attempt in range(1, max(1, max_attempts) + 1):
@@ -606,12 +787,29 @@ def _prepare_oauth_email_login(driver, email: str, max_attempts: int = 4) -> str
             _submit_email_step(driver)
             logger.info("[Codex][Browser] 已提交邮箱，确认页面进入邮箱 OTP 或后续步骤")
             classification, page_state = _wait_after_oauth_email_submit(driver, timeout=20)
+            if classification == "email_otp" and password and totp_secret:
+                classification, page_state = _switch_email_otp_to_login_password(driver)
             if classification == "login_password":
-                classification, page_state = _switch_login_password_to_email_otp(driver, timeout=25)
+                if password and totp_secret:
+                    classification, page_state = _submit_password_and_totp_login(
+                        driver,
+                        password,
+                        totp_secret,
+                        timeout=30,
+                        allow_chatgpt_home=allow_chatgpt_home,
+                    )
+                else:
+                    classification, page_state = _switch_login_password_to_email_otp(driver, timeout=25)
             if classification == "email_otp":
                 logger.info("[Codex][Browser] 邮箱提交后已进入验证码页")
                 return "email_otp"
-            if classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+            if classification in (
+                "callback",
+                "phone_input",
+                "phone_otp",
+                "consent_workspace",
+                "chatgpt_home",
+            ):
                 logger.info(
                     "[Codex][Browser] 邮箱提交后已进入后续授权步骤：%s",
                     _oauth_state_for_log(page_state, classification),
@@ -635,10 +833,18 @@ def _prepare_oauth_email_login(driver, email: str, max_attempts: int = 4) -> str
             classification, page_state = _wait_for_oauth_page_state(driver, timeout=15)
             if classification == "login_password":
                 try:
-                    classification, page_state = _switch_login_password_to_email_otp(driver, timeout=25)
+                    if password and totp_secret:
+                        classification, page_state = _submit_password_and_totp_login(
+                            driver,
+                            password,
+                            totp_secret,
+                            timeout=30,
+                        )
+                    else:
+                        classification, page_state = _switch_login_password_to_email_otp(driver, timeout=25)
                 except Exception as password_exc:
                     raise RuntimeError(
-                        "Codex 已进入登录密码页，但切换邮箱验证码登录失败："
+                        "Codex 已进入登录密码页，但登录处理失败："
                         + _oauth_state_for_log(page_state, "login_password")
                     ) from password_exc
             if classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
@@ -693,7 +899,15 @@ def _prepare_oauth_email_login(driver, email: str, max_attempts: int = 4) -> str
     raise RuntimeError(f"Codex 邮箱登录步骤未就绪：{str(last_error)[:180]}")
 
 
-def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None:
+def _fill_email_and_otp(
+    driver,
+    email: str,
+    otp_provider,
+    auth_url: str,
+    *,
+    password: str = "",
+    totp_secret: str = "",
+) -> None:
     _raise_if_codex_cancelled()
     otp_after_ts = time.time()
     logger.info("[Codex][Browser] 打开授权地址")
@@ -722,7 +936,17 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
     # 可能已经处于账号选择/授权页；如果有邮箱输入框则完整登录。
     # 非日本出口时按钮文案/顺序会变，不能按可见文字点“继续”，否则可能误点 Google。
     if landing_classification == "login_password":
-        landing_classification, landing_state = _switch_login_password_to_email_otp(driver, timeout=25)
+        if password and totp_secret:
+            landing_classification, landing_state = _submit_password_and_totp_login(
+                driver,
+                password,
+                totp_secret,
+                timeout=30,
+            )
+            if landing_classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+                return
+        else:
+            landing_classification, landing_state = _switch_login_password_to_email_otp(driver, timeout=25)
         if landing_classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
             return
         if landing_classification != "email_otp":
@@ -732,9 +956,25 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
             )
         email_state = "email_otp"
     elif landing_classification == "email_otp":
+        if password and totp_secret:
+            landing_classification, landing_state = _switch_email_otp_to_login_password(driver)
+            if landing_classification == "login_password":
+                landing_classification, landing_state = _submit_password_and_totp_login(
+                    driver,
+                    password,
+                    totp_secret,
+                    timeout=30,
+                )
+            if landing_classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+                return
         email_state = "email_otp"
     else:
-        email_state = _prepare_oauth_email_login(driver, email)
+        email_state = _prepare_oauth_email_login(
+            driver,
+            email,
+            password=password,
+            totp_secret=totp_secret,
+        )
     if email_state == "downstream":
         return
 
@@ -818,11 +1058,15 @@ def login_existing_chatgpt_account(
     *,
     otp_provider=None,
     session_timeout: int = 120,
+    password: str = "",
+    totp_secret: str = "",
 ) -> dict:
     """Log an existing account into an already-open Roxy driver.
 
     This is the reusable browser-login portion of the Codex retry flow.  The
     caller owns the driver/profile so GCash can continue in the same browser.
+    Password plus TOTP is preferred when both are supplied; email OTP remains
+    the fallback for legacy accounts and server-side step-up challenges.
     """
     from core import roxy_registration
 
@@ -837,6 +1081,8 @@ def login_existing_chatgpt_account(
     _maybe_accept(driver)
 
     classification, page_state = _wait_for_oauth_page_state(driver, timeout=15)
+    if classification == "unknown" and _is_chatgpt_home_state(page_state):
+        classification = "chatgpt_home"
     if classification == "auth_error":
         raise RuntimeError(
             "现有账号登录返回认证错误：" + _oauth_state_for_log(page_state, classification)
@@ -847,13 +1093,38 @@ def login_existing_chatgpt_account(
         )
 
     if classification == "login_password":
-        classification, page_state = _switch_login_password_to_email_otp(
-            driver,
-            timeout=25,
-        )
+        if password and totp_secret:
+            classification, page_state = _submit_password_and_totp_login(
+                driver,
+                password,
+                totp_secret,
+                timeout=30,
+                allow_chatgpt_home=True,
+            )
+        else:
+            classification, page_state = _switch_login_password_to_email_otp(
+                driver,
+                timeout=25,
+            )
     elif classification == "email_login":
-        email_state = _prepare_oauth_email_login(driver, email)
+        email_state = _prepare_oauth_email_login(
+            driver,
+            email,
+            password=password,
+            totp_secret=totp_secret,
+            allow_chatgpt_home=True,
+        )
         classification = "email_otp" if email_state == "email_otp" else "downstream"
+    elif classification == "email_otp" and password and totp_secret:
+        classification, page_state = _switch_email_otp_to_login_password(driver)
+        if classification == "login_password":
+            classification, page_state = _submit_password_and_totp_login(
+                driver,
+                password,
+                totp_secret,
+                timeout=30,
+                allow_chatgpt_home=True,
+            )
 
     if classification == "email_otp":
         _complete_email_otp_with_retry(
@@ -868,6 +1139,7 @@ def login_existing_chatgpt_account(
         "phone_otp",
         "consent_workspace",
         "downstream",
+        "chatgpt_home",
     }:
         raise RuntimeError(
             "现有账号登录页面状态不明确："
@@ -1794,6 +2066,8 @@ def _run_roxy_codex_oauth_once(
     otp_provider=None,
     proxy: str | None = None,
     force: bool = False,
+    password: str = "",
+    totp_secret: str = "",
     existing_driver=None,
     existing_opened=None,
     reuse_existing_profile: bool = False,
@@ -1847,7 +2121,14 @@ def _run_roxy_codex_oauth_once(
         if reuse_existing_profile and clear_existing_state:
             clear_roxy_browser_auth_state(driver)
 
-        _fill_email_and_otp(driver, email, otp_provider, auth_url)
+        _fill_email_and_otp(
+            driver,
+            email,
+            otp_provider,
+            auth_url,
+            password=password,
+            totp_secret=totp_secret,
+        )
         human_delay("api")
         logger.info("[Codex][Browser] 检查是否需要手机号验证")
         _do_phone_verification_if_present(driver)
@@ -1921,6 +2202,8 @@ def run_roxy_codex_oauth(
     otp_provider=None,
     proxy: str | None = None,
     force: bool = False,
+    password: str = "",
+    totp_secret: str = "",
     existing_driver=None,
     existing_opened=None,
     reuse_existing_profile: bool = False,
@@ -1942,6 +2225,8 @@ def run_roxy_codex_oauth(
             otp_provider=otp_provider,
             proxy=proxy,
             force=force,
+            password=password,
+            totp_secret=totp_secret,
             existing_driver=existing_driver,
             existing_opened=existing_opened,
             reuse_existing_profile=reuse_existing_profile,

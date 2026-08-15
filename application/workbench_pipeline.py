@@ -409,9 +409,13 @@ def _persist_chatgpt_credential(
     resolved_email = str(email or (claims.email if claims else "") or "unknown@local.invalid")
     registration = dict(registration or {})
     extra = dict(registration.get("extra") or {})
+    resolved_password = password or str(extra.get("registration_password") or "")
+    totp_secret = str(registration.get("totp_secret") or "").strip()
     extra.update(
         {
             "access_token": token,
+            "totp_secret": totp_secret,
+            "two_factor_enabled": bool(resolved_password.strip() and totp_secret),
             "profile_name": name or (claims.name if claims else ""),
             "credential_subject": claims.subject if claims else "",
             "chatgpt_account_id": claims.account_id if claims else "",
@@ -423,7 +427,7 @@ def _persist_chatgpt_credential(
     account = Account(
         platform="chatgpt",
         email=resolved_email,
-        password=password or str(extra.get("registration_password") or ""),
+        password=resolved_password,
         user_id=(claims.account_id or claims.subject) if claims else "",
         token=token,
         status=AccountStatus.REGISTERED,

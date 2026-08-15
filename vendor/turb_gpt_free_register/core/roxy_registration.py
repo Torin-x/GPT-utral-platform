@@ -21,7 +21,7 @@ import requests
 from config import roxybrowser as _cfg
 from config import proxy as _proxy_cfg
 from config import twofa as _twofa_cfg
-from core.account_export import save_account_data
+from core.account_export import save_account_data, setup_2fa_from_selenium
 from core.browser_traffic import (
     finalize_selenium_traffic_meter,
     install_selenium_low_traffic,
@@ -2399,6 +2399,41 @@ def _is_login_password_page(driver) -> bool:
     return '/log-in/password' in url
 
 
+def _click_signup_password_link_if_present(driver, timeout: int = 15) -> bool:
+    """Switch a new-account email OTP transaction to its password branch."""
+    if not _is_email_verification_page(driver):
+        return False
+    try:
+        clicked = bool(driver.execute_script(r"""
+        const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+          && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+        const link = [...document.querySelectorAll('a[href]')].find(el => {
+          try {
+            return visible(el) && new URL(el.href, location.href).pathname === '/create-account/password';
+          } catch (_) {
+            return false;
+          }
+        });
+        if (!link) return false;
+        link.scrollIntoView({block:'center'});
+        link.click();
+        return true;
+        """))
+    except Exception as exc:
+        logger.info("%s password signup link unavailable: %s", _log_prefix(driver), str(exc)[:120])
+        return False
+    if not clicked:
+        return False
+    end = time.time() + max(1, int(timeout))
+    while time.time() < end:
+        if _is_signup_password_page(driver):
+            return True
+        if not _is_email_verification_page(driver):
+            break
+        time.sleep(0.25)
+    return _is_signup_password_page(driver)
+
+
 def _click_passwordless_signup_if_present(driver) -> dict:
     """
     新版注册/登录流在 password 页可能默认要求密码。
@@ -2487,7 +2522,7 @@ def _click_passwordless_signup_if_present(driver) -> dict:
 
 
 def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str | None:
-    """邮箱提交后兼容 create-account/password。返回本次设置的 OpenAI 账号密码；未遇到密码页返回 None。"""
+    """Prefer a real signup password and fall back to the existing OTP path."""
     end = time.time() + timeout
     last = {}
     while time.time() < end:
@@ -2501,22 +2536,26 @@ def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str
         if not (is_signup_password or is_login_password):
             time.sleep(0.5)
             continue
-        passwordless = _click_passwordless_signup_if_present(driver)
-        if passwordless.get('ok'):
-            logger.info("%s 检测到 password 页，已点击一次性验证码入口：email=%s detail=%s", _log_prefix(driver), email, passwordless)
+        if is_login_password:
+            passwordless = _click_passwordless_signup_if_present(driver)
+            if not passwordless.get('ok'):
+                logger.info(
+                    "%s 当前是登录密码页且没有可用的一次性验证码入口，交给 OTP 阶段：state=%s",
+                    _log_prefix(driver),
+                    last,
+                )
+                return None
+            logger.info(
+                "%s 当前账号无法创建密码，已回退一次性验证码登录：email=%s detail=%s",
+                _log_prefix(driver),
+                email,
+                passwordless,
+            )
             wait_end = time.time() + 20
             while time.time() < wait_end:
-                if _is_email_verification_page(driver):
-                    logger.info("%s 一次性验证码入口已进入邮箱验证码页", _log_prefix(driver))
-                    return None
-                if _has_access_token(driver):
-                    logger.info("%s 一次性验证码入口后已检测到登录态", _log_prefix(driver))
+                if _is_email_verification_page(driver) or _has_access_token(driver):
                     return None
                 time.sleep(0.5)
-            logger.info("%s 已点击一次性验证码入口，未立即检测到 OTP 页，交给后续 OTP 阶段继续处理", _log_prefix(driver))
-            return None
-        if is_login_password:
-            logger.info("%s 当前是登录密码页但未找到一次性验证码入口，跳过密码填写并交给 OTP 阶段：state=%s", _log_prefix(driver), last)
             return None
         password = _registration_password()
         logger.info("%s 检测到 create-account/password，准备设置密码（%s 位）：email=%s", _log_prefix(driver), len(password), email)
@@ -2554,7 +2593,17 @@ def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str
         return {ok:true, reason:'submitted_password'};
         """, password) or {}
         if not result.get('ok'):
-            raise RuntimeError(f"密码页处理失败：{result} state={last}")
+            passwordless = _click_passwordless_signup_if_present(driver)
+            if passwordless.get('ok'):
+                logger.warning(
+                    "%s 注册密码无法提交，已回退一次性验证码：email=%s password_error=%s detail=%s",
+                    _log_prefix(driver),
+                    email,
+                    result,
+                    passwordless,
+                )
+                return None
+            raise RuntimeError(f"密码页处理失败且无法回退一次性验证码：{result} state={last}")
         logger.info("%s 已填写并提交密码页", _log_prefix(driver))
         # 提交密码后通常进入邮箱验证码页，最多等一段时间。
         wait_end = time.time() + 20
@@ -2568,6 +2617,15 @@ def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str
             if not _is_signup_password_page(driver):
                 return password
             time.sleep(0.5)
+        passwordless = _click_passwordless_signup_if_present(driver)
+        if passwordless.get('ok'):
+            logger.warning(
+                "%s 注册密码提交后页面未前进，已回退一次性验证码：email=%s detail=%s",
+                _log_prefix(driver),
+                email,
+                passwordless,
+            )
+            return None
         return password
     logger.info("%s 未检测到密码页，继续后续流程 last=%s", _log_prefix(driver), last)
     return None
@@ -2630,6 +2688,27 @@ def _accept_profile_consents(driver) -> int:
         return 0
 
 
+def _retry_profile_failed_fetch_if_present(driver) -> bool:
+    """Retry the auth error shell before the about-you form has rendered."""
+    try:
+        return bool(driver.execute_script(r"""
+        const body = String(document.body?.innerText || '').toLowerCase();
+        if (!body.includes('failed to fetch')) return false;
+        const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+          && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none'
+          && !el.disabled && String(el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true';
+        const buttons = [...document.querySelectorAll('button,[role="button"],input[type="submit"]')].filter(visible);
+        const retry = buttons.find(el => /try\s*again|retry/.test(String(el.textContent || el.value || '').toLowerCase()))
+          || (buttons.length === 1 ? buttons[0] : null);
+        if (!retry) return false;
+        retry.scrollIntoView({block:'center'});
+        retry.click();
+        return true;
+        """))
+    except Exception:
+        return False
+
+
 def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) -> bool:
     """等待并完成姓名/生日页；若已经登录成功则返回 False，不把它当失败。"""
     end = time.time() + timeout
@@ -2638,6 +2717,7 @@ def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) 
     today = date.today()
     age = today.year - int(y) - ((today.month, today.day) < (int(m), int(d)))
     last_snapshot = {}
+    failed_fetch_retries = 0
     while time.time() < end:
         time.sleep(1)
         if _has_access_token(driver):
@@ -2645,6 +2725,15 @@ def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) 
             return False
         snap = _page_snapshot(driver)
         last_snapshot = snap
+        if failed_fetch_retries < 2 and _retry_profile_failed_fetch_if_present(driver):
+            failed_fetch_retries += 1
+            logger.warning(
+                "%s profile page failed to fetch; clicked retry (%s/2)",
+                _log_prefix(driver),
+                failed_fetch_retries,
+            )
+            time.sleep(2)
+            continue
         if not _is_profile_like(snap):
             logger.info('%s 等待资料页中：url=%s', _log_prefix(driver), snap.get('url'))
             continue
@@ -2779,13 +2868,13 @@ def _submit_profile_and_wait(driver, timeout: int = 45) -> bool:
         requests = int(last_activity.get("requests") or 0)
         if requests == 0 and click_attempt < 3 and time.time() >= next_click_at:
             click_attempt += 1
+            # Install the ChatGPT-only blocklist before the click. The click
+            # can synchronously start the OAuth callback and application shell,
+            # so installing it afterwards leaves a race for large JS bundles.
+            _enable_roxy_post_auth_low_traffic(driver)
             if not _click_if_enabled_submit(driver):
                 next_click_at = time.time() + 1
                 continue
-            # The create_account POST still runs on auth.openai.com.  Prepare
-            # the ChatGPT-only post-auth filter now so the automatic OAuth
-            # callback cannot start downloading the full application shell.
-            _enable_roxy_post_auth_low_traffic(driver)
             logger.info(
                 "%s 已提交资料 attempt=%s mode=%s，等待 create_account 响应",
                 _log_prefix(driver),
@@ -2924,13 +3013,18 @@ def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str 
     _check_manual_stop()
 
     if _is_email_verification_page(driver):
-        next_state = "otp"
+        next_state = "password" if _click_signup_password_link_if_present(driver) else "otp"
         logger.info("[Roxy注册] K12 注册入口已直接恢复到邮箱验证码页")
     elif _is_signup_password_page(driver):
         next_state = "password"
         logger.info("[Roxy注册] K12 注册入口已直接恢复到注册密码页")
     else:
-        next_state = _submit_email_and_wait_next(driver, email, attempts=3)
+        next_state = _submit_email_and_wait_next(
+            driver,
+            email,
+            attempts=3,
+            allow_login_password=True,
+        )
     _check_manual_stop()
 
     openai_password = None if next_state == "otp" else _fill_password_page_if_present(driver, email, timeout=25)
@@ -3343,9 +3437,23 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             fingerprint_summary.get("canvas_hash", "-"),
         )
 
-        if _twofa_cfg.ENABLE_2FA:
-            logger.warning("[Roxy注册] 当前 Roxy 自动化路径暂不执行 2FA 设置，已跳过")
         totp_secret = None
+        if _twofa_cfg.ENABLE_2FA:
+            logger.info("[Roxy注册][2FA] 复用当前指纹、Cookie 和代理出口开通 TOTP")
+            _check_manual_stop()
+            session_user = session_info.get("user")
+            totp_secret = setup_2fa_from_selenium(
+                driver,
+                email,
+                proxy=request_proxy,
+                access_token=access_token,
+                authenticated_email=(
+                    str(session_user.get("email") or "")
+                    if isinstance(session_user, dict)
+                    else ""
+                ),
+            )
+            logger.info("[Roxy注册][2FA] TOTP 已激活")
 
         codex_result = {
             "status": "skipped",
@@ -3362,6 +3470,8 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
                 _check_manual_stop()
                 codex_result = run_roxy_codex_oauth(
                     email,
+                    password=openai_password,
+                    totp_secret=totp_secret or "",
                     reuse_existing_profile=True,
                     existing_driver=driver,
                     existing_opened=opened,
@@ -3399,6 +3509,7 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             "cookies": session_material["cookies"],
             "chatgpt_session_store": session_store_summary,
             "fingerprint_summary": fingerprint_summary,
+            "two_factor_enabled": bool(openai_password and totp_secret),
             "browser_traffic": traffic_summary,
             "proxy_traffic": proxy_traffic_summary,
             "codex": codex_result,

@@ -2942,6 +2942,11 @@ class WorkbenchesService:
                         "validity_status": str(getattr(overview, "validity_status", "") or "unknown"),
                         "plan_state": str(getattr(overview, "plan_state", "") or "unknown"),
                         "plan_name": str(getattr(overview, "plan_name", "") or ""),
+                        "two_factor_enabled": bool(str(model.password or "").strip())
+                        and any(
+                            str(key or "").strip().lower() in {"totp", "totp_secret"}
+                            for key in credential_keys_by_id.get(int(model.id or 0), set())
+                        ),
                         "checked_at": getattr(overview, "checked_at", None),
                         "subscription_check": dict(subscription_check),
                         "trial_eligibility": dict(trial_eligibility),

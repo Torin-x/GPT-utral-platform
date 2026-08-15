@@ -20,6 +20,7 @@ class AccountRecord:
     plan_state: str = "unknown"
     plan_name: str = ""
     display_status: str = "registered"
+    two_factor_enabled: bool = False
     overview: dict = field(default_factory=dict)
     display_summary: dict = field(default_factory=dict)
     credentials: list[dict] = field(default_factory=list)
