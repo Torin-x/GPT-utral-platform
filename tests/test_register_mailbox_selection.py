@@ -80,6 +80,17 @@ def _claimed_mailbox_failure_marker():
         sys.path[:] = original_path
 
 
+def _failure_mailbox_classifier():
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register.bridge_runner import (
+            _registration_failure_mailbox_status,
+        )
+    finally:
+        sys.path[:] = original_path
+    return _registration_failure_mailbox_status
+
+
 def test_prepare_register_inputs_preserves_selected_mailbox_identity():
     prepared = WorkbenchesService()._prepare_inputs(
         "register",
@@ -216,3 +227,48 @@ def test_automatically_claimed_mailbox_moves_to_failed(email, expected_source):
     rows = legacy_db.outlook if expected_source == "outlook" else legacy_db.generic
     assert rows[0]["status"] == "failed"
     assert rows[0]["note"] == "registration failed"
+
+
+def test_claimed_mailbox_can_be_restored_after_pre_otp_failure():
+    mark_failed = _claimed_mailbox_failure_marker()
+    legacy_db = _FakeLegacyDb()
+
+    assert mark_failed(
+        legacy_db,
+        email="selected@icloud.com",
+        status="available",
+        note="proxy failed before OTP",
+    ) is True
+
+    assert legacy_db.generic[0]["status"] == "available"
+    assert legacy_db.generic[0]["used_at"] is None
+    assert legacy_db.generic[0]["note"] == "proxy failed before OTP"
+
+
+@pytest.mark.parametrize(
+    ("driver", "consumed", "error", "expected"),
+    [
+        ("roxy", False, "auth.openai.com HTTP 500", "available"),
+        ("roxy", False, "TimeoutException: script timeout", "available"),
+        ("roxy", True, "TimeoutException: script timeout", "failed"),
+        ("headless", False, "TimeoutException", "failed"),
+        ("roxy", False, "ICloudMailboxError: access_key_invalid", "disabled"),
+        ("roxy", True, "HTTP 400 user_already_exists", "disabled"),
+    ],
+)
+def test_registration_failure_mailbox_status_is_not_task_status(
+    driver,
+    consumed,
+    error,
+    expected,
+):
+    classify = _failure_mailbox_classifier()
+
+    status, note = classify(
+        registration_driver=driver,
+        email_consumed=consumed,
+        error=error,
+    )
+
+    assert status == expected
+    assert note

@@ -161,6 +161,31 @@ def _active_cooldowns(value) -> dict[str, float]:
     return active
 
 
+def _active_claim_scopes(value) -> dict[str, dict]:
+    now = time.time()
+    raw = value if isinstance(value, dict) else {}
+    active: dict[str, dict] = {}
+    for raw_scope, raw_claims in raw.items():
+        scope = str(raw_scope or "").strip()
+        claims = raw_claims if isinstance(raw_claims, dict) else {}
+        try:
+            updated_at_epoch = float(claims.get("updated_at_epoch") or 0.0)
+        except (TypeError, ValueError):
+            updated_at_epoch = 0.0
+        if not scope or updated_at_epoch <= now - 7 * 86400:
+            continue
+        owners = {
+            str(key): str(owner or "")
+            for key, owner in (claims.get("owners") or {}).items()
+            if str(key or "").strip()
+        }
+        active[scope] = {
+            "updated_at_epoch": updated_at_epoch,
+            "owners": owners,
+        }
+    return active
+
+
 def _normalized_cursor_state(value) -> dict:
     raw = value if isinstance(value, dict) else {}
     try:
@@ -174,19 +199,21 @@ def _normalized_cursor_state(value) -> dict:
     return {
         "cursor": cursor,
         "cooldowns": _active_cooldowns(raw.get("cooldowns")),
+        "claim_scopes": _active_claim_scopes(raw.get("claim_scopes")),
         "updated_at_epoch": updated_at_epoch,
     }
 
 
 def _empty_proxy_state() -> dict:
     return {
-        "version": 2,
+        "version": 3,
         # Keep the top-level fields as a backwards-compatible view of the
         # most recently touched pool.  The authoritative values live in
         # ``pools[fingerprint]``.
         "cursor": 0,
         "pool_fingerprint": "",
         "cooldowns": {},
+        "claim_scopes": {},
         "pools": {},
     }
 
@@ -217,10 +244,11 @@ def _load_proxy_state() -> dict:
 
     active = pools.get(active_fingerprint, _normalized_cursor_state({}))
     return {
-        "version": 2,
+        "version": 3,
         "cursor": active["cursor"],
         "pool_fingerprint": active_fingerprint,
         "cooldowns": active["cooldowns"],
+        "claim_scopes": active["claim_scopes"],
         "pools": pools,
     }
 
@@ -235,10 +263,11 @@ def _set_state_for_pool(document: dict, fingerprint: str, state: dict) -> None:
     normalized["updated_at_epoch"] = time.time()
     pools = document.setdefault("pools", {})
     pools[fingerprint] = normalized
-    document["version"] = 2
+    document["version"] = 3
     document["pool_fingerprint"] = fingerprint
     document["cursor"] = normalized["cursor"]
     document["cooldowns"] = normalized["cooldowns"]
+    document["claim_scopes"] = normalized["claim_scopes"]
 
 
 @contextmanager
@@ -298,10 +327,11 @@ def _save_proxy_state(state: dict) -> None:
     active_fingerprint = str(state.get("pool_fingerprint") or "").strip()
     active = pools.get(active_fingerprint, _normalized_cursor_state({}))
     payload = {
-        "version": 2,
+        "version": 3,
         "cursor": active["cursor"],
         "pool_fingerprint": active_fingerprint,
         "cooldowns": active["cooldowns"],
+        "claim_scopes": active["claim_scopes"],
         "pools": pools,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -319,7 +349,12 @@ def _save_proxy_state(state: dict) -> None:
             pass
 
 
-def pick_proxy(exclude: set[str] | None = None) -> str:
+def pick_proxy(
+    exclude: set[str] | None = None,
+    *,
+    allocation_scope: str = "",
+    allocation_owner: str = "",
+) -> str:
     """Atomically claim the next available proxy across restarts.
 
     ``exclude`` is request-local, while ``cooldown_proxy`` persists temporary
@@ -334,22 +369,41 @@ def pick_proxy(exclude: set[str] | None = None) -> str:
         if str(value or "").strip()
     }
     fingerprint = _pool_fingerprint(pool)
+    scope = str(allocation_scope or "").strip()
+    owner = str(allocation_owner or "").strip()
     with _PROXY_LOCK:
         with _proxy_state_process_lock():
             document = _load_proxy_state()
             state = _state_for_pool(document, fingerprint)
             cooldowns = _active_cooldowns(state.get("cooldowns"))
+            claim_scopes = _active_claim_scopes(state.get("claim_scopes"))
+            claimed = set(
+                (claim_scopes.get(scope) or {}).get("owners") or {}
+            ) if scope else set()
             start = state["cursor"] % len(pool)
             index = None
             for offset in range(len(pool)):
                 candidate_index = (start + offset) % len(pool)
                 candidate = pool[candidate_index]
-                if candidate in excluded or _proxy_key(candidate) in cooldowns:
+                candidate_key = _proxy_key(candidate)
+                if (
+                    candidate in excluded
+                    or candidate_key in cooldowns
+                    or candidate_key in claimed
+                ):
                     continue
                 index = candidate_index
                 state["cursor"] += offset + 1
+                if scope:
+                    scope_claims = claim_scopes.setdefault(
+                        scope,
+                        {"updated_at_epoch": time.time(), "owners": {}},
+                    )
+                    scope_claims["updated_at_epoch"] = time.time()
+                    scope_claims["owners"][candidate_key] = owner
                 break
             state["cooldowns"] = cooldowns
+            state["claim_scopes"] = claim_scopes
             _set_state_for_pool(document, fingerprint, state)
             _save_proxy_state(document)
     if index is None:
@@ -357,7 +411,7 @@ def pick_proxy(exclude: set[str] | None = None) -> str:
             "[代理池] 当前没有未排除且未冷却的注册代理：pool=%s exclude=%s cooldown=%s",
             len(pool),
             len(excluded),
-            len(cooldowns),
+            len(cooldowns) + len(claimed),
         )
         return ""
     proxy = pool[index]

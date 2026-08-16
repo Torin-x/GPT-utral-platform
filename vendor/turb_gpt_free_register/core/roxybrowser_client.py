@@ -261,6 +261,57 @@ class RoxyBrowserClient:
         except Exception as exc:
             return False, f"{type(exc).__name__}: {exc}"
 
+    def detect_proxy_latency(
+        self,
+        proxy_url: str,
+        *,
+        timeout: float = 25.0,
+    ) -> dict:
+        """Run Roxy's own roxynet-backed proxy detection without opening a browser."""
+        workspace_id = _workspace_id_value()
+        if not workspace_id:
+            raise RuntimeError("Roxy workspaceId is empty")
+
+        body = {
+            "workspaceId": workspace_id,
+            **_proxy_url_to_roxy_info(proxy_url),
+        }
+        request_timeout = max(5.0, min(60.0, float(timeout or 25.0)))
+        started = time.perf_counter()
+        try:
+            response = self.http.request(
+                "POST",
+                _join_url(self.api_base, "/proxy/detect"),
+                json=body,
+                timeout=request_timeout,
+            )
+            elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+            try:
+                payload = response.json()
+            except Exception:
+                payload = {}
+            data = payload.get("data") if isinstance(payload, dict) else None
+            code = payload.get("code") if isinstance(payload, dict) else None
+            check_status = data.get("checkStatus") if isinstance(data, dict) else None
+            reachable = (
+                200 <= response.status_code < 300
+                and code in (None, 0, 200, "0", "200")
+                and check_status in (1, "1")
+            )
+            return {
+                "reachable": reachable,
+                "latency_ms": elapsed_ms,
+                "check_status": check_status,
+                "error_type": "" if reachable else "RoxyProxyDetectionError",
+            }
+        except Exception as exc:
+            return {
+                "reachable": False,
+                "latency_ms": round((time.perf_counter() - started) * 1000, 1),
+                "check_status": None,
+                "error_type": type(exc).__name__,
+            }
+
     @staticmethod
     def _extract_workspace_items(payload: dict) -> list[dict]:
         """解析 /browser/workspace：团队 rows + project_details 项目列表；兼容递归兜底。"""

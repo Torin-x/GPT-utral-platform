@@ -3987,9 +3987,12 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
         </div>
       </div> : null}
       {!compact && subscriptionMessage ? <div className="border-b border-[var(--border)] px-4 py-2 text-xs text-[var(--text-secondary)]">{subscriptionMessage}</div> : null}
-      <div className="overflow-x-auto">
+      <div className={cn(
+        'overflow-x-auto',
+        !compact && moduleKey === 'paypal' && 'max-h-[min(60vh,42rem)] overflow-y-auto overscroll-contain',
+      )}>
         <table className={cn('w-full text-xs', moduleKey === 'kakao' ? 'min-w-[960px]' : 'min-w-[1050px]')}>
-          <thead>
+          <thead className={cn(!compact && moduleKey === 'paypal' && 'sticky top-0 z-20')}>
             <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]">
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">#</th>
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{text(language, '账号', 'Account')}</th>

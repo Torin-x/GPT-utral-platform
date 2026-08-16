@@ -1088,6 +1088,106 @@ def test_roxy_proxy_parser_keeps_socks5_category():
     assert info["proxyCategory"] == "SOCKS5"
 
 
+def test_roxy_proxy_latency_uses_detect_endpoint_without_opening_browser(monkeypatch):
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    monkeypatch.setattr(client_module._cfg, "ROXY_WORKSPACE_ID", "138324")
+    client = client_module.RoxyBrowserClient(api_base="http://127.0.0.1:50000")
+    requests = []
+
+    class Response:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"code": 0, "data": {"checkStatus": 1, "lastIp": "203.0.113.7"}}
+
+    def fake_request(method, url, **kwargs):
+        requests.append((method, url, kwargs))
+        return Response()
+
+    monkeypatch.setattr(client.http, "request", fake_request)
+    monkeypatch.setattr(
+        client,
+        "open_profile",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("latency detection must not open a browser")
+        ),
+    )
+    times = iter([10.0, 10.125])
+    monkeypatch.setattr(client_module.time, "perf_counter", lambda: next(times))
+
+    result = client.detect_proxy_latency(
+        "http://proxy-user:proxy-secret@proxy.example:10000",
+        timeout=25,
+    )
+
+    assert result == {
+        "reachable": True,
+        "latency_ms": 125.0,
+        "check_status": 1,
+        "error_type": "",
+    }
+    assert len(requests) == 1
+    method, url, kwargs = requests[0]
+    assert method == "POST"
+    assert url == "http://127.0.0.1:50000/proxy/detect"
+    assert kwargs["timeout"] == 25.0
+    assert kwargs["json"] == {
+        "workspaceId": 138324,
+        "moduleId": 0,
+        "proxyMethod": "custom",
+        "proxyCategory": "HTTP",
+        "ipType": "IPV4",
+        "protocol": "HTTP",
+        "host": "proxy.example",
+        "port": "10000",
+        "proxyUserName": "proxy-user",
+        "proxyPassword": "proxy-secret",
+        "checkChannel": "IPRust.io",
+    }
+    assert "proxy-secret" not in repr(result)
+
+
+def test_roxy_proxy_latency_reports_roxy_detection_failure(monkeypatch):
+    original_path = list(sys.path)
+    try:
+        from vendor.turb_gpt_free_register import bridge_runner
+        sys.path.insert(0, str(bridge_runner.ROOT))
+        from vendor.turb_gpt_free_register.core import roxybrowser_client as client_module
+    finally:
+        sys.path[:] = original_path
+
+    monkeypatch.setattr(client_module._cfg, "ROXY_WORKSPACE_ID", "138324")
+    client = client_module.RoxyBrowserClient(api_base="http://127.0.0.1:50000")
+
+    class Response:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"code": 101, "msg": "proxy detection failed", "data": None}
+
+    monkeypatch.setattr(client.http, "request", lambda *_args, **_kwargs: Response())
+    times = iter([20.0, 41.0])
+    monkeypatch.setattr(client_module.time, "perf_counter", lambda: next(times))
+
+    assert client.detect_proxy_latency(
+        "http://proxy-user:proxy-secret@proxy.example:10000"
+    ) == {
+        "reachable": False,
+        "latency_ms": 21000.0,
+        "check_status": None,
+        "error_type": "RoxyProxyDetectionError",
+    }
+
+
 def test_roxy_profile_payload_enables_random_fingerprint(monkeypatch):
     original_path = list(sys.path)
     try:

@@ -163,6 +163,10 @@ def _should_disable_failed_registration_email(error: object) -> bool:
         "invalid_grant",
         "aadsts70000",
         "aadsts700082",
+        "access_key_invalid",
+        "mailbox order invalid",
+        "user_already_exists",
+        "an account already exists for this email address",
         "刷新令牌无效",
         "刷新令牌已过期",
         "邮箱提交后进入登录密码页",
@@ -175,23 +179,32 @@ def _should_disable_failed_registration_email(error: object) -> bool:
     ))
 
 
-def _failed_email_release_status(error: object) -> str:
+def _failed_email_release_status(
+    error: object,
+    email_consumed: bool | None = None,
+) -> str:
     """Return the pool status after a failed registration attempt."""
     if _should_disable_failed_registration_email(error):
         return "disabled"
+    if email_consumed is False:
+        return "available"
     # Any failed registration leaves the mailbox out of automatic selection.
     # This prevents the lowest-id row from being claimed repeatedly by the
     # next worker. Operators can review it and restore it to available later.
     return "failed"
 
 
-def _release_failed_email(email: str | None, error: object) -> None:
+def _release_failed_email(
+    email: str | None,
+    error: object,
+    email_consumed: bool | None = None,
+) -> None:
     if not email or db.get_account_by_email(str(email)):
         return
     try:
         from core.email_provider import release_email
 
-        status = _failed_email_release_status(error)
+        status = _failed_email_release_status(error, email_consumed)
         note_prefix = {
             "disabled": "自动停用",
             "failed": "注册失败，已移出自动队列",
@@ -354,7 +367,15 @@ def _run_one_job(job_id: int, log_file: str) -> None:
                     error=str(err)[:500],
                     completed_at=datetime.now().isoformat(timespec="seconds"),
                 )
-                _release_failed_email(result_email or email, err)
+                _release_failed_email(
+                    result_email or email,
+                    err,
+                    (
+                        bool(result.get("email_consumed"))
+                        if "email_consumed" in result
+                        else None
+                    ),
+                )
                 log_logger.error(f"[Job {job_id}] 失败: {err}")
     except StopRequested as exc:
         log_logger.warning(f"[Job {job_id}] 已停止: {exc}")
@@ -365,7 +386,11 @@ def _run_one_job(job_id: int, log_file: str) -> None:
             completed_at=datetime.now().isoformat(timespec="seconds"),
         )
     except Exception as exc:
-        _release_failed_email(locals().get("email"), f"{type(exc).__name__}: {exc}")
+        _release_failed_email(
+            locals().get("email"),
+            f"{type(exc).__name__}: {exc}",
+            getattr(exc, "email_consumed", None),
+        )
         if is_stop_requested(job_id):
             log_logger.warning(f"[Job {job_id}] 停止中捕获异常，按停止处理: {type(exc).__name__}: {exc}")
             db.update_job(

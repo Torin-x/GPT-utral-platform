@@ -644,10 +644,12 @@ def test_auto_register_extracts_before_next_account_gets_slot(monkeypatch):
 
     repository, run, stored = _seed_run("pix", "auto_register", 2)
     operations: list[tuple[str, int]] = []
+    registration_configs: list[dict] = []
 
-    def fake_bridge(operation, *, run_item_id, **_kwargs):
+    def fake_bridge(operation, *, run_item_id, config, **_kwargs):
         operations.append((operation, run_item_id))
         if operation == "register.headless":
+            registration_configs.append(dict(config))
             return {
                 "ok": True,
                 "registration": {
@@ -683,6 +685,14 @@ def test_auto_register_extracts_before_next_account_gets_slot(monkeypatch):
         ("pix.extract", first_id),
         ("register.headless", second_id),
         ("pix.extract", second_id),
+    ]
+    assert [item["_registration_proxy_scope"] for item in registration_configs] == [
+        run.id,
+        run.id,
+    ]
+    assert [item["_registration_proxy_owner"] for item in registration_configs] == [
+        str(first_id),
+        str(second_id),
     ]
     assert logger.finished == "succeeded"
 

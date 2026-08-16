@@ -3902,6 +3902,9 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     "initial_start_count": registration_initial_start_count,
                 },
             )
+        registration_config = dict(config)
+        registration_config["_registration_proxy_scope"] = run_id
+        registration_config["_registration_proxy_owner"] = str(item_id)
         registration_result = legacy_engine_bridge.run(
             registration_operation,
             run_item_id=item_id,
@@ -3918,7 +3921,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     _credential_from_payload(item).get("mailbox_id") or 0
                 ),
             },
-            config=config,
+            config=registration_config,
             on_event=lambda event: _handle_bridge_event(repository, item_id, logger, event),
             should_cancel=logger.is_cancel_requested,
             timeout=_bridge_timeout(config),

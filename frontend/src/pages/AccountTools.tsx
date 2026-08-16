@@ -1496,7 +1496,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         method: 'POST',
         body: JSON.stringify({ email, source: item?.source || 'outlook', status }),
       })
-      addActivity(text(language, `${email} 已更新为${status === 'available' ? '未使用' : status === 'used' ? '已使用' : status === 'failed' ? '失败' : '已停用'}`, `${email} updated to ${status}`), 'success')
+      addActivity(text(language, `${email} 已更新为${status === 'available' ? '未使用' : status === 'used' ? '已使用' : status === 'failed' ? '待复核' : '已停用'}`, `${email} updated to ${status}`), 'success')
       await loadAccounts({ quiet: true })
     } catch (error) {
       addActivity(errorMessage(error), 'danger')
@@ -1555,7 +1555,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       : bulkMailStatus === 'used'
         ? text(language, '已使用', 'Used')
         : bulkMailStatus === 'failed'
-          ? text(language, '失败', 'Failed')
+          ? text(language, '待复核', 'Needs review')
           : text(language, '已停用', 'Disabled')
     const confirmed = window.confirm(text(
       language,
@@ -1882,7 +1882,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button type="button" variant="outline" size="sm" onClick={toggleVisible} disabled={directoryItems.length === 0 || Boolean(busyAction)}>{allVisibleSelected ? text(language, '取消当前页', 'Clear page') : text(language, '选择当前页', 'Select page')}</Button>
-            <select value={bulkMailStatus} onChange={(event) => setBulkMailStatus(event.target.value as Exclude<MailStatus, 'all'>)} disabled={Boolean(busyAction)} className="control-surface h-8 min-w-28 text-xs" aria-label={text(language, '选中邮箱的目标状态', 'Target status for selected mailboxes')}><option value="available">{text(language, '未使用', 'Available')}</option><option value="used">{text(language, '已使用', 'Used')}</option><option value="failed">{text(language, '失败', 'Failed')}</option><option value="disabled">{text(language, '已停用', 'Disabled')}</option></select>
+            <select value={bulkMailStatus} onChange={(event) => setBulkMailStatus(event.target.value as Exclude<MailStatus, 'all'>)} disabled={Boolean(busyAction)} className="control-surface h-8 min-w-28 text-xs" aria-label={text(language, '选中邮箱的目标状态', 'Target status for selected mailboxes')}><option value="available">{text(language, '未使用', 'Available')}</option><option value="used">{text(language, '已使用', 'Used')}</option><option value="failed">{text(language, '待复核', 'Needs review')}</option><option value="disabled">{text(language, '已停用', 'Disabled')}</option></select>
             <Button type="button" size="sm" onClick={updateSelectedMailboxStatus} disabled={selectedMailboxItems.length === 0 || Boolean(busyAction)}>{busyAction === 'mail-status-selected' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <CheckCircle2 className="mr-1.5 h-4 w-4" />}{text(language, `修改状态 (${selectedMailboxItems.length})`, `Update status (${selectedMailboxItems.length})`)}</Button>
             <Button type="button" variant="destructive" size="sm" onClick={() => deleteMailboxes(selectedMailboxItems)} disabled={selectedMailboxItems.length === 0 || Boolean(busyAction)}>{busyAction === 'mail-delete-selected' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Trash2 className="mr-1.5 h-4 w-4" />}{text(language, `删除选中 (${selectedMailboxItems.length})`, `Delete selected (${selectedMailboxItems.length})`)}</Button>
             <Button type="button" variant="outline" size="sm" onClick={() => loadAccounts()} disabled={loading || Boolean(busyAction)}><RefreshCw className={cn('mr-1.5 h-4 w-4', loading && 'animate-spin')} />{text(language, '刷新库存', 'Refresh inventory')}</Button>
@@ -1893,7 +1893,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
             ['all', text(language, '全部', 'All'), summary.total ?? 0],
             ['available', text(language, '未使用', 'Available'), summary.available ?? 0],
             ['used', text(language, '已使用', 'Used'), summary.used ?? 0],
-            ['failed', text(language, '失败', 'Failed'), summary.failed ?? 0],
+            ['failed', text(language, '待复核', 'Needs review'), summary.failed ?? 0],
             ['disabled', text(language, '已停用', 'Disabled'), summary.disabled ?? 0],
           ] as const).map(([value, label, count]) => <button key={value} type="button" onClick={() => { setPage(1); setSelected(new Set()); setMailStatus(value) }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', mailStatus === value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{label} {count}</button>)}
         </div>
@@ -1909,7 +1909,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
             <tbody>{directoryItems.map((item) => {
               const key = mailboxItemKey(item)
               const deleting = busyAction === `mail-delete-${key}`
-              return <tr key={key} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-hover)]"><td className="px-5 py-3.5"><input type="checkbox" checked={selected.has(key)} onChange={() => toggleOne(key)} aria-label={text(language, `选择 ${item.email}`, `Select ${item.email}`)} /></td><td className="px-5 py-3.5 font-medium text-[var(--text-primary)]">{item.email}</td><td className="px-5 py-3.5"><Badge variant="secondary">{item.source === 'icloud' ? 'iCloud' : item.source === 'generic_api' ? text(language, '通用 API', 'Generic API') : 'Outlook'}</Badge></td><td className="px-5 py-3.5"><select value={String(item.status || 'available')} disabled={Boolean(busyAction)} onChange={(event) => updateMailboxStatus(item, event.target.value as Exclude<MailStatus, 'all'>)} className="control-surface h-9 min-w-28 text-sm"><option value="available">{text(language, '未使用', 'Available')}</option><option value="used">{text(language, '已使用', 'Used')}</option><option value="failed">{text(language, '失败', 'Failed')}</option><option value="disabled">{text(language, '已停用', 'Disabled')}</option></select></td><td className="px-5 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(item.imported_at)}</td><td className="px-5 py-3.5 text-right"><Button type="button" variant="ghost" size="sm" className="text-red-600 hover:text-red-700" onClick={() => deleteMailboxes([item])} disabled={Boolean(busyAction)}>{deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}<span className="sr-only">{text(language, `删除 ${item.email}`, `Delete ${item.email}`)}</span></Button></td></tr>
+              return <tr key={key} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-hover)]"><td className="px-5 py-3.5"><input type="checkbox" checked={selected.has(key)} onChange={() => toggleOne(key)} aria-label={text(language, `选择 ${item.email}`, `Select ${item.email}`)} /></td><td className="px-5 py-3.5 font-medium text-[var(--text-primary)]">{item.email}</td><td className="px-5 py-3.5"><Badge variant="secondary">{item.source === 'icloud' ? 'iCloud' : item.source === 'generic_api' ? text(language, '通用 API', 'Generic API') : 'Outlook'}</Badge></td><td className="px-5 py-3.5"><select value={String(item.status || 'available')} disabled={Boolean(busyAction)} onChange={(event) => updateMailboxStatus(item, event.target.value as Exclude<MailStatus, 'all'>)} className="control-surface h-9 min-w-28 text-sm"><option value="available">{text(language, '未使用', 'Available')}</option><option value="used">{text(language, '已使用', 'Used')}</option><option value="failed">{text(language, '待复核', 'Needs review')}</option><option value="disabled">{text(language, '已停用', 'Disabled')}</option></select></td><td className="px-5 py-3.5 font-mono text-xs text-[var(--text-muted)]">{formatTime(item.imported_at)}</td><td className="px-5 py-3.5 text-right"><Button type="button" variant="ghost" size="sm" className="text-red-600 hover:text-red-700" onClick={() => deleteMailboxes([item])} disabled={Boolean(busyAction)}>{deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}<span className="sr-only">{text(language, `删除 ${item.email}`, `Delete ${item.email}`)}</span></Button></td></tr>
             })}</tbody>
           </table>
         )}

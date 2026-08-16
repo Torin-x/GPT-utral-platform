@@ -63,6 +63,17 @@ def safe_message(value: Any) -> str:
     return PROXY_SECRET_RE.sub(lambda m: f"{m.group('scheme')}://***:***@", text)[:4000]
 
 
+def _probe_roxy_proxy_latency(
+    proxy_url: str,
+    *,
+    timeout: float = 25.0,
+) -> dict[str, Any]:
+    """Measure one real Roxy/roxynet proxy detection without opening a profile."""
+    from core.roxybrowser_client import RoxyBrowserClient
+
+    return RoxyBrowserClient().detect_proxy_latency(proxy_url, timeout=timeout)
+
+
 def _is_icloud_pool_row(value: Any) -> bool:
     row = dict(value) if isinstance(value, dict) else {}
     provider = str(row.get("provider_type") or row.get("provider") or "").strip().lower()
@@ -159,8 +170,9 @@ def _mark_claimed_mailbox_failed(
     source: str = "",
     mailbox_id: int = 0,
     note: str,
+    status: str = "failed",
 ) -> bool:
-    """Move an explicitly selected or automatically claimed mailbox to failed."""
+    """Update a claimed mailbox after registration failed."""
 
     normalized_email = str(email or "").strip()
     normalized_source = str(source or "").strip().lower()
@@ -186,15 +198,50 @@ def _mark_claimed_mailbox_failed(
             normalized_source = "icloud" if _is_icloud_pool_row(generic_row) else "generic_api"
             target_id = int(generic_row.get("id") or 0)
 
+    normalized_status = str(status or "failed").strip().lower()
+    if normalized_status not in {"available", "failed", "disabled"}:
+        raise ValueError(f"unsupported failed-mailbox status: {normalized_status}")
+
     _update_selected_mailbox(
         legacy_db,
         source=normalized_source,
         mailbox_id=target_id,
         email=normalized_email,
-        status="failed",
+        status=normalized_status,
         note=note,
     )
     return True
+
+
+def _registration_failure_mailbox_status(
+    *,
+    registration_driver: str,
+    email_consumed: bool,
+    error: object,
+) -> tuple[str, str]:
+    """Classify mailbox state separately from the failed registration task."""
+
+    error_text = str(error or "").lower()
+    permanently_unusable_markers = (
+        "access_key_invalid",
+        "mailbox order invalid",
+        "token_invalidated",
+        "token_revoked",
+        "registrationtokeninvalidatederror",
+        "outlookcredentialerror",
+        "invalid_grant",
+        "aadsts70000",
+        "aadsts700082",
+        "user_already_exists",
+        "an account already exists for this email address",
+        "auth.openai.com/log-in/password",
+        "/log-in/password",
+    )
+    if any(marker in error_text for marker in permanently_unusable_markers):
+        return "disabled", "邮箱凭据无效或已存在账号，已自动停用"
+    if str(registration_driver or "").strip().lower() == "roxy" and not email_consumed:
+        return "available", "注册失败发生在验证码通过前，已自动恢复可用"
+    return "failed", "注册失败且邮箱已进入认证流程，转入待复核"
 
 
 def _apply_generic_record_metadata(legacy_db: Any, records: list[dict[str, Any]]) -> None:
@@ -2849,6 +2896,80 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     headless_registration._cfg.HEADLESS_BROWSER_AUTH_TIMEOUT = auth_timeout
     email_config.OTP_MAX_WAIT = otp_timeout
 
+    explicit_registration_proxy = str(data.get("proxy") or "").strip()
+    from config import proxy as proxy_config
+
+    preselected_registration_proxy = ""
+    account_proxy_history: set[str] = set()
+    proxy_scope = str(config.get("_registration_proxy_scope") or "").strip()
+    proxy_owner = str(
+        config.get("_registration_proxy_owner") or request.get("run_item_id") or ""
+    ).strip()
+    if registration_driver == "roxy":
+        pool_size = len(getattr(proxy_config, "PROXY_POOL", []) or [])
+        configured_probe_nodes = config.get("registration_proxy_probe_nodes")
+        probe_nodes = 1 if explicit_registration_proxy else (
+            max(1, min(pool_size, int(configured_probe_nodes)))
+            if configured_probe_nodes not in (None, "")
+            else max(1, pool_size)
+        )
+        probe_timeout = max(
+            5.0,
+            min(60.0, float(config.get("registration_proxy_probe_timeout") or 25.0)),
+        )
+        last_probe: dict[str, Any] = {}
+        for probe_index in range(1, probe_nodes + 1):
+            candidate = explicit_registration_proxy or proxy_config.pick_proxy(
+                exclude=account_proxy_history,
+                allocation_scope=proxy_scope,
+                allocation_owner=proxy_owner,
+            )
+            if not candidate:
+                break
+            account_proxy_history.add(candidate)
+            emit(
+                "progress",
+                stage="registration_proxy_latency",
+                message="正在通过 Roxy 真实链路检测代理延迟",
+                data={"probe": probe_index, "probes": probe_nodes},
+            )
+            last_probe = _probe_roxy_proxy_latency(
+                candidate,
+                timeout=probe_timeout,
+            )
+            if last_probe.get("reachable"):
+                preselected_registration_proxy = candidate
+                emit(
+                    "progress",
+                    stage="registration_proxy_ready",
+                    message="Roxy 代理链路可达，准备领取邮箱",
+                    data={
+                        "probe": probe_index,
+                        "probes": probe_nodes,
+                        "latency_ms": last_probe.get("latency_ms"),
+                    },
+                )
+                break
+            emit(
+                "progress",
+                stage="registration_proxy_retrying",
+                message="Roxy 代理链路检测失败，尚未领取邮箱，正在更换节点",
+                data={
+                    "probe": probe_index,
+                    "probes": probe_nodes,
+                    "latency_ms": last_probe.get("latency_ms"),
+                    "error_type": last_probe.get("error_type"),
+                },
+            )
+            if explicit_registration_proxy:
+                break
+        if not preselected_registration_proxy:
+            raise RuntimeError(
+                "Roxy 真实代理链路未找到可用节点，尚未领取邮箱："
+                f"attempted={len(account_proxy_history)} "
+                f"error_type={last_probe.get('error_type') or 'RoxyProxyDetectionError'}"
+            )
+
     def failure_artifacts(page, email_value: str) -> dict[str, str]:
         folder = runtime / "artifacts" / "headless_failures"
         folder.mkdir(parents=True, exist_ok=True)
@@ -2929,13 +3050,11 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         birthday = birthday or acquired_birthday
         emit("progress", stage="registration_material_ready", message="注册邮箱材料已就绪")
     name, birthday = _resolve_registration_identity(name, birthday)
-    explicit_registration_proxy = str(data.get("proxy") or "").strip()
-    from config import proxy as proxy_config
-
     retry_value = config.get("max_retries")
     retry_count = 2 if retry_value in (None, "") else max(0, int(retry_value))
     attempts = 1 if explicit_registration_proxy else retry_count + 1
     result: dict[str, Any] = {}
+    roxy_email_consumed = False
     for attempt in range(1, attempts + 1):
         emit(
             "progress",
@@ -2949,8 +3068,16 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         # same picker.  Consequently concurrent attempts 1..6 consume entries
         # 1..6 and the first retry consumes entry 7 rather than reusing 1.
         resolved_registration_proxy = (
-            explicit_registration_proxy or proxy_config.pick_proxy()
+            explicit_registration_proxy
+            or (preselected_registration_proxy if attempt == 1 else "")
+            or proxy_config.pick_proxy(
+                exclude=account_proxy_history,
+                allocation_scope=proxy_scope,
+                allocation_owner=proxy_owner,
+            )
         )
+        if resolved_registration_proxy:
+            account_proxy_history.add(resolved_registration_proxy)
         if (
             not resolved_registration_proxy
             and not explicit_registration_proxy
@@ -2983,6 +3110,12 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
                         birthday=birthday,
                         proxy=resolved_registration_proxy or None,
                         release_email_on_failure=False,
+                        excluded_proxies=account_proxy_history,
+                        proxy_scope=proxy_scope,
+                        proxy_owner=proxy_owner,
+                    )
+                    roxy_email_consumed = bool(
+                        roxy_email_consumed or result.get("email_consumed", False)
                     )
             elif cloak_registration is not None:
                 reporter.transition("cloak_browser_starting", "正在启动 Cloak 随机指纹浏览器")
@@ -3004,13 +3137,24 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             from core import db as legacy_db
 
+            exception_consumed = getattr(exc, "email_consumed", None)
+            if exception_consumed is not None:
+                roxy_email_consumed = bool(
+                    roxy_email_consumed or exception_consumed
+                )
+            mailbox_status, mailbox_note = _registration_failure_mailbox_status(
+                registration_driver=registration_driver,
+                email_consumed=roxy_email_consumed,
+                error=exc,
+            )
             with legacy_email_pool_lock(runtime):
                 _mark_claimed_mailbox_failed(
                     legacy_db,
                     email=email,
                     source=mailbox_source if selected_mailbox_claimed else "",
                     mailbox_id=mailbox_id if selected_mailbox_claimed else 0,
-                    note=f"注册失败，已移出自动队列: {str(exc)[:180]}",
+                    status=mailbox_status,
+                    note=f"{mailbox_note}: {str(exc)[:180]}",
                 )
             raise
         finally:
@@ -3029,13 +3173,19 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     if not result.get("success"):
         from core import db as legacy_db
 
+        mailbox_status, mailbox_note = _registration_failure_mailbox_status(
+            registration_driver=registration_driver,
+            email_consumed=roxy_email_consumed,
+            error=result.get("error"),
+        )
         with legacy_email_pool_lock(runtime):
             _mark_claimed_mailbox_failed(
                 legacy_db,
                 email=email,
                 source=mailbox_source if selected_mailbox_claimed else "",
                 mailbox_id=mailbox_id if selected_mailbox_claimed else 0,
-                note=f"注册失败，已移出自动队列: {str(result.get('error') or '')[:180]}",
+                status=mailbox_status,
+                note=f"{mailbox_note}: {str(result.get('error') or '')[:180]}",
             )
         raise RuntimeError(str(result.get("error") or "registration failed"))
     headless_registration._browser_session = original_browser_session

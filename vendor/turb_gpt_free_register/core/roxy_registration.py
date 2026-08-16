@@ -3194,6 +3194,20 @@ def _check_manual_stop() -> None:
         return
 
 
+def _finish_verified_email_signup(
+    driver,
+    email: str,
+    password: str | None,
+) -> str | None:
+    """Finish signup while preserving that email OTP already succeeded."""
+
+    try:
+        return _finish_signup_password_after_otp(driver, email, password)
+    except Exception as exc:
+        exc.email_consumed = True
+        raise
+
+
 def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str | None:
     otp_after_ts = time.time()
     entry_mode = _roxy_signup_entry_mode()
@@ -3245,7 +3259,7 @@ def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str 
                 resend = _click_resend_email_otp(driver, timeout=25)
                 if resend.get("reason") == "verification_already_completed":
                     logger.info("[Roxy注册][OTP] 重发前检测到验证码已通过，继续资料页")
-                    return _finish_signup_password_after_otp(
+                    return _finish_verified_email_signup(
                         driver, email, openai_password
                     )
                 human_delay("api")
@@ -3269,7 +3283,7 @@ def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str 
         else:
             logger.info("[Roxy注册][OTP] 页面自动提交后的状态：%s", outcome)
         if outcome == "accepted":
-            return _finish_signup_password_after_otp(
+            return _finish_verified_email_signup(
                 driver, email, openai_password
             )
         if outcome == "challenge":
@@ -3291,7 +3305,7 @@ def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str 
                         pass
                     outcome = _wait_after_email_otp_submit(driver, timeout=10)
                 if outcome == "accepted":
-                    return _finish_signup_password_after_otp(
+                    return _finish_verified_email_signup(
                         driver, email, openai_password
                     )
             raise RoxyChallengeError("email-otp/validate 返回 Cloudflare HTML 挑战页")
@@ -3311,7 +3325,7 @@ def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str 
         resend = _click_resend_email_otp(driver, timeout=25)
         if resend.get("reason") == "verification_already_completed":
             logger.info("[Roxy注册][OTP] 重发期间页面已进入下一阶段，继续资料页")
-            return _finish_signup_password_after_otp(
+            return _finish_verified_email_signup(
                 driver, email, openai_password
             )
         human_delay("api")
@@ -3755,17 +3769,30 @@ def _run_roxy_registration_once(
             "codex": codex_result,
             "error": None if codex_ok else f"Codex 未完成: {codex_result.get('message')}",
         }
-    except RoxyChallengeError:
+    except RoxyChallengeError as exc:
         force_cleanup = True
+        # The outer profile/proxy retry loop must preserve whether an earlier
+        # profile already completed OTP verification. Without this metadata,
+        # the workbench cannot distinguish an unused mailbox from one that
+        # should be quarantined after a later browser or proxy failure.
+        exc.email_consumed = bool(
+            getattr(exc, "email_consumed", False) or email_consumed
+        )
         logger.warning("[Roxy注册][Cloudflare] 当前 Profile 已失效，立即关闭并交给外层换代理重试")
         raise
     except Exception as exc:
+        email_consumed = bool(
+            email_consumed or getattr(exc, "email_consumed", False)
+        )
         if _is_stop_requested_error(exc):
             force_cleanup = True
+            exc.email_consumed = email_consumed
             raise
         if _is_browser_session_lost(exc):
             force_cleanup = True
-            raise RoxyChallengeError("浏览器会话失效，切换新 Profile 和代理") from exc
+            challenge = RoxyChallengeError("浏览器会话失效，切换新 Profile 和代理")
+            challenge.email_consumed = email_consumed
+            raise challenge from exc
         logger.error("[Roxy注册] 失败：%s: %s", type(exc).__name__, exc)
         logger.debug("[Roxy注册] 失败详情", exc_info=True)
         # OTP 校验成功后邮箱已经被认证系统消费，后续失败也不能重新入池。
@@ -3775,7 +3802,12 @@ def _run_roxy_registration_once(
                 release_email(email, status="failed" if email_consumed else "available", note=f"Roxy注册失败: {str(exc)[:180]}")
             except Exception:
                 pass
-        return {"success": False, "email": email, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+        return {
+            "success": False,
+            "email": email,
+            "email_consumed": email_consumed,
+            "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+        }
     finally:
         if driver is not None and traffic_meter is not None:
             traffic = finalize_selenium_traffic_meter(driver, traffic_meter)
@@ -3855,7 +3887,7 @@ def _run_roxy_registration_once(
                     driver.quit()
                 except Exception:
                     pass
-            if should_cleanup:
+            if should_cleanup and opened is not None:
                 client.cleanup_profile(opened)
         finally:
             if proxy_chain is not None and should_cleanup:
@@ -3870,6 +3902,9 @@ def run_roxy_registration(
     otp_code: str = None,
     batch_dir: Path | None = None,
     release_email_on_failure: bool = True,
+    excluded_proxies: set[str] | None = None,
+    proxy_scope: str = "",
+    proxy_owner: str = "",
 ) -> dict:
     """Roxy 注册入口：挑战失败时冷却代理，并用新代理和新 Profile 重试。"""
     explicit_proxy = str(proxy or "").strip()
@@ -3877,17 +3912,30 @@ def run_roxy_registration(
     proxy_pool = [str(value or "").strip() for value in (getattr(_proxy_cfg, "PROXY_POOL", []) or []) if str(value or "").strip()]
     use_pool = bool(proxy_pool) or bool(getattr(_cfg, "ROXY_CREATE_USE_PROXY_POOL", False))
     max_profiles = configured_attempts if (explicit_proxy or use_pool) else 1
-    excluded: set[str] = set()
+    excluded = (
+        excluded_proxies
+        if isinstance(excluded_proxies, set)
+        else set(excluded_proxies or set())
+    )
     last_error: Exception | None = None
+    profiles_started = 0
+    email_consumed = False
 
     for profile_attempt in range(1, max_profiles + 1):
         if profile_attempt == 1 and explicit_proxy:
             selected_proxy = explicit_proxy
         else:
-            selected_proxy = _proxy_cfg.pick_proxy(exclude=set(excluded)) if use_pool else ""
+            selected_proxy = _proxy_cfg.pick_proxy(
+                exclude=set(excluded),
+                allocation_scope=proxy_scope,
+                allocation_owner=proxy_owner,
+            ) if use_pool else ""
         if use_pool and not selected_proxy:
             last_error = RoxyChallengeError("代理池中没有未冷却且未在本轮使用过的其他节点")
             break
+        if selected_proxy:
+            excluded.add(selected_proxy)
+        profiles_started += 1
         logger.info(
             "[Roxy注册][恢复] 启动 Profile %s/%s，代理=%s",
             profile_attempt,
@@ -3913,6 +3961,9 @@ def run_roxy_registration(
             break
         except RoxyChallengeError as exc:
             last_error = exc
+            email_consumed = bool(
+                email_consumed or getattr(exc, "email_consumed", False)
+            )
             if selected_proxy:
                 excluded.add(selected_proxy)
                 _proxy_cfg.cooldown_proxy(
@@ -3928,7 +3979,7 @@ def run_roxy_registration(
             if profile_attempt < max_profiles:
                 human_delay("api")
 
-    attempted_profiles = max(1, len(excluded)) if explicit_proxy or use_pool else 1
+    attempted_profiles = max(1, profiles_started) if explicit_proxy or use_pool else 1
     if explicit_proxy or use_pool:
         attempt_label = f"{attempted_profiles} 个独立 Profile/代理节点"
     else:
@@ -3947,4 +3998,9 @@ def run_roxy_registration(
         except Exception:
             pass
     logger.error("[Roxy注册][恢复] %s", message)
-    return {"success": False, "email": email, "error": message[:300]}
+    return {
+        "success": False,
+        "email": email,
+        "email_consumed": email_consumed,
+        "error": message[:300],
+    }

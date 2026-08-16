@@ -43,7 +43,7 @@ def test_roxy_registration_rotates_after_explicit_proxy_challenge(monkeypatch):
         "http://proxy-a.example:8080",
         "http://proxy-b.example:8080",
     ])
-    monkeypatch.setattr(module._proxy_cfg, "pick_proxy", lambda exclude=None: next(proxies, ""))
+    monkeypatch.setattr(module._proxy_cfg, "pick_proxy", lambda exclude=None, **_kwargs: next(proxies, ""))
     monkeypatch.setattr(module._proxy_cfg, "cooldown_proxy", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(module, "human_delay", lambda *_args, **_kwargs: None)
 
@@ -70,6 +70,43 @@ def test_roxy_registration_rotates_after_explicit_proxy_challenge(monkeypatch):
         "http://proxy-b.example:8080",
     ]
     assert release_modes == [False, False]
+
+
+def test_roxy_registration_preserves_email_consumption_across_profile_failures(monkeypatch):
+    module = _load_roxy_registration()
+    proxies = iter(["http://proxy-b.example:8080"])
+    calls = 0
+
+    monkeypatch.setattr(module._cfg, "ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS", 2)
+    monkeypatch.setattr(module._cfg, "ROXY_PROXY_COOLDOWN_SECONDS", 900)
+    monkeypatch.setattr(module._proxy_cfg, "PROXY_POOL", [
+        "http://proxy-a.example:8080",
+        "http://proxy-b.example:8080",
+    ])
+    monkeypatch.setattr(module._proxy_cfg, "pick_proxy", lambda exclude=None, **_kwargs: next(proxies, ""))
+    monkeypatch.setattr(module._proxy_cfg, "cooldown_proxy", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(module, "human_delay", lambda *_args, **_kwargs: None)
+
+    def fake_run_once(**_kwargs):
+        nonlocal calls
+        calls += 1
+        error = module.RoxyChallengeError("fixture challenge")
+        error.email_consumed = calls == 1
+        raise error
+
+    monkeypatch.setattr(module, "_run_roxy_registration_once", fake_run_once)
+
+    result = module.run_roxy_registration(
+        email="fixture@example.com",
+        name="Fixture User",
+        birthday="1990-01-01",
+        proxy="http://proxy-a.example:8080",
+        release_email_on_failure=False,
+    )
+
+    assert result["success"] is False
+    assert result["email_consumed"] is True
+    assert calls == 2
 
 
 def test_fetch_chatgpt_csrf_parses_same_origin_json():
@@ -325,6 +362,27 @@ def test_visible_ui_otp_landing_stays_on_otp_branch(monkeypatch):
 
     assert result is None
     assert calls == ["type_otp"]
+
+
+def test_post_otp_failure_is_marked_as_email_consumed(monkeypatch):
+    module = _load_roxy_registration()
+
+    monkeypatch.setattr(
+        module,
+        "_finish_signup_password_after_otp",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("password page failed after OTP")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="password page failed") as caught:
+        module._finish_verified_email_signup(
+            object(),
+            "fixture@example.com",
+            "Fixed-Password1!",
+        )
+
+    assert caught.value.email_consumed is True
 
 
 def test_renderer_timeout_is_treated_as_retryable_profile_loss():
