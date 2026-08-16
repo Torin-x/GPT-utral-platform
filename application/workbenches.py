@@ -2033,7 +2033,19 @@ class WorkbenchesService:
                 material.get("base_url"),
                 code_url=material.get("code_url"),
             )
-            parts = [email, access_key, pickup_url]
+            totp_secret = str(account.extra.get("totp_secret") or "").strip()
+            if totp_secret:
+                # 开启过 2FA：账号-密码-2fa-密钥-取码地址
+                parts = [
+                    email,
+                    str(account.password or "").strip(),
+                    totp_secret,
+                    access_key,
+                    pickup_url,
+                ]
+            else:
+                # 未开启 2FA：账号-密钥-取码地址
+                parts = [email, access_key, pickup_url]
             line = "---".join(parts)
         elif source == "outlook":
             if not token:
@@ -2700,15 +2712,17 @@ class WorkbenchesService:
         sort_by: str = "created_at",
         sort_order: str = "desc",
         activity_module: str = "",
+        include_filter_options: bool = False,
     ) -> dict:
         normalized_upi_status = str(workflow_status or upi_status or "").strip().lower()
         normalized_upi_status = UPI_WORKFLOW_ALIASES.get(normalized_upi_status, normalized_upi_status)
         if normalized_upi_status and normalized_upi_status not in UPI_WORKFLOW_STATUSES:
             raise ValueError(f"未知 UPI 工作流状态: {normalized_upi_status}")
         raw_codex_status = str(codex_status or "").strip().lower()
-        if raw_codex_status and raw_codex_status not in CODEX_STATUSES and raw_codex_status not in CODEX_STATUS_ALIASES:
-            raise ValueError(f"未知 Codex 补跑状态: {codex_status}")
-        normalized_codex_status = normalize_codex_status(raw_codex_status) if raw_codex_status else ""
+        normalized_codex_status = CODEX_STATUS_ALIASES.get(
+            raw_codex_status,
+            raw_codex_status,
+        )
         normalized_export_status = str(codex_export_status or "").strip().lower()
         if normalized_export_status not in {"", "all", "exported", "unexported"}:
             raise ValueError(f"未知 Codex 导出状态: {codex_export_status}")
@@ -3000,7 +3014,17 @@ class WorkbenchesService:
                         "updated_at": effective_updated_at,
                     }
                 )
-        return {"total": total, "page": max(1, int(page or 1)), "summary": summary, "items": items}
+        result = {
+            "total": total,
+            "page": max(1, int(page or 1)),
+            "summary": summary,
+            "items": items,
+        }
+        if include_filter_options:
+            result["filter_options"] = self.repository.get_account_filter_options(
+                platform=platform
+            )
+        return result
 
     def get_codex_account_statuses(self, account_ids: list[int]) -> dict[str, Any]:
         normalized_ids: list[int] = []

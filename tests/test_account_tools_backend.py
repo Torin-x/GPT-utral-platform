@@ -431,6 +431,56 @@ def test_unpicked_icloud_account_exports_key_and_pickup_url_without_token(client
     assert codex["export_format"] == "icloud_mailbox_txt"
 
 
+def test_icloud_account_with_2fa_exports_password_totp_key_pickup(client):
+    email = "twofa-icloud@icloud.com"
+    password = "PASS_WORD_2FA"
+    totp_secret = "TOTP_SECRET_2FA"
+    access_key = "ICLOUD_KEY_2FA"
+    expected_line = (
+        f"{email}---{password}---{totp_secret}---{access_key}"
+        "---https://custom.example.test/mail/pickup"
+    )
+    with Session(engine) as session:
+        model = AccountModel(platform="chatgpt", email=email, password=password)
+        session.add(model)
+        session.commit()
+        session.refresh(model)
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={"codex_oauth": {"status": "not_run"}},
+            credential_updates={"totp_secret": totp_secret},
+            provider_accounts=[
+                {
+                    "provider_type": "mailbox",
+                    "provider_name": "icloud",
+                    "login_identifier": email,
+                    "credentials": {
+                        "access_key": access_key,
+                        "base_url": "https://custom.example.test/mail",
+                        "code_url": "https://custom.example.test/mail/api/v1/verification-code",
+                    },
+                }
+            ],
+        )
+        session.commit()
+        account_id = int(model.id or 0)
+
+    single = client.get(f"/api/workbenches/accounts/{account_id}/export-line")
+    assert single.status_code == 200
+    assert single.json()["source"] == "icloud"
+    assert single.json()["field_count"] == 5
+    assert single.json()["line"] == expected_line
+
+    batch = client.post(
+        "/api/workbenches/accounts/icloud-export",
+        json={"ids": [account_id]},
+    )
+    assert batch.status_code == 200
+    assert "icloud-mailboxes-" in batch.headers["content-disposition"]
+    assert batch.text == f"{expected_line}\r\n"
+
+
 @pytest.mark.parametrize(
     "body",
     [

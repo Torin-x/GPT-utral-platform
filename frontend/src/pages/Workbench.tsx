@@ -52,6 +52,12 @@ import { Card } from '@/components/ui/card'
 import { KakaoAccountResults } from '@/components/kakao/KakaoAccountResults'
 import { UpiAccountResults } from '@/components/upi/UpiAccountResults'
 import { useI18n } from '@/lib/i18n-context'
+import {
+  EMPTY_ACCOUNT_FILTER_OPTIONS,
+  accountFilterLabel,
+  normalizeAccountFilterOptions,
+  type AccountFilterOptions,
+} from '@/lib/account-filter-options'
 import { KAKAO_PROGRESS_STAGES, buildKakaoProgress } from '@/lib/kakao-progress'
 import { GCASH_PROGRESS_STAGES, buildGcashProgress } from '@/lib/gcash-progress'
 import { MAX_CODEX_OAUTH_CONCURRENCY, MAX_WORKBENCH_CONCURRENCY } from '@/lib/task-limits'
@@ -2201,10 +2207,10 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   const [items, setItems] = useState<any[]>([])
   const [total, setTotal] = useState(0)
   const [summary, setSummary] = useState<Record<string, number>>({})
+  const [filterOptions, setFilterOptions] = useState<AccountFilterOptions>(EMPTY_ACCOUNT_FILTER_OPTIONS)
   const [search, setSearch] = useState('')
   const [planFilter, setPlanFilter] = useState('')
   const [validityFilter, setValidityFilter] = useState('')
-  const [statusFilter, setStatusFilter] = useState('')
   const [workflowStatusFilter, setWorkflowStatusFilter] = useState('')
   const [oaiChainStatusFilter, setOaiChainStatusFilter] = useState('')
   const [codexStatusFilter, setCodexStatusFilter] = useState('')
@@ -2234,10 +2240,10 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
     }
     try {
       const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) })
+      if (!quiet) params.set('include_filter_options', 'true')
       if (search.trim()) params.set('search', search.trim())
       if (planFilter) params.set('plan', planFilter)
       if (validityFilter) params.set('validity_status', validityFilter)
-      if (statusFilter) params.set('display_status', statusFilter)
       if (showUpiWorkflow && workflowStatusFilter) params.set('workflow_status', workflowStatusFilter)
       if (showOaiChainAudit && oaiChainStatusFilter) params.set('oai_chain_status', oaiChainStatusFilter)
       if (allowCodexFollowup && codexStatusFilter) params.set('codex_status', codexStatusFilter)
@@ -2255,6 +2261,9 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       setItems(nextItems)
       setTotal(Number(response?.total || nextItems.length))
       setSummary(response?.summary && typeof response.summary === 'object' ? response.summary : {})
+      if (response?.filter_options) {
+        setFilterOptions(normalizeAccountFilterOptions(response.filter_options))
+      }
     } catch (caught) {
       if (!quiet) {
         setError(caught instanceof Error ? caught.message : String(caught))
@@ -2264,7 +2273,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
     } finally {
       if (!quiet) setLoading(false)
     }
-  }, [activityModule, allowCodexFollowup, codexStatusFilter, oaiChainStatusFilter, page, pageSize, planFilter, search, showOaiChainAudit, showUpiWorkflow, sortBy, statusFilter, validityFilter, workflowStatusFilter])
+  }, [activityModule, allowCodexFollowup, codexStatusFilter, oaiChainStatusFilter, page, pageSize, planFilter, search, showOaiChainAudit, showUpiWorkflow, sortBy, validityFilter, workflowStatusFilter])
 
   useEffect(() => {
     const timer = window.setTimeout(load, 250)
@@ -2273,7 +2282,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
 
   useEffect(() => {
     setPage(1)
-  }, [search, planFilter, validityFilter, statusFilter, workflowStatusFilter, oaiChainStatusFilter, codexStatusFilter, sortBy])
+  }, [search, planFilter, validityFilter, workflowStatusFilter, oaiChainStatusFilter, codexStatusFilter, sortBy])
 
   const hasActiveDirectoryCodex = allowCodexFollowup && items.some((item) => ['queued', 'running'].includes(getCodexFollowupStatus(item?.latest_codex?.status).value))
   const hasActiveDirectoryOai = showOaiChainAudit && items.some((item) => ['queued', 'claimed', 'running'].includes(String(item?.oai_chain_audit?.task_status || '').trim().toLowerCase()))
@@ -2678,7 +2687,6 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
           search: search.trim(),
           plan: planFilter,
           validity_status: validityFilter,
-          display_status: statusFilter,
           codex_status: 'succeeded',
         }),
       })
@@ -2712,13 +2720,12 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       {enhanced ? (
         <div className="flex flex-wrap items-center gap-2">
           <select value={planFilter} onChange={(event) => setPlanFilter(event.target.value)} className="control-surface control-surface-compact min-w-24 flex-1">
-            <option value="">{text(language, '全部套餐', 'All plans')}</option><option value="plus">Plus</option><option value="free">Free</option><option value="unknown">Unknown</option>
+            <option value="">{text(language, '全部套餐 / 资格', 'All plans / eligibility')}</option>
+            {filterOptions.plan.map((option) => <option key={option.value} value={option.value}>{accountFilterLabel('plan', option, language)} ({option.count})</option>)}
           </select>
           <select value={validityFilter} onChange={(event) => setValidityFilter(event.target.value)} className="control-surface control-surface-compact min-w-24 flex-1">
-            <option value="">{text(language, '全部有效性', 'All validity')}</option><option value="valid">{text(language, '有效', 'Valid')}</option><option value="invalid">{text(language, '失效', 'Invalid')}</option><option value="unknown">Unknown</option>
-          </select>
-          <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-24 flex-1">
-            <option value="">{text(language, '全部账号状态', 'All account status')}</option><option value="plus">Plus</option><option value="subscribed">Subscribed</option><option value="trial">Trial</option><option value="free">Free</option><option value="registered">Registered</option><option value="active">Active</option><option value="invalid">Invalid</option><option value="expired">Expired</option><option value="unknown">Unknown</option>
+            <option value="">{text(language, '全部 AT 有效性', 'All AT validity')}</option>
+            {filterOptions.validity_status.map((option) => <option key={option.value} value={option.value}>{accountFilterLabel('validity_status', option, language)} ({option.count})</option>)}
           </select>
           {showSort ? <select value={sortBy} onChange={(event) => setSortBy(event.target.value as 'created_at' | 'recent_activity' | 'recent_plus')} className="control-surface control-surface-compact min-w-32 flex-1" aria-label={text(language, '账号排序', 'Account sorting')}>
             <option value="recent_activity">{activityModule === 'kakao' ? text(language, '最近韩国提链优先', 'Latest Kakao run first') : activityModule === 'gopay' ? text(language, '最近 GoPay 提链优先', 'Latest GoPay run first') : text(language, '最近活动优先', 'Recent activity first')}</option><option value="created_at">{text(language, '最近注册优先', 'Newest registration first')}</option><option value="recent_plus">{text(language, '最近生成 Plus 优先', 'Recently generated Plus first')}</option>
@@ -2729,11 +2736,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
           </select> : null}
           {showOaiChainAudit ? <select value={oaiChainStatusFilter} onChange={(event) => setOaiChainStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-32 flex-1">
             <option value="">{text(language, '全部链接检测状态', 'All link audit status')}</option>
-            {OAI_CHAIN_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{text(language, option.zh, option.en)}</option>)}
-          </select> : null}
-          {allowCodexFollowup ? <select value={codexStatusFilter} onChange={(event) => setCodexStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-32 flex-1">
-            <option value="">{text(language, '全部补跑状态', 'All follow-up status')}</option>
-            {CODEX_FOLLOWUP_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{text(language, option.zh, option.en)}</option>)}
+            {filterOptions.oai_chain_status.map((option) => <option key={option.value} value={option.value}>{accountFilterLabel('oai_chain_status', option, language)} ({option.count})</option>)}
           </select> : null}
         </div>
       ) : null}
@@ -2741,16 +2744,12 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2">
           <div className="flex min-w-0 flex-1 flex-wrap gap-1.5">
             <Badge variant="secondary">{text(language, `匹配 ${total} / 总计 ${summary.total ?? total}`, `${total} matched / ${summary.total ?? total} total`)}</Badge>
-            <Badge variant="success">Plus {summary.plus ?? 0}</Badge>
-            <Badge variant="secondary">Free {summary.free ?? 0}</Badge>
-            <Badge variant="success">{text(language, `有效 ${summary.valid ?? 0}`, `Valid ${summary.valid ?? 0}`)}</Badge>
-            <Badge variant={Number(summary.invalid || 0) ? 'danger' : 'secondary'}>{text(language, `失效 ${summary.invalid ?? 0}`, `Invalid ${summary.invalid ?? 0}`)}</Badge>
-            {showOaiChainAudit ? <>
-              <Badge variant="success">{text(language, `OAI 链 ${summary.oai_oaics ?? 0}`, `OAI chain ${summary.oai_oaics ?? 0}`)}</Badge>
-              <Badge variant="default">{text(language, `CS 链 ${summary.oai_cs ?? 0}`, `CS chain ${summary.oai_cs ?? 0}`)}</Badge>
-              <Badge variant={Number(summary.oai_error || 0) ? 'danger' : 'secondary'}>{text(language, `检测异常 ${summary.oai_error ?? 0}`, `Audit errors ${summary.oai_error ?? 0}`)}</Badge>
-              <Badge variant="secondary">{text(language, `未检测 ${summary.oai_unverified ?? 0}`, `Not audited ${summary.oai_unverified ?? 0}`)}</Badge>
-            </> : null}
+            {filterOptions.plan.map((option) => <Badge key={option.value} variant={option.value === 'plus' ? 'success' : option.value === 'free:eligible' ? 'default' : 'secondary'}>{accountFilterLabel('plan', option, language)} {option.count}</Badge>)}
+            {filterOptions.validity_status.map((option) => <Badge key={option.value} variant={option.value === 'valid' ? 'success' : option.value === 'invalid' && option.count ? 'danger' : 'secondary'}>{accountFilterLabel('validity_status', option, language)} {option.count}</Badge>)}
+            {showOaiChainAudit ? filterOptions.oai_chain_status.map((option) => {
+              const meta = getOaiChainStatus(option.value)
+              return <Badge key={option.value} variant={meta.variant}>{accountFilterLabel('oai_chain_status', option, language)} {option.count}</Badge>
+            }) : null}
           </div>
           <Button type="button" variant="outline" size="sm" onClick={refreshPlans} disabled={refreshing || loading}>
             <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', refreshing && 'animate-spin')} />{text(language, '刷新套餐', 'Refresh plan')}
@@ -2776,9 +2775,9 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             <button type="button" onClick={() => setCodexStatusFilter('')} aria-pressed={!codexStatusFilter} className={cn('rounded-md border px-2 py-1 text-[11px] font-medium transition-colors', !codexStatusFilter ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-primary)]')}>
               {text(language, '全部', 'All')}
             </button>
-            {CODEX_FOLLOWUP_STATUS_OPTIONS.map((option) => (
+            {filterOptions.codex_status.map((option) => (
               <button key={option.value} type="button" onClick={() => setCodexStatusFilter(option.value)} aria-pressed={codexStatusFilter === option.value} className={cn('rounded-md border px-2 py-1 text-[11px] font-medium transition-colors', codexStatusFilter === option.value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-primary)]')}>
-                {text(language, option.zh, option.en)} {summary[option.summaryKey] ?? 0}
+                {accountFilterLabel('codex_status', option, language)} {option.count}
               </button>
             ))}
             <Badge variant="success">{text(language, `可导出 ${summary.codex_exportable ?? 0}`, `Exportable ${summary.codex_exportable ?? 0}`)}</Badge>
@@ -2860,7 +2859,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                       ? subscriptionSucceeded
                         ? trialEligible
                           ? text(language, 'Free（有试用）', 'Free (trial)')
-                          : text(language, 'Free（已验证，无试用）', 'Free (verified, no trial)')
+                          : text(language, 'Free（无试用）', 'Free (not trial eligible)')
                         : 'Free'
                       : String(subscriptionResult.plan || item.plan_name || item.plan_state || 'unknown')
                 const accountPlanLabel = String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus'
@@ -2868,7 +2867,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                   : trialEligible && (String(item.plan_state || '').toLowerCase() === 'free' || String(item.plan_name || '').toLowerCase() === 'free')
                     ? text(language, 'Free（有试用）', 'Free (trial)')
                     : subscriptionSucceeded && (String(item.plan_state || '').toLowerCase() === 'free' || String(item.plan_name || '').toLowerCase() === 'free')
-                      ? text(language, 'Free（已验证，无试用）', 'Free (verified, no trial)')
+                      ? text(language, 'Free（无试用）', 'Free (not trial eligible)')
                       : String(item.plan_state || 'Unknown')
                 const latestWorkflow = item.latest_workflow && typeof item.latest_workflow === 'object' ? item.latest_workflow : {}
                 const workflowStatus = getUpiWorkflowStatus(latestWorkflow.status)
@@ -3699,7 +3698,7 @@ function ResultActionMenuItem({ icon, title, description, tone, disabled = false
   )
 }
 
-type ResultsTableProps = { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; currentRunId?: string; selectedItemId?: string; paymentEnabled?: boolean; codexEnabled?: boolean; onSelectItem?: (item: any | null, itemId?: string) => void; onCodexStatusesChange?: (statuses: Record<string, any>) => void; onHistoryChanged?: () => void | Promise<void>; onRunCreated?: (response: any) => void; selectedAccountIds?: ReadonlySet<string>; onSelectedAccountIdsChange?: (selected: Set<string>) => void; selectionDisabled?: boolean }
+type ResultsTableProps = { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; currentRunId?: string; selectedItemId?: string; paymentEnabled?: boolean; codexEnabled?: boolean; onSelectItem?: (item: any | null, itemId?: string) => void; onCodexStatusesChange?: (statuses: Record<string, any>) => void; onHistoryChanged?: () => void | Promise<void>; onRunCreated?: (response: any) => void; selectedAccountIds?: ReadonlySet<string>; onSelectedAccountIdsChange?: (selected: Set<string>) => void; selectionDisabled?: boolean; compact?: boolean }
 
 function ResultsTable(props: ResultsTableProps) {
   if (props.moduleKey === 'kakao' || props.moduleKey === 'gcash') {
@@ -3711,7 +3710,7 @@ function ResultsTable(props: ResultsTableProps) {
   return <GenericResultsTable {...props} />
 }
 
-function GenericResultsTable({ items, loading, language, moduleKey, entryMode, currentRunId = '', selectedItemId = '', onSelectItem, onHistoryChanged }: ResultsTableProps) {
+function GenericResultsTable({ items, loading, language, moduleKey, entryMode, currentRunId = '', selectedItemId = '', onSelectItem, onHistoryChanged, compact = false }: ResultsTableProps) {
   const [filter, setFilter] = useState(['kakao', 'gopay'].includes(moduleKey) ? 'linked' : 'all')
   const [copied, setCopied] = useState('')
   const [cancellingAccountId, setCancellingAccountId] = useState('')
@@ -3795,6 +3794,9 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
     if (filter === 'failed') return ['failed', 'cancelled', 'interrupted'].includes(status)
     return status === filter
   })
+  const successfulPaypalItems = moduleKey === 'paypal'
+    ? items.filter((item) => String(item.status || item.result_status || '') === 'succeeded')
+    : []
   const failedOrCancelledCount = items.filter((item) => ['failed', 'cancelled', 'interrupted'].includes(String(item.status || item.result_status || ''))).length
   const copy = async (value: string, key: string) => {
     if (!value) return
@@ -3938,8 +3940,31 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
   }
 
   return (
-    <Card className="overflow-hidden p-0">
-      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-3">
+    <Card className={cn('overflow-hidden p-0', compact && 'rounded-none border-0 bg-transparent')}>
+      {!compact && moduleKey === 'paypal' ? <div className="border-b border-[var(--border)] bg-emerald-500/[0.035] px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">{text(language, '成功账号', 'Successful accounts')}</h3>
+            <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, `已完成 ${successfulPaypalItems.length} 个账号，点击可在上方查看对应进度。`, `${successfulPaypalItems.length} completed account(s). Click one to view its progress above.`)}</p>
+          </div>
+          <Badge variant="success">{text(language, `成功 ${successfulPaypalItems.length}`, `${successfulPaypalItems.length} succeeded`)}</Badge>
+        </div>
+        {successfulPaypalItems.length > 0 ? <div className="mt-3 max-h-[26rem] overflow-y-auto border-y border-[var(--border)]">
+          <GenericResultsTable
+            compact
+            items={successfulPaypalItems}
+            loading={loading}
+            language={language}
+            moduleKey={moduleKey}
+            entryMode={entryMode}
+            currentRunId={currentRunId}
+            selectedItemId={selectedItemId}
+            onSelectItem={onSelectItem}
+            onHistoryChanged={onHistoryChanged}
+          />
+        </div> : <div className="mt-3 py-2 text-xs text-[var(--text-muted)]">{text(language, '暂无成功账号', 'No successful accounts yet')}</div>}
+      </div> : null}
+      {!compact ? <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-3">
         <div>
           <h3 className="text-sm font-semibold text-[var(--text-primary)]">{text(language, '已持久化的提链账号', 'Persistent link history')}</h3>
           <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, `累计 ${items.length} 条 · 当前显示 ${filtered.length} 条`, `${items.length} total · ${filtered.length} visible`)}</p>
@@ -3960,8 +3985,8 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
             <button key={key} type="button" onClick={() => setFilter(key)} className={cn('rounded-md px-2.5 py-1 text-[11px]', filter === key ? 'bg-[var(--accent)] text-white' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]')}>{label}</button>
           ))}
         </div>
-      </div>
-      {subscriptionMessage ? <div className="border-b border-[var(--border)] px-4 py-2 text-xs text-[var(--text-secondary)]">{subscriptionMessage}</div> : null}
+      </div> : null}
+      {!compact && subscriptionMessage ? <div className="border-b border-[var(--border)] px-4 py-2 text-xs text-[var(--text-secondary)]">{subscriptionMessage}</div> : null}
       <div className="overflow-x-auto">
         <table className={cn('w-full text-xs', moduleKey === 'kakao' ? 'min-w-[960px]' : 'min-w-[1050px]')}>
           <thead>

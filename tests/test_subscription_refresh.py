@@ -352,6 +352,129 @@ def test_account_list_filters_by_subscription_verification_state():
     assert unverified["total"] == 1
 
 
+def test_account_list_filters_free_accounts_by_real_trial_qualification():
+    eligible_id = _create_account("free-trial-eligible@example.com")
+    ineligible_id = _create_account("free-trial-ineligible@example.com")
+    unverified_id = _create_account("free-trial-unverified@example.com")
+    pending_id = _create_account("free-trial-review-pending@example.com")
+    with Session(db_module.engine) as session:
+        for account_id, status, eligible in (
+            (eligible_id, "eligible", True),
+            (ineligible_id, "ineligible", False),
+            (pending_id, "review_pending", None),
+        ):
+            overview = session.get(AccountOverviewModel, account_id)
+            assert overview is not None
+            summary = overview.get_summary()
+            summary["trial_eligibility"] = {
+                "status": status,
+                "eligible": eligible,
+            }
+            overview.set_summary(summary)
+            session.add(overview)
+        session.commit()
+
+    service = WorkbenchesService()
+    eligible = service.list_accounts(
+        platform="chatgpt", plan="free:eligible", page=1, page_size=50
+    )
+    ineligible = service.list_accounts(
+        platform="chatgpt", plan="free:ineligible", page=1, page_size=50
+    )
+    unverified = service.list_accounts(
+        platform="chatgpt", plan="free:unknown", page=1, page_size=50
+    )
+    pending = service.list_accounts(
+        platform="chatgpt",
+        plan="free:review_pending",
+        page=1,
+        page_size=50,
+        include_filter_options=True,
+    )
+
+    assert [item["id"] for item in eligible["items"]] == [eligible_id]
+    assert [item["id"] for item in ineligible["items"]] == [ineligible_id]
+    assert [item["id"] for item in unverified["items"]] == [unverified_id]
+    assert [item["id"] for item in pending["items"]] == [pending_id]
+    plan_options = {
+        item["value"]: item["count"]
+        for item in pending["filter_options"]["plan"]
+    }
+    assert plan_options == {
+        "free:eligible": 1,
+        "free:ineligible": 1,
+        "free:unknown": 1,
+        "free:review_pending": 1,
+    }
+    assert eligible["summary"]["free_trial"] == 1
+    assert ineligible["summary"]["free_no_trial"] == 1
+    assert unverified["summary"]["free_unverified"] == 1
+
+    legacy_alias = service.list_accounts(
+        platform="chatgpt", plan="free_trial", page=1, page_size=50
+    )
+    assert [item["id"] for item in legacy_alias["items"]] == [eligible_id]
+
+
+def test_account_filter_options_include_future_status_values():
+    account_id = _create_account(
+        "future-filter-status@example.com",
+        validity="quarantined",
+    )
+    with Session(db_module.engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        overview.codex_status = "awaiting_review"
+        summary = overview.get_summary()
+        summary["subscription_check"] = {
+            "status": "rate_limited",
+            "ok": False,
+        }
+        overview.set_summary(summary)
+        session.add(overview)
+        session.commit()
+
+    service = WorkbenchesService()
+    listed = service.list_accounts(
+        platform="chatgpt",
+        page=1,
+        page_size=50,
+        include_filter_options=True,
+    )
+    options = listed["filter_options"]
+
+    assert {item["value"] for item in options["validity_status"]} == {
+        "quarantined"
+    }
+    assert {item["value"] for item in options["subscription_status"]} == {
+        "rate_limited"
+    }
+    assert {item["value"] for item in options["codex_status"]} == {
+        "awaiting_review"
+    }
+
+    for filter_name, value in (
+        ("validity_status", "quarantined"),
+        ("subscription_status", "rate_limited"),
+        ("codex_status", "awaiting_review"),
+    ):
+        result = service.list_accounts(
+            platform="chatgpt",
+            page=1,
+            page_size=50,
+            **{filter_name: value},
+        )
+        assert [item["id"] for item in result["items"]] == [account_id]
+
+    unverified = service.list_accounts(
+        platform="chatgpt",
+        subscription_status="unverified",
+        page=1,
+        page_size=50,
+    )
+    assert unverified["items"] == []
+
+
 def test_subscription_401_fails_without_refreshing_session(monkeypatch):
     account_id = _create_account("expired-token@example.com")
     WorkbenchesRepository().save_profile(

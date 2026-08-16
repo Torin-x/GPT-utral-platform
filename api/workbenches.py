@@ -124,6 +124,7 @@ def list_workbench_accounts(
     sort_by: str = "created_at",
     sort_order: str = "desc",
     activity_module: str = "",
+    include_filter_options: bool = False,
 ):
     try:
         return service.list_accounts(
@@ -142,6 +143,7 @@ def list_workbench_accounts(
             sort_by=sort_by,
             sort_order=sort_order,
             activity_module=activity_module,
+            include_filter_options=include_filter_options,
         )
     except ValueError as exc:
         _raise_validation(exc)

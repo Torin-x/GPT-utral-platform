@@ -4,7 +4,7 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 
-from sqlalchemy import Integer, String, and_, case, cast, or_, update
+from sqlalchemy import Integer, String, and_, case, cast, literal, or_, update
 from sqlmodel import Session, func, select
 
 from core.db import (
@@ -110,6 +110,103 @@ def _verified_oai_status(summary_json, account_id, validity_status):
         (verified_cs, "cs"),
         (completed_error, "error"),
         else_="unverified",
+    )
+
+
+def _trial_eligibility_status(summary_json):
+    """Return the persisted Free-trial qualification without hiding new states."""
+
+    status = func.lower(func.trim(
+        func.coalesce(
+            func.json_extract(summary_json, "$.trial_eligibility.status"),
+            "",
+        )
+    ))
+    eligible = func.json_extract(
+        summary_json,
+        "$.trial_eligibility.eligible",
+    )
+    legacy_eligible = func.json_extract(
+        summary_json,
+        "$.subscription_check.trial_eligible",
+    )
+    return case(
+        (and_(status != "", status != "unknown"), status),
+        (or_(eligible == 1, legacy_eligible == 1), "eligible"),
+        (
+            or_(eligible == 0, legacy_eligible == 0),
+            "ineligible",
+        ),
+        else_="unknown",
+    )
+
+
+def _normalized_plan_filter(value: str) -> str:
+    normalized = str(value or "").strip().lower()
+    return {
+        "free_trial": "free:eligible",
+        "free_no_trial": "free:ineligible",
+        "free_unverified": "free:unknown",
+    }.get(normalized, normalized)
+
+
+def _status_filter_value(value, *, default: str, aliases: dict[str, str] | None = None):
+    normalized = func.lower(func.trim(func.coalesce(value, "")))
+    alias_cases = [
+        (normalized == source, target)
+        for source, target in (aliases or {}).items()
+    ]
+    return case(
+        *alias_cases,
+        (normalized == "", default),
+        else_=normalized,
+    )
+
+
+def _subscription_filter_value(summary_json):
+    return _status_filter_value(
+        func.json_extract(summary_json, "$.subscription_check.status"),
+        default="unverified",
+        aliases={"verified": "succeeded"},
+    )
+
+
+def _codex_filter_value(codex_status):
+    return _status_filter_value(
+        codex_status,
+        default="not_run",
+        aliases={
+            "missing": "not_run",
+            "never_run": "not_run",
+            "pending": "queued",
+            "retrying": "running",
+            "stopping": "running",
+            "cancel_requested": "running",
+            "success": "succeeded",
+            "stopped": "cancelled",
+            "canceled": "cancelled",
+        },
+    )
+
+
+def _plan_filter_value(plan_state, plan_name, summary_json):
+    """Build the stable filter value for the plan data currently stored."""
+
+    state = func.lower(func.trim(func.coalesce(plan_state, "")))
+    name = func.lower(func.trim(func.coalesce(plan_name, "")))
+    trial_status = _trial_eligibility_status(summary_json)
+    return case(
+        (or_(state == "subscribed", name == "plus"), "plus"),
+        (state == "free", literal("free:") + trial_status),
+        (
+            ~state.in_(["", "unknown"]),
+            literal("state:") + state,
+        ),
+        (
+            ~name.in_(["", "unknown"]),
+            literal("name:") + name,
+        ),
+        else_="unknown",
     )
 
 
@@ -2088,22 +2185,26 @@ class WorkbenchesRepository:
                 query = query.where(search_condition)
                 total_query = total_query.where(search_condition)
 
-            normalized_plan = str(plan or "").strip().lower()
+            normalized_plan = _normalized_plan_filter(plan)
+            plan_filter_value = _plan_filter_value(
+                AccountOverviewModel.plan_state,
+                AccountOverviewModel.plan_name,
+                AccountOverviewModel.summary_json,
+            )
             if normalized_plan == "plus":
-                condition = or_(
-                    AccountOverviewModel.plan_state == "subscribed",
-                    func.lower(AccountOverviewModel.plan_name) == "plus",
-                )
+                condition = plan_filter_value == "plus"
                 query = query.where(condition)
                 total_query = total_query.where(condition)
             elif normalized_plan == "free":
-                query = query.where(AccountOverviewModel.plan_state == "free")
-                total_query = total_query.where(AccountOverviewModel.plan_state == "free")
+                condition = plan_filter_value.like("free:%")
+                query = query.where(condition)
+                total_query = total_query.where(condition)
+            elif normalized_plan.startswith(("free:", "state:", "name:")):
+                condition = plan_filter_value == normalized_plan
+                query = query.where(condition)
+                total_query = total_query.where(condition)
             elif normalized_plan == "unknown":
-                condition = or_(
-                    AccountOverviewModel.account_id.is_(None),
-                    AccountOverviewModel.plan_state.in_(["", "unknown"]),
-                )
+                condition = plan_filter_value == "unknown"
                 query = query.where(condition)
                 total_query = total_query.where(condition)
             elif normalized_plan:
@@ -2111,9 +2212,13 @@ class WorkbenchesRepository:
                 total_query = total_query.where(func.lower(AccountOverviewModel.plan_name) == normalized_plan)
 
             normalized_validity = str(validity_status or "").strip().lower()
+            validity_state = _status_filter_value(
+                AccountOverviewModel.validity_status,
+                default="unknown",
+            )
             if normalized_validity:
-                query = query.where(AccountOverviewModel.validity_status == normalized_validity)
-                total_query = total_query.where(AccountOverviewModel.validity_status == normalized_validity)
+                query = query.where(validity_state == normalized_validity)
+                total_query = total_query.where(validity_state == normalized_validity)
 
             normalized_display = str(display_status or "").strip().lower()
             if normalized_display:
@@ -2123,26 +2228,13 @@ class WorkbenchesRepository:
             normalized_subscription = str(subscription_status or "").strip().lower()
             if normalized_subscription == "verified":
                 normalized_subscription = "succeeded"
-            if normalized_subscription not in {"", "all", "succeeded", "failed", "unverified"}:
-                raise ValueError(f"unsupported subscription status: {normalized_subscription}")
             if normalized_subscription == "all":
                 normalized_subscription = ""
-            subscription_state = func.json_extract(
-                AccountOverviewModel.summary_json,
-                "$.subscription_check.status",
+            subscription_state = _subscription_filter_value(
+                AccountOverviewModel.summary_json
             )
-            if normalized_subscription == "succeeded":
-                subscription_condition = subscription_state == "succeeded"
-                query = query.where(subscription_condition)
-                total_query = total_query.where(subscription_condition)
-            elif normalized_subscription == "failed":
-                subscription_condition = subscription_state == "failed"
-                query = query.where(subscription_condition)
-                total_query = total_query.where(subscription_condition)
-            elif normalized_subscription == "unverified":
-                subscription_condition = func.coalesce(subscription_state, "").not_in(
-                    ["succeeded", "failed"]
-                )
+            if normalized_subscription:
+                subscription_condition = subscription_state == normalized_subscription
                 query = query.where(subscription_condition)
                 total_query = total_query.where(subscription_condition)
 
@@ -2166,16 +2258,14 @@ class WorkbenchesRepository:
                 total_query = total_query.where(oai_condition)
 
             normalized_codex = str(codex_status or "").strip().lower()
+            codex_state = _codex_filter_value(AccountOverviewModel.codex_status)
             if normalized_codex == "not_run":
-                condition = or_(
-                    AccountOverviewModel.account_id.is_(None),
-                    AccountOverviewModel.codex_status.in_(["", "not_run"]),
-                )
+                condition = codex_state == "not_run"
                 query = query.where(condition)
                 total_query = total_query.where(condition)
             elif normalized_codex:
-                query = query.where(AccountOverviewModel.codex_status == normalized_codex)
-                total_query = total_query.where(AccountOverviewModel.codex_status == normalized_codex)
+                query = query.where(codex_state == normalized_codex)
+                total_query = total_query.where(codex_state == normalized_codex)
             normalized_export = str(codex_export_status or "").strip().lower()
             if normalized_export:
                 exported_count = func.coalesce(
@@ -2476,6 +2566,121 @@ class WorkbenchesRepository:
                 session.expunge(item)
             return total, list(items)
 
+    def get_account_filter_options(
+        self,
+        *,
+        platform: str = "chatgpt",
+    ) -> dict[str, list[dict[str, object]]]:
+        """Return only filter categories that exist in the canonical inventory."""
+
+        canonical_ids_query = select(func.min(AccountModel.id).label("account_id"))
+        if platform:
+            canonical_ids_query = canonical_ids_query.where(
+                AccountModel.platform == platform
+            ).group_by(func.lower(AccountModel.email))
+        else:
+            canonical_ids_query = canonical_ids_query.group_by(
+                AccountModel.platform,
+                func.lower(AccountModel.email),
+            )
+        canonical_ids = canonical_ids_query.subquery()
+        canonical_condition = AccountModel.id.in_(select(canonical_ids.c.account_id))
+
+        plan_value = _plan_filter_value(
+            AccountOverviewModel.plan_state,
+            AccountOverviewModel.plan_name,
+            AccountOverviewModel.summary_json,
+        )
+        validity_value = _status_filter_value(
+            AccountOverviewModel.validity_status,
+            default="unknown",
+        )
+        subscription_value = _subscription_filter_value(
+            AccountOverviewModel.summary_json
+        )
+        oai_value = _verified_oai_status(
+            AccountOverviewModel.summary_json,
+            AccountModel.id,
+            AccountOverviewModel.validity_status,
+        )
+        codex_value = _codex_filter_value(AccountOverviewModel.codex_status)
+
+        base = (
+            select(
+                plan_value.label("plan"),
+                validity_value.label("validity_status"),
+                subscription_value.label("subscription_status"),
+                oai_value.label("oai_chain_status"),
+                codex_value.label("codex_status"),
+            )
+            .select_from(AccountModel)
+            .join(
+                AccountOverviewModel,
+                AccountOverviewModel.account_id == AccountModel.id,
+                isouter=True,
+            )
+            .where(canonical_condition)
+        )
+        if platform:
+            base = base.where(AccountModel.platform == platform)
+
+        counts: dict[str, dict[str, int]] = {
+            "plan": {},
+            "validity_status": {},
+            "subscription_status": {},
+            "oai_chain_status": {},
+            "codex_status": {},
+        }
+        with Session(engine) as session:
+            for row in session.exec(base).all():
+                values = row._mapping
+                for key in counts:
+                    value = str(values.get(key) or "").strip().lower()
+                    if not value:
+                        continue
+                    counts[key][value] = counts[key].get(value, 0) + 1
+
+        priorities = {
+            "plan": [
+                "plus",
+                "free:eligible",
+                "free:ineligible",
+                "free:unknown",
+                "unknown",
+            ],
+            "validity_status": ["valid", "invalid", "unknown"],
+            "subscription_status": ["succeeded", "failed", "unverified"],
+            "oai_chain_status": ["oaics", "cs", "error", "unverified"],
+            "codex_status": [
+                "succeeded",
+                "failed",
+                "running",
+                "queued",
+                "not_run",
+                "cancelled",
+                "interrupted",
+                "skipped",
+                "deactivated",
+            ],
+        }
+
+        def option_sort(key: str, value: str) -> tuple[int, str]:
+            preferred = priorities[key]
+            try:
+                return preferred.index(value), value
+            except ValueError:
+                if key == "plan" and value.startswith("free:"):
+                    return len(preferred), value
+                return len(preferred) + 1, value
+
+        return {
+            key: [
+                {"value": value, "label": value, "count": values[value]}
+                for value in sorted(values, key=lambda item: option_sort(key, item))
+            ]
+            for key, values in counts.items()
+        }
+
     def get_account_list_summary(
         self,
         *,
@@ -2546,33 +2751,32 @@ class WorkbenchesRepository:
                 )
             filtered = filtered.where(search_condition)
 
-        normalized_plan = str(plan or "").strip().lower()
+        normalized_plan = _normalized_plan_filter(plan)
+        plan_filter_value = _plan_filter_value(
+            AccountOverviewModel.plan_state,
+            AccountOverviewModel.plan_name,
+            AccountOverviewModel.summary_json,
+        )
         if normalized_plan == "plus":
-            filtered = filtered.where(
-                or_(
-                    AccountOverviewModel.plan_state == "subscribed",
-                    func.lower(AccountOverviewModel.plan_name) == "plus",
-                )
-            )
+            filtered = filtered.where(plan_filter_value == "plus")
         elif normalized_plan == "free":
-            filtered = filtered.where(AccountOverviewModel.plan_state == "free")
+            filtered = filtered.where(plan_filter_value.like("free:%"))
+        elif normalized_plan.startswith(("free:", "state:", "name:")):
+            filtered = filtered.where(plan_filter_value == normalized_plan)
         elif normalized_plan == "unknown":
-            filtered = filtered.where(
-                or_(
-                    AccountOverviewModel.account_id.is_(None),
-                    AccountOverviewModel.plan_state.in_(["", "unknown"]),
-                )
-            )
+            filtered = filtered.where(plan_filter_value == "unknown")
         elif normalized_plan:
             filtered = filtered.where(
                 func.lower(AccountOverviewModel.plan_name) == normalized_plan
             )
 
         normalized_validity = str(validity_status or "").strip().lower()
+        validity_state = _status_filter_value(
+            AccountOverviewModel.validity_status,
+            default="unknown",
+        )
         if normalized_validity:
-            filtered = filtered.where(
-                AccountOverviewModel.validity_status == normalized_validity
-            )
+            filtered = filtered.where(validity_state == normalized_validity)
         normalized_display = str(display_status or "").strip().lower()
         if normalized_display:
             filtered = filtered.where(
@@ -2581,22 +2785,13 @@ class WorkbenchesRepository:
         normalized_subscription = str(subscription_status or "").strip().lower()
         if normalized_subscription == "verified":
             normalized_subscription = "succeeded"
-        if normalized_subscription not in {"", "all", "succeeded", "failed", "unverified"}:
-            raise ValueError(f"unsupported subscription status: {normalized_subscription}")
         if normalized_subscription == "all":
             normalized_subscription = ""
-        subscription_state = func.json_extract(
-            AccountOverviewModel.summary_json,
-            "$.subscription_check.status",
+        subscription_state = _subscription_filter_value(
+            AccountOverviewModel.summary_json
         )
-        if normalized_subscription == "succeeded":
-            filtered = filtered.where(subscription_state == "succeeded")
-        elif normalized_subscription == "failed":
-            filtered = filtered.where(subscription_state == "failed")
-        elif normalized_subscription == "unverified":
-            filtered = filtered.where(
-                func.coalesce(subscription_state, "").not_in(["succeeded", "failed"])
-            )
+        if normalized_subscription:
+            filtered = filtered.where(subscription_state == normalized_subscription)
         normalized_oai = str(oai_chain_status or "").strip().lower()
         if normalized_oai not in {"", "all", "oaics", "cs", "error", "unverified"}:
             raise ValueError(f"unsupported OAI chain status: {normalized_oai}")
@@ -2612,17 +2807,11 @@ class WorkbenchesRepository:
         elif normalized_oai == "unverified":
             filtered = filtered.where(oai_state == "unverified")
         normalized_codex = str(codex_status or "").strip().lower()
+        codex_state = _codex_filter_value(AccountOverviewModel.codex_status)
         if normalized_codex == "not_run":
-            filtered = filtered.where(
-                or_(
-                    AccountOverviewModel.account_id.is_(None),
-                    AccountOverviewModel.codex_status.in_(["", "not_run"]),
-                )
-            )
+            filtered = filtered.where(codex_state == "not_run")
         elif normalized_codex:
-            filtered = filtered.where(
-                AccountOverviewModel.codex_status == normalized_codex
-            )
+            filtered = filtered.where(codex_state == normalized_codex)
         filtered_rows = filtered.subquery()
 
         required_keys = ("access_token", "id_token", "account_id")
@@ -2641,10 +2830,11 @@ class WorkbenchesRepository:
         )
         plan_state = func.lower(func.coalesce(filtered_rows.c.plan_state, "unknown"))
         plan_name = func.lower(func.coalesce(filtered_rows.c.plan_name, ""))
-        validity = func.lower(
-            func.coalesce(filtered_rows.c.validity_status, "unknown")
+        validity = _status_filter_value(
+            filtered_rows.c.validity_status,
+            default="unknown",
         )
-        codex = func.lower(func.coalesce(filtered_rows.c.codex_status, "not_run"))
+        codex = _codex_filter_value(filtered_rows.c.codex_status)
         exported_count = func.coalesce(
             cast(
                 func.json_extract(
@@ -2659,6 +2849,8 @@ class WorkbenchesRepository:
             required_keys
         )
         is_plus = or_(plan_state == "subscribed", plan_name == "plus")
+        trial_eligibility = _trial_eligibility_status(filtered_rows.c.summary_json)
+        is_free = and_(~is_plus, plan_state == "free")
         oai_status = _verified_oai_status(
             filtered_rows.c.summary_json,
             filtered_rows.c.account_id,
@@ -2675,7 +2867,16 @@ class WorkbenchesRepository:
             total_accounts.label("total"),
             func.count(filtered_rows.c.account_id).label("matched"),
             count_if(is_plus).label("plus"),
-            count_if(and_(~is_plus, plan_state == "free")).label("free"),
+            count_if(is_free).label("free"),
+            count_if(and_(is_free, trial_eligibility == "eligible")).label(
+                "free_trial"
+            ),
+            count_if(and_(is_free, trial_eligibility == "ineligible")).label(
+                "free_no_trial"
+            ),
+            count_if(and_(is_free, trial_eligibility == "unknown")).label(
+                "free_unverified"
+            ),
             count_if(and_(~is_plus, plan_state != "free")).label("unknown"),
             count_if(validity == "valid").label("valid"),
             count_if(validity == "invalid").label("invalid"),

@@ -40,6 +40,12 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
+import {
+  EMPTY_ACCOUNT_FILTER_OPTIONS,
+  accountFilterLabel,
+  normalizeAccountFilterOptions,
+  type AccountFilterOptions,
+} from '@/lib/account-filter-options'
 import { useI18n } from '@/lib/i18n-context'
 import { MAX_CODEX_OAUTH_CONCURRENCY } from '@/lib/task-limits'
 import { apiDownload, apiFetch, cn, triggerBrowserDownload } from '@/lib/utils'
@@ -492,6 +498,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
   const [items, setItems] = useState<any[]>([])
   const [total, setTotal] = useState(0)
   const [summary, setSummary] = useState<Record<string, number>>({})
+  const [filterOptions, setFilterOptions] = useState<AccountFilterOptions>(EMPTY_ACCOUNT_FILTER_OPTIONS)
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState('')
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -607,6 +614,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         page_size: String(mode === 'codex' ? 200 : PAGE_SIZE),
         platform: 'chatgpt',
       })
+      if (!options?.quiet) params.set('include_filter_options', 'true')
       if (filters.search.trim()) params.set('search', filters.search.trim())
       if (filters.plan) params.set('plan', filters.plan)
       if (filters.validity) params.set('validity_status', filters.validity)
@@ -617,6 +625,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       params.set('sort_order', filters.sortOrder)
       if (codexExportStatus !== 'all') params.set('codex_export_status', codexExportStatus)
       const response = await apiFetch(`/workbenches/accounts?${params}`)
+      params.delete('include_filter_options')
       let nextItems = Array.isArray(response?.items) ? response.items : Array.isArray(response) ? response : []
       const responseTotal = countValue(response?.total ?? nextItems.length)
       if (mode === 'codex' && nextItems.length < responseTotal) {
@@ -642,6 +651,9 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
       setItems(nextItems)
       setTotal(responseTotal)
       setSummary(response?.summary && typeof response.summary === 'object' ? response.summary : {})
+      if (response?.filter_options) {
+        setFilterOptions(normalizeAccountFilterOptions(response.filter_options))
+      }
     } catch (error) {
       if (requestId !== loadRequestRef.current) return
       const message = errorMessage(error)
@@ -1631,22 +1643,20 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         <input value={filters.search} onChange={(event) => updateFilter('search', event.target.value)} className="control-surface h-11 pl-10 text-[15px]" placeholder={text(language, '搜索邮箱或账号 ID', 'Search email or account ID')} />
       </label>
       <select value={filters.plan} onChange={(event) => updateFilter('plan', event.target.value)} className="control-surface h-11 text-[15px]">
-        <option value="">{text(language, '全部套餐', 'All plans')}</option>
-        <option value="plus">Plus</option><option value="free">Free</option><option value="unknown">Unknown</option>
+        <option value="">{text(language, '全部套餐 / 资格', 'All plans / eligibility')}</option>
+        {filterOptions.plan.map((option) => <option key={option.value} value={option.value}>{accountFilterLabel('plan', option, language)} ({option.count})</option>)}
       </select>
       <select value={filters.validity} onChange={(event) => updateFilter('validity', event.target.value)} className="control-surface h-11 text-[15px]">
         <option value="">{text(language, '全部 AT 有效性', 'All AT validity')}</option>
-        <option value="valid">{text(language, '有效', 'Valid')}</option><option value="invalid">{text(language, '失效', 'Invalid')}</option><option value="unknown">Unknown</option>
+        {filterOptions.validity_status.map((option) => <option key={option.value} value={option.value}>{accountFilterLabel('validity_status', option, language)} ({option.count})</option>)}
       </select>
       {!compact ? <select value={filters.subscriptionStatus} onChange={(event) => updateFilter('subscriptionStatus', event.target.value)} className="control-surface h-11 text-[15px]">
         <option value="">{text(language, '全部订阅验证', 'All subscription checks')}</option>
-        <option value="succeeded">{text(language, '成功', 'Succeeded')}</option>
-        <option value="failed">{text(language, '失败', 'Failed')}</option>
-        <option value="unverified">{text(language, '未验证', 'Unverified')}</option>
+        {filterOptions.subscription_status.map((option) => <option key={option.value} value={option.value}>{accountFilterLabel('subscription_status', option, language)} ({option.count})</option>)}
       </select> : null}
       {!compact ? <select value={filters.oaiChainStatus} onChange={(event) => updateFilter('oaiChainStatus', event.target.value)} className="control-surface h-11 text-[15px]">
         <option value="">{text(language, '全部链接检测状态', 'All link audit states')}</option>
-        {OAI_CHAIN_STATUS_OPTIONS.map((item) => <option key={item.value} value={item.value}>{text(language, item.zh, item.en)}</option>)}
+        {filterOptions.oai_chain_status.map((option) => <option key={option.value} value={option.value}>{accountFilterLabel('oai_chain_status', option, language)} ({option.count})</option>)}
       </select> : null}
       {!compact ? <select value={filters.sortBy === 'recent_plus' ? 'recent_plus' : filters.sortBy === 'created_at' ? 'created_at' : ''} onChange={(event) => setSortPreset(event.target.value as AccountSortBy)} className="control-surface h-11 text-[15px]" aria-label={text(language, '账号排序', 'Account sorting')}>
         <option value="">{text(language, '默认排序', 'Default sorting')}</option>
@@ -1728,7 +1738,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                       ? trialEligible
                         ? text(language, 'Free（有试用）', 'Free (trial)')
                         : subscriptionSucceeded
-                          ? text(language, 'Free（已验证，无试用）', 'Free (verified, no trial)')
+                          ? text(language, 'Free（无试用）', 'Free (not trial eligible)')
                           : 'Free'
                       : String(subscriptionResult.plan || item.plan_name || item.plan_state || 'unknown')
                 const oaiAudit = item.oai_chain_audit && typeof item.oai_chain_audit === 'object' ? item.oai_chain_audit : {}
@@ -1769,7 +1779,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
                     : planIsFree && trialEligible
                       ? text(language, 'Free（有试用）', 'Free (trial)')
                       : planIsFree && subscriptionSucceeded
-                        ? text(language, 'Free（已验证，无试用）', 'Free (verified, no trial)')
+                        ? text(language, 'Free（无试用）', 'Free (not trial eligible)')
                         : planName || normalizedPlanState || 'unknown'
                 const codexTime = codex.finished_at || codex.updated_at || codex.started_at || codex.queued_at
                 const codexActive = ['queued', 'running'].includes(codexState.value)
@@ -2037,11 +2047,11 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
             </div>
           ) : null}
           {renderFilterControls(mode === 'codex')}
-          {mode === 'filter' ? <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '链接格式', 'Link format')}</span><button type="button" onClick={() => updateFilter('oaiChainStatus', '')} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', !filters.oaiChainStatus ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {summary.total ?? total}</button>{OAI_CHAIN_STATUS_OPTIONS.map((item) => <button key={item.value} type="button" onClick={() => updateFilter('oaiChainStatus', item.value)} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', filters.oaiChainStatus === item.value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, item.zh, item.en)} {summary[item.summaryKey] ?? 0}</button>)}</div> : null}
-          {mode === 'filter' ? <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">Codex</span><button type="button" onClick={() => updateFilter('codexStatus', '')} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', !filters.codexStatus ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {summary.total ?? total}</button>{CODEX_STATUS_OPTIONS.map((item) => <button key={item.value} type="button" onClick={() => updateFilter('codexStatus', item.value)} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', filters.codexStatus === item.value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, item.zh, item.en)} {summary[item.summaryKey] ?? 0}</button>)}</div> : <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '凭证完整度', 'Credential readiness')}</span><button type="button" onClick={() => { setPage(1); setReadiness('exportable') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'exportable' ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '可导出', 'Exportable')} {summary.codex_exportable ?? 0}</button><button type="button" onClick={() => { setPage(1); setReadiness('incomplete') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'incomplete' ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '凭证不完整', 'Incomplete')} {summary.codex_incomplete ?? 0}</button><button type="button" onClick={() => { setPage(1); setReadiness('all') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部成功', 'All successful')} {summary.codex_succeeded ?? total}</button></div>}
+          {mode === 'filter' ? <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '链接格式', 'Link format')}</span><button type="button" onClick={() => updateFilter('oaiChainStatus', '')} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', !filters.oaiChainStatus ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {summary.total ?? total}</button>{filterOptions.oai_chain_status.map((option) => <button key={option.value} type="button" onClick={() => updateFilter('oaiChainStatus', option.value)} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', filters.oaiChainStatus === option.value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{accountFilterLabel('oai_chain_status', option, language)} {option.count}</button>)}</div> : null}
+          {mode === 'filter' ? <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">Codex</span><button type="button" onClick={() => updateFilter('codexStatus', '')} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', !filters.codexStatus ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {summary.total ?? total}</button>{filterOptions.codex_status.map((option) => <button key={option.value} type="button" onClick={() => updateFilter('codexStatus', option.value)} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', filters.codexStatus === option.value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{accountFilterLabel('codex_status', option, language)} {option.count}</button>)}</div> : <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '凭证完整度', 'Credential readiness')}</span><button type="button" onClick={() => { setPage(1); setReadiness('exportable') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'exportable' ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '可导出', 'Exportable')} {summary.codex_exportable ?? 0}</button><button type="button" onClick={() => { setPage(1); setReadiness('incomplete') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'incomplete' ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '凭证不完整', 'Incomplete')} {summary.codex_incomplete ?? 0}</button><button type="button" onClick={() => { setPage(1); setReadiness('all') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', readiness === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部成功', 'All successful')} {summary.codex_succeeded ?? total}</button></div>}
           <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-input)] p-3"><span className="mr-1 text-sm font-medium text-[var(--text-secondary)]">{text(language, '导出状态', 'Export status')}</span><button type="button" onClick={() => { setPage(1); setCodexExportStatus('all') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '全部', 'All')} {mode === 'codex' ? summary.codex_exportable ?? 0 : countValue(summary.exported) + countValue(summary.unexported)}</button><button type="button" onClick={() => { setPage(1); setCodexExportStatus('unexported') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'unexported' ? 'border-amber-500/50 bg-amber-500/10 text-amber-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '未导出', 'Unexported')} {mode === 'codex' ? summary.codex_unexported ?? 0 : summary.unexported ?? 0}</button><button type="button" onClick={() => { setPage(1); setCodexExportStatus('exported') }} className={cn('rounded-lg border px-3 py-1.5 text-sm transition-colors', codexExportStatus === 'exported' ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-500' : 'border-[var(--border)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]')}>{text(language, '已导出', 'Exported')} {mode === 'codex' ? summary.codex_exported ?? 0 : summary.exported ?? 0}</button></div>
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-pane)] p-3">
-            <div className="flex flex-wrap gap-2"><Badge variant="secondary" className="px-3 py-1 text-xs">{text(language, `匹配 ${total}`, `${total} matched`)}</Badge><Badge variant="success" className="px-3 py-1 text-xs">Plus {summary.plus ?? 0}</Badge><Badge variant="secondary" className="px-3 py-1 text-xs">Free {summary.free ?? 0}</Badge><Badge variant={countValue(summary.invalid) ? 'danger' : 'secondary'} className="px-3 py-1 text-xs">{text(language, `失效 ${summary.invalid ?? 0}`, `Invalid ${summary.invalid ?? 0}`)}</Badge><Badge variant="default" className="px-3 py-1 text-xs">{text(language, `已选 ${selected.size}`, `${selected.size} selected`)}</Badge></div>
+            <div className="flex flex-wrap gap-2"><Badge variant="secondary" className="px-3 py-1 text-xs">{text(language, `匹配 ${total}`, `${total} matched`)}</Badge>{filterOptions.plan.map((option) => <Badge key={option.value} variant={option.value === 'plus' ? 'success' : option.value === 'free:eligible' ? 'default' : 'secondary'} className="px-3 py-1 text-xs">{accountFilterLabel('plan', option, language)} {option.count}</Badge>)}<Badge variant={countValue(summary.invalid) ? 'danger' : 'secondary'} className="px-3 py-1 text-xs">{text(language, `失效 ${summary.invalid ?? 0}`, `Invalid ${summary.invalid ?? 0}`)}</Badge><Badge variant="default" className="px-3 py-1 text-xs">{text(language, `已选 ${selected.size}`, `${selected.size} selected`)}</Badge></div>
             <div className="flex flex-wrap items-center gap-2">
               <Button type="button" variant="outline" size="sm" onClick={() => submitCodex(Array.from(selected).map(Number).filter(Number.isFinite))} disabled={busyAction === 'run-codex' || selected.size === 0}>{busyAction === 'run-codex' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <FileKey2 className="mr-1.5 h-4 w-4" />}{text(language, '选中账号补跑', 'Run selected')}</Button>
               <Button type="button" variant="outline" size="sm" onClick={() => submitCodex(selectedFailedIds, true)} disabled={busyAction === 'retry-codex' || selectedFailedIds.length === 0}>{busyAction === 'retry-codex' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <RotateCcw className="mr-1.5 h-4 w-4" />}{text(language, `重跑选中失败 ${selectedFailedIds.length}`, `Retry failures ${selectedFailedIds.length}`)}</Button>

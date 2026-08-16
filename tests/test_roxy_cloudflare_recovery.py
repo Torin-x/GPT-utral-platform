@@ -379,6 +379,82 @@ def test_profile_wait_retries_operation_timeout_then_rotates_profile(monkeypatch
     assert retries == ["clicked", "clicked"]
 
 
+def test_profile_wait_recovers_password_page_after_retry(monkeypatch):
+    module = _load_roxy_registration()
+    snapshots = iter([
+        {
+            "title": "Unknown error",
+            "text": "Operation timed out\nTry again",
+            "url": "https://auth.openai.com/create-account/password",
+            "inputs": [],
+        },
+        {
+            "title": "Create a password",
+            "text": "Create a password",
+            "url": "https://auth.openai.com/create-account/password",
+            "inputs": [{"type": "password", "visible": True}],
+        },
+        {
+            "title": "Tell us about you",
+            "text": "Full name Birthday",
+            "url": "https://auth.openai.com/about-you",
+            "inputs": [{"name": "name", "visible": True}],
+        },
+    ])
+    current = {}
+    calls = []
+
+    def next_snapshot(_driver):
+        current.clear()
+        current.update(next(snapshots))
+        return dict(current)
+
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(module, "_has_access_token", lambda _driver: False)
+    monkeypatch.setattr(module, "_page_snapshot", next_snapshot)
+    monkeypatch.setattr(
+        module,
+        "_retry_profile_failed_fetch_if_present",
+        lambda _driver: calls.append("retry") or True,
+    )
+    monkeypatch.setattr(
+        module,
+        "_is_signup_password_page",
+        lambda _driver: current.get("url", "").endswith("/create-account/password"),
+    )
+    monkeypatch.setattr(
+        module,
+        "_fill_password_page_if_present",
+        lambda _driver, email, timeout, password: calls.append(
+            ("password", email, password)
+        )
+        or password,
+    )
+    monkeypatch.setattr(
+        module,
+        "_is_profile_like",
+        lambda snapshot: snapshot.get("url", "").endswith("/about-you"),
+    )
+    monkeypatch.setattr(module, "_select_or_type", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(module, "_fill_birthday_or_age", lambda *_args: "birthday")
+    monkeypatch.setattr(module, "_accept_profile_consents", lambda _driver: 0)
+    monkeypatch.setattr(module, "human_delay", lambda *_args: None)
+    monkeypatch.setattr(module, "_submit_profile_and_wait", lambda *_args, **_kwargs: True)
+
+    assert module._complete_profile_page(
+        object(),
+        "Fixture User",
+        "1990-01-01",
+        timeout=5,
+        email="fixture@example.com",
+        password="Fixed-Password1!",
+    ) is True
+    assert calls == [
+        "retry",
+        ("password", "fixture@example.com", "Fixed-Password1!"),
+    ]
+
+
 def test_otp_returning_to_password_form_reuses_original_password(monkeypatch):
     module = _load_roxy_registration()
     calls = []

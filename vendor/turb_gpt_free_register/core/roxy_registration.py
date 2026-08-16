@@ -2856,8 +2856,16 @@ def _retry_profile_failed_fetch_if_present(driver) -> bool:
         return False
 
 
-def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) -> bool:
-    """等待并完成姓名/生日页；若已经登录成功则返回 False，不把它当失败。"""
+def _complete_profile_page(
+    driver,
+    name: str,
+    birthday: str,
+    timeout: int = 45,
+    *,
+    email: str | None = None,
+    password: str | None = None,
+) -> bool:
+    """等待并完成姓名/生日页；认证重试回到密码页时恢复原注册步骤。"""
     end = time.time() + timeout
     y, m, d = birthday.split('-')
     from datetime import date
@@ -2865,6 +2873,7 @@ def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) 
     age = today.year - int(y) - ((today.month, today.day) < (int(m), int(d)))
     last_snapshot = {}
     transient_error_retries = 0
+    password_page_recoveries = 0
     while time.time() < end:
         time.sleep(1)
         if _has_access_token(driver):
@@ -2892,6 +2901,29 @@ def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) 
                 "认证服务临时错误持续存在，切换新 Profile 和代理："
                 f"{transient_error} url={snap.get('url') or '-'}"
             )
+        if email and _is_signup_password_page(driver):
+            if password_page_recoveries >= 2:
+                raise RuntimeError(
+                    "认证页重试后反复返回注册密码页，停止重复提交："
+                    f"url={snap.get('url') or '-'}"
+                )
+            password_page_recoveries += 1
+            logger.warning(
+                "%s 认证页重试后返回注册密码页，使用原密码恢复流程（%s/2）：url=%s",
+                _log_prefix(driver),
+                password_page_recoveries,
+                snap.get("url"),
+            )
+            recovered_password = _fill_password_page_if_present(
+                driver,
+                email,
+                timeout=max(5, min(20, int(end - time.time()))),
+                password=password,
+            )
+            if recovered_password:
+                password = recovered_password
+            _check_manual_stop()
+            continue
         if not _is_profile_like(snap):
             logger.info('%s 等待资料页中：url=%s', _log_prefix(driver), snap.get('url'))
             continue
@@ -3569,7 +3601,14 @@ def _run_roxy_registration_once(
         # about-you / profile 信息页：必须完成或确认已有登录态，不能静默跳过。
         logger.info("[Roxy注册] 开始等待资料页/登录态")
         _check_manual_stop()
-        profile_submitted = False if k12_callback_ready else _complete_profile_page(driver, name, birthday, timeout=60)
+        profile_submitted = False if k12_callback_ready else _complete_profile_page(
+            driver,
+            name,
+            birthday,
+            timeout=60,
+            email=email,
+            password=openai_password,
+        )
         if profile_submitted:
             # 给 OAuth 回调 / session cookie 写入一点时间。
             human_delay("post_auth")

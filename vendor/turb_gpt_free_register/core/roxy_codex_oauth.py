@@ -1711,7 +1711,62 @@ def _set_phone_value(
     visible_digits = ''.join(ch for ch in visible_value if ch.isdigit())
     e164_digits = ''.join(ch for ch in e164 if ch.isdigit())
     hidden_digits = ''.join(ch for ch in hidden_value if ch.isdigit())
-    expected_visible_ok = bool(actual_digits) and (actual_digits == visible_digits or actual_digits == e164_digits)
+    dial_code_digits = ''.join(ch for ch in str(result.get("dialCode") or "") if ch.isdigit())
+    national_digits = e164_digits[len(dial_code_digits):] if dial_code_digits and e164_digits.startswith(dial_code_digits) else ""
+    expected_visible_ok = bool(actual_digits) and (
+        actual_digits == visible_digits or actual_digits == e164_digits or
+        (national_digits and actual_digits == national_digits)
+    )
+    if not expected_visible_ok:
+        # A country change can asynchronously rebuild the tel input. In that
+        # window React may preserve a stale, truncated value. Re-find the current
+        # input and retry once with the complete E.164 value.
+        retry = driver.execute_script(r"""
+        const e164 = String(arguments[0] || '').trim();
+        const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+        const form = document.querySelector('form[action*="/add-phone" i]')
+          || [...document.querySelectorAll('form')].find(f => /add-phone/i.test(f.getAttribute('action') || ''));
+        if (!form) return null;
+        const input = [...form.querySelectorAll('input[type="tel"], input[name="__reservedForPhoneNumberInput_tel"], input[autocomplete="tel"], input[name="phone"], input[name="phone_number"]')].find(visible);
+        if (!input) return null;
+        const hidden = form.querySelector('input[name="phoneNumber"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        input.focus();
+        if (setter) setter.call(input, e164); else input.value = e164;
+        input.dispatchEvent(new Event('input', {bubbles:true}));
+        input.dispatchEvent(new Event('change', {bubbles:true}));
+        if (hidden) {
+          if (setter) setter.call(hidden, e164); else hidden.value = e164;
+          hidden.dispatchEvent(new Event('input', {bubbles:true}));
+          hidden.dispatchEvent(new Event('change', {bubbles:true}));
+        }
+        input.blur();
+        document.body?.focus?.();
+        return {actualVisible: input.value || '', visibleValue: e164, hiddenValue: hidden ? (hidden.value || '') : ''};
+        """, e164)
+        if retry:
+            time.sleep(0.35)
+            settled = driver.execute_script(r"""
+            const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+            const form = document.querySelector('form[action*="/add-phone" i]')
+              || [...document.querySelectorAll('form')].find(f => /add-phone/i.test(f.getAttribute('action') || ''));
+            if (!form) return null;
+            const input = [...form.querySelectorAll('input[type="tel"], input[name="__reservedForPhoneNumberInput_tel"], input[autocomplete="tel"], input[name="phone"], input[name="phone_number"]')].find(visible);
+            if (!input) return null;
+            const hidden = form.querySelector('input[name="phoneNumber"]');
+            return {actualVisible: input.value || '', visibleValue: String(arguments[0] || ''), hiddenValue: hidden ? (hidden.value || '') : ''};
+            """, e164)
+            result.update(settled or retry)
+            actual = str(result.get("actualVisible") or "").strip()
+            visible_value = str(result.get("visibleValue") or "").strip()
+            hidden_value = str(result.get("hiddenValue") or "").strip()
+            actual_digits = ''.join(ch for ch in actual if ch.isdigit())
+            visible_digits = ''.join(ch for ch in visible_value if ch.isdigit())
+            hidden_digits = ''.join(ch for ch in hidden_value if ch.isdigit())
+            expected_visible_ok = bool(actual_digits) and (
+                actual_digits == visible_digits or actual_digits == e164_digits or
+                (national_digits and actual_digits == national_digits)
+            )
     if not expected_visible_ok:
         raise RuntimeError(f"手机号可见输入框校验失败 expected_digits={visible_digits or e164_digits} actual={actual} result={result} state={_phone_page_state(driver)}")
     if hidden_value and hidden_digits != e164_digits:
@@ -1751,8 +1806,16 @@ def _verify_add_phone_value_before_submit(driver, expected_e164: str) -> dict:
     const hiddenDigits = digits(hiddenValue);
     const expectedDigits = digits(expected);
     // 输入框可能被自动格式化，按数字比较；隐藏字段如果存在必须等于完整 E.164。
-    const ok = !!visibleDigits && visibleDigits === expectedDigits && (!hidden || hiddenDigits === expectedDigits);
-    return {ok, visibleValue, hiddenValue, expected, visibleDigits, hiddenDigits, expectedDigits, url: location.href};
+    const select = form.querySelector('select');
+    const selectedText = String(select?.selectedOptions?.[0]?.textContent || select?.selectedOptions?.[0]?.label || '').replace(/\s+/g, ' ').trim();
+    const dialCode = (selectedText.match(/\+(\d{1,4})\b/) || [,''])[1];
+    const nationalExpected = dialCode && expectedDigits.startsWith(dialCode)
+      ? expectedDigits.slice(dialCode.length) : '';
+    // The visible field may contain either E.164 or the national part. When the
+    // hidden phoneNumber field exists it must still retain the complete E.164 value.
+    const visibleOk = !!visibleDigits && (visibleDigits === expectedDigits || (!!nationalExpected && visibleDigits === nationalExpected));
+    const ok = visibleOk && (!hidden || hiddenDigits === expectedDigits);
+    return {ok, visibleValue, hiddenValue, expected, visibleDigits, hiddenDigits, expectedDigits, nationalExpected, dialCode, url: location.href};
     """, expected_e164)
     if not result or not result.get("ok"):
         raise RuntimeError(f"手机号提交前校验失败 result={result} state={_phone_page_state(driver)}")
@@ -1770,7 +1833,10 @@ def _refresh_add_phone_for_retry(driver, *, reason: str = "") -> None:
     """发送失败/换号前刷新手机号页，避免旧错误状态和旧号码残留。"""
     try:
         logger.info("[Codex][Browser] 发送失败/准备换号，刷新手机号页面：%s", reason or "retry")
-        driver.refresh()
+        # Refreshing phone-verification preserves the rejected OTP flow in
+        # React state, so the next number can be displayed while its submit is
+        # ignored. A direct navigation creates a fresh add-phone form.
+        driver.get(_auth_origin(driver).rstrip("/") + "/add-phone")
         human_delay("navigate")
         try:
             _find_any(driver, _PHONE_INPUT_SELECTORS, timeout=8)
@@ -2067,7 +2133,9 @@ def _do_phone_verification_if_present(driver) -> None:
                 logger.warning("[Codex][Browser] 手机验证尝试失败，换号：%s", str(exc)[:240])
                 if activation_id:
                     try:
-                        sms_provider.cancel(activation_id, http)
+                        # Keep retries single-activation: the provider must
+                        # acknowledge cancellation before another number is acquired.
+                        sms_provider.cancel(activation_id, http, background=False)
                     except Exception:
                         pass
                 if "invalid_auth_step" in str(exc):
