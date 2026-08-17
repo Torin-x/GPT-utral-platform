@@ -513,6 +513,96 @@ def test_profile_wait_recovers_password_page_after_retry(monkeypatch):
     ]
 
 
+def test_password_recovery_email_page_uses_a_fresh_otp(monkeypatch):
+    module = _load_roxy_registration()
+    calls = []
+
+    class Driver:
+        current_url = "https://auth.openai.com/email-verification"
+
+    driver = Driver()
+    monkeypatch.setattr(module, "_wait_for_cloudflare_exit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        module,
+        "_is_email_verification_page",
+        lambda _driver: _driver.current_url.endswith("/email-verification"),
+    )
+    monkeypatch.setattr(
+        module,
+        "_click_resend_email_otp",
+        lambda *_args, **_kwargs: calls.append("resend") or {"ok": True},
+    )
+    monkeypatch.setattr(module, "human_delay", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(module, "_install_email_otp_response_hook", lambda *_args: None)
+    monkeypatch.setattr(module, "_clear_email_otp_validate_responses", lambda *_args: None)
+    monkeypatch.setattr(module, "_clear_otp_inputs", lambda *_args: None)
+    monkeypatch.setattr(
+        module,
+        "wait_for_otp",
+        lambda email, **_kwargs: calls.append(("wait", email)) or "654321",
+    )
+    monkeypatch.setattr(module, "_type_otp", lambda _driver, otp: calls.append(("type", otp)))
+
+    def accept_otp(_driver, timeout):
+        calls.append(("outcome", timeout))
+        driver.current_url = "https://auth.openai.com/about-you"
+        return "accepted"
+
+    monkeypatch.setattr(module, "_wait_after_email_otp_submit", accept_otp)
+
+    module._recover_email_otp_after_password(driver, "fixture@example.com")
+
+    assert calls == [
+        "resend",
+        ("wait", "fixture@example.com"),
+        ("type", "654321"),
+        ("outcome", 3),
+    ]
+
+
+def test_profile_wait_detects_email_otp_return_after_password(monkeypatch):
+    module = _load_roxy_registration()
+    calls = []
+
+    class Driver:
+        state = "email_otp"
+
+    driver = Driver()
+    monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(module, "_has_access_token", lambda _driver: _driver.state == "authenticated")
+    monkeypatch.setattr(
+        module,
+        "_page_snapshot",
+        lambda _driver: {
+            "url": "https://auth.openai.com/email-verification",
+            "inputs": [{"name": "code", "visible": True}],
+        },
+    )
+    monkeypatch.setattr(module, "_auth_transient_error_kind", lambda _snapshot: "")
+    monkeypatch.setattr(
+        module,
+        "_is_email_verification_page",
+        lambda _driver: _driver.state == "email_otp",
+    )
+
+    def recover(_driver, email):
+        calls.append(email)
+        _driver.state = "authenticated"
+
+    monkeypatch.setattr(module, "_recover_email_otp_after_password", recover)
+    monkeypatch.setattr(module, "_check_manual_stop", lambda: None)
+
+    assert module._complete_profile_page(
+        driver,
+        "Fixture User",
+        "1990-01-01",
+        timeout=5,
+        email="fixture@example.com",
+        password="Fixed-Password1!",
+    ) is False
+    assert calls == ["fixture@example.com"]
+
+
 def test_otp_returning_to_password_form_reuses_original_password(monkeypatch):
     module = _load_roxy_registration()
     calls = []

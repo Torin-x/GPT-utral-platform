@@ -2764,6 +2764,71 @@ def _finish_signup_password_after_otp(
     ) or password
 
 
+def _recover_email_otp_after_password(
+    driver,
+    email: str,
+    *,
+    max_attempts: int = 3,
+) -> None:
+    """Complete the fresh OTP challenge created by a repeated password submit."""
+
+    attempts = max(1, int(max_attempts or 1))
+    try:
+        for attempt in range(1, attempts + 1):
+            _wait_for_cloudflare_exit(driver, "等待密码恢复后的邮箱验证码页")
+            if not _is_email_verification_page(driver):
+                return
+
+            otp_after_ts = time.time()
+            resend = _click_resend_email_otp(driver, timeout=25)
+            if resend.get("reason") == "verification_already_completed":
+                return
+            logger.warning(
+                "%s 密码恢复后重新进入邮箱验证码页，已重发并等待新验证码（%s/%s）",
+                _log_prefix(driver),
+                attempt,
+                attempts,
+            )
+            human_delay("api")
+            _install_email_otp_response_hook(driver)
+            _clear_email_otp_validate_responses(driver)
+            try:
+                otp = wait_for_otp(email, after_ts=otp_after_ts)
+            except Exception:
+                if attempt >= attempts:
+                    raise
+                continue
+
+            _clear_otp_inputs(driver)
+            _type_otp(driver, otp)
+            logger.info("%s [OTP] 已填写密码恢复后的新邮箱验证码", _log_prefix(driver))
+            human_delay("otp_input")
+            outcome = _wait_after_email_otp_submit(driver, timeout=3)
+            if outcome == "pending":
+                try:
+                    _click_continue(driver)
+                except Exception:
+                    pass
+                outcome = _wait_after_email_otp_submit(driver, timeout=10)
+
+            if outcome == "accepted" or not _is_email_verification_page(driver):
+                logger.info("%s [OTP] 密码恢复后的邮箱验证码已通过", _log_prefix(driver))
+                return
+            if outcome == "challenge":
+                response = _read_email_otp_validate_response(driver)
+                if _recover_email_otp_cloudflare(driver, response):
+                    driver.get("https://auth.openai.com/email-verification")
+                    continue
+                raise RoxyChallengeError("密码恢复后的 email-otp/validate 返回 Cloudflare 挑战页")
+            if outcome == "server_error":
+                raise RuntimeError("密码恢复后的邮箱验证码提交返回认证服务错误页")
+
+        raise RuntimeError("密码恢复后仍反复返回邮箱验证码页，已达到最大重试次数")
+    except Exception as exc:
+        exc.email_consumed = True
+        raise
+
+
 def _accept_profile_consents(driver) -> int:
     """about-you/profile 下出现韩国/日本个人信息同意协议时，默认全部勾选。
 
@@ -2874,6 +2939,7 @@ def _complete_profile_page(
     last_snapshot = {}
     transient_error_retries = 0
     password_page_recoveries = 0
+    email_otp_recoveries = 0
     while time.time() < end:
         time.sleep(1)
         if _has_access_token(driver):
@@ -2901,6 +2967,18 @@ def _complete_profile_page(
                 "认证服务临时错误持续存在，切换新 Profile 和代理："
                 f"{transient_error} url={snap.get('url') or '-'}"
             )
+        if email and _is_email_verification_page(driver):
+            if email_otp_recoveries >= 1:
+                error = RuntimeError(
+                    "密码恢复后反复返回邮箱验证码页，停止重复验证："
+                    f"url={snap.get('url') or '-'}"
+                )
+                error.email_consumed = True
+                raise error
+            email_otp_recoveries += 1
+            _recover_email_otp_after_password(driver, email)
+            _check_manual_stop()
+            continue
         if email and _is_signup_password_page(driver):
             if password_page_recoveries >= 2:
                 raise RuntimeError(
