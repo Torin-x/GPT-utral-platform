@@ -94,3 +94,16 @@ progress.txt
 pytest_out.txt
 *.cookie
 *.cookies
+
+# 本地迁移包、邮箱导入、抓包文本和构建产物
+*.zip
+*.zip.sha256
+*邮箱*.txt
+*邮箱*.json
+pasted-text-socks5h.txt
+migration-packages/
+output/
+.research/
+.tools/
+.codex-worktrees/
+vendor/**/artifacts/
