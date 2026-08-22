@@ -5,10 +5,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/cong91/abaiautoplus/stargazers"><img src="https://img.shields.io/github/stars/cong91/abaiautoplus?style=for-the-badge&logo=github&color=FFB003" alt="Stars" /></a>
-  <a href="https://github.com/cong91/abaiautoplus/network/members"><img src="https://img.shields.io/github/forks/cong91/abaiautoplus?style=for-the-badge&logo=github&color=blue" alt="Forks" /></a>
-  <a href="https://github.com/cong91/abaiautoplus/releases"><img src="https://img.shields.io/github/v/release/cong91/abaiautoplus?style=for-the-badge&logo=github&color=green" alt="Release" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/cong91/abaiautoplus?style=for-the-badge&color=orange" alt="License" /></a>
+  <a href="https://github.com/Torin-x/GPT-utral-platform/stargazers"><img src="https://img.shields.io/github/stars/Torin-x/GPT-utral-platform?style=for-the-badge&logo=github&color=FFB003" alt="Stars" /></a>
+  <a href="https://github.com/Torin-x/GPT-utral-platform/network/members"><img src="https://img.shields.io/github/forks/Torin-x/GPT-utral-platform?style=for-the-badge&logo=github&color=blue" alt="Forks" /></a>
+  <a href="https://github.com/Torin-x/GPT-utral-platform/releases"><img src="https://img.shields.io/github/v/release/Torin-x/GPT-utral-platform?style=for-the-badge&logo=github&color=green" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Torin-x/GPT-utral-platform?style=for-the-badge&color=orange" alt="License" /></a>
 </p>
 
 <p align="center">
@@ -152,7 +152,7 @@
 
 ```bash
 # 克隆项目
-git clone https://github.com/cong91/abaiautoplus.git
+git clone https://github.com/Torin-x/GPT-utral-platform.git
 cd aBaiAutoplus
 
 # 创建虚拟环境
@@ -173,7 +173,7 @@ cd ..
 
 ```bat
 :: 克隆项目
-git clone https://github.com/cong91/abaiautoplus.git
+git clone https://github.com/Torin-x/GPT-utral-platform.git
 cd aBaiAutoplus
 
 :: 创建虚拟环境
@@ -248,8 +248,8 @@ npm run dev
 
 | 平台                              | 下载                                                                                |
 | --------------------------------- | ----------------------------------------------------------------------------------- |
-| 🍎 macOS（Intel / Apple Silicon） | [前往 Releases 下载 `.dmg`](https://github.com/cong91/abaiautoplus/releases/latest) |
-| 🪟 Windows                        | [前往 Releases 下载 `.exe`](https://github.com/cong91/abaiautoplus/releases/latest) |
+| 🍎 macOS（Intel / Apple Silicon） | [前往 Releases 下载 `.dmg`](https://github.com/Torin-x/GPT-utral-platform/releases/latest) |
+| 🪟 Windows                        | [前往 Releases 下载 `.exe`](https://github.com/Torin-x/GPT-utral-platform/releases/latest) |
 
 桌面客户端基于 Electron 打包，内置完整的 Python 后端 + React 前端，开箱即用。每次发布新版本（`v*` tag）会自动构建并发布到 Releases。
 
@@ -260,7 +260,7 @@ npm run dev
 ### 从源码构建
 
 ```bash
-git clone https://github.com/cong91/abaiautoplus.git
+git clone https://github.com/Torin-x/GPT-utral-platform.git
 cd aBaiAutoplus
 docker compose up -d --build
 ```
