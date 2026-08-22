@@ -61,6 +61,12 @@ function getValidityStatus(acc: any) {
   return getDisplaySummary(acc)?.status?.validity || acc?.validity_status || acc?.overview?.validity_status || 'unknown'
 }
 
+function getGcashEligibility(acc: any) {
+  return acc?.gcash_eligibility && typeof acc.gcash_eligibility === 'object'
+    ? acc.gcash_eligibility
+    : null
+}
+
 function getCompactStatusMeta(acc: any) {
   const summary = getDisplaySummary(acc)
   const primaryMetrics = Array.isArray(summary?.primary_metrics) ? summary.primary_metrics : []
@@ -1740,6 +1746,8 @@ export default function Accounts() {
   const [batchRefreshing, setBatchRefreshing] = useState(false)
   const [batchTask, setBatchTask] = useState<{ taskId: string; title: string } | null>(null)
   const [batchTaskStatus, setBatchTaskStatus] = useState<string | null>(null)
+  const [gcashEligibilityById, setGcashEligibilityById] = useState<Record<number, any>>({})
+  const [gcashEligibilityRefreshing, setGcashEligibilityRefreshing] = useState(false)
 
   useEffect(() => {
     getPlatforms().then((list: any[]) => {
@@ -1759,6 +1767,7 @@ export default function Accounts() {
 
   useEffect(() => {
     setSelectedIds(new Set())
+    setGcashEligibilityById({})
   }, [tab, filterStatus, debouncedSearch])
 
   const load = useCallback(async (p = tab, s = debouncedSearch, fs = filterStatus) => {
@@ -1780,6 +1789,36 @@ export default function Accounts() {
       return new Set([...prev].filter(id => visible.has(id)))
     })
   }, [accounts])
+
+  useEffect(() => {
+    if (!gcashEligibilityRefreshing || tab !== 'chatgpt' || selectedIds.size === 0) return
+    let active = true
+    let attempts = 0
+    const poll = async () => {
+      attempts += 1
+      try {
+        const params = new URLSearchParams()
+        ;[...selectedIds].forEach(id => params.append('ids', String(id)))
+        const data = await apiFetch(`/workbenches/accounts/gcash-eligibility?${params}`)
+        if (!active) return
+        const next: Record<number, any> = {}
+        ;(data?.items || []).forEach((item: any) => { next[Number(item.account_id)] = item })
+        setGcashEligibilityById(prev => ({ ...prev, ...next }))
+        if (!Number(data?.pending || 0) || attempts >= 120) {
+          setGcashEligibilityRefreshing(false)
+          load()
+        }
+      } catch {
+        if (attempts >= 120) setGcashEligibilityRefreshing(false)
+      }
+    }
+    poll()
+    const timer = window.setInterval(poll, 3000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [gcashEligibilityRefreshing, tab, selectedIds, load])
 
   
   const exportCsv = () => {
@@ -1941,6 +1980,38 @@ export default function Accounts() {
           </div>
           
           <div className="flex items-center gap-2">
+            {tab === 'chatgpt' && (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={selectedCount === 0 || gcashEligibilityRefreshing || loading}
+                className="h-7 px-2.5 text-[var(--text-muted)] hover:text-emerald-500 hover:bg-emerald-500/10"
+                title="仅检测选中的 ChatGPT 账号是否具备 GCash 资格"
+                onClick={async () => {
+                  if (selectedCount === 0) return
+                  setGcashEligibilityRefreshing(true)
+                  try {
+                    const data = await apiFetch('/workbenches/accounts/gcash-eligibility', {
+                      method: 'POST',
+                      body: JSON.stringify({ ids: [...selectedIds] }),
+                    })
+                    const next: Record<number, any> = {}
+                    ;(data?.items || []).forEach((item: any) => { next[Number(item.account_id)] = item })
+                    setGcashEligibilityById(prev => ({ ...prev, ...next }))
+                    if (!Number(data?.pending || 0)) {
+                      setGcashEligibilityRefreshing(false)
+                      load()
+                    }
+                  } catch (error) {
+                    console.error(error)
+                    setGcashEligibilityRefreshing(false)
+                  }
+                }}
+              >
+                <ShieldCheck className={`mr-1 h-3.5 w-3.5 ${gcashEligibilityRefreshing ? 'animate-pulse' : ''}`} />
+                {gcashEligibilityRefreshing ? '检测中...' : `GCash 资格检测${selectedCount ? `(${selectedCount})` : ''}`}
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="sm"
@@ -2112,6 +2183,18 @@ export default function Accounts() {
                           {translateAccountStatus(status, language)}
                         </span>
                       );
+                    })()}
+                    {tab === 'chatgpt' && (() => {
+                      const eligibility = gcashEligibilityById[acc.id] || getGcashEligibility(acc)
+                      const state = String(eligibility?.status || '').toLowerCase()
+                      if (!state || state === 'disabled') return null
+                      const label = state === 'eligible' ? 'GCash 可用' : state === 'ineligible' ? 'GCash 不可用' : state === 'checking' ? 'GCash 检测中' : 'GCash 未确认'
+                      const color = state === 'eligible'
+                        ? 'text-emerald-500 bg-emerald-500/10 ring-emerald-500/20'
+                        : state === 'ineligible'
+                          ? 'text-red-500 bg-red-500/10 ring-red-500/20'
+                          : 'text-amber-500 bg-amber-500/10 ring-amber-500/20'
+                      return <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset ${color}`} title={eligibility?.message || eligibility?.reason || label}>{label}</span>
                     })()}
                     {primaryMetrics.length > 0 ? (
                       <div className="flex max-w-full flex-col gap-1">

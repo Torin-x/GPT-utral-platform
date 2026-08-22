@@ -30,6 +30,13 @@ from workbenches.gopay_config import canonical_gopay_config
 from workbenches.icloud_mailbox import build_icloud_pickup_url
 from workbenches.ideal_config import canonical_ideal_config
 from workbenches.gcash_config import canonical_gcash_config
+from workbenches.gcash_eligibility import (
+    gcash_eligibility_from_summary,
+    gcash_eligibility_check_pending,
+    load_cached_gcash_eligibility,
+    load_saved_gcash_eligibility,
+    schedule_gcash_eligibility_checks,
+)
 from workbenches.paypal_config import canonical_paypal_config
 from workbenches.kakao_account_pool import classify_kakao_account_pool_state
 from workbenches.kakao_config import (
@@ -2723,6 +2730,8 @@ class WorkbenchesService:
             raw_codex_status,
             raw_codex_status,
         )
+        if raw_codex_status and normalized_codex_status not in CODEX_STATUSES:
+            raise ValueError(f"未知 Codex 补跑状态: {raw_codex_status}")
         normalized_export_status = str(codex_export_status or "").strip().lower()
         if normalized_export_status not in {"", "all", "exported", "unexported"}:
             raise ValueError(f"未知 Codex 导出状态: {codex_export_status}")
@@ -2970,6 +2979,19 @@ class WorkbenchesService:
                         getattr(overview, "validity_status", "") or "unknown"
                     ),
                 )
+                gcash_eligibility_state = gcash_eligibility_from_summary(
+                    overview_summary,
+                    allow_expired=True,
+                )
+                if gcash_eligibility_state is None and isinstance(
+                    overview_summary.get("gcash_eligibility"), dict
+                ):
+                    gcash_eligibility_state = {
+                        "status": "unknown",
+                        "reason": "eligibility_rule_changed",
+                        "message": "资格检测规则已更新，请重新检测 GCash 支付方式",
+                        "retryable": True,
+                    }
                 items.append(
                     {
                         "id": int(model.id or 0),
@@ -2987,6 +3009,10 @@ class WorkbenchesService:
                         "checked_at": getattr(overview, "checked_at", None),
                         "subscription_check": dict(subscription_check),
                         "trial_eligibility": dict(trial_eligibility),
+                        # Keep expired unknown/error probes visible in the directory.
+                        # They are not treated as eligible; the UI labels them as
+                        # "GCash unknown" and shows the last failure reason.
+                        "gcash_eligibility": gcash_eligibility_state,
                         "oai_chain_audit": oai_chain_audit,
                         "plus_confirmed_at": plus_confirmed_at or None,
                         "has_token": int(model.id or 0) in has_token_by_id,
@@ -3025,6 +3051,113 @@ class WorkbenchesService:
                 platform=platform
             )
         return result
+
+    def _gcash_eligibility_targets(self, account_ids: list[int]) -> list[dict[str, Any]]:
+        normalized_ids: list[int] = []
+        seen: set[int] = set()
+        for raw in account_ids or []:
+            try:
+                account_id = int(raw or 0)
+            except (TypeError, ValueError):
+                continue
+            if account_id > 0 and account_id not in seen:
+                seen.add(account_id)
+                normalized_ids.append(account_id)
+        if not normalized_ids:
+            raise ValueError("请至少选择一个账号")
+
+        priority = ("access_token", "accessToken", "legacy_token", "session_token", "sessionToken")
+        credentials_by_id: dict[int, list[AccountCredentialModel]] = {}
+        models_by_id: dict[int, AccountModel] = {}
+        with Session(engine) as session:
+            for model in session.exec(
+                select(AccountModel).where(
+                    AccountModel.id.in_(normalized_ids),
+                    AccountModel.platform == "chatgpt",
+                )
+            ).all():
+                models_by_id[int(model.id or 0)] = model
+            if models_by_id:
+                for credential in session.exec(
+                    select(AccountCredentialModel)
+                    .where(AccountCredentialModel.account_id.in_(list(models_by_id)))
+                    .where(AccountCredentialModel.scope == "platform")
+                ).all():
+                    credentials_by_id.setdefault(int(credential.account_id), []).append(credential)
+
+        targets: list[dict[str, Any]] = []
+        for account_id in normalized_ids:
+            model = models_by_id.get(account_id)
+            if model is None:
+                continue
+            credentials = credentials_by_id.get(account_id, [])
+            token = ""
+            for key in priority:
+                token = next(
+                    (
+                        str(item.value or "").strip()
+                        for item in credentials
+                        if str(item.key or "") == key and str(item.value or "").strip()
+                    ),
+                    "",
+                )
+                if token:
+                    break
+            if not token:
+                token = next(
+                    (
+                        str(item.value or "").strip()
+                        for item in credentials
+                        if str(item.credential_type or "") == "token" and str(item.value or "").strip()
+                    ),
+                    "",
+                )
+            targets.append({
+                "account_id": account_id,
+                "email": str(model.email or "").strip(),
+                "access_token": token,
+            })
+        return targets
+
+    def get_gcash_eligibility_status(self, account_ids: list[int]) -> dict[str, Any]:
+        targets = self._gcash_eligibility_targets(account_ids)
+        items: list[dict[str, Any]] = []
+        for target in targets:
+            account_id = int(target["account_id"])
+            token = str(target.get("access_token") or "")
+            state = load_cached_gcash_eligibility(account_id, token) if token else None
+            if state is None and token:
+                saved_state = load_saved_gcash_eligibility(account_id, token)
+                if saved_state is not None and saved_state.get("status") in {
+                    "eligible",
+                    "ineligible",
+                }:
+                    state = saved_state
+            if state is not None:
+                status = dict(state)
+            elif token and gcash_eligibility_check_pending(account_id, token):
+                status = {"status": "checking", "reason": "probe_in_progress"}
+            elif not token:
+                status = {"status": "unknown", "reason": "access_token_missing"}
+            else:
+                status = {"status": "unknown", "reason": "not_checked"}
+            items.append({"account_id": account_id, "email": target["email"], **status})
+        return {"items": items, "pending": sum(item.get("status") == "checking" for item in items)}
+
+    def queue_gcash_eligibility_batch(self, account_ids: list[int], *, force: bool = False) -> dict[str, Any]:
+        targets = self._gcash_eligibility_targets(account_ids)
+        profile = self.repository.get_profile("gcash") or {}
+        config = canonical_gcash_config(dict(profile.get("config") or {}))
+        eligible_targets = [item for item in targets if str(item.get("access_token") or "").strip()]
+        result = schedule_gcash_eligibility_checks(
+            eligible_targets,
+            config=config,
+            max_new=len(eligible_targets),
+            force=force,
+        )
+        status = self.get_gcash_eligibility_status(account_ids)
+        status.update({"requested": len(targets), "missing_token": len(targets) - len(eligible_targets), **result})
+        return status
 
     def get_codex_account_statuses(self, account_ids: list[int]) -> dict[str, Any]:
         normalized_ids: list[int] = []
@@ -4131,7 +4264,7 @@ class WorkbenchesService:
                 if account_id > 0 and account_id not in seen:
                     seen.add(account_id)
                     account_ids.append(account_id)
-            if module_key in {"upi", "kakao", "gcash"}:
+            if module_key in {"upi", "kakao"}:
                 return self._prepare_inventory_inputs(module_key, account_ids, payload)
             if not account_ids:
                 raise ValueError("请选择至少一个已有账号")

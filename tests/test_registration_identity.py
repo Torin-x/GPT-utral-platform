@@ -188,12 +188,7 @@ def test_roxy_and_headless_fill_missing_identity_independently(monkeypatch):
             },
         ),
     ]
-    assert proxy_probes == [
-        (
-            "http://proxy.example:8080",
-            {"timeout": 25.0},
-        )
-    ]
+    assert proxy_probes == []
 
     registration_service = ModuleType("core.registration_service")
     registration_service._prepare_registration_args = lambda: (_ for _ in ()).throw(
@@ -217,7 +212,11 @@ def test_roxy_and_headless_fill_missing_identity_independently(monkeypatch):
                     "email": "",
                     "proxy": "http://proxy.example:8080",
                 },
-                "config": {"registration_driver": "roxy", "max_retries": 0},
+                "config": {
+                    "registration_driver": "roxy",
+                    "registration_proxy_quality_check": True,
+                    "max_retries": 0,
+                },
             }
         )
 

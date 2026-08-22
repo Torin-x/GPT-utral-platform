@@ -1,0 +1,4 @@
+{
+  "worker_count": 100,
+  "queue_capacity": 1000
+}

@@ -15,7 +15,7 @@ from config.env_loader import env_str, apply_env_overrides
 #   "roxy"         = 调用 RoxyBrowser 指纹浏览器 + Selenium 自动化注册
 #   "cloak"        = 调用 CloakBrowser + Playwright/Selenium 适配层注册
 #   "browser_use"  = Browser Use Cloud stealth Chromium + Playwright
-REGISTRATION_DRIVER: str = "browser_use"
+REGISTRATION_DRIVER: str = "roxy"
 
 # RoxyBrowser 本地 API
 ROXY_API_BASE: str = "http://127.0.0.1:50000"
@@ -28,10 +28,10 @@ ROXY_PROFILE_ID: str = ""
 
 # Roxy 工作区 ID。Roxy 创建 Profile 时接口要求 workspaceId，必须填写。
 # 可在 Roxy 工作区/团队页面或 API 返回中查看。
-ROXY_WORKSPACE_ID: str = ""
+ROXY_WORKSPACE_ID: str = "138324"
 
 # Roxy 项目 ID。/browser/workspace 返回 project_details.projectId；创建 Profile 时一并提交。
-ROXY_PROJECT_ID: str = ""
+ROXY_PROJECT_ID: str = "148345"
 
 # 获取团队/工作区列表接口路径。不同版本若不同，可在 WebUI 修改；客户端也会自动尝试多个常见路径。
 ROXY_WORKSPACE_LIST_PATH: str = "/browser/workspace"
@@ -61,7 +61,7 @@ ROXY_OPEN_EXTRA_PARAMS: dict = {}
 
 # Selenium 行为
 ROXY_SELENIUM_TIMEOUT: int = 90
-ROXY_KEEP_BROWSER_OPEN: bool = False
+ROXY_KEEP_BROWSER_OPEN: bool = True
 
 # Block nonessential telemetry and heavy first-party assets through CDP.  The
 # bridge maps the workbench's shared ``low_traffic`` switch onto this setting.
@@ -84,7 +84,7 @@ ROXY_CREATE_RETRY_DELAY: int = 5
 ROXY_ONE_PROFILE_PER_ACCOUNT: bool = True
 
 # 一号一环境结束后是否删除 Profile。建议保持 True。
-ROXY_DELETE_PROFILE_AFTER_RUN: bool = True
+ROXY_DELETE_PROFILE_AFTER_RUN: bool = False
 
 # 删除环境接口路径/方法；如你的 Roxy 版本不同，只改这里。
 ROXY_DELETE_PATH: str = "/browser/delete"
@@ -115,7 +115,7 @@ ROXY_DEVICE_OS_POOL: str = "Windows"
 # 创建 Roxy 环境时是否使用 config/proxy.py 的 PROXY_POOL：
 #   False = 不主动给 Roxy 环境设置代理
 #   True  = 每次创建环境时从 PROXY_POOL 随机取一个代理写入 proxyInfo
-ROXY_CREATE_USE_PROXY_POOL: bool = False
+ROXY_CREATE_USE_PROXY_POOL: bool = True
 
 # Roxy 代理检测通道；留空则不传 checkChannel。
 ROXY_PROXY_CHECK_CHANNEL: str = "IPRust.io"
@@ -123,6 +123,8 @@ ROXY_PROXY_CHECK_CHANNEL: str = "IPRust.io"
 # Optional strict proxy verification.  Some provider gateways work in Roxy
 # but reject requests to public IP-check services, so this must not block the
 # normal registration path unless explicitly enabled for diagnostics.
+# Strict browser/public-IP exit verification remains opt-in: some provider
+# gateways reject public IP-check services while working in Roxy itself.
 ROXY_VERIFY_PROXY_EXIT: bool = False
 ROXY_PROXY_PREFLIGHT_TIMEOUT: int = 20
 ROXY_PROXY_EXIT_CHECK_URL: str = "https://ipinfo.io/json"

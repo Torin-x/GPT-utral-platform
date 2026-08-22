@@ -107,3 +107,8 @@ output/
 .tools/
 .codex-worktrees/
 vendor/**/artifacts/
+analysis/
+kakao-link-flow-package/
+vendor/turb_gpt_free_register/ideal_link_extractor_rust/bin/*.bak-*
+vendor/turb_gpt_free_register/*状态*.json
+vendor/turb_gpt_free_register/*状态*.json.lock

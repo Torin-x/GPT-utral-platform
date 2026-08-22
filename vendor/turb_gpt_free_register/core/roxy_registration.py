@@ -2660,6 +2660,23 @@ def _fill_password_page_if_present(
                 time.sleep(0.5)
             return None
         selected_password = password or _registration_password()
+        # The route can be visible before React hydrates its password form.
+        # Wait briefly for the input to appear instead of treating an empty
+        # transient DOM as a hard registration failure.
+        hydrate_end = time.time() + 8
+        while time.time() < hydrate_end and _is_signup_password_page(driver):
+            state = _password_page_state(driver)
+            if any(
+                item.get("visible")
+                and (
+                    str(item.get("type") or "").lower() == "password"
+                    or "password" in str(item.get("name") or "").lower()
+                    or str(item.get("autocomplete") or "").lower() == "new-password"
+                )
+                for item in (state.get("inputs") or [])
+            ):
+                break
+            time.sleep(0.4)
         logger.info("%s 检测到 create-account/password，准备设置密码（%s 位）：email=%s", _log_prefix(driver), len(selected_password), email)
         result = driver.execute_script(r"""
         const password = String(arguments[0]);

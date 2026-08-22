@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "Account Change Audit",
+  "version": "0.1.0",
+  "description": "Audits account email-change and MFA flow without replaying or storing credentials.",
+  "permissions": ["storage", "webRequest", "tabs"],
+  "host_permissions": ["https://chatgpt.com/*", "https://auth.openai.com/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": {
+    "default_title": "Account Change Audit",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://chatgpt.com/*", "https://auth.openai.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

@@ -35,6 +35,15 @@ def canonical_gcash_config(config: dict[str, Any]) -> dict[str, Any]:
     data["gcash_max_attempts"] = _bounded_int(
         data.get("gcash_max_attempts"), 3, 1, 10
     )
+    data["gcash_eligibility_attempts"] = _bounded_int(
+        data.get("gcash_eligibility_attempts"), 5, 1, 8
+    )
+    data["gcash_eligibility_unusual_activity_attempts"] = _bounded_int(
+        data.get("gcash_eligibility_unusual_activity_attempts"), 5, 1, 8
+    )
+    data["gcash_eligibility_confirmation_attempts"] = _bounded_int(
+        data.get("gcash_eligibility_confirmation_attempts"), 3, 2, 4
+    )
     # Payment confirmation intentionally follows the old-AT invalidation signal
     # every ten seconds. Keep the interval fixed so saved profiles cannot drift.
     data["gcash_at_poll_interval"] = 10

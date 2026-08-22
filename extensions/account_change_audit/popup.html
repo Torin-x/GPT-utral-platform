@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>换绑审计</title><link rel="stylesheet" href="popup.css"></head>
+<body>
+  <main>
+    <h1>换绑流程审计</h1>
+    <p id="scope">仅记录接口路径和状态，不读取请求体、Cookie 或验证码。</p>
+    <ol id="steps">
+      <li data-kind="eligibility">Eligibility</li>
+      <li data-kind="mfaIssue">MFA challenge</li>
+      <li data-kind="mfaVerify">MFA verify</li>
+      <li data-kind="begin">Change begin</li>
+      <li data-kind="verify">Change verify</li>
+    </ol>
+    <p id="result">正在读取当前标签页...</p>
+    <button id="clear" type="button">清除本标签页记录</button>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

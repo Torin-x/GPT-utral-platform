@@ -1544,6 +1544,39 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
     }
   }
 
+  const deleteSelectedAccounts = async () => {
+    if (mode === 'import') return
+    const ids = Array.from(new Set(Array.from(selected).map(Number).filter((id) => Number.isFinite(id) && id > 0)))
+    if (ids.length === 0) return
+    const confirmed = window.confirm(text(
+      language,
+      `确定永久删除选中的 ${ids.length} 个账号吗？\n\n此操作不可撤销，请确认这些账号及其凭证不再需要。`,
+      `Permanently delete ${ids.length} selected account(s)?\n\nThis cannot be undone. Confirm that these accounts and their credentials are no longer needed.`,
+    ))
+    if (!confirmed) return
+
+    setBusyAction('account-delete-selected')
+    try {
+      const results = await Promise.allSettled(ids.map((id) => apiFetch(`/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' })))
+      const deletedIds = ids.filter((_id, index) => results[index]?.status === 'fulfilled')
+      const failedCount = ids.length - deletedIds.length
+      const deletedSet = new Set(deletedIds)
+      setSelected((current) => new Set(Array.from(current).filter((id) => !deletedSet.has(Number(id)))))
+      setItems((current) => current.filter((item) => !deletedSet.has(Number(item?.id))))
+      setTotal((current) => Math.max(0, current - deletedIds.length))
+      setPage((current) => Math.min(current, Math.max(1, Math.ceil(Math.max(0, directoryTotal - deletedIds.length) / PAGE_SIZE))))
+      addActivity(
+        text(language, `已删除 ${deletedIds.length} 个账号${failedCount ? `，${failedCount} 个删除失败。` : '。'}`, `Deleted ${deletedIds.length} account(s)${failedCount ? `; ${failedCount} failed.` : '.'}`),
+        failedCount ? 'warning' : 'success',
+      )
+      await loadAccounts({ quiet: true })
+    } catch (error) {
+      addActivity(errorMessage(error), 'danger')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
   const selectedMailboxItems = mode === 'import'
     ? items.filter((item) => selected.has(mailboxItemKey(item)))
     : []
@@ -1695,6 +1728,7 @@ export default function AccountTools({ mode }: { mode: AccountToolMode }) {
         <div className="flex flex-wrap items-center gap-2">
           <Button type="button" variant="outline" size="sm" onClick={toggleVisible} disabled={directoryItems.length === 0}>{allVisibleSelected ? text(language, '取消当前页', 'Clear page') : text(language, '选择当前页', 'Select page')}</Button>
           {selected.size > 0 ? <Button type="button" variant="ghost" size="sm" onClick={() => setSelected(new Set())}><X className="mr-1.5 h-4 w-4" />{text(language, '清空全部已选', 'Clear selection')}</Button> : null}
+          {selected.size > 0 ? <Button type="button" variant="destructive" size="sm" onClick={() => { void deleteSelectedAccounts() }} disabled={Boolean(busyAction)}>{busyAction === 'account-delete-selected' ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Trash2 className="mr-1.5 h-4 w-4" />}{text(language, `删除选中 (${selected.size})`, `Delete selected (${selected.size})`)}</Button> : null}
           <Button type="button" variant="outline" size="sm" onClick={() => loadAccounts()} disabled={loading}><RefreshCw className={cn('mr-1.5 h-4 w-4', loading && 'animate-spin')} />{text(language, '刷新', 'Refresh')}</Button>
         </div>
       </div>

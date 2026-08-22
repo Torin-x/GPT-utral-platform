@@ -244,6 +244,10 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     static_cache: true,
     headless: true,
     registration_proxy_pool: '',
+    registration_proxy_quality_check: true,
+    registration_proxy_probe_nodes: 3,
+    registration_proxy_probe_retries: 2,
+    roxy_verify_proxy_exit: false,
     trial_proxy_pool: '',
     roxy_api_base: 'http://127.0.0.1:50000',
     roxy_one_profile_per_account: true,
@@ -427,6 +431,13 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     paypal_chatgpt_cookie: '',
     paypal_main_country: 'JP',
     paypal_result_mode: 'ba',
+    codex_followup: {
+      enabled: false,
+      browser_mode: 'legacy_cloak',
+      cloak_headed: false,
+      bit_profile_id: '',
+      concurrency: 1,
+    },
   },
 }
 
@@ -921,8 +932,7 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   gopay_complete: ['\u5b8c\u6210', 'Complete'],
   gcash_account_setup: ['账号准备', 'Account setup'],
   gcash_subscription_check: ['验证 AT 与 Free', 'Verify AT and Free'],
-  gcash_eligibility: ['GCash 资格检测', 'GCash eligibility'],
-  gcash_preflight: ['代理与预检', 'Proxy and preflight'],
+  gcash_preflight: ['AT 与代理预检', 'AT and proxy preflight'],
   gcash_checkout: ['创建 PH Checkout', 'Create PH checkout'],
   gcash_promo: ['提交 Promotion', 'Submit promotion'],
   gcash_promotion: ['提交 Promotion', 'Submit promotion'],
@@ -2222,6 +2232,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   const [accountAction, setAccountAction] = useState('')
   const [copyingAccessTokens, setCopyingAccessTokens] = useState(false)
   const [verifyingSubscriptions, setVerifyingSubscriptions] = useState(false)
+  const [gcashEligibilityRunning, setGcashEligibilityRunning] = useState(false)
   const [subscriptionResults, setSubscriptionResults] = useState<Record<string, Record<string, any>>>({})
   const [cancellingSubscriptionId, setCancellingSubscriptionId] = useState('')
   const [exportFormat, setExportFormat] = useState<'cpa' | 'sub2api'>('cpa')
@@ -2492,6 +2503,47 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
     }
   }
 
+  const checkSelectedGcashEligibility = async () => {
+    const ids = Array.from(selected).map(Number).filter((id) => Number.isFinite(id) && id > 0)
+    if (ids.length === 0) return
+    setGcashEligibilityRunning(true)
+    setActionMessage(text(language, `正在处理 ${ids.length} 个账号：已明确资格的会自动跳过…`, `Processing ${ids.length} account(s); already-confirmed results will be skipped…`))
+    const apply = (payload: any) => {
+      const byId = new Map((Array.isArray(payload?.items) ? payload.items : []).map((item: any) => [Number(item.account_id), item]))
+      setItems((current) => current.map((account) => {
+        const state = byId.get(Number(account?.id || 0))
+        return state ? { ...account, gcash_eligibility: state } : account
+      }))
+      return Number(payload?.pending || 0)
+    }
+    try {
+      const initial = await apiFetch('/workbenches/accounts/gcash-eligibility', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      })
+      let pending = apply(initial)
+      const skipped = Number(initial?.cached || 0)
+      const queued = Number(initial?.scheduled || 0)
+      for (let attempt = 0; pending > 0 && attempt < 120; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 3000))
+        const params = new URLSearchParams()
+        ids.forEach((id) => params.append('ids', String(id)))
+        pending = apply(await apiFetch(`/workbenches/accounts/gcash-eligibility?${params}`))
+      }
+      const checked = queued
+      setActionMessage(text(
+        language,
+        `GCash 资格检测完成：检测 ${checked} 个，跳过已确认 ${skipped} 个`,
+        `GCash eligibility check completed: checked ${checked}, skipped ${skipped} already-confirmed account(s).`,
+      ))
+      await load({ quiet: true })
+    } catch (caught) {
+      setActionMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setGcashEligibilityRunning(false)
+    }
+  }
+
   const refreshPlans = async () => {
     const ids = (selected.size ? Array.from(selected) : visibleIds).map(Number).filter(Number.isFinite)
     if (ids.length === 0) return
@@ -2605,6 +2657,45 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
 
   const runSelectedCodex = () => submitCodex(Array.from(selected).map(Number).filter(Number.isFinite))
   const rerunSelectedFailedCodex = () => submitCodex(selectedFailedIds, true)
+
+  const copyAccountMaterial = async (item: any, kind: 'email' | 'token' | 'line') => {
+    const id = Number(item?.id || 0)
+    if (!id && kind !== 'email') return
+    const actionKey = `copy-${kind}-${id}`
+    setAccountAction(actionKey)
+    setActionMessage('')
+    try {
+      let value = ''
+      if (kind === 'email') {
+        value = String(item?.email || '')
+      } else if (kind === 'line') {
+        const response = await apiFetch(`/workbenches/accounts/${id}/export-line`)
+        value = String(response?.line || '')
+      } else {
+        const account = await apiFetch(`/accounts/${id}`)
+        value = getAccountPrimaryToken(account)
+      }
+      if (!value) throw new Error(text(language, '未找到可复制的内容', 'No copyable content found'))
+      await writeClipboard(value)
+      setActionMessage(text(
+        language,
+        kind === 'email'
+          ? `已复制邮箱：${item?.email || id}`
+          : kind === 'line'
+            ? `已复制账号 ${item?.email || id} 的整行凭证`
+            : `已复制账号 ${item?.email || id} 的 Access Token`,
+        kind === 'email'
+          ? `Copied email for ${item?.email || id}`
+          : kind === 'line'
+            ? `Copied full credential row for ${item?.email || id}`
+            : `Copied Access Token for ${item?.email || id}`,
+      ))
+    } catch (caught) {
+      setActionMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setAccountAction('')
+    }
+  }
 
   const monitorOaiChainAudit = async (taskId: string, expectedTotal: number) => {
     for (let attempt = 0; attempt < 600; attempt += 1) {
@@ -2760,11 +2851,14 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
           {selectable ? <Button type="button" variant="outline" size="sm" onClick={() => { void copySelectedAccessTokens() }} disabled={copyingAccessTokens || loading || selected.size === 0}>
             {copyingAccessTokens ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Copy className="mr-1.5 h-3.5 w-3.5" />}{text(language, `复制已选 AT (${selected.size})`, `Copy selected AT (${selected.size})`)}
           </Button> : null}
+          {activityModule === 'gcash' ? <Button type="button" variant="outline" size="sm" onClick={() => { void checkSelectedGcashEligibility() }} disabled={gcashEligibilityRunning || loading || selected.size === 0}>
+            {gcashEligibilityRunning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}{text(language, `GCash 资格检测(${selected.size})`, `Check GCash eligibility (${selected.size})`)}
+          </Button> : null}
           {showOaiChainAudit ? <Button type="button" variant="outline" size="sm" onClick={() => { void auditOaiChain(Array.from(selected).map(Number).filter(Number.isFinite)) }} disabled={oaiChainRunning || codexRunning || selected.size === 0}>
             {oaiChainRunning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ScanSearch className="mr-1.5 h-3.5 w-3.5" />}{text(language, `检测选中账号 (${selected.size})`, `Audit selected accounts (${selected.size})`)}
           </Button> : null}
           {allowCodexFollowup ? <Button type="button" variant="outline" size="sm" onClick={runSelectedCodex} disabled={codexRunning || selected.size === 0}>
-            {codexRunning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <FileKey2 className="mr-1.5 h-3.5 w-3.5" />}{text(language, '选中账号补跑 Codex', 'Run Codex for selected')}
+            {codexRunning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <FileKey2 className="mr-1.5 h-3.5 w-3.5" />}{text(language, `选中账号补跑 Codex (${selected.size})`, `Run Codex for selected (${selected.size})`)}
           </Button> : null}
         </div>
       ) : null}
@@ -2908,6 +3002,30 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const workbenchFailures = item.link_workbench_failures && typeof item.link_workbench_failures === 'object' ? item.link_workbench_failures : {}
                 const moduleFailure = activityModule ? workbenchFailures[activityModule] : null
                 const upiPool = item.upi_pool && typeof item.upi_pool === 'object' ? item.upi_pool : {}
+                const gcashEligibility = item.gcash_eligibility && typeof item.gcash_eligibility === 'object' ? item.gcash_eligibility : {}
+                const gcashEligibilityState = String(gcashEligibility.status || '').trim().toLowerCase()
+                const gcashEligibilityRiskBlocked = String(gcashEligibility.reason || '').trim() === 'gcash_checkout_unusual_activity'
+                const gcashEligibilityLabel = gcashEligibilityState === 'eligible'
+                  ? text(language, 'GCash 有资格', 'GCash eligible')
+                  : gcashEligibilityState === 'ineligible'
+                    ? text(language, 'GCash 无资格', 'GCash not eligible')
+                    : gcashEligibilityState === 'checking'
+                      ? text(language, 'GCash 检测中', 'GCash checking')
+                      : gcashEligibilityState === 'unknown'
+                        ? text(language, 'GCash 未确认', 'GCash unknown')
+                        : ''
+                const gcashEligibilityBadgeLabel = gcashEligibilityRiskBlocked
+                  ? text(language, 'GCash 未确认（风控拦截）', 'GCash unconfirmed (risk blocked)')
+                  : gcashEligibilityLabel
+                const gcashEligibilityVariant = gcashEligibilityState === 'eligible'
+                  ? 'success'
+                  : gcashEligibilityState === 'ineligible'
+                    ? 'danger'
+                    : gcashEligibilityState === 'checking'
+                      ? 'warning'
+                      : gcashEligibilityRiskBlocked
+                        ? 'warning'
+                        : 'secondary'
                 const upiPoolUnavailable = activityModule === 'upi' && upiPool.selectable === false
                 const selectionBlocked = activityModule === 'upi' ? upiPoolUnavailable : Boolean(moduleFailure?.retry_blocked)
                 const upiPoolLabel = ({
@@ -2965,7 +3083,14 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                       {subscriptionResult.error ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}
                     </td> : null}
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge></td> : null}
-                    <td className="px-3 py-2.5"><Badge variant={selectionBlocked ? 'danger' : 'secondary'}>{selectionBlocked ? upiPoolLabel || text(language, '提链失败', 'Link failed') : item.display_status || item.plan_state || '-'}</Badge>{selectionBlocked ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={selectionReason}>{selectionReason || text(language, '当前不可选择', 'Selection disabled')}</div> : null}</td>
+                    <td className="px-3 py-2.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant={selectionBlocked ? 'danger' : 'secondary'}>{selectionBlocked ? upiPoolLabel || text(language, '提链失败', 'Link failed') : item.display_status || item.plan_state || '-'}</Badge>
+                        {activityModule === 'gcash' && gcashEligibilityBadgeLabel ? <Badge variant={gcashEligibilityVariant}>{gcashEligibilityBadgeLabel}</Badge> : null}
+                      </div>
+                      {selectionBlocked ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={selectionReason}>{selectionReason || text(language, '当前不可选择', 'Selection disabled')}</div> : null}
+                      {activityModule === 'gcash' && gcashEligibility?.reason ? <div className="mt-1 max-w-64 truncate text-[10px] text-[var(--text-muted)]" title={String(gcashEligibility.message || gcashEligibility.reason)}>{String(gcashEligibility.message || gcashEligibility.reason)}</div> : null}
+                    </td>
                     {showOaiChainAudit ? (
                       <td className="px-3 py-2.5 align-top">
                         <div className="flex items-center gap-1.5">
@@ -3027,6 +3152,11 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                             <ResultActionMenuItem icon={accountAction === `verify-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />} title={text(language, '验证订阅', 'Verify subscription')} description={text(language, '实时显示 AT 失效、Free、Plus 或 Team', 'Show AT invalid, Free, Plus, or Team in real time')} tone="sky" disabled={!item.has_token || Boolean(accountAction) || codexRunning || oaiChainRunning} onSelect={() => { void verifyAccountSubscription(item) }} />
                             {showOaiChainAudit ? <ResultActionMenuItem icon={accountOaiChainActive || accountAction === `oai-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />} title={accountOaiChainActive ? text(language, '试用 / 链接检测中', 'Trial / link audit running') : oaiChainStatus.value === 'unverified' ? text(language, '检测链接格式', 'Audit link format') : text(language, '重新检测链接格式', 'Audit link format again')} description={accountOaiChainActive ? text(language, '检测状态会自动同步', 'Audit status refreshes automatically') : text(language, '检测 Free 试用资格和 OAI / CS 链接格式', 'Audit Free trial eligibility and the OAI / CS link format')} tone="emerald" disabled={!item.has_token || Boolean(accountAction) || oaiChainRunning || codexRunning || accountOaiChainActive} onSelect={() => { void auditOaiChain([Number(id)], `oai-${id}`) }} /> : null}
                             {allowCodexFollowup ? <ResultActionMenuItem icon={accountCodexActive || codexRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : accountCodexRetry ? <RotateCcw className="h-4 w-4" /> : <FileKey2 className="h-4 w-4" />} title={accountCodexActive ? text(language, 'Codex 补跑中', 'Codex follow-up running') : accountCodexRetry ? text(language, '重新补跑 Codex', 'Retry Codex follow-up') : text(language, '补跑 Codex', 'Run Codex follow-up')} description={accountCodexActive ? text(language, '状态会自动刷新', 'Status refreshes automatically') : text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!item.has_token || Boolean(accountAction) || codexRunning || oaiChainRunning || accountCodexActive} onSelect={() => { void submitCodex([Number(id)], accountCodexRetry) }} /> : null}
+                            <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
+                            <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '常用操作', 'Common actions')}</DropdownMenu.Label>
+                            <ResultActionMenuItem icon={<Mail className="h-4 w-4" />} title={text(language, '复制邮箱', 'Copy email')} description={text(language, '只复制账号邮箱地址', 'Copy only the account email')} tone="neutral" disabled={!item.email || Boolean(accountAction)} onSelect={() => { void copyAccountMaterial(item, 'email') }} />
+                            <ResultActionMenuItem icon={<FileKey2 className="h-4 w-4" />} title={text(language, '复制 Token', 'Copy token')} description={text(language, '复制 ChatGPT Access Token', 'Copy the ChatGPT access token')} tone="amber" disabled={!item.has_token || Boolean(accountAction)} onSelect={() => { void copyAccountMaterial(item, 'token') }} />
+                            <ResultActionMenuItem icon={<Clipboard className="h-4 w-4" />} title={text(language, '复制整行', 'Copy full row')} description={text(language, '邮箱管理器五段格式：邮箱、密码、Client ID、Refresh Token、AT', 'Five-field mailbox-manager format')} tone="emerald" disabled={!id || Boolean(accountAction)} onSelect={() => { void copyAccountMaterial(item, 'line') }} />
                           </DropdownMenu.Content>
                         </DropdownMenu.Portal>
                       </DropdownMenu.Root>
@@ -4323,6 +4453,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const [selectedAccounts, setSelectedAccounts] = useState<Set<string>>(new Set())
   const [selectedMailboxes, setSelectedMailboxes] = useState<Map<string, MailboxPoolItem>>(new Map())
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [fingerprintConfigOpen, setFingerprintConfigOpen] = useState(false)
   const [run, setRun] = useState<any>(null)
   const [task, setTask] = useState<any>(null)
   const [runItems, setRunItems] = useState<any[]>([])
@@ -4348,7 +4479,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const runTerminal = Boolean(task?.terminal || (runStatus && TERMINAL_RUN_STATUSES.has(runStatus)))
   const runId = String(run?.id || run?.run_id || '')
   const taskId = String(task?.id || task?.task_id || run?.task_id || '')
-  const isInventoryWorkbench = ['upi', 'kakao', 'gcash'].includes(moduleKey)
+  const isInventoryWorkbench = ['upi', 'kakao'].includes(moduleKey)
   const registrationDriver = String(config.registration_driver || 'headless').trim().toLowerCase()
   const cloakFreeMode = registrationDriver === 'cloak' && !String(config.cloak_license_key || '').trim()
   const smartAccountRefill = Boolean(config.smart_account_refill ?? true)
@@ -4435,8 +4566,11 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     if (mode === 'manual_token' && selectedCredentials.size === 0) {
       errors.push(text(language, '尚未选择有效的手动凭证', 'No valid manual credential is selected'))
     }
+    if (mode === 'existing_accounts' && selectedAccounts.size === 0) {
+      errors.push(text(language, '请至少选择一个已有账号', 'Select at least one account'))
+    }
     return { ready: errors.length === 0, errors }
-  }, [config.gcash_checkout_proxy_pool, config.gcash_promotion_proxy_pool, language, mode, moduleKey, selectedCredentials.size])
+  }, [config.gcash_checkout_proxy_pool, config.gcash_promotion_proxy_pool, language, mode, moduleKey, selectedAccounts.size, selectedCredentials.size])
 
   const gopayReadiness = useMemo(() => {
     const errors: string[] = []
@@ -5350,7 +5484,32 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                   </div>
                 ) : null}
                 {moduleKey === 'register' && String(config.registration_driver || 'headless') === 'roxy' ? (
-                  <div className="space-y-3 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 p-3">
+                  <>
+                    {!fingerprintConfigOpen ? (
+                      <button
+                        type="button"
+                        onClick={() => setFingerprintConfigOpen(true)}
+                        aria-expanded={false}
+                        className="flex w-full items-center gap-2 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 px-3 py-2 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        <Fingerprint className="h-4 w-4 text-[var(--accent)]" />
+                        <span className="font-semibold text-[var(--text-primary)]">{text(language, 'RoxyBrowser 连接配置', 'RoxyBrowser connection')}</span>
+                        <ChevronDown className="ml-auto h-4 w-4" />
+                      </button>
+                    ) : null}
+                    <div className={cn('space-y-3 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 p-3', !fingerprintConfigOpen && 'hidden')}>
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setFingerprintConfigOpen(false)}
+                          aria-expanded={true}
+                          aria-label={text(language, '收起 RoxyBrowser 配置', 'Collapse RoxyBrowser configuration')}
+                          title={text(language, '收起配置', 'Collapse configuration')}
+                          className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <ChevronDown className="h-4 w-4 rotate-180" />
+                        </button>
+                      </div>
                     <div className="flex items-start gap-2"><Fingerprint className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" /><div><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, 'RoxyBrowser 连接配置', 'RoxyBrowser connection')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, 'Token 留空时沿用旧项目运行目录中的 .env；建议保持“一号一环境”和完成后删除。', 'Leave the token empty to reuse the legacy runtime .env; keeping one profile per account and deleting it afterwards is recommended.')}</div></div></div>
                     <div className="grid gap-3 sm:grid-cols-2">
                       <div><FieldLabel>{text(language, 'Roxy API 地址', 'Roxy API address')}</FieldLabel><input value={String(config.roxy_api_base || '')} disabled={runActive} onChange={(event) => updateConfig('roxy_api_base', event.target.value)} placeholder="http://127.0.0.1:50000" className="control-surface" /></div>
@@ -5367,10 +5526,36 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       <Checkbox checked={Boolean(config.roxy_delete_profile_after_run ?? true)} disabled={runActive || !(config.roxy_one_profile_per_account ?? true)} onChange={(value) => updateConfig('roxy_delete_profile_after_run', value)} label={text(language, '完成后删除环境', 'Delete profile afterwards')} description={text(language, '注册结束后清理临时环境。', 'Clean up the temporary profile after registration.')} />
                       <Checkbox checked={Boolean(config.roxy_keep_browser_open)} disabled={runActive} onChange={(value) => updateConfig('roxy_keep_browser_open', value)} label={text(language, '保留浏览器窗口', 'Keep browser open')} description={text(language, '仅用于人工调试，批量注册建议关闭。', 'For manual debugging only; disable for batch registration.')} />
                     </div>
-                  </div>
+                    </div>
+                  </>
                 ) : null}
                 {moduleKey === 'register' && registrationDriver === 'cloak' ? (
-                  <div className="space-y-3 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 p-3">
+                  <>
+                    {!fingerprintConfigOpen ? (
+                      <button
+                        type="button"
+                        onClick={() => setFingerprintConfigOpen(true)}
+                        aria-expanded={false}
+                        className="flex w-full items-center gap-2 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 px-3 py-2 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        <ShieldCheck className="h-4 w-4 text-[var(--accent)]" />
+                        <span className="font-semibold text-[var(--text-primary)]">{text(language, 'CloakBrowser 随机指纹配置', 'CloakBrowser random fingerprint')}</span>
+                        <ChevronDown className="ml-auto h-4 w-4" />
+                      </button>
+                    ) : null}
+                    <div className={cn('space-y-3 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 p-3', !fingerprintConfigOpen && 'hidden')}>
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setFingerprintConfigOpen(false)}
+                          aria-expanded={true}
+                          aria-label={text(language, '收起 CloakBrowser 配置', 'Collapse CloakBrowser configuration')}
+                          title={text(language, '收起配置', 'Collapse configuration')}
+                          className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <ChevronDown className="h-4 w-4 rotate-180" />
+                        </button>
+                      </div>
                     <div className="flex items-start gap-2"><ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" /><div><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, 'CloakBrowser 随机指纹配置', 'CloakBrowser random fingerprint')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '随机指纹开启时会清空固定 Seed，让 CloakBrowser 每次启动生成新画像；原有省流无头和 Roxy 流程保持不变。', 'When random fingerprinting is enabled, the fixed seed is cleared so CloakBrowser generates a new profile on every launch; the existing headless and Roxy flows remain unchanged.')}</div></div></div>
                     <div className="grid gap-3 sm:grid-cols-2">
                       {!(config.cloak_random_fingerprint ?? true) ? <div><FieldLabel>{text(language, '固定指纹 Seed', 'Fixed fingerprint seed')}</FieldLabel><input value={String(config.cloak_fingerprint_seed || '')} disabled={runActive} onChange={(event) => updateConfig('cloak_fingerprint_seed', event.target.value)} placeholder="123456789" className="control-surface" /></div> : null}
@@ -5387,6 +5572,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       <Checkbox checked={Boolean(config.cloak_keep_browser_open)} disabled={runActive} onChange={(value) => updateConfig('cloak_keep_browser_open', value)} label={text(language, '保留浏览器窗口', 'Keep browser open')} description={text(language, '仅用于人工调试，批量注册建议关闭。', 'For manual debugging only; disable for batch registration.')} />
                     </div>
                   </div>
+                  </>
                 ) : null}
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div><FieldLabel>{selectedMailboxes.size ? text(language, '已选注册数量', 'Selected registration count') : text(language, '注册数量', 'Registration count')}</FieldLabel><input type="number" min="1" max="1000" value={selectedMailboxes.size || config.count || 1} disabled={runActive || selectedMailboxes.size > 0} onChange={(event) => updateConfig('count', Number(event.target.value))} className="control-surface" /></div>
@@ -5401,7 +5587,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                   <Checkbox checked={Boolean(config.post_registration_trial_check)} disabled={runActive} onChange={(value) => updateConfig('post_registration_trial_check', value)} label={text(language, '注册后检测试用资格', 'Check trial eligibility after registration')} description={text(language, '可选。开启后才会验证套餐和 Free 试用优惠。', 'Optional. Verify the plan and Free trial offers only when enabled.')} />
                   <Checkbox checked={Boolean(config.post_registration_oai_chain_audit)} disabled={runActive} onChange={(value) => updateConfig('post_registration_oai_chain_audit', value)} label={text(language, '注册后检测 OAI 链接', 'Audit OAI link after registration')} description={text(language, '可选。开启后会为新账号提交 OAI / CS 链接格式检测任务。', 'Optional. Queue an OAI / CS link-format audit for each new account.')} />
                 </div>
-                <div className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-input)]">
+<div className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-input)]">
                   <CompactProxyPoolRow
                     label={text(language, '自动注册代理', 'Registration proxy')}
                     description={text(language, '仅用于自动注册和账号准备', 'Used for automatic registration and account preparation')}
@@ -5599,6 +5785,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       testKind={paypalMode === 'oaics' ? 'paypal_oaics_main' : paypalMode === 'auto' ? 'paypal_auto_main' : 'paypal_main'}
                       onSave={(value) => saveProxyPool('paypal_main_proxy_pool', value)}
                     />
+                    <UpiServiceDialogRow kind="codex" value={config.codex_followup || {}} savedAt={proxySavedAt.codex_followup || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('codex_followup', value)} />
                     <div className="border-t border-[var(--border)] px-3 py-2.5 text-xs text-[var(--text-secondary)]">
                       <div className="flex flex-wrap items-center gap-2">
                         <Route className="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -5831,7 +6018,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
         ? <RegistrationBatchAccounts items={progressItems} loading={resultsLoading} language={language} runId={runId} stages={stages} selectedItemId={selectedProgressItemId} onSelectItem={selectProgressItem} />
         : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao', 'gcash'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={selectProgressItem} onCodexStatusesChange={['upi', 'kakao', 'gcash'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={['upi', 'kakao', 'gcash'].includes(moduleKey) && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={['kakao', 'gcash', 'gopay'].includes(moduleKey) ? selectedAccounts : undefined} onSelectedAccountIdsChange={['kakao', 'gcash', 'gopay'].includes(moduleKey) ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
 
-      {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'gcash' || (moduleKey === 'gopay' && mode !== 'existing_accounts') ? null : (
+      {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' || (moduleKey === 'gopay' && mode !== 'existing_accounts') ? null : (
         <Card className="overflow-hidden p-0">
           <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] px-4 py-3">
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]"><Users className="h-4 w-4" /></span>
@@ -5852,7 +6039,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               showSort={['pix', 'ideal', 'gcash', 'paypal', 'gopay'].includes(moduleKey)}
               activityModule={moduleKey}
               showOaiChainAudit={moduleKey === 'paypal'}
-              allowCodexFollowup={moduleKey === 'paypal'}
+              allowCodexFollowup={['paypal', 'gcash'].includes(moduleKey)}
               codexFollowup={config.codex_followup || {}}
             />
           </div>

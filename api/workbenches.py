@@ -90,6 +90,11 @@ class AccountSessionRefreshBatchRequest(BaseModel):
     ids: list[int] = Field(default_factory=list)
 
 
+class GcashEligibilityBatchRequest(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    force: bool = False
+
+
 def _raise_validation(exc: ValueError) -> None:
     detail = str(exc)
     if detail == "profile_revision_conflict":
@@ -145,6 +150,22 @@ def list_workbench_accounts(
             activity_module=activity_module,
             include_filter_options=include_filter_options,
         )
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.post("/accounts/gcash-eligibility", status_code=status.HTTP_202_ACCEPTED)
+def queue_gcash_eligibility_batch(body: GcashEligibilityBatchRequest):
+    try:
+        return service.queue_gcash_eligibility_batch(body.ids, force=body.force)
+    except ValueError as exc:
+        _raise_validation(exc)
+
+
+@router.get("/accounts/gcash-eligibility")
+def get_gcash_eligibility_status(ids: list[int] = Query(default=[])):
+    try:
+        return service.get_gcash_eligibility_status(ids)
     except ValueError as exc:
         _raise_validation(exc)
 

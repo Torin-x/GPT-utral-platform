@@ -71,7 +71,18 @@ def _probe_roxy_proxy_latency(
     """Measure one real Roxy/roxynet proxy detection without opening a profile."""
     from core.roxybrowser_client import RoxyBrowserClient
 
-    return RoxyBrowserClient().detect_proxy_latency(proxy_url, timeout=timeout)
+    # The detector is backed by a provider-side check and may transiently
+    # return an unsuccessful status. Retry once before surfacing a failure so
+    # a short-lived gateway hiccup does not reject a healthy registration
+    # route.
+    client = RoxyBrowserClient()
+    result: dict[str, Any] = {}
+    for attempt in range(2):
+        result = client.detect_proxy_latency(proxy_url, timeout=timeout)
+        if result.get("reachable") or attempt:
+            return result
+        time.sleep(0.4)
+    return result
 
 
 def _is_icloud_pool_row(value: Any) -> bool:
@@ -2049,6 +2060,8 @@ def run_gcash_browser_login(request: dict[str, Any]) -> dict[str, Any]:
 
     email = str(data.get("email") or "").strip()
     old_token = str(data.get("access_token") or "").strip()
+    password = str(data.get("password") or "").strip()
+    totp_secret = str(data.get("totp_secret") or "").strip()
     registration_proxy = str(data.get("registration_proxy") or "").strip()
     if not all((email, old_token, registration_proxy)):
         raise ValueError("GCash browser login requires email, AT, and registration proxy")
@@ -2057,7 +2070,11 @@ def run_gcash_browser_login(request: dict[str, Any]) -> dict[str, Any]:
 
     mailbox = dict(data.get("mailbox") or {})
     otp_provider = _explicit_mailbox_otp_provider(mailbox, email)
-    if str(mailbox.get("source") or "").strip().lower() == "icloud" and otp_provider is None:
+    if (
+        str(mailbox.get("source") or "").strip().lower() == "icloud"
+        and otp_provider is None
+        and not (password and totp_secret)
+    ):
         raise ValueError("iCloud 账号缺少取件密钥，无法完成 GCash Roxy 登录")
 
     def progress(stage: str, message: str, detail: dict[str, Any]) -> None:
@@ -2083,6 +2100,8 @@ def run_gcash_browser_login(request: dict[str, Any]) -> dict[str, Any]:
             saved_cookies=str(data.get("cookies") or ""),
             saved_storage_state=data.get("storage_state") or {},
             expected_account_id=str(data.get("expected_account_id") or ""),
+            password=password,
+            totp_secret=totp_secret,
             saved_session_timeout=float(
                 config.get("gcash_saved_session_restore_timeout") or 25
             ),
@@ -2107,6 +2126,8 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
 
     email = str(data.get("email") or "").strip()
     old_token = str(data.get("access_token") or "").strip()
+    password = str(data.get("password") or "").strip()
+    totp_secret = str(data.get("totp_secret") or "").strip()
     checkout_url = str(data.get("checkout_url") or "").strip()
     registration_proxy = str(data.get("registration_proxy") or "").strip()
     raw_registration_proxies = data.get("registration_proxies")
@@ -2137,7 +2158,11 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
 
     mailbox = dict(data.get("mailbox") or {})
     otp_provider = _explicit_mailbox_otp_provider(mailbox, email)
-    if str(mailbox.get("source") or "").strip().lower() == "icloud" and otp_provider is None:
+    if (
+        str(mailbox.get("source") or "").strip().lower() == "icloud"
+        and otp_provider is None
+        and not (password and totp_secret)
+    ):
         raise ValueError("iCloud 账号缺少取件密钥，无法完成 GCash Roxy 登录")
 
     def progress(stage: str, message: str, detail: dict[str, Any]) -> None:
@@ -2171,6 +2196,8 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
             saved_cookies=str(data.get("cookies") or ""),
             saved_storage_state=data.get("storage_state") or {},
             expected_account_id=str(data.get("expected_account_id") or ""),
+            password=password,
+            totp_secret=totp_secret,
             saved_session_timeout=float(
                 config.get("gcash_saved_session_restore_timeout") or 25
             ),
@@ -2796,6 +2823,17 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     if registration_driver == "roxy":
         twofa_config.ENABLE_2FA = _config_bool(config.get("enable_2fa", True))
 
+    # Proxy quality probing performs an external Roxy/roxynet request for
+    # every candidate and is therefore opt-in. Normal registration should use
+    # the existing proxy allocator without spending provider traffic on probes.
+    # Probe a small number of candidates with Roxy's own proxy detector when
+    # the workbench profile enables the quality check. The Roxy detector is
+    # authoritative for this provider; public IP-check URLs may reject valid
+    # gateways.
+    quality_check_enabled = _config_bool(
+        config.get("registration_proxy_quality_check", False)
+    )
+
     # Fingerprint registration must always use an explicitly configured
     # registration proxy pool.  Do this check before claiming mailbox
     # material or creating a Roxy profile so an empty pool can never fall
@@ -2905,13 +2943,13 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     proxy_owner = str(
         config.get("_registration_proxy_owner") or request.get("run_item_id") or ""
     ).strip()
-    if registration_driver == "roxy":
+    if registration_driver == "roxy" and quality_check_enabled:
         pool_size = len(getattr(proxy_config, "PROXY_POOL", []) or [])
         configured_probe_nodes = config.get("registration_proxy_probe_nodes")
         probe_nodes = 1 if explicit_registration_proxy else (
             max(1, min(pool_size, int(configured_probe_nodes)))
             if configured_probe_nodes not in (None, "")
-            else max(1, pool_size)
+            else min(3, max(1, pool_size))
         )
         probe_timeout = max(
             5.0,
