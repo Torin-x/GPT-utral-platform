@@ -81,3 +81,16 @@ tools/captures/
 
 # 敏感文件
 *.har
+acc*.json
+**/gopay_worker_accounts.json
+*_inspect.txt
+otp_*.txt
+har_*.txt
+logger.txt
+tsrce_origin.txt
+task_events.txt
+tax.txt
+progress.txt
+pytest_out.txt
+*.cookie
+*.cookies

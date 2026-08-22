@@ -1,54 +1,28 @@
-# 安全策略 Security Policy
+# 安全策略
 
-## 支持的版本
+## 支持范围
 
-本项目处于活跃开发阶段，安全修复仅针对最新发布版本（`main` 分支与最近一次 Release）。请在上报前确认问题在最新版本仍可复现。
+项目处于持续开发阶段。安全修复优先针对 `main` 分支和最近发布版本；报告问题时请先确认仍可在最新版本复现。
 
-## 上报安全漏洞
+## 私下报告漏洞
 
-**请勿通过公开 Issue 上报安全漏洞**，以免在修复前被利用。
+请勿通过公开 Issue、Pull Request、日志或截图披露漏洞细节、真实 token、Cookie、密码或其他个人信息。优先使用 GitHub 的 [Private vulnerability reporting](https://docs.github.com/code-security/security-advisories/guidance-on-reporting-and-writing/privately-reporting-a-security-vulnerability)；如果仓库未启用该功能，请通过仓库主页公布的联系方式私下报告。
 
-请通过以下方式私下上报：
+报告内容建议包括：
 
-- 使用 GitHub 的 [Private vulnerability reporting](https://docs.github.com/code-security/security-advisories/guidance-on-reporting-and-writing/privately-reporting-a-security-vulnerability)（仓库 Security 标签页 → Report a vulnerability）
-- 或邮件联系维护者（在仓库主页查看联系方式）
+- 受影响的版本、组件和文件路径；
+- 可重复的步骤或最小化 PoC；
+- 影响范围（例如数据泄露、权限绕过或远程代码执行）；
+- 可选的修复建议。
 
-上报时请尽量包含：
+收到报告后，我们会在合理时间内确认并评估，必要时协调修复和披露时间。
 
-- 受影响的组件 / 文件路径
-- 复现步骤或 PoC
-- 影响范围评估（数据泄露 / 权限绕过 / RCE 等）
-- 建议的修复方向（可选）
+## 使用安全要求
 
-我们会在合理时间内确认收到，并在修复发布后与你协调披露时间。
+- 不要提交 `acc*.json`、`*.db`、`*.har`、`*_inspect.txt`、`otp_*.txt`、日志或任何真实凭证。
+- 所有第三方 API key、代理凭证和管理员密码都应通过环境变量或本地配置提供。
+- 公网部署前必须设置 `APP_PASSWORD`，并修改门户 API 的 JWT 密钥、管理员密码和 CORS 白名单。
+- 只开放必要端口，并在反向代理后启用 TLS 和访问控制。
+- 怀疑凭证泄露时，应立即在对应平台吊销、重置并检查审计日志。
 
-## 使用本项目时的安全须知
-
-本项目会处理账号凭证、登录 token、第三方 API key 等敏感数据，请务必遵循以下实践。
-
-### 凭证与密钥
-
-- **绝不提交真实凭证到版本库**。以下文件已在 `.gitignore` 中忽略，请勿强制提交：
-  - 账号导出文件：`acc*.json`、`*_accounts.txt`
-  - 数据库：`*.db`（含全部账号凭证与 token）
-  - 抓包 / 调试 dump：`*.har`、`*_inspect.txt`、`otp_*.txt`、`logger.txt`、`task_events.txt` 等
-- **所有第三方 API key 走环境变量或 Web UI 配置**，不要写死进源码。参考 [.env.example](.env.example)。
-- 怀疑任何凭证泄露时，**第一时间在对应平台后台吊销 / 重置**（接码平台 key、代理凭证、平台账号密码与会话）。
-
-### 部署加固
-
-- **主服务**：公网部署务必设置 `APP_PASSWORD` 启用访问鉴权；noVNC 设置 `VNC_PASSWORD`。
-- **customer_portal_api（独立门户）**：生产环境必须
-  - 修改默认 `PORTAL_JWT_SECRET`（默认 `change-me-in-production` 不可用于生产）
-  - 修改默认管理员密码（默认 `admin123456`，首次登录后立即改密）
-  - 将 `PORTAL_CORS_ORIGINS` 从 `*` 收敛到具体可信域名
-- **端口暴露**：8000 / 6080 / 8889 仅在受信任网络开放；公网部署请置于反向代理 + TLS 之后。
-
-### 数据最小化
-
-- 定期清理不再使用的账号数据与导出文件。
-- 不要在公开渠道（Issue、PR、日志粘贴）贴出包含真实 token / cookie / 邮箱密码的内容。
-
-## 免责声明
-
-本项目仅供学习和研究使用，不得用于任何商业用途，也不得用于违反目标平台服务条款（ToS）的行为。使用本项目所产生的一切后果由使用者自行承担。
+更多使用边界和责任限制见 [免责声明](DISCLAIMER.md)。
