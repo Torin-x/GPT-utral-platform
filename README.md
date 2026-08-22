@@ -104,13 +104,7 @@
 
 > 各平台实际支持的执行器以插件 `supported_executors` 声明为准，可在 Web UI「平台能力」页查看与覆盖。
 
-## 界面预览
 
-> 📸 _截图将随版本迭代持续更新。_
-
-### QQ群交流
-点击链接加入群聊【GPT PLUS交流群aBaiAutoplus】：https://qm.qq.com/q/MfuBG14aI
-![gopay注册生成gptplus](assets/screenshots/QQ群交流.jpg)
 
 ### gopay注册生成gptplus
 
