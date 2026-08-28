@@ -14,6 +14,9 @@ from core.base_platform import Account, AccountStatus
 from core.db import save_account
 from infrastructure.workbench_proxy_cursors import ProxyPoolReservation
 from vendor.turb_gpt_free_register.core import paypal_extract
+from vendor.turb_gpt_free_register.paypal_cs_source import application as paypal_cs_application
+from vendor.turb_gpt_free_register.paypal_cs_source.errors import ConfigurationError
+from vendor.turb_gpt_free_register.paypal_cs_source.models import ExtractionConfig
 from workbenches.paypal_711proxy import build_711proxy_url, regional_711_username
 from workbenches.paypal_config import (
     PAYPAL_GLOBAL_BILLING_COUNTRIES,
@@ -106,7 +109,7 @@ def test_paypal_generated_and_invalid_custom_emails_are_stripe_compatible():
     assert core._PAYPAL_EMAIL_RE.fullmatch(repaired["email"])
 
 
-def test_paypal_manifest_and_legacy_profile_migrate_to_global_rotation():
+def test_paypal_manifest_and_legacy_profile_migrate_to_auto_routing():
     manifest = next(item for item in list_workbenches() if item["key"] == "paypal")
     config = canonical_paypal_config(
         {
@@ -127,7 +130,7 @@ def test_paypal_manifest_and_legacy_profile_migrate_to_global_rotation():
     assert config["paypal_main_country"] == "GB"
     assert "paypal_promotion_country" not in config
     assert config["paypal_max_attempts"] == 500
-    assert config["paypal_result_mode"] == "ba_or_pm"
+    assert config["paypal_result_mode"] == "ba"
     assert config["paypal_extraction_mode"] == "auto"
     assert config["paypal_flow_build"] == PAYPAL_GLOBAL_FLOW_BUILD
     for obsolete in (
@@ -152,7 +155,7 @@ def test_paypal_account_directory_wires_oai_chain_audit_controls():
     assert "showOaiChainAudit?: boolean" in selector
     assert "params.set('oai_chain_status', oaiChainStatusFilter)" in selector
     assert "'/accounts/oai-chain/audit'" in selector
-    assert "text(language, 'OAI 链', 'OAI chain')" in selector
+    assert "text(language, '试用 / 链接检测', 'Trial / link audit')" in selector
     assert "showOaiChainAudit={moduleKey === 'paypal'}" in source
 
 
@@ -184,7 +187,8 @@ def test_paypal_config_accepts_all_source_controls_and_defaults_to_jp():
     [
         ("auto", "auto"),
         ("oaics", "oaics"),
-        ("global_rotation", "global_rotation"),
+        ("cs", "cs"),
+        ("global_rotation", "cs"),
         (" OAICS ", "oaics"),
         ("unknown", "auto"),
         (None, "auto"),
@@ -252,7 +256,7 @@ def test_paypal_profile_api_migrates_legacy_keys(client):
     assert config["paypal_promotion_proxy_pool"] == "http://jp.example:10000"
     assert config["paypal_billing_country"] == "GB"
     assert config["paypal_max_attempts"] == 100
-    assert config["paypal_extraction_mode"] == "global_rotation"
+    assert config["paypal_extraction_mode"] == "cs"
     assert "paypal_gb_proxy_pool" not in config
     assert "paypal_jp_proxy_pool" not in config
     assert "paypal_timeout" not in config
@@ -298,9 +302,10 @@ def test_paypal_oaics_run_allows_a_main_only_profile(monkeypatch):
     assert snapshot["paypal_promotion_proxy_pool"] == ""
 
 
-@pytest.mark.parametrize("mode", ["auto", "global_rotation"])
-def test_paypal_non_oaics_run_requires_the_classic_promotion_pool(monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["auto", "cs", "global_rotation"])
+def test_paypal_cs_capable_run_allows_a_single_checkout_proxy_pool(monkeypatch, mode):
     service = WorkbenchesService()
+    captured: dict[str, object] = {}
     profile = {
         "id": 24,
         "config": {
@@ -310,9 +315,24 @@ def test_paypal_non_oaics_run_requires_the_classic_promotion_pool(monkeypatch, m
         },
     }
     monkeypatch.setattr(service, "_resolve_profile", lambda *_args: profile)
+    monkeypatch.setattr(
+        service,
+        "_prepare_inputs",
+        lambda *_args: [{"email": "classic@example.com", "credential": {}}],
+    )
+    monkeypatch.setattr(
+        service,
+        "_create_prepared_run",
+        lambda **kwargs: captured.update(kwargs) or {"ok": True},
+    )
 
-    with pytest.raises(ValueError, match="promotion proxy pool"):
-        service.create_run("paypal", {"entry_mode": "manual_token"})
+    result = service.create_run("paypal", {"entry_mode": "manual_token"})
+
+    assert result["ok"] is True
+    assert captured["config_snapshot"]["paypal_main_proxy_pool"] == (
+        "http://main.example:10000"
+    )
+    assert captured["config_snapshot"]["paypal_promotion_proxy_pool"] == ""
 
 
 def test_paypal_promotion_proxy_test_accepts_cross_region_preflight(monkeypatch):
@@ -358,7 +378,7 @@ def test_paypal_promotion_proxy_test_accepts_cross_region_preflight(monkeypatch)
 @pytest.mark.parametrize(
     ("kind", "expected_country", "allow_any_country"),
     [
-        ("paypal_oaics_main", "BR", False),
+        ("paypal_oaics_main", "", True),
         ("paypal_auto_main", "", True),
     ],
 )
@@ -443,7 +463,7 @@ def test_paypal_proxy_test_normalizes_four_field_export(monkeypatch):
     assert captured["proxy_pool"] == "user:pass@jp.example:10000"
 
 
-def test_paypal_allocator_reserves_separate_main_and_promotion_windows():
+def test_paypal_allocator_reserves_one_checkout_window_for_every_mode():
     repository = FakeCursorRepository()
     assignments, usage = reserve_paypal_proxy_assignments(
         17,
@@ -461,7 +481,7 @@ def test_paypal_allocator_reserves_separate_main_and_promotion_windows():
     )
 
     assert repository.module_key == "paypal"
-    assert repository.roles == ["channel", "promotion"]
+    assert repository.roles == ["channel"]
     assert assignments[0]["paypal_main_proxy_pool"].splitlines()[0] == _proxy(
         "GB", 0
     )
@@ -469,13 +489,13 @@ def test_paypal_allocator_reserves_separate_main_and_promotion_windows():
         "GB", 3
     )
     assert assignments[0]["paypal_promotion_proxy_pool"].splitlines()[0] == _proxy(
-        "JP", 0
+        "GB", 0
     )
     assert assignments[1]["paypal_promotion_proxy_pool"].splitlines()[0] == _proxy(
-        "JP", 3
+        "GB", 3
     )
     assert usage["main"]["nodes_per_account"] == 3
-    assert usage["promotion"]["nodes_per_account"] == 3
+    assert usage["promotion"] == {}
 
 
 def test_paypal_oaics_allocator_reserves_only_main_proxy_windows():
@@ -503,7 +523,9 @@ def test_paypal_oaics_allocator_reserves_only_main_proxy_windows():
     assert assignments[1]["paypal_main_proxy_pool"].splitlines()[0] == _proxy(
         "BR", 3
     )
-    assert assignments[0]["paypal_promotion_proxy_pool"] == ""
+    assert assignments[0]["paypal_promotion_proxy_pool"].splitlines()[0] == _proxy(
+        "BR", 0
+    )
     assert usage["promotion"] == {}
 
 
@@ -529,56 +551,50 @@ def test_711proxy_builder_rewrites_region_and_sticky_session_without_exposing_de
     assert proxy.startswith("http://")
 
 
-@pytest.mark.parametrize(
-    ("result_kind", "link"),
-    [
-        ("ba", "https://www.paypal.com/agreements/approve?ba_token=BA-TEST"),
-        ("pm_redirect", "https://pm-redirects.stripe.com/redirect/test"),
-    ],
-)
-def test_paypal_adapter_invokes_exact_source_flow_and_accepts_ba_or_pm(
-    monkeypatch, result_kind, link
-):
+def test_711proxy_builder_replaces_a_trailing_region_before_adding_sticky_session():
+    username = regional_711_username(
+        "USER-demo-zone-custom-region-JP",
+        "JP",
+        session_id="jp-session",
+        session_minutes=180,
+    )
+
+    assert username.count("-region-JP-") == 1
+    assert username.endswith("-session-jp-session-sessTime-180-sessAuto-1")
+
+
+def test_paypal_adapter_routes_confirmed_cs_to_the_cs_live_flow(monkeypatch):
     captured: dict[str, object] = {}
     progress: list[tuple[str, str]] = []
+    link = "https://www.paypal.com/agreements/approve?ba_token=BA-CS"
 
-    def generate(access_token, mode, country_proxy, **kwargs):
-        captured.update(
-            {
-                "access_token": access_token,
-                "mode": mode,
-                "country_proxy": country_proxy,
-                "promo_proxy": kwargs.get("provider_proxy_url"),
-                **kwargs,
+    def extract_cs(config, **kwargs):
+        captured["config"] = config
+        kwargs["stage_callback"]("stripe_init")
+        return SimpleNamespace(
+            to_dict=lambda: {
+                "paypal_url": link,
+                "provider_url": link,
+                "session_kind": "stripe_checkout",
+                "billing_country": "GB",
+                "currency": "GBP",
             }
         )
-        kwargs["progress_callback"](
-            {
-                "stage_key": "paypal_global_checkout",
-                "stage_label": "checkout created",
-            }
-        )
-        return {
-            "long_url": link,
-            "paypal_result_kind": result_kind,
-            "billing_country": "GB",
-            "payment_locale": "en",
-        }
 
     fake_core = SimpleNamespace(
-        PAYPAL_GLOBAL_FLOW_BUILD=PAYPAL_GLOBAL_FLOW_BUILD,
         normalize_paypal_global_billing_country=lambda value: str(value).upper(),
         normalize_paypal_global_payment_locale=lambda value: str(value),
         normalize_proxy_url=lambda value, default_scheme="socks5h": value,
         randomize_proxy_sid=lambda value: value,
         mask_proxy_url=lambda value: value.replace("user:pass", "***:***"),
-        generate_payment_link=generate,
+        opll_is_paypal_ba_approve_url=lambda value: value == link,
     )
     monkeypatch.setattr(
         paypal_extract,
         "load_paypal_global_source_core",
         lambda: fake_core,
     )
+    monkeypatch.setattr(paypal_cs_application, "extract_cs_payment_link", extract_cs)
 
     result = paypal_extract.run_paypal_extract(
         token="AT-TEST",
@@ -589,24 +605,23 @@ def test_paypal_adapter_invokes_exact_source_flow_and_accepts_ba_or_pm(
         payment_locale="en",
         billing_email="billing@example.com",
         chatgpt_cookie="session=example",
+        oai_chain_status="cs",
         run_item_id=42,
         progress=lambda stage, message: progress.append((stage, message)),
     )
 
-    assert captured["access_token"] == "AT-TEST"
-    assert captured["mode"] == "PAYPAL全球轮转"
-    assert captured["country_proxy"] == "http://user:pass@gb.example:10000"
-    assert captured["promo_proxy"] == "http://user:pass@jp.example:10000"
-    assert captured["paypal_billing_country"] == "GB"
-    assert captured["paypal_payment_locale"] == "en"
-    assert captured["paypal_billing_email"] == "billing@example.com"
-    assert captured["chatgpt_cookie"] == "session=example"
+    config = captured["config"]
+    assert config.access_token == "AT-TEST"
+    assert config.checkout_proxy == "http://user:pass@gb.example:10000"
+    assert config.update_proxy == "http://user:pass@gb.example:10000"
+    assert config.country == "GB"
     assert result["link"] == link
-    assert result["extraction"]["paypal_result_kind"] == result_kind
-    assert result["extraction"]["source_flow_build"] == PAYPAL_GLOBAL_FLOW_BUILD
-    assert result["extraction"]["route"] == "main -> promotion -> main"
+    assert result["extraction"]["paypal_result_kind"] == "ba"
+    assert result["extraction"]["source_flow_build"].endswith("cs_live")
+    assert result["extraction"]["route"] == "checkout end-to-end"
+    assert result["extraction"]["extraction_mode"] == "cs"
     assert result["extraction"]["run_item_id"] == 42
-    assert ("paypal_global_checkout", "checkout created") in progress
+    assert ("stripe_init", "PayPal CS: stripe_init") in progress
 
 
 def test_paypal_adapter_routes_confirmed_oaics_to_the_nine_step_flow(monkeypatch):
@@ -676,7 +691,7 @@ def test_paypal_adapter_routes_confirmed_oaics_to_the_nine_step_flow(monkeypatch
     assert captured["billing_country"] == "JP"
     assert captured["promotion_proxy_url"] == "http://user:pass@de.example:10000"
     assert result["link"] == ba_link
-    assert result["extraction"]["route"] == "oaics-main"
+    assert result["extraction"]["route"] == "checkout end-to-end"
     assert result["extraction"]["oai_chain_status"] == "oaics"
     assert result["extraction"]["extraction_mode"] == "oaics"
     assert result["extraction"]["paypal_result_kind"] == "ba"
@@ -690,6 +705,48 @@ def test_paypal_adapter_routes_confirmed_oaics_to_the_nine_step_flow(monkeypatch
         "billing_profile",
     ):
         assert secret_key not in result["extraction"]
+
+
+def test_paypal_auto_mode_rejects_accounts_without_a_current_link_audit():
+    with pytest.raises(paypal_extract.PaypalExtractError) as excinfo:
+        paypal_extract.run_paypal_extract(
+            token="AT-UNVERIFIED",
+            main_proxy_pool="http://main.example:10000",
+            promotion_proxy_pool="http://update.example:10000",
+            oai_chain_status="unverified",
+            extraction_mode="auto",
+        )
+
+    assert excinfo.value.error_code == "paypal_chain_unverified"
+
+
+def test_vendored_cs_engine_never_falls_through_to_oaics(monkeypatch):
+    session = SimpleNamespace(close=lambda: None)
+    factory = SimpleNamespace(
+        chatgpt=lambda _config, _proxy: session,
+        stripe=lambda _config: pytest.fail("Stripe session must not start for OAICS"),
+    )
+    monkeypatch.setattr(
+        paypal_cs_application,
+        "create_checkout",
+        lambda *_args: {
+            "cs_id": "oaics_test",
+            "session_kind": "openai_custom_checkout",
+        },
+    )
+
+    with pytest.raises(ConfigurationError, match="CS 模式"):
+        paypal_cs_application.extract_cs_payment_link(
+            ExtractionConfig(
+                access_token="AT-TEST",
+                checkout_proxy="http://main.example:10000",
+                update_proxy="",
+                country="DE",
+                apply_checkout_update=False,
+                verbose=False,
+            ),
+            transport_factory=factory,
+        )
 
 
 def test_paypal_adapter_masks_protocol_secrets_in_failure_messages():
@@ -728,35 +785,30 @@ def test_paypal_adapter_masks_protocol_secrets_in_failure_messages():
     assert "ba_token=***" in message
 
 
-def test_paypal_adapter_explicit_global_rotation_overrides_oaics_audit(monkeypatch):
+def test_paypal_adapter_legacy_global_rotation_value_migrates_to_cs(monkeypatch):
     captured: dict[str, object] = {}
-    ba_link = "https://www.paypal.com/agreements/approve?ba_token=BA-CLASSIC"
+    ba_link = "https://www.paypal.com/agreements/approve?ba_token=BA-CS"
 
-    def generate(access_token, mode, country_proxy, **kwargs):
-        captured.update(
-            {
-                "access_token": access_token,
-                "mode": mode,
-                "country_proxy": country_proxy,
-                **kwargs,
-            }
+    def extract_cs(config, **_kwargs):
+        captured["config"] = config
+        return SimpleNamespace(
+            to_dict=lambda: {"paypal_url": ba_link, "provider_url": ba_link}
         )
-        return {"long_url": ba_link, "paypal_result_kind": "ba"}
 
     fake_core = SimpleNamespace(
-        PAYPAL_GLOBAL_FLOW_BUILD=PAYPAL_GLOBAL_FLOW_BUILD,
         normalize_paypal_global_billing_country=lambda value: str(value).upper(),
         normalize_paypal_global_payment_locale=lambda value: str(value),
         normalize_proxy_url=lambda value, default_scheme="socks5h": value,
         randomize_proxy_sid=lambda value: value,
         mask_proxy_url=lambda value: value,
-        generate_payment_link=generate,
+        opll_is_paypal_ba_approve_url=lambda value: value == ba_link,
     )
     monkeypatch.setattr(
         paypal_extract,
         "load_paypal_global_source_core",
         lambda: fake_core,
     )
+    monkeypatch.setattr(paypal_cs_application, "extract_cs_payment_link", extract_cs)
 
     result = paypal_extract.run_paypal_extract(
         token="AT-OAICS",
@@ -767,10 +819,10 @@ def test_paypal_adapter_explicit_global_rotation_overrides_oaics_audit(monkeypat
         extraction_mode="global_rotation",
     )
 
-    assert captured["mode"] == "PAYPAL全球轮转"
-    assert captured["provider_proxy_url"] == "http://promotion.example:10000"
-    assert result["extraction"]["route"] == "main -> promotion -> main"
-    assert result["extraction"]["extraction_mode"] == "global_rotation"
+    assert captured["config"].checkout_proxy == "http://br.example:10000"
+    assert captured["config"].update_proxy == "http://br.example:10000"
+    assert result["extraction"]["route"] == "checkout end-to-end"
+    assert result["extraction"]["extraction_mode"] == "cs"
 
 
 def test_paypal_adapter_explicit_oaics_overrides_unverified_audit(monkeypatch):
@@ -811,7 +863,7 @@ def test_paypal_adapter_explicit_oaics_overrides_unverified_audit(monkeypatch):
     )
 
     assert captured["proxy_url"] == "http://br.example:10000"
-    assert result["extraction"]["route"] == "oaics-main"
+    assert result["extraction"]["route"] == "checkout end-to-end"
     assert result["extraction"]["extraction_mode"] == "oaics"
 
 

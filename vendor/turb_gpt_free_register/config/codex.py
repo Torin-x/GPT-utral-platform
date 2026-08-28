@@ -55,6 +55,20 @@ ENABLE_CODEX_AUTO: bool = False
 #   "same_as_registration" = 跟随 REGISTRATION_DRIVER
 CODEX_OAUTH_DRIVER: str = "cloak"
 
+# Browser follow-up traffic controls.  These reuse the registration flow's
+# conservative rules: security challenges and OAuth/API traffic remain
+# allowed, while heavy assets, optional identity providers and telemetry are
+# blocked.  Public first-party JS/CSS may be shared across isolated profiles.
+CODEX_LOW_TRAFFIC: bool = True
+CODEX_STATIC_CACHE: bool = True
+CODEX_TRAFFIC_CAPTURE: bool = True
+CODEX_TRAFFIC_OUTPUT: str = ""
+
+# Diagnostic guardrail for headed flow checks.  When enabled, Codex stops as
+# soon as the phone page is confirmed, before creating an SMS provider client
+# or acquiring a number.  Keep disabled for normal follow-up tasks.
+CODEX_STOP_BEFORE_PHONE: bool = False
+
 
 
 
@@ -153,4 +167,4 @@ L_ADMIN_AUTH_CODE: str = env_str("L_ADMIN_AUTH_CODE", "")
 L_PHONE_PREFIX: str = ""
 
 # ---- .env overrides for WebUI editable fields ----
-apply_env_overrides(globals(), {'ENABLE_CODEX_AUTO': 'bool', 'CODEX_OAUTH_DRIVER': 'str', 'CODEX_AUTH_URL_SOURCE': 'str', 'CPA_MANAGEMENT_URL': 'str', 'CPA_MANAGEMENT_KEY': 'str', 'CPA_REQUEST_TIMEOUT': 'int', 'CPA_SAVE_CALLBACK_RECEIPT': 'bool', 'SMS_PROVIDER': 'str', 'SMS_API_BASE': 'str', 'SMSBOWER_API_BASE': 'str', 'SMS_COUNTRY': 'str', 'SMS_COUNTRY_POOL': 'list_str_multiline', 'SMS_SERVICE': 'str', 'SMS_MIN_PRICE': 'str', 'SMS_MAX_PRICE': 'str', 'SMS_MAX_RETRIES': 'int', 'SMS_CODE_WAIT': 'int', 'SMS_POLL_INTERVAL': 'int', 'SMS_REQUEST_TIMEOUT': 'int', 'SMS_API_KEY': 'str', 'L_API_BASE': 'str', 'L_ADMIN_AUTH_CODE': 'str', 'L_PHONE_PREFIX': 'str'})
+apply_env_overrides(globals(), {'ENABLE_CODEX_AUTO': 'bool', 'CODEX_OAUTH_DRIVER': 'str', 'CODEX_LOW_TRAFFIC': 'bool', 'CODEX_STATIC_CACHE': 'bool', 'CODEX_TRAFFIC_CAPTURE': 'bool', 'CODEX_TRAFFIC_OUTPUT': 'str', 'CODEX_STOP_BEFORE_PHONE': 'bool', 'CODEX_AUTH_URL_SOURCE': 'str', 'CPA_MANAGEMENT_URL': 'str', 'CPA_MANAGEMENT_KEY': 'str', 'CPA_REQUEST_TIMEOUT': 'int', 'CPA_SAVE_CALLBACK_RECEIPT': 'bool', 'SMS_PROVIDER': 'str', 'SMS_API_BASE': 'str', 'SMSBOWER_API_BASE': 'str', 'SMS_COUNTRY': 'str', 'SMS_COUNTRY_POOL': 'list_str_multiline', 'SMS_SERVICE': 'str', 'SMS_MIN_PRICE': 'str', 'SMS_MAX_PRICE': 'str', 'SMS_MAX_RETRIES': 'int', 'SMS_CODE_WAIT': 'int', 'SMS_POLL_INTERVAL': 'int', 'SMS_REQUEST_TIMEOUT': 'int', 'SMS_API_KEY': 'str', 'L_API_BASE': 'str', 'L_ADMIN_AUTH_CODE': 'str', 'L_PHONE_PREFIX': 'str'})

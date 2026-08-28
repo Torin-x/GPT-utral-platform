@@ -15,6 +15,7 @@ from sqlmodel import SQLModel, create_engine
 from application.workbenches import WorkbenchesService, _serialize_latest_upi_workflow
 from core.base_platform import Account, AccountStatus
 from core.db import (
+    AccountCredentialModel,
     AccountModel,
     AccountOverviewModel,
     ExtractedLinkModel,
@@ -1167,6 +1168,33 @@ def test_account_list_can_sort_by_latest_workbench_activity():
     assert listed["items"][0]["id"] != newer["id"]
 
 
+def test_account_list_reports_two_factor_state():
+    enabled = _save_chatgpt_account("workbench-2fa-enabled@example.com")
+    disabled = _save_chatgpt_account("workbench-2fa-disabled@example.com")
+    with Session(engine) as session:
+        session.add(
+            AccountCredentialModel(
+                account_id=enabled["id"],
+                scope="platform",
+                provider_name="chatgpt",
+                credential_type="secret",
+                key="totp_secret",
+                value="JBSWY3DPEHPK3PXP",
+            )
+        )
+        session.commit()
+
+    listed = WorkbenchesService().list_accounts(
+        search="workbench-2fa-",
+        page=1,
+        page_size=20,
+    )
+
+    items = {item["id"]: item for item in listed["items"]}
+    assert items[enabled["id"]]["two_factor_enabled"] is True
+    assert items[disabled["id"]]["two_factor_enabled"] is False
+
+
 def test_account_list_can_sort_by_plus_confirmation_time():
     older_plus = _save_chatgpt_account("older-plus-confirmation@example.com")
     newer_plus = _save_chatgpt_account("newer-plus-confirmation@example.com")
@@ -2292,7 +2320,7 @@ def test_retry_failed_paypal_run_uses_current_profile_instead_of_old_country():
             "paypal_billing_country": "US",
             "paypal_payment_locale": "en",
             "paypal_max_attempts": 3,
-            "paypal_extraction_mode": "global_rotation",
+            "paypal_extraction_mode": "cs",
         },
         expected_revision=0,
     )
@@ -2354,7 +2382,7 @@ def test_retry_failed_paypal_run_uses_current_profile_instead_of_old_country():
     assert retry_run["config_snapshot"]["paypal_billing_country"] == "US"
     assert "paypal_promotion_country" not in retry_run["config_snapshot"]
     assert retry_run["config_snapshot"]["paypal_max_attempts"] == 3
-    assert retry_run["config_snapshot"]["paypal_extraction_mode"] == "global_rotation"
+    assert retry_run["config_snapshot"]["paypal_extraction_mode"] == "cs"
     assert retry_run["config_snapshot"]["paypal_flow_build"] == PAYPAL_GLOBAL_FLOW_BUILD
     retry_items = service.repository.list_items(
         retried["run"]["id"], include_secret=True

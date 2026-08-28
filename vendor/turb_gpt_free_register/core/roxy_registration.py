@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import ipaddress
 import logging
 import random
 import re
+import socket
 import string
 import time
 import uuid
@@ -19,7 +21,15 @@ import requests
 from config import roxybrowser as _cfg
 from config import proxy as _proxy_cfg
 from config import twofa as _twofa_cfg
-from core.account_export import save_account_data
+from core.account_export import save_account_data, setup_2fa_from_selenium
+from core.browser_traffic import (
+    finalize_selenium_traffic_meter,
+    install_selenium_low_traffic,
+    install_selenium_session_only,
+    install_selenium_static_cache,
+    install_selenium_traffic_meter,
+    traffic_budget_status,
+)
 from core.email_provider import wait_for_otp, resolve_email_source
 from core.humanize import delay as human_delay
 from core.roxybrowser_client import RoxyBrowserClient, RoxyOpenResult
@@ -27,8 +37,131 @@ from core.roxybrowser_client import RoxyBrowserClient, RoxyOpenResult
 logger = logging.getLogger(__name__)
 
 
+def _format_bytes(value: int) -> str:
+    size = float(max(0, int(value or 0)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.1f}{unit}"
+        size /= 1024
+    return f"{size:.1f}GB"
+
+
+def _short_digest(value: object, length: int = 16) -> str:
+    encoded = json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[: max(8, int(length))]
+
+
+def _collect_roxy_fingerprint_summary(driver, profile_id: str) -> dict[str, object]:
+    """Capture a non-sensitive digest of the fingerprint visible to the page."""
+
+    script = r"""
+return (() => {
+  const canvas = document.createElement('canvas');
+  canvas.width = 240;
+  canvas.height = 60;
+  const ctx = canvas.getContext('2d');
+  let canvasValue = '';
+  if (ctx) {
+    ctx.textBaseline = 'top';
+    ctx.font = '16px Arial';
+    ctx.fillStyle = '#f60';
+    ctx.fillRect(12, 8, 90, 24);
+    ctx.fillStyle = '#069';
+    ctx.fillText('Roxy fingerprint check 0123456789', 4, 4);
+    canvasValue = canvas.toDataURL();
+  }
+  let webglVendor = '';
+  let webglRenderer = '';
+  try {
+    const glCanvas = document.createElement('canvas');
+    const gl = glCanvas.getContext('webgl') || glCanvas.getContext('experimental-webgl');
+    if (gl) {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      if (ext) {
+        webglVendor = String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) || '');
+        webglRenderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '');
+      }
+    }
+  } catch (_) {}
+  const uaData = navigator.userAgentData || {};
+  return {
+    userAgent: String(navigator.userAgent || ''),
+    uaBrands: Array.isArray(uaData.brands) ? uaData.brands : [],
+    uaMobile: Boolean(uaData.mobile),
+    uaPlatform: String(uaData.platform || ''),
+    platform: String(navigator.platform || ''),
+    vendor: String(navigator.vendor || ''),
+    language: String(navigator.language || ''),
+    languages: Array.from(navigator.languages || []),
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+    hardwareConcurrency: Number(navigator.hardwareConcurrency || 0),
+    deviceMemory: Number(navigator.deviceMemory || 0),
+    maxTouchPoints: Number(navigator.maxTouchPoints || 0),
+    screen: {
+      width: Number(screen.width || 0), height: Number(screen.height || 0),
+      availWidth: Number(screen.availWidth || 0), availHeight: Number(screen.availHeight || 0),
+      colorDepth: Number(screen.colorDepth || 0), pixelDepth: Number(screen.pixelDepth || 0)
+    },
+    viewport: {width: Number(innerWidth || 0), height: Number(innerHeight || 0)},
+    devicePixelRatio: Number(devicePixelRatio || 0),
+    canvasValue,
+    webglVendor,
+    webglRenderer
+  };
+})();
+"""
+    try:
+        raw = dict(driver.execute_script(script) or {})
+    except Exception as exc:
+        return {
+            "profile_hash": _short_digest(str(profile_id or "")),
+            "error": f"{type(exc).__name__}: {str(exc)[:120]}",
+        }
+
+    canvas_value = str(raw.pop("canvasValue", "") or "")
+    raw["canvas_hash"] = _short_digest(canvas_value) if canvas_value else ""
+    raw["fingerprint_hash"] = _short_digest(raw)
+    raw["profile_hash"] = _short_digest(str(profile_id or ""))
+    user_agent = str(raw.get("userAgent") or "")
+    match = re.search(r"Chrome/(\d+)", user_agent)
+    raw["ua_major"] = match.group(1) if match else ""
+    return raw
+
+
+def _enable_roxy_post_auth_low_traffic(driver) -> dict[str, object]:
+    if not bool(getattr(_cfg, "ROXY_LOW_TRAFFIC", False)):
+        return {"enabled": False, "patterns": 0}
+    result = install_selenium_session_only(driver)
+    if result.get("enabled"):
+        logger.info(
+            "[Roxy][low traffic] post-auth session-only mode enabled: patterns=%s; security and telemetry remain allowed",
+            result.get("patterns", 0),
+        )
+    elif result.get("error"):
+        logger.warning("[Roxy][low traffic] post-auth mode unavailable: %s", result["error"])
+    return result
+
+
+def _roxy_proxy_advertise_host() -> str:
+    configured = str(getattr(_cfg, "ROXY_PROXY_CHAIN_ADVERTISE_HOST", "") or "").strip()
+    if configured:
+        return configured
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("8.8.8.8", 80))
+        return str(probe.getsockname()[0] or "").strip()
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        probe.close()
+
+
 class RoxyChallengeError(RuntimeError):
     """当前 Roxy Profile 被 Cloudflare 挑战阻断，需要换代理和新 Profile。"""
+
+
+class RoxyProxyExitError(RoxyChallengeError):
+    """The proxy exit could not be verified before loading the registration flow."""
 
 
 def _is_stop_requested_error(exc: BaseException) -> bool:
@@ -305,6 +438,10 @@ def _recover_chatgpt_signin_cloudflare(driver, response: dict, timeout: int | No
         driver.get("https://chatgpt.com/")
         _wait_for_cloudflare_exit(driver, "signin 重试前返回 ChatGPT", timeout=wait_seconds)
         return True
+    except RoxyProxyExitError:
+        force_cleanup = True
+        logger.warning("[Roxy][proxy] current Profile exit verification failed; closing immediately")
+        raise
     except RoxyChallengeError:
         raise
     except Exception as exc:
@@ -395,6 +532,103 @@ def _open_chatgpt_signup_entry(driver, email: str) -> dict:
         state["oai_did"],
     )
     return state
+
+
+def _roxy_signup_entry_mode() -> str:
+    raw = str(
+        getattr(_cfg, "ROXY_SIGNUP_ENTRY_MODE", "k12_bootstrap")
+        or "k12_bootstrap"
+    ).strip().lower()
+    aliases = {
+        "browser": "ui",
+        "visible_ui": "ui",
+        "legacy": "k12_bootstrap",
+        "protocol": "k12_bootstrap",
+        "k12": "k12_bootstrap",
+    }
+    mode = aliases.get(raw, raw)
+    if mode not in {"ui", "k12_bootstrap"}:
+        raise RuntimeError(f"Unsupported Roxy signup entry mode: {raw}")
+    return mode
+
+
+def _click_visible_chatgpt_auth_entry(driver) -> str:
+    """Click a rendered sign-up/login control when the welcome shell is shown."""
+    from selenium.webdriver.common.by import By
+
+    actions = driver.find_elements(
+        By.CSS_SELECTOR,
+        "button,a,[role='button'],input[type='button'],input[type='submit']",
+    )
+    signup_words = (
+        "sign up", "signup", "create account", "get started", "注册", "註冊",
+        "创建账户", "建立帳戶", "新規登録", "アカウントを作成", "회원가입",
+        "가입", "สมัคร", "registrieren", "registrarse", "s'inscrire", "cadastrar",
+    )
+    login_words = (
+        "log in", "login", "sign in", "登录", "登入", "ログイン", "로그인",
+        "เข้าสู่ระบบ", "anmelden", "iniciar sesión", "se connecter", "entrar",
+    )
+    blocked_words = (
+        "cookie", "privacy", "terms", "policy", "close", "dismiss", "slm=1",
+    )
+    ranked = []
+    for index, element in enumerate(actions):
+        try:
+            if not element.is_displayed() or not element.is_enabled():
+                continue
+            text = " ".join(
+                str(value or "")
+                for value in (
+                    element.text,
+                    element.get_attribute("value"),
+                    element.get_attribute("aria-label"),
+                )
+            ).strip().lower()
+            attrs = " ".join(
+                str(element.get_attribute(name) or "")
+                for name in ("id", "name", "href", "data-testid", "data-test-id")
+            ).lower()
+            combined = f"{text} {attrs}"
+            if any(word in combined for word in blocked_words):
+                continue
+            technical_signup = bool(re.search(r"sign.?up|register|create.?account", attrs))
+            signup = technical_signup or any(word in text for word in signup_words)
+            login = any(word in text for word in login_words) or bool(
+                re.search(r"log.?in|sign.?in", attrs)
+            )
+            if signup or login:
+                ranked.append((0 if signup else 1, index, element, "signup" if signup else "login"))
+        except Exception:
+            continue
+    if not ranked:
+        return ""
+    _, _, target, kind = sorted(ranked, key=lambda item: (item[0], item[1]))[0]
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", target)
+    target.click()
+    return kind
+
+
+def _open_chatgpt_signup_ui(driver) -> dict:
+    """Open the visible ChatGPT auth page without synthesizing auth requests."""
+    driver.get("https://chatgpt.com/auth/login")
+    _wait_for_cloudflare_exit(driver, "打开 ChatGPT 可见注册页面")
+    human_delay("navigate")
+    clicked = ""
+    try:
+        if _find_visible_email_input_js(driver) is None:
+            clicked = _click_visible_chatgpt_auth_entry(driver)
+            if clicked:
+                logger.info("[Roxy注册][入口] 已原生点击可见的 %s 控件", clicked)
+                _wait_for_cloudflare_exit(driver, "点击 ChatGPT 可见注册控件后")
+                human_delay("navigate")
+    except Exception as exc:
+        logger.info("[Roxy注册][入口] 可见入口控件未就绪，继续等待邮箱 UI：%s", str(exc)[:160])
+    return {
+        "entry": "visible_ui",
+        "url": str(getattr(driver, "current_url", "") or ""),
+        "clicked": clicked,
+    }
 
 
 def _auth_page_state(driver) -> dict:
@@ -927,13 +1161,18 @@ def _type_any(driver, selectors: list[str], value: str, timeout: int | None = No
             el.clear()
         except Exception:
             pass
-    el.send_keys(value)
+    time.sleep(random.uniform(0.08, 0.24))
+    _send_keys_humanly(el, value)
 
 
-def _send_keys_humanly(el, value: str, min_delay: float = 0.04, max_delay: float = 0.12) -> None:
+def _send_keys_humanly(el, value: str, min_delay: float = 0.04, max_delay: float = 0.13) -> None:
     for char in str(value or ""):
         el.send_keys(char)
-        time.sleep(random.uniform(min_delay, max_delay))
+        delay = random.uniform(min_delay, max_delay)
+        if char in " .-_@" and random.random() < 0.45:
+            delay += random.uniform(0.04, 0.16)
+        time.sleep(delay)
+    time.sleep(random.uniform(0.08, 0.28))
 
 
 _EMAIL_INPUT_SELECTORS = [
@@ -1496,6 +1735,16 @@ def _click_resend_email_otp(driver, timeout: int = 20) -> dict:
     end = time.time() + timeout
     last = None
     while time.time() < end:
+        # OTP validation can finish asynchronously after the caller's wait
+        # expires. In that race the resend button disappears because the page
+        # has already advanced to /about-you; that is success, not a resend
+        # failure.
+        if not _is_email_verification_page(driver):
+            return {
+                "ok": True,
+                "reason": "verification_already_completed",
+                "confirmation": "page_left_email_verification",
+            }
         try:
             result = driver.execute_script(r"""
             const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
@@ -1538,6 +1787,12 @@ def _click_resend_email_otp(driver, timeout: int = 20) -> dict:
             window.__roxy_resend_email_otp = {at:Date.now(), clickFired, submitFired, before};
             return {ok:clickFired, reason:submitFired ? 'submit_event' : 'click_event', clickFired, submitFired, before, text};
             """) or {}
+            if not _is_email_verification_page(driver):
+                return {
+                    "ok": True,
+                    "reason": "verification_already_completed",
+                    "confirmation": "page_left_email_verification",
+                }
             if result.get("ok"):
                 confirmation = None
                 confirm_end = min(end, time.time() + 8.0)
@@ -1569,6 +1824,12 @@ def _click_resend_email_otp(driver, timeout: int = 20) -> dict:
                       reason:navigation ? 'navigation' : stateChanged ? 'button_state_changed' : message ? 'confirmation_message' : network ? 'network_request' : debug.submitFired ? 'submit_event' : 'unconfirmed',
                       navigation, stateChanged, message, network, submitFired:!!debug.submitFired, currentText};
                     """, result.get("before") or {}) or {}
+                    if not _is_email_verification_page(driver):
+                        return {
+                            "ok": True,
+                            "reason": "verification_already_completed",
+                            "confirmation": "page_left_email_verification",
+                        }
                     if confirmation.get("ok"):
                         logger.info("%s[OTP] 已触发重新发送验证码：text=%s confirmation=%s", _log_prefix(driver), result.get("text") or "-", confirmation.get("reason"))
                         return {"ok": True, "text": result.get("text") or "", "confirmation": confirmation.get("reason")}
@@ -1593,6 +1854,12 @@ def _click_resend_email_otp(driver, timeout: int = 20) -> dict:
         except Exception as exc:
             last = exc
         time.sleep(0.5)
+    if not _is_email_verification_page(driver):
+        return {
+            "ok": True,
+            "reason": "verification_already_completed",
+            "confirmation": "page_left_email_verification",
+        }
     raise RuntimeError(f"重新发送验证码未成功触发或未得到页面确认: last={last}, state={_email_otp_page_state(driver)}")
 
 
@@ -1805,7 +2072,12 @@ def _select_or_type(driver, selectors: list[str], value: str, timeout: int = 3) 
                         sel.select_by_index(max(0, int(value)-1))
                 driver.execute_script("arguments[0].dispatchEvent(new Event('change', {bubbles:true}));", el)
         else:
-            _set_element_value(driver, el, str(value))
+            try:
+                el.clear()
+            except Exception:
+                pass
+            time.sleep(random.uniform(0.08, 0.24))
+            _send_keys_humanly(el, str(value))
         return True
     except Exception as exc:
         logger.debug('%s 填写字段失败 selectors=%s value=%s err=%s', _log_prefix(driver), selectors, value, exc)
@@ -1935,7 +2207,7 @@ def _fill_birthday_or_age(driver, birthday: str, age: int) -> str | None:
             time.sleep(0.1)
             el.send_keys(mod, 'a')
             time.sleep(0.05)
-            el.send_keys(str(value))
+            _send_keys_humanly(el, str(value), min_delay=0.06, max_delay=0.16)
             time.sleep(0.1)
             driver.execute_script("arguments[0].dispatchEvent(new Event('input', {bubbles:true})); arguments[0].dispatchEvent(new Event('change', {bubbles:true})); arguments[0].blur();", el)
         driver.execute_script(r"""
@@ -2224,6 +2496,41 @@ def _is_login_password_page(driver) -> bool:
     return '/log-in/password' in url
 
 
+def _click_signup_password_link_if_present(driver, timeout: int = 15) -> bool:
+    """Switch a new-account email OTP transaction to its password branch."""
+    if not _is_email_verification_page(driver):
+        return False
+    try:
+        clicked = bool(driver.execute_script(r"""
+        const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+          && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+        const link = [...document.querySelectorAll('a[href]')].find(el => {
+          try {
+            return visible(el) && new URL(el.href, location.href).pathname === '/create-account/password';
+          } catch (_) {
+            return false;
+          }
+        });
+        if (!link) return false;
+        link.scrollIntoView({block:'center'});
+        link.click();
+        return true;
+        """))
+    except Exception as exc:
+        logger.info("%s password signup link unavailable: %s", _log_prefix(driver), str(exc)[:120])
+        return False
+    if not clicked:
+        return False
+    end = time.time() + max(1, int(timeout))
+    while time.time() < end:
+        if _is_signup_password_page(driver):
+            return True
+        if not _is_email_verification_page(driver):
+            break
+        time.sleep(0.25)
+    return _is_signup_password_page(driver)
+
+
 def _click_passwordless_signup_if_present(driver) -> dict:
     """
     新版注册/登录流在 password 页可能默认要求密码。
@@ -2311,8 +2618,13 @@ def _click_passwordless_signup_if_present(driver) -> dict:
         return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
 
 
-def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str | None:
-    """邮箱提交后兼容 create-account/password。返回本次设置的 OpenAI 账号密码；未遇到密码页返回 None。"""
+def _fill_password_page_if_present(
+    driver,
+    email: str,
+    timeout: int = 25,
+    password: str | None = None,
+) -> str | None:
+    """Prefer a real signup password and fall back to the existing OTP path."""
     end = time.time() + timeout
     last = {}
     while time.time() < end:
@@ -2326,25 +2638,46 @@ def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str
         if not (is_signup_password or is_login_password):
             time.sleep(0.5)
             continue
-        passwordless = _click_passwordless_signup_if_present(driver)
-        if passwordless.get('ok'):
-            logger.info("%s 检测到 password 页，已点击一次性验证码入口：email=%s detail=%s", _log_prefix(driver), email, passwordless)
+        if is_login_password:
+            passwordless = _click_passwordless_signup_if_present(driver)
+            if not passwordless.get('ok'):
+                logger.info(
+                    "%s 当前是登录密码页且没有可用的一次性验证码入口，交给 OTP 阶段：state=%s",
+                    _log_prefix(driver),
+                    last,
+                )
+                return None
+            logger.info(
+                "%s 当前账号无法创建密码，已回退一次性验证码登录：email=%s detail=%s",
+                _log_prefix(driver),
+                email,
+                passwordless,
+            )
             wait_end = time.time() + 20
             while time.time() < wait_end:
-                if _is_email_verification_page(driver):
-                    logger.info("%s 一次性验证码入口已进入邮箱验证码页", _log_prefix(driver))
-                    return None
-                if _has_access_token(driver):
-                    logger.info("%s 一次性验证码入口后已检测到登录态", _log_prefix(driver))
+                if _is_email_verification_page(driver) or _has_access_token(driver):
                     return None
                 time.sleep(0.5)
-            logger.info("%s 已点击一次性验证码入口，未立即检测到 OTP 页，交给后续 OTP 阶段继续处理", _log_prefix(driver))
             return None
-        if is_login_password:
-            logger.info("%s 当前是登录密码页但未找到一次性验证码入口，跳过密码填写并交给 OTP 阶段：state=%s", _log_prefix(driver), last)
-            return None
-        password = _registration_password()
-        logger.info("%s 检测到 create-account/password，准备设置密码（%s 位）：email=%s", _log_prefix(driver), len(password), email)
+        selected_password = password or _registration_password()
+        # The route can be visible before React hydrates its password form.
+        # Wait briefly for the input to appear instead of treating an empty
+        # transient DOM as a hard registration failure.
+        hydrate_end = time.time() + 8
+        while time.time() < hydrate_end and _is_signup_password_page(driver):
+            state = _password_page_state(driver)
+            if any(
+                item.get("visible")
+                and (
+                    str(item.get("type") or "").lower() == "password"
+                    or "password" in str(item.get("name") or "").lower()
+                    or str(item.get("autocomplete") or "").lower() == "new-password"
+                )
+                for item in (state.get("inputs") or [])
+            ):
+                break
+            time.sleep(0.4)
+        logger.info("%s 检测到 create-account/password，准备设置密码（%s 位）：email=%s", _log_prefix(driver), len(selected_password), email)
         result = driver.execute_script(r"""
         const password = String(arguments[0]);
         const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
@@ -2377,25 +2710,140 @@ def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str
         buttons[0].el.scrollIntoView({block:'center'});
         buttons[0].el.click();
         return {ok:true, reason:'submitted_password'};
-        """, password) or {}
+        """, selected_password) or {}
         if not result.get('ok'):
-            raise RuntimeError(f"密码页处理失败：{result} state={last}")
+            passwordless = _click_passwordless_signup_if_present(driver)
+            if passwordless.get('ok'):
+                logger.warning(
+                    "%s 注册密码无法提交，已回退一次性验证码：email=%s password_error=%s detail=%s",
+                    _log_prefix(driver),
+                    email,
+                    result,
+                    passwordless,
+                )
+                return None
+            raise RuntimeError(f"密码页处理失败且无法回退一次性验证码：{result} state={last}")
         logger.info("%s 已填写并提交密码页", _log_prefix(driver))
         # 提交密码后通常进入邮箱验证码页，最多等一段时间。
         wait_end = time.time() + 20
         while time.time() < wait_end:
             if _is_email_verification_page(driver):
                 logger.info("%s 密码提交后已进入邮箱验证码页", _log_prefix(driver))
-                return password
+                return selected_password
             if _has_access_token(driver):
                 logger.info("%s 密码提交后已检测到登录态", _log_prefix(driver))
-                return password
+                return selected_password
             if not _is_signup_password_page(driver):
-                return password
+                return selected_password
             time.sleep(0.5)
-        return password
+        passwordless = _click_passwordless_signup_if_present(driver)
+        if passwordless.get('ok'):
+            logger.warning(
+                "%s 注册密码提交后页面未前进，已回退一次性验证码：email=%s detail=%s",
+                _log_prefix(driver),
+                email,
+                passwordless,
+            )
+            return None
+        return selected_password
     logger.info("%s 未检测到密码页，继续后续流程 last=%s", _log_prefix(driver), last)
     return None
+
+
+def _finish_signup_password_after_otp(
+    driver,
+    email: str,
+    password: str | None,
+) -> str | None:
+    """Resubmit the same password when verified signup returns to its form."""
+    state = _password_page_state(driver)
+    has_visible_password = any(
+        item.get("visible")
+        and (
+            str(item.get("type") or "").lower() == "password"
+            or "password" in str(item.get("name") or "").lower()
+            or str(item.get("autocomplete") or "").lower() == "new-password"
+        )
+        for item in (state.get("inputs") or [])
+    )
+    if not has_visible_password or _is_login_password_page(driver):
+        return password
+    logger.info(
+        "%s OTP 验证后返回创建密码页，使用同一密码完成注册：email=%s",
+        _log_prefix(driver),
+        email,
+    )
+    return _fill_password_page_if_present(
+        driver,
+        email,
+        timeout=20,
+        password=password,
+    ) or password
+
+
+def _recover_email_otp_after_password(
+    driver,
+    email: str,
+    *,
+    max_attempts: int = 3,
+) -> None:
+    """Complete the fresh OTP challenge created by a repeated password submit."""
+
+    attempts = max(1, int(max_attempts or 1))
+    try:
+        for attempt in range(1, attempts + 1):
+            _wait_for_cloudflare_exit(driver, "等待密码恢复后的邮箱验证码页")
+            if not _is_email_verification_page(driver):
+                return
+
+            otp_after_ts = time.time()
+            resend = _click_resend_email_otp(driver, timeout=25)
+            if resend.get("reason") == "verification_already_completed":
+                return
+            logger.warning(
+                "%s 密码恢复后重新进入邮箱验证码页，已重发并等待新验证码（%s/%s）",
+                _log_prefix(driver),
+                attempt,
+                attempts,
+            )
+            human_delay("api")
+            _install_email_otp_response_hook(driver)
+            _clear_email_otp_validate_responses(driver)
+            try:
+                otp = wait_for_otp(email, after_ts=otp_after_ts)
+            except Exception:
+                if attempt >= attempts:
+                    raise
+                continue
+
+            _clear_otp_inputs(driver)
+            _type_otp(driver, otp)
+            logger.info("%s [OTP] 已填写密码恢复后的新邮箱验证码", _log_prefix(driver))
+            human_delay("otp_input")
+            outcome = _wait_after_email_otp_submit(driver, timeout=3)
+            if outcome == "pending":
+                try:
+                    _click_continue(driver)
+                except Exception:
+                    pass
+                outcome = _wait_after_email_otp_submit(driver, timeout=10)
+
+            if outcome == "accepted" or not _is_email_verification_page(driver):
+                logger.info("%s [OTP] 密码恢复后的邮箱验证码已通过", _log_prefix(driver))
+                return
+            if outcome == "challenge":
+                response = _read_email_otp_validate_response(driver)
+                if _recover_email_otp_cloudflare(driver, response):
+                    driver.get("https://auth.openai.com/email-verification")
+                    continue
+                raise RoxyChallengeError("密码恢复后的 email-otp/validate 返回 Cloudflare 挑战页")
+            if outcome == "server_error":
+                raise RuntimeError("密码恢复后的邮箱验证码提交返回认证服务错误页")
+
+        raise RuntimeError("密码恢复后仍反复返回邮箱验证码页，已达到最大重试次数")
+    except Exception as exc:
+        exc.email_consumed = True
+        raise
 
 
 def _accept_profile_consents(driver) -> int:
@@ -2455,14 +2903,60 @@ def _accept_profile_consents(driver) -> int:
         return 0
 
 
-def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) -> bool:
-    """等待并完成姓名/生日页；若已经登录成功则返回 False，不把它当失败。"""
+def _auth_transient_error_kind(snapshot: dict) -> str:
+    """Classify retryable auth error shells rendered before the profile page."""
+    text = " ".join(
+        str(snapshot.get(key) or "")
+        for key in ("title", "text")
+    ).lower()
+    if "operation timed out" in text:
+        return "operation_timed_out"
+    if "failed to fetch" in text:
+        return "failed_to_fetch"
+    return ""
+
+
+def _retry_profile_failed_fetch_if_present(driver) -> bool:
+    """Retry a recognized transient auth error shell before about-you renders."""
+    try:
+        return bool(driver.execute_script(r"""
+        const body = String(document.body?.innerText || '').toLowerCase();
+        const retryable = body.includes('failed to fetch') || body.includes('operation timed out');
+        if (!retryable) return false;
+        const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+          && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none'
+          && !el.disabled && String(el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true';
+        const buttons = [...document.querySelectorAll('button,[role="button"],input[type="submit"]')].filter(visible);
+        const retry = buttons.find(el => /try\s*again|retry|もう一度試す|再試行|重试|重試|다시\s*시도/.test(String(el.textContent || el.value || '').toLowerCase()))
+          || (buttons.length === 1 ? buttons[0] : null);
+        if (!retry) return false;
+        retry.scrollIntoView({block:'center'});
+        retry.click();
+        return true;
+        """))
+    except Exception:
+        return False
+
+
+def _complete_profile_page(
+    driver,
+    name: str,
+    birthday: str,
+    timeout: int = 45,
+    *,
+    email: str | None = None,
+    password: str | None = None,
+) -> bool:
+    """等待并完成姓名/生日页；认证重试回到密码页时恢复原注册步骤。"""
     end = time.time() + timeout
     y, m, d = birthday.split('-')
     from datetime import date
     today = date.today()
     age = today.year - int(y) - ((today.month, today.day) < (int(m), int(d)))
     last_snapshot = {}
+    transient_error_retries = 0
+    password_page_recoveries = 0
+    email_otp_recoveries = 0
     while time.time() < end:
         time.sleep(1)
         if _has_access_token(driver):
@@ -2470,6 +2964,61 @@ def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) 
             return False
         snap = _page_snapshot(driver)
         last_snapshot = snap
+        transient_error = _auth_transient_error_kind(snap)
+        if transient_error:
+            if (
+                transient_error_retries < 2
+                and _retry_profile_failed_fetch_if_present(driver)
+            ):
+                transient_error_retries += 1
+                logger.warning(
+                    "%s 认证页临时错误 %s，已点击重试（%s/2）：url=%s",
+                    _log_prefix(driver),
+                    transient_error,
+                    transient_error_retries,
+                    snap.get("url"),
+                )
+                time.sleep(2)
+                continue
+            raise RoxyChallengeError(
+                "认证服务临时错误持续存在，切换新 Profile 和代理："
+                f"{transient_error} url={snap.get('url') or '-'}"
+            )
+        if email and _is_email_verification_page(driver):
+            if email_otp_recoveries >= 1:
+                error = RuntimeError(
+                    "密码恢复后反复返回邮箱验证码页，停止重复验证："
+                    f"url={snap.get('url') or '-'}"
+                )
+                error.email_consumed = True
+                raise error
+            email_otp_recoveries += 1
+            _recover_email_otp_after_password(driver, email)
+            _check_manual_stop()
+            continue
+        if email and _is_signup_password_page(driver):
+            if password_page_recoveries >= 2:
+                raise RuntimeError(
+                    "认证页重试后反复返回注册密码页，停止重复提交："
+                    f"url={snap.get('url') or '-'}"
+                )
+            password_page_recoveries += 1
+            logger.warning(
+                "%s 认证页重试后返回注册密码页，使用原密码恢复流程（%s/2）：url=%s",
+                _log_prefix(driver),
+                password_page_recoveries,
+                snap.get("url"),
+            )
+            recovered_password = _fill_password_page_if_present(
+                driver,
+                email,
+                timeout=max(5, min(20, int(end - time.time()))),
+                password=password,
+            )
+            if recovered_password:
+                password = recovered_password
+            _check_manual_stop()
+            continue
         if not _is_profile_like(snap):
             logger.info('%s 等待资料页中：url=%s', _log_prefix(driver), snap.get('url'))
             continue
@@ -2597,12 +3146,17 @@ def _submit_profile_and_wait(driver, timeout: int = 45) -> bool:
                 and parsed.path.startswith("/api/auth/callback/openai")
             ):
                 logger.info("%s create_account 成功，主动跟随 ChatGPT OAuth 回调", _log_prefix(driver))
+                _enable_roxy_post_auth_low_traffic(driver)
                 driver.get(continue_url)
             return True
 
         requests = int(last_activity.get("requests") or 0)
         if requests == 0 and click_attempt < 3 and time.time() >= next_click_at:
             click_attempt += 1
+            # Install the ChatGPT-only blocklist before the click. The click
+            # can synchronously start the OAuth callback and application shell,
+            # so installing it afterwards leaves a race for large JS bundles.
+            _enable_roxy_post_auth_low_traffic(driver)
             if not _click_if_enabled_submit(driver):
                 next_click_at = time.time() + 1
                 continue
@@ -2735,22 +3289,46 @@ def _check_manual_stop() -> None:
         return
 
 
+def _finish_verified_email_signup(
+    driver,
+    email: str,
+    password: str | None,
+) -> str | None:
+    """Finish signup while preserving that email OTP already succeeded."""
+
+    try:
+        return _finish_signup_password_after_otp(driver, email, password)
+    except Exception as exc:
+        exc.email_consumed = True
+        raise
+
+
 def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str | None:
     otp_after_ts = time.time()
-    logger.info("[Roxy注册] 按 K12 AutoMaster 入口初始化 ChatGPT/CSRF/oai-did 会话")
-    _open_chatgpt_signup_entry(driver, email)
-    logger.info("[Roxy注册] OpenAI 注册授权页加载完成，准备继续邮箱流程")
+    entry_mode = _roxy_signup_entry_mode()
+    if entry_mode == "k12_bootstrap":
+        logger.warning("[Roxy注册][入口] 显式使用旧 K12 CSRF/signin 会话引导")
+        _open_chatgpt_signup_entry(driver, email)
+    else:
+        logger.info("[Roxy注册][入口] 使用可见 ChatGPT UI，不发送自构造 CSRF/signin 请求")
+        _open_chatgpt_signup_ui(driver)
+    logger.info("[Roxy注册] 注册页面加载完成，准备继续邮箱流程：entry=%s", entry_mode)
     _maybe_accept(driver)
     _check_manual_stop()
 
     if _is_email_verification_page(driver):
-        next_state = "otp"
-        logger.info("[Roxy注册] K12 注册入口已直接恢复到邮箱验证码页")
+        next_state = "password" if _click_signup_password_link_if_present(driver) else "otp"
+        logger.info("[Roxy注册] 注册入口已直接恢复到邮箱验证码页")
     elif _is_signup_password_page(driver):
         next_state = "password"
-        logger.info("[Roxy注册] K12 注册入口已直接恢复到注册密码页")
+        logger.info("[Roxy注册] 注册入口已直接恢复到注册密码页")
     else:
-        next_state = _submit_email_and_wait_next(driver, email, attempts=3)
+        next_state = _submit_email_and_wait_next(
+            driver,
+            email,
+            attempts=3,
+            allow_login_password=True,
+        )
     _check_manual_stop()
 
     openai_password = None if next_state == "otp" else _fill_password_page_if_present(driver, email, timeout=25)
@@ -2773,7 +3351,12 @@ def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str 
                     otp_attempt + 1, max_otp_attempts, type(exc).__name__, str(exc)[:180],
                 )
                 otp_after_ts = time.time()
-                _click_resend_email_otp(driver, timeout=25)
+                resend = _click_resend_email_otp(driver, timeout=25)
+                if resend.get("reason") == "verification_already_completed":
+                    logger.info("[Roxy注册][OTP] 重发前检测到验证码已通过，继续资料页")
+                    return _finish_verified_email_signup(
+                        driver, email, openai_password
+                    )
                 human_delay("api")
                 current_otp = None
                 continue
@@ -2795,7 +3378,9 @@ def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str 
         else:
             logger.info("[Roxy注册][OTP] 页面自动提交后的状态：%s", outcome)
         if outcome == "accepted":
-            return openai_password
+            return _finish_verified_email_signup(
+                driver, email, openai_password
+            )
         if outcome == "challenge":
             challenge_response = _read_email_otp_validate_response(driver)
             if _recover_email_otp_cloudflare(driver, challenge_response):
@@ -2815,7 +3400,9 @@ def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str 
                         pass
                     outcome = _wait_after_email_otp_submit(driver, timeout=10)
                 if outcome == "accepted":
-                    return openai_password
+                    return _finish_verified_email_signup(
+                        driver, email, openai_password
+                    )
             raise RoxyChallengeError("email-otp/validate 返回 Cloudflare HTML 挑战页")
         if outcome == "server_error":
             raise RuntimeError("邮箱验证码提交后认证服务返回错误页")
@@ -2830,7 +3417,12 @@ def _run_direct_roxy_email_otp(driver, email: str, otp_code: str | None) -> str 
             retry_reason, otp_attempt + 1, max_otp_attempts, _email_otp_page_state(driver),
         )
         otp_after_ts = time.time()
-        _click_resend_email_otp(driver, timeout=25)
+        resend = _click_resend_email_otp(driver, timeout=25)
+        if resend.get("reason") == "verification_already_completed":
+            logger.info("[Roxy注册][OTP] 重发期间页面已进入下一阶段，继续资料页")
+            return _finish_verified_email_signup(
+                driver, email, openai_password
+            )
         human_delay("api")
         current_otp = None
     return openai_password
@@ -2853,41 +3445,73 @@ def _normalize_proxy_exit_payload(payload) -> dict:
     }
 
 
+def _proxy_exit_check_urls() -> list[str]:
+    configured = str(
+        getattr(_cfg, "ROXY_PROXY_EXIT_CHECK_URL", "https://ipinfo.io/json") or ""
+    ).strip()
+    candidates = [
+        configured,
+        "https://api.ipify.org?format=json",
+        "https://ifconfig.co/json",
+        "https://ifconfig.me/ip",
+    ]
+    return list(dict.fromkeys(url for url in candidates if url))
+
+
+def _parse_proxy_exit_body(raw) -> dict:
+    text = str(raw or "").strip()
+    if not text:
+        raise RoxyProxyExitError("代理出口检测响应为空")
+    try:
+        payload = json.loads(text)
+    except Exception:
+        payload = None
+    if isinstance(payload, dict):
+        return _normalize_proxy_exit_payload(payload)
+    candidate = text.strip('\\" \\t\\r\\n')
+    try:
+        ipaddress.ip_address(candidate)
+    except ValueError as exc:
+        raise RoxyProxyExitError("代理出口检测未返回有效 IP") from exc
+    return {"ip": candidate, "country": ""}
+
+
 def _preflight_proxy_exit(proxy_url: str) -> dict:
-    check_url = str(getattr(_cfg, "ROXY_PROXY_EXIT_CHECK_URL", "https://ipinfo.io/json") or "").strip()
     timeout = max(1, int(getattr(_cfg, "ROXY_PROXY_PREFLIGHT_TIMEOUT", 20)))
-    try:
-        response = requests.get(
-            check_url,
-            proxies={"http": proxy_url, "https": proxy_url},
-            headers={"Accept": "application/json"},
-            timeout=timeout,
-        )
-        response.raise_for_status()
-    except Exception as exc:
-        raise RoxyChallengeError(
-            f"代理链预检失败，已阻止注册：{type(exc).__name__}: {str(exc)[:180]}"
-        ) from exc
-    try:
-        payload = response.json()
-    except Exception as exc:
-        raise RoxyChallengeError("代理出口检测返回的不是有效 JSON") from exc
-    return _normalize_proxy_exit_payload(payload)
+    diagnostics = []
+    for check_url in _proxy_exit_check_urls():
+        try:
+            response = requests.get(
+                check_url,
+                proxies={"http": proxy_url, "https": proxy_url},
+                headers={"Accept": "application/json,text/plain"},
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            return _parse_proxy_exit_body(response.text)
+        except Exception as exc:
+            diagnostics.append(f"{check_url}: {type(exc).__name__}: {str(exc)[:100]}")
+    raise RoxyProxyExitError(
+        "代理出口预检失败，无法验证代理出口；这不是已确认的 Cloudflare 页面挑战："
+        + " | ".join(diagnostics)
+    )
 
 
 def _browser_proxy_exit(driver) -> dict:
-    check_url = str(getattr(_cfg, "ROXY_PROXY_EXIT_CHECK_URL", "https://ipinfo.io/json") or "").strip()
-    try:
-        driver.get(check_url)
-        raw = driver.execute_script(
-            "return document.body ? (document.body.innerText || document.body.textContent || '') : '';"
-        )
-        payload = json.loads(str(raw or "").strip())
-    except Exception as exc:
-        raise RoxyChallengeError(
-            f"Roxy 浏览器出口检测失败，已阻止注册：{type(exc).__name__}: {str(exc)[:180]}"
-        ) from exc
-    return _normalize_proxy_exit_payload(payload)
+    diagnostics = []
+    for check_url in _proxy_exit_check_urls():
+        try:
+            driver.get(check_url)
+            raw = driver.execute_script(
+                "return document.body ? (document.body.innerText || document.body.textContent || '') : '';"
+            )
+            return _parse_proxy_exit_body(raw)
+        except Exception as exc:
+            diagnostics.append(f"{check_url}: {type(exc).__name__}: {str(exc)[:100]}")
+    raise RoxyProxyExitError(
+        "Roxy 浏览器出口检查失败，无法验证代理出口；这不是已确认的 Cloudflare 页面挑战："
+        + " | ".join(diagnostics)
+    )
 
 
 def _same_rotating_proxy_network(expected_ip: str, actual_ip: str) -> bool:
@@ -2927,7 +3551,7 @@ def _verify_roxy_proxy_exit(
                 actual_country or expected_country or "-",
             )
             return actual
-        raise RoxyChallengeError(
+        raise RoxyProxyExitError(
             "Roxy 浏览器未使用指定代理链，已阻止注册："
             f"预检出口={expected['ip']}，浏览器出口={actual['ip']}"
         )
@@ -2939,7 +3563,15 @@ def _verify_roxy_proxy_exit(
     return actual
 
 
-def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str = None, otp_code: str = None, batch_dir: Path | None = None) -> dict:
+def _run_roxy_registration_once(
+    email: str,
+    name: str,
+    birthday: str,
+    proxy: str = None,
+    otp_code: str = None,
+    batch_dir: Path | None = None,
+    release_email_on_failure: bool = True,
+) -> dict:
     """在一个固定代理和一个全新 Roxy Profile 内执行一次注册。"""
     client = RoxyBrowserClient()
     opened = None
@@ -2948,15 +3580,24 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
     force_cleanup = False
     openai_password: str | None = None
     proxy_chain = None
+    traffic_meter = None
+    static_cache = None
+    fingerprint_summary: dict[str, object] = {}
+    traffic_summary: dict[str, object] = {}
+    proxy_traffic_summary: dict[str, object] = {}
+    registration_extra: dict[str, object] = {}
     roxy_proxy = str(proxy or "").strip() or None
     request_proxy = roxy_proxy
     try:
         if roxy_proxy and bool(getattr(_cfg, "ROXY_PROXY_CHAIN_ENABLED", False)):
             from core.proxy_chain import BrowserProxyChain
 
+            proxy_chain_host = _roxy_proxy_advertise_host()
             proxy_chain = BrowserProxyChain(
                 upstream_proxy=roxy_proxy,
                 clash_proxy=str(getattr(_cfg, "ROXY_PROXY_CHAIN_CLASH_URL", "") or "").strip(),
+                listen_host=proxy_chain_host,
+                advertise_host=proxy_chain_host,
             )
             request_proxy = proxy_chain.start()
             logger.info(
@@ -2986,16 +3627,42 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
                 profile_payload.get("os") or "Roxy默认",
             )
 
-        # Roxy's roxynet layer cannot use a loopback proxyInfo endpoint: doing
-        # so produces ERR_TUNNEL_CONNECTION_FAILED before the relay receives
-        # any bytes.  Keep the provider proxy in the Profile.  On Windows,
-        # roxynet inherits the configured system proxy (the same project-local
-        # route used by BrowserProxyChain), and the strict browser exit check
-        # below proves that both paths reached the same provider exit.
-        opened = client.open_profile(proxy_url=roxy_proxy, profile_payload=profile_payload)
+        # Roxy owns the browser proxy route through the Profile's proxyInfo.
+        # The workbench's shared local_proxy is intentionally not inserted
+        # here; doing so adds an unnecessary local hop and breaks roxynet on
+        # installations where the relay is not reachable from the profile.
+        opened = client.open_profile(proxy_url=request_proxy, profile_payload=profile_payload)
         driver = _build_driver(opened)
+        traffic_meter = install_selenium_traffic_meter(driver)
         _center_browser_window(driver)
         driver.set_page_load_timeout(int(_cfg.ROXY_SELENIUM_TIMEOUT))
+        low_traffic = install_selenium_low_traffic(
+            driver,
+            enabled=bool(getattr(_cfg, "ROXY_LOW_TRAFFIC", False)),
+        )
+        if low_traffic.get("enabled"):
+            logger.info(
+                "[Roxy注册][省流] 已启用 CDP 请求拦截：patterns=%s；安全验证资源保持放行",
+                low_traffic.get("patterns", 0),
+            )
+        elif low_traffic.get("error"):
+            logger.warning(
+                "[Roxy注册][省流] 当前 WebDriver 不支持 CDP 请求拦截，已回退正常加载：%s",
+                low_traffic["error"],
+            )
+        static_cache = install_selenium_static_cache(
+            driver,
+            enabled=bool(getattr(_cfg, "ROXY_LOW_TRAFFIC", False))
+            and bool(getattr(_cfg, "ROXY_STATIC_CACHE", True)),
+            cache_max_age=30 * 24 * 60 * 60,
+        )
+        if static_cache.get("enabled"):
+            logger.info("[Roxy][low traffic] shared public JS/CSS cache enabled")
+        elif static_cache.get("error"):
+            logger.warning(
+                "[Roxy][low traffic] shared static cache unavailable; continuing with URL blocks: %s",
+                static_cache["error"],
+            )
         if expected_exit:
             _verify_roxy_proxy_exit(driver, expected_exit)
         _install_email_otp_response_hook(driver)
@@ -3025,6 +3692,7 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
                 cookie_count,
                 "OAuth 回调" if k12_callback_ready else "资料页",
             )
+            _enable_roxy_post_auth_low_traffic(driver)
             driver.get(continue_url)
             _wait_for_cloudflare_exit(
                 driver,
@@ -3042,12 +3710,20 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
         # about-you / profile 信息页：必须完成或确认已有登录态，不能静默跳过。
         logger.info("[Roxy注册] 开始等待资料页/登录态")
         _check_manual_stop()
-        profile_submitted = False if k12_callback_ready else _complete_profile_page(driver, name, birthday, timeout=60)
+        profile_submitted = False if k12_callback_ready else _complete_profile_page(
+            driver,
+            name,
+            birthday,
+            timeout=60,
+            email=email,
+            password=openai_password,
+        )
         if profile_submitted:
             # 给 OAuth 回调 / session cookie 写入一点时间。
             human_delay("post_auth")
 
         logger.info("[Roxy注册] 等待 ChatGPT 跳转并写入 session/accessToken")
+        _enable_roxy_post_auth_low_traffic(driver)
         _check_manual_stop()
         session_info = _fetch_chatgpt_session(driver, timeout=120)
         access_token = session_info["accessToken"]
@@ -3072,9 +3748,39 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             session_store_summary["has_session_token"],
         )
 
-        if _twofa_cfg.ENABLE_2FA:
-            logger.warning("[Roxy注册] 当前 Roxy 自动化路径暂不执行 2FA 设置，已跳过")
+        fingerprint_summary = _collect_roxy_fingerprint_summary(driver, opened.profile_id)
+        logger.info(
+            "[Roxy][fingerprint] profile=%s fp=%s ua=%s platform=%s viewport=%sx%s dpr=%s hw=%s mem=%s tz=%s canvas=%s",
+            fingerprint_summary.get("profile_hash", "-"),
+            fingerprint_summary.get("fingerprint_hash", "-"),
+            fingerprint_summary.get("ua_major", "-"),
+            fingerprint_summary.get("platform", "-"),
+            (fingerprint_summary.get("viewport") or {}).get("width", 0),
+            (fingerprint_summary.get("viewport") or {}).get("height", 0),
+            fingerprint_summary.get("devicePixelRatio", 0),
+            fingerprint_summary.get("hardwareConcurrency", 0),
+            fingerprint_summary.get("deviceMemory", 0),
+            fingerprint_summary.get("timezone", "-"),
+            fingerprint_summary.get("canvas_hash", "-"),
+        )
+
         totp_secret = None
+        if _twofa_cfg.ENABLE_2FA:
+            logger.info("[Roxy注册][2FA] 复用当前指纹、Cookie 和代理出口开通 TOTP")
+            _check_manual_stop()
+            session_user = session_info.get("user")
+            totp_secret = setup_2fa_from_selenium(
+                driver,
+                email,
+                proxy=request_proxy,
+                access_token=access_token,
+                authenticated_email=(
+                    str(session_user.get("email") or "")
+                    if isinstance(session_user, dict)
+                    else ""
+                ),
+            )
+            logger.info("[Roxy注册][2FA] TOTP 已激活")
 
         codex_result = {
             "status": "skipped",
@@ -3091,6 +3797,8 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
                 _check_manual_stop()
                 codex_result = run_roxy_codex_oauth(
                     email,
+                    password=openai_password,
+                    totp_secret=totp_secret or "",
                     reuse_existing_profile=True,
                     existing_driver=driver,
                     existing_opened=opened,
@@ -3101,6 +3809,20 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
                 logger.info("[Roxy注册][Codex] ENABLE_CODEX_AUTO=False，注册后跳过 Codex OAuth")
         except Exception as exc:
             codex_result = {"status": "failed", "ok": False, "message": f"{type(exc).__name__}: {str(exc)[:180]}"}
+
+        if driver is not None and traffic_meter is not None:
+            traffic_summary = dict(finalize_selenium_traffic_meter(driver, traffic_meter))
+            traffic_summary["source"] = "browser_performance"
+            traffic_summary["cache_hits"] = int((static_cache or {}).get("cache_hits") or 0)
+            traffic_summary["cache_misses"] = int((static_cache or {}).get("cache_misses") or 0)
+            traffic_summary["cache_saved_bytes"] = int((static_cache or {}).get("cache_saved_bytes") or 0)
+            traffic_summary["cache_refreshes"] = int((static_cache or {}).get("cache_refreshes") or 0)
+            traffic_summary["cache_refresh_bytes_planned"] = int(
+                (static_cache or {}).get("cache_refresh_bytes_planned") or 0
+            )
+        if proxy_chain is not None and callable(getattr(proxy_chain, "traffic_totals", None)):
+            proxy_traffic_summary = dict(proxy_chain.traffic_totals())
+            proxy_traffic_summary["source"] = "proxy_chain"
 
         registration_extra = {
             "user": session_info.get("user"),
@@ -3113,6 +3835,10 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             "session_token": session_material["session_token"],
             "cookies": session_material["cookies"],
             "chatgpt_session_store": session_store_summary,
+            "fingerprint_summary": fingerprint_summary,
+            "two_factor_enabled": bool(openai_password and totp_secret),
+            "browser_traffic": traffic_summary,
+            "proxy_traffic": proxy_traffic_summary,
             "codex": codex_result,
         }
         account_id = save_account_data(
@@ -3138,27 +3864,117 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
             "codex": codex_result,
             "error": None if codex_ok else f"Codex 未完成: {codex_result.get('message')}",
         }
-    except RoxyChallengeError:
+    except RoxyChallengeError as exc:
         force_cleanup = True
+        # The outer profile/proxy retry loop must preserve whether an earlier
+        # profile already completed OTP verification. Without this metadata,
+        # the workbench cannot distinguish an unused mailbox from one that
+        # should be quarantined after a later browser or proxy failure.
+        exc.email_consumed = bool(
+            getattr(exc, "email_consumed", False) or email_consumed
+        )
         logger.warning("[Roxy注册][Cloudflare] 当前 Profile 已失效，立即关闭并交给外层换代理重试")
         raise
     except Exception as exc:
+        email_consumed = bool(
+            email_consumed or getattr(exc, "email_consumed", False)
+        )
         if _is_stop_requested_error(exc):
             force_cleanup = True
+            exc.email_consumed = email_consumed
             raise
         if _is_browser_session_lost(exc):
             force_cleanup = True
-            raise RoxyChallengeError("浏览器会话失效，切换新 Profile 和代理") from exc
+            challenge = RoxyChallengeError("浏览器会话失效，切换新 Profile 和代理")
+            challenge.email_consumed = email_consumed
+            raise challenge from exc
         logger.error("[Roxy注册] 失败：%s: %s", type(exc).__name__, exc)
         logger.debug("[Roxy注册] 失败详情", exc_info=True)
         # OTP 校验成功后邮箱已经被认证系统消费，后续失败也不能重新入池。
-        try:
-            from core.email_provider import release_email
-            release_email(email, status="failed" if email_consumed else "available", note=f"Roxy注册失败: {str(exc)[:180]}")
-        except Exception:
-            pass
-        return {"success": False, "email": email, "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+        if release_email_on_failure:
+            try:
+                from core.email_provider import release_email
+                release_email(email, status="failed" if email_consumed else "available", note=f"Roxy注册失败: {str(exc)[:180]}")
+            except Exception:
+                pass
+        return {
+            "success": False,
+            "email": email,
+            "email_consumed": email_consumed,
+            "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+        }
     finally:
+        if driver is not None and traffic_meter is not None:
+            traffic = finalize_selenium_traffic_meter(driver, traffic_meter)
+            traffic_summary = dict(traffic)
+            logger.info(
+                "[Roxy注册][流量] 上传=%s 下载=%s 总计=%s 请求=%s",
+                _format_bytes(traffic["uploaded"]),
+                _format_bytes(traffic["downloaded"]),
+                _format_bytes(traffic["total"]),
+                traffic["requests"],
+            )
+            top_hosts = sorted(
+                dict(traffic.get("by_host") or {}).items(),
+                key=lambda item: int(item[1].get("downloaded") or 0)
+                + int(item[1].get("uploaded") or 0),
+                reverse=True,
+            )[:8]
+            if top_hosts:
+                logger.info(
+                    "[Roxy注册][流量域名] %s",
+                    "，".join(
+                        f"{host}={_format_bytes(int(values.get('downloaded') or 0) + int(values.get('uploaded') or 0))}"
+                        for host, values in top_hosts
+                    ),
+                )
+        if static_cache and static_cache.get("enabled"):
+            logger.info(
+                "[Roxy][low traffic] static cache hits=%s misses=%s saved=%s",
+                static_cache.get("cache_hits", 0),
+                static_cache.get("cache_misses", 0),
+                _format_bytes(int(static_cache.get("cache_saved_bytes") or 0)),
+            )
+        if proxy_chain is not None and callable(getattr(proxy_chain, "traffic_totals", None)):
+            chain_traffic = proxy_chain.traffic_totals()
+            proxy_traffic_summary = dict(chain_traffic)
+            logger.info(
+                "[Roxy][proxy traffic] uploaded=%s downloaded=%s total=%s",
+                _format_bytes(int(chain_traffic.get("uploaded") or 0)),
+                _format_bytes(int(chain_traffic.get("downloaded") or 0)),
+                _format_bytes(int(chain_traffic.get("total") or 0)),
+            )
+            budget_source = "proxy_chain"
+            budget_traffic = chain_traffic
+        else:
+            budget_source = "browser_performance"
+            budget_traffic = traffic if driver is not None and traffic_meter is not None else {"total": 0}
+        budget = traffic_budget_status(budget_traffic)
+        logger.info(
+            "[Roxy][traffic budget] status=%s source=%s total=%s budget=%s delta=%s",
+            "within_budget" if budget["within_budget"] else "over_budget",
+            budget_source,
+            _format_bytes(int(budget["total"])),
+            _format_bytes(int(budget["budget"])),
+            _format_bytes(int(budget["remaining"] if budget["within_budget"] else budget["over_by"])),
+        )
+        if traffic_summary:
+            traffic_summary["source"] = "browser_performance"
+            traffic_summary["cache_hits"] = int((static_cache or {}).get("cache_hits") or 0)
+            traffic_summary["cache_misses"] = int((static_cache or {}).get("cache_misses") or 0)
+            traffic_summary["cache_saved_bytes"] = int((static_cache or {}).get("cache_saved_bytes") or 0)
+            traffic_summary["cache_refreshes"] = int((static_cache or {}).get("cache_refreshes") or 0)
+            traffic_summary["cache_refresh_bytes_planned"] = int(
+                (static_cache or {}).get("cache_refresh_bytes_planned") or 0
+            )
+            registration_extra["browser_traffic"] = traffic_summary
+        if proxy_traffic_summary:
+            proxy_traffic_summary["source"] = "proxy_chain"
+            registration_extra["proxy_traffic"] = proxy_traffic_summary
+        registration_extra["traffic_budget"] = {
+            **budget,
+            "source": budget_source,
+        }
         should_cleanup = force_cleanup or not bool(_cfg.ROXY_KEEP_BROWSER_OPEN)
         try:
             if driver and should_cleanup:
@@ -3166,31 +3982,55 @@ def _run_roxy_registration_once(email: str, name: str, birthday: str, proxy: str
                     driver.quit()
                 except Exception:
                     pass
-            if should_cleanup:
+            if should_cleanup and opened is not None:
                 client.cleanup_profile(opened)
         finally:
             if proxy_chain is not None and should_cleanup:
                 proxy_chain.close()
 
 
-def run_roxy_registration(email: str, name: str, birthday: str, proxy: str = None, otp_code: str = None, batch_dir: Path | None = None) -> dict:
+def run_roxy_registration(
+    email: str,
+    name: str,
+    birthday: str,
+    proxy: str = None,
+    otp_code: str = None,
+    batch_dir: Path | None = None,
+    release_email_on_failure: bool = True,
+    excluded_proxies: set[str] | None = None,
+    proxy_scope: str = "",
+    proxy_owner: str = "",
+) -> dict:
     """Roxy 注册入口：挑战失败时冷却代理，并用新代理和新 Profile 重试。"""
     explicit_proxy = str(proxy or "").strip()
     configured_attempts = max(1, int(getattr(_cfg, "ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS", 3)))
     proxy_pool = [str(value or "").strip() for value in (getattr(_proxy_cfg, "PROXY_POOL", []) or []) if str(value or "").strip()]
     use_pool = bool(proxy_pool) or bool(getattr(_cfg, "ROXY_CREATE_USE_PROXY_POOL", False))
     max_profiles = configured_attempts if (explicit_proxy or use_pool) else 1
-    excluded: set[str] = set()
+    excluded = (
+        excluded_proxies
+        if isinstance(excluded_proxies, set)
+        else set(excluded_proxies or set())
+    )
     last_error: Exception | None = None
+    profiles_started = 0
+    email_consumed = False
 
     for profile_attempt in range(1, max_profiles + 1):
         if profile_attempt == 1 and explicit_proxy:
             selected_proxy = explicit_proxy
         else:
-            selected_proxy = _proxy_cfg.pick_proxy(exclude=set(excluded)) if use_pool else ""
+            selected_proxy = _proxy_cfg.pick_proxy(
+                exclude=set(excluded),
+                allocation_scope=proxy_scope,
+                allocation_owner=proxy_owner,
+            ) if use_pool else ""
         if use_pool and not selected_proxy:
             last_error = RoxyChallengeError("代理池中没有未冷却且未在本轮使用过的其他节点")
             break
+        if selected_proxy:
+            excluded.add(selected_proxy)
+        profiles_started += 1
         logger.info(
             "[Roxy注册][恢复] 启动 Profile %s/%s，代理=%s",
             profile_attempt,
@@ -3205,9 +4045,20 @@ def run_roxy_registration(email: str, name: str, birthday: str, proxy: str = Non
                 proxy=selected_proxy or None,
                 otp_code=otp_code if profile_attempt == 1 else None,
                 batch_dir=batch_dir,
+                release_email_on_failure=release_email_on_failure,
             )
+        except RoxyProxyExitError as exc:
+            last_error = exc
+            logger.error(
+                "[Roxy] proxy exit verification failed; stopping profile retries: %s",
+                exc,
+            )
+            break
         except RoxyChallengeError as exc:
             last_error = exc
+            email_consumed = bool(
+                email_consumed or getattr(exc, "email_consumed", False)
+            )
             if selected_proxy:
                 excluded.add(selected_proxy)
                 _proxy_cfg.cooldown_proxy(
@@ -3223,7 +4074,7 @@ def run_roxy_registration(email: str, name: str, birthday: str, proxy: str = Non
             if profile_attempt < max_profiles:
                 human_delay("api")
 
-    attempted_profiles = max(1, len(excluded)) if explicit_proxy or use_pool else 1
+    attempted_profiles = max(1, profiles_started) if explicit_proxy or use_pool else 1
     if explicit_proxy or use_pool:
         attempt_label = f"{attempted_profiles} 个独立 Profile/代理节点"
     else:
@@ -3231,12 +4082,20 @@ def run_roxy_registration(email: str, name: str, birthday: str, proxy: str = Non
     message = f"Cloudflare/注册会话持续阻断，已尝试 {attempt_label}"
     if last_error:
         message = f"{message}: {last_error}"
-    try:
-        from core.email_provider import release_email
+    if isinstance(last_error, RoxyProxyExitError):
+        message = f"proxy exit verification failed; Cloudflare page challenge was not confirmed ({attempt_label}): {last_error}"
+    if release_email_on_failure:
+        try:
+            from core.email_provider import release_email
         # 同一邮箱跨多个独立 Profile 仍在 OTP 阶段被拒绝，继续回收到 available
         # 会让下一任务再次选中它并形成无限循环。先隔离，用户可在邮箱池里人工重置。
-        release_email(email, status="failed", note=message[:180])
-    except Exception:
-        pass
+            release_email(email, status="failed", note=message[:180])
+        except Exception:
+            pass
     logger.error("[Roxy注册][恢复] %s", message)
-    return {"success": False, "email": email, "error": message[:300]}
+    return {
+        "success": False,
+        "email": email,
+        "email_consumed": email_consumed,
+        "error": message[:300],
+    }

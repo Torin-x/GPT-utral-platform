@@ -45,7 +45,7 @@ PAYPAL_GLOBAL_PAYMENT_LOCALES = (
 PAYPAL_EXTRACTION_MODES = (
     "auto",
     "oaics",
-    "global_rotation",
+    "cs",
 )
 PAYPAL_GLOBAL_FLOW_BUILD = (
     "explicit_pm_fallback_v7_ba_or_pm_compact403_21country_ba_bh_20260728"
@@ -82,6 +82,8 @@ def canonical_paypal_config(config: dict[str, Any]) -> dict[str, Any]:
     extraction_mode = str(
         data.get("paypal_extraction_mode") or "auto"
     ).strip().lower()
+    if extraction_mode == "global_rotation":
+        extraction_mode = "cs"
     if extraction_mode not in PAYPAL_EXTRACTION_MODES:
         extraction_mode = "auto"
 
@@ -105,7 +107,7 @@ def canonical_paypal_config(config: dict[str, Any]) -> dict[str, Any]:
         data.get("paypal_max_attempts"), 100, 1, 500
     )
     data["paypal_apply_promotion"] = True
-    data["paypal_result_mode"] = "ba_or_pm"
+    data["paypal_result_mode"] = "ba"
     data["paypal_main_country"] = country
     data["paypal_flow_build"] = PAYPAL_GLOBAL_FLOW_BUILD
 

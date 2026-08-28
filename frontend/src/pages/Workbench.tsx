@@ -8,6 +8,8 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   CircleStop,
   Clipboard,
   Clock3,
@@ -50,6 +52,12 @@ import { Card } from '@/components/ui/card'
 import { KakaoAccountResults } from '@/components/kakao/KakaoAccountResults'
 import { UpiAccountResults } from '@/components/upi/UpiAccountResults'
 import { useI18n } from '@/lib/i18n-context'
+import {
+  EMPTY_ACCOUNT_FILTER_OPTIONS,
+  accountFilterLabel,
+  normalizeAccountFilterOptions,
+  type AccountFilterOptions,
+} from '@/lib/account-filter-options'
 import { KAKAO_PROGRESS_STAGES, buildKakaoProgress } from '@/lib/kakao-progress'
 import { GCASH_PROGRESS_STAGES, buildGcashProgress } from '@/lib/gcash-progress'
 import { MAX_CODEX_OAUTH_CONCURRENCY, MAX_WORKBENCH_CONCURRENCY } from '@/lib/task-limits'
@@ -74,7 +82,7 @@ type WorkbenchProps = {
 type SaveState = 'loading' | 'saved' | 'dirty' | 'saving' | 'failed'
 type LogConnection = 'idle' | 'connecting' | 'connected' | 'polling' | 'closed'
 type LogAccountScope = 'all' | 'selected'
-type PaypalExtractionMode = 'auto' | 'oaics' | 'global_rotation'
+type PaypalExtractionMode = 'auto' | 'oaics' | 'cs'
 
 type MailboxPoolItem = {
   id: number
@@ -215,11 +223,16 @@ const MODULE_META: Record<WorkbenchKey, {
   paypal: {
     titleZh: 'PayPal 提链工作台',
     titleEn: 'PayPal link workbench',
-    descriptionZh: '可按账号检测自动选择、强制 OAI 九步 BA，或切回经典 PayPal 全球轮转提链',
-    descriptionEn: 'Select the flow from account audit status, force the OAI nine-step BA flow, or use classic PayPal global rotation',
+    descriptionZh: '按账号检测结果自动选择 OAI 或 CS 提链，也可强制指定其中一种模式',
+    descriptionEn: 'Select OAI or CS extraction from the account audit, or force either flow',
     actionZh: '开始 PayPal 提链',
     actionEn: 'Extract PayPal links',
   },
+}
+
+const DEFAULT_POST_REGISTRATION_CONFIG = {
+  post_registration_trial_check: false,
+  post_registration_oai_chain_audit: false,
 }
 
 const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
@@ -231,6 +244,11 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     static_cache: true,
     headless: true,
     registration_proxy_pool: '',
+    registration_proxy_quality_check: true,
+    registration_proxy_probe_nodes: 3,
+    registration_proxy_probe_retries: 2,
+    roxy_verify_proxy_exit: false,
+    trial_proxy_pool: '',
     roxy_api_base: 'http://127.0.0.1:50000',
     roxy_one_profile_per_account: true,
     roxy_delete_profile_after_run: true,
@@ -412,7 +430,14 @@ const DEFAULT_CONFIG: Record<WorkbenchKey, Record<string, any>> = {
     paypal_billing_email: '',
     paypal_chatgpt_cookie: '',
     paypal_main_country: 'JP',
-    paypal_result_mode: 'ba_or_pm',
+    paypal_result_mode: 'ba',
+    codex_followup: {
+      enabled: false,
+      browser_mode: 'legacy_cloak',
+      cloak_headed: false,
+      bit_profile_id: '',
+      concurrency: 1,
+    },
   },
 }
 
@@ -443,7 +468,12 @@ function text(language: string, zh: string, en: string) {
 
 function paypalExtractionMode(value: unknown): PaypalExtractionMode {
   const normalized = String(value || 'auto').trim().toLowerCase()
-  return normalized === 'oaics' || normalized === 'global_rotation' ? normalized : 'auto'
+  if (normalized === 'global_rotation') return 'cs'
+  return normalized === 'oaics' || normalized === 'cs' ? normalized : 'auto'
+}
+
+function isProfileRevisionConflict(error: unknown) {
+  return error instanceof Error && error.message.includes('profile_revision_conflict')
 }
 
 function activityWorkbenchName(moduleKey: WorkbenchKey | undefined, language: string) {
@@ -902,8 +932,7 @@ const STAGE_LABELS: Record<string, [string, string]> = {
   gopay_complete: ['\u5b8c\u6210', 'Complete'],
   gcash_account_setup: ['账号准备', 'Account setup'],
   gcash_subscription_check: ['验证 AT 与 Free', 'Verify AT and Free'],
-  gcash_eligibility: ['GCash 资格检测', 'GCash eligibility'],
-  gcash_preflight: ['代理与预检', 'Proxy and preflight'],
+  gcash_preflight: ['AT 与代理预检', 'AT and proxy preflight'],
   gcash_checkout: ['创建 PH Checkout', 'Create PH checkout'],
   gcash_promo: ['提交 Promotion', 'Submit promotion'],
   gcash_promotion: ['提交 Promotion', 'Submit promotion'],
@@ -1306,7 +1335,7 @@ function PaypalExtractionModeSwitch({ mode, onChange, disabled, language }: {
   }> = [
     { key: 'auto', icon: Cpu, zh: '自动选择', en: 'Automatic', badge: 'Audit' },
     { key: 'oaics', icon: Fingerprint, zh: 'OAI 九步 BA', en: 'OAI nine-step BA', badge: 'BA' },
-    { key: 'global_rotation', icon: RotateCcw, zh: '经典全球轮转', en: 'Classic rotation', badge: 'BA / PM' },
+    { key: 'cs', icon: Route, zh: 'CS 提链', en: 'CS extraction', badge: 'BA' },
   ]
 
   return (
@@ -2004,7 +2033,7 @@ const CODEX_FOLLOWUP_STATUS_OPTIONS = [
 
 const OAI_CHAIN_STATUS_OPTIONS = [
   { value: 'oaics', zh: 'OAI 链', en: 'OAI chain', variant: 'success', summaryKey: 'oai_oaics' },
-  { value: 'stripe', zh: 'Stripe 链', en: 'Stripe chain', variant: 'default', summaryKey: 'oai_stripe' },
+  { value: 'cs', zh: 'CS 链', en: 'CS chain', variant: 'default', summaryKey: 'oai_cs' },
   { value: 'error', zh: '检测异常', en: 'Audit error', variant: 'danger', summaryKey: 'oai_error' },
   { value: 'unverified', zh: '未检测', en: 'Not audited', variant: 'secondary', summaryKey: 'oai_unverified' },
 ] as const
@@ -2188,10 +2217,10 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   const [items, setItems] = useState<any[]>([])
   const [total, setTotal] = useState(0)
   const [summary, setSummary] = useState<Record<string, number>>({})
+  const [filterOptions, setFilterOptions] = useState<AccountFilterOptions>(EMPTY_ACCOUNT_FILTER_OPTIONS)
   const [search, setSearch] = useState('')
   const [planFilter, setPlanFilter] = useState('')
   const [validityFilter, setValidityFilter] = useState('')
-  const [statusFilter, setStatusFilter] = useState('')
   const [workflowStatusFilter, setWorkflowStatusFilter] = useState('')
   const [oaiChainStatusFilter, setOaiChainStatusFilter] = useState('')
   const [codexStatusFilter, setCodexStatusFilter] = useState('')
@@ -2203,10 +2232,13 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   const [accountAction, setAccountAction] = useState('')
   const [copyingAccessTokens, setCopyingAccessTokens] = useState(false)
   const [verifyingSubscriptions, setVerifyingSubscriptions] = useState(false)
+  const [gcashEligibilityRunning, setGcashEligibilityRunning] = useState(false)
   const [subscriptionResults, setSubscriptionResults] = useState<Record<string, Record<string, any>>>({})
   const [cancellingSubscriptionId, setCancellingSubscriptionId] = useState('')
   const [exportFormat, setExportFormat] = useState<'cpa' | 'sub2api'>('cpa')
   const [exporting, setExporting] = useState<'' | 'selected' | 'filtered'>('')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
   const [error, setError] = useState('')
   const [actionMessage, setActionMessage] = useState('')
   const codexStatusCacheRef = useRef(new Map<string, string>())
@@ -2218,11 +2250,11 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       setError('')
     }
     try {
-      const params = new URLSearchParams({ page: '1', page_size: '200' })
+      const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) })
+      if (!quiet) params.set('include_filter_options', 'true')
       if (search.trim()) params.set('search', search.trim())
       if (planFilter) params.set('plan', planFilter)
       if (validityFilter) params.set('validity_status', validityFilter)
-      if (statusFilter) params.set('display_status', statusFilter)
       if (showUpiWorkflow && workflowStatusFilter) params.set('workflow_status', workflowStatusFilter)
       if (showOaiChainAudit && oaiChainStatusFilter) params.set('oai_chain_status', oaiChainStatusFilter)
       if (allowCodexFollowup && codexStatusFilter) params.set('codex_status', codexStatusFilter)
@@ -2240,6 +2272,9 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       setItems(nextItems)
       setTotal(Number(response?.total || nextItems.length))
       setSummary(response?.summary && typeof response.summary === 'object' ? response.summary : {})
+      if (response?.filter_options) {
+        setFilterOptions(normalizeAccountFilterOptions(response.filter_options))
+      }
     } catch (caught) {
       if (!quiet) {
         setError(caught instanceof Error ? caught.message : String(caught))
@@ -2249,12 +2284,16 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
     } finally {
       if (!quiet) setLoading(false)
     }
-  }, [activityModule, allowCodexFollowup, codexStatusFilter, oaiChainStatusFilter, planFilter, search, showOaiChainAudit, showUpiWorkflow, sortBy, statusFilter, validityFilter, workflowStatusFilter])
+  }, [activityModule, allowCodexFollowup, codexStatusFilter, oaiChainStatusFilter, page, pageSize, planFilter, search, showOaiChainAudit, showUpiWorkflow, sortBy, validityFilter, workflowStatusFilter])
 
   useEffect(() => {
     const timer = window.setTimeout(load, 250)
     return () => window.clearTimeout(timer)
   }, [load])
+
+  useEffect(() => {
+    setPage(1)
+  }, [search, planFilter, validityFilter, workflowStatusFilter, oaiChainStatusFilter, codexStatusFilter, sortBy])
 
   const hasActiveDirectoryCodex = allowCodexFollowup && items.some((item) => ['queued', 'running'].includes(getCodexFollowupStatus(item?.latest_codex?.status).value))
   const hasActiveDirectoryOai = showOaiChainAudit && items.some((item) => ['queued', 'claimed', 'running'].includes(String(item?.oai_chain_audit?.task_status || '').trim().toLowerCase()))
@@ -2271,7 +2310,13 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
     return () => window.clearInterval(timer)
   }, [hasActiveDirectoryOai, load, showOaiChainAudit])
 
-  const visibleIds = items.map((item) => String(item.id))
+  const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  const visibleItems = items
+  useEffect(() => {
+    setPage((current) => Math.min(current, totalPages))
+  }, [totalPages])
+
+  const visibleIds = visibleItems.map((item) => String(item.id))
   const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id))
   const visibleSelectedCount = visibleIds.filter((id) => selected.has(id)).length
   const hiddenSelectedCount = Math.max(0, selected.size - visibleSelectedCount)
@@ -2458,6 +2503,47 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
     }
   }
 
+  const checkSelectedGcashEligibility = async () => {
+    const ids = Array.from(selected).map(Number).filter((id) => Number.isFinite(id) && id > 0)
+    if (ids.length === 0) return
+    setGcashEligibilityRunning(true)
+    setActionMessage(text(language, `正在处理 ${ids.length} 个账号：已明确资格的会自动跳过…`, `Processing ${ids.length} account(s); already-confirmed results will be skipped…`))
+    const apply = (payload: any) => {
+      const byId = new Map((Array.isArray(payload?.items) ? payload.items : []).map((item: any) => [Number(item.account_id), item]))
+      setItems((current) => current.map((account) => {
+        const state = byId.get(Number(account?.id || 0))
+        return state ? { ...account, gcash_eligibility: state } : account
+      }))
+      return Number(payload?.pending || 0)
+    }
+    try {
+      const initial = await apiFetch('/workbenches/accounts/gcash-eligibility', {
+        method: 'POST',
+        body: JSON.stringify({ ids }),
+      })
+      let pending = apply(initial)
+      const skipped = Number(initial?.cached || 0)
+      const queued = Number(initial?.scheduled || 0)
+      for (let attempt = 0; pending > 0 && attempt < 120; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 3000))
+        const params = new URLSearchParams()
+        ids.forEach((id) => params.append('ids', String(id)))
+        pending = apply(await apiFetch(`/workbenches/accounts/gcash-eligibility?${params}`))
+      }
+      const checked = queued
+      setActionMessage(text(
+        language,
+        `GCash 资格检测完成：检测 ${checked} 个，跳过已确认 ${skipped} 个`,
+        `GCash eligibility check completed: checked ${checked}, skipped ${skipped} already-confirmed account(s).`,
+      ))
+      await load({ quiet: true })
+    } catch (caught) {
+      setActionMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setGcashEligibilityRunning(false)
+    }
+  }
+
   const refreshPlans = async () => {
     const ids = (selected.size ? Array.from(selected) : visibleIds).map(Number).filter(Number.isFinite)
     if (ids.length === 0) return
@@ -2572,6 +2658,45 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
   const runSelectedCodex = () => submitCodex(Array.from(selected).map(Number).filter(Number.isFinite))
   const rerunSelectedFailedCodex = () => submitCodex(selectedFailedIds, true)
 
+  const copyAccountMaterial = async (item: any, kind: 'email' | 'token' | 'line') => {
+    const id = Number(item?.id || 0)
+    if (!id && kind !== 'email') return
+    const actionKey = `copy-${kind}-${id}`
+    setAccountAction(actionKey)
+    setActionMessage('')
+    try {
+      let value = ''
+      if (kind === 'email') {
+        value = String(item?.email || '')
+      } else if (kind === 'line') {
+        const response = await apiFetch(`/workbenches/accounts/${id}/export-line`)
+        value = String(response?.line || '')
+      } else {
+        const account = await apiFetch(`/accounts/${id}`)
+        value = getAccountPrimaryToken(account)
+      }
+      if (!value) throw new Error(text(language, '未找到可复制的内容', 'No copyable content found'))
+      await writeClipboard(value)
+      setActionMessage(text(
+        language,
+        kind === 'email'
+          ? `已复制邮箱：${item?.email || id}`
+          : kind === 'line'
+            ? `已复制账号 ${item?.email || id} 的整行凭证`
+            : `已复制账号 ${item?.email || id} 的 Access Token`,
+        kind === 'email'
+          ? `Copied email for ${item?.email || id}`
+          : kind === 'line'
+            ? `Copied full credential row for ${item?.email || id}`
+            : `Copied Access Token for ${item?.email || id}`,
+      ))
+    } catch (caught) {
+      setActionMessage(caught instanceof Error ? caught.message : String(caught))
+    } finally {
+      setAccountAction('')
+    }
+  }
+
   const monitorOaiChainAudit = async (taskId: string, expectedTotal: number) => {
     for (let attempt = 0; attempt < 600; attempt += 1) {
       const task = await apiFetch(`/tasks/${encodeURIComponent(taskId)}`)
@@ -2580,7 +2705,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       const completed = Number(progress.current || 0)
       const totalCount = Number(progress.total || 0) || expectedTotal
       if (!terminal) {
-        setActionMessage(text(language, `OAI 链检测中：${completed}/${totalCount}`, `Auditing OAI chain: ${completed}/${totalCount}`))
+        setActionMessage(text(language, `试用 / 链接检测中：${completed}/${totalCount}`, `Auditing trial / link format: ${completed}/${totalCount}`))
         if (attempt % 2 === 0) await load({ quiet: true })
         await new Promise((resolve) => window.setTimeout(resolve, 1000))
         continue
@@ -2595,8 +2720,8 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       }, {})
       const failedTask = String(task?.status || '').toLowerCase() !== 'succeeded'
       setActionMessage(failedTask
-        ? text(language, `OAI 链检测任务结束：${task?.error || task?.status || 'failed'}`, `OAI chain audit ended: ${task?.error || task?.status || 'failed'}`)
-        : text(language, `OAI 链检测完成：OAI 链 ${Number(counts.oaics || 0)}，Stripe 链 ${Number(counts.stripe || 0)}，异常 ${Number(counts.error || 0)}`, `OAI chain audit finished: ${Number(counts.oaics || 0)} OAI, ${Number(counts.stripe || 0)} Stripe, ${Number(counts.error || 0)} errors`))
+        ? text(language, `试用 / 链接检测任务结束：${task?.error || task?.status || 'failed'}`, `Trial / link audit ended: ${task?.error || task?.status || 'failed'}`)
+        : text(language, `试用 / 链接检测完成：OAI 链 ${Number(counts.oaics || 0)}，CS 链 ${Number(counts.cs || 0)}，异常 ${Number(counts.error || 0)}`, `Trial / link audit finished: ${Number(counts.oaics || 0)} OAI, ${Number(counts.cs || 0)} CS, ${Number(counts.error || 0)} errors`))
       await load({ quiet: true })
       return
     }
@@ -2653,7 +2778,6 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
           search: search.trim(),
           plan: planFilter,
           validity_status: validityFilter,
-          display_status: statusFilter,
           codex_status: 'succeeded',
         }),
       })
@@ -2687,13 +2811,12 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       {enhanced ? (
         <div className="flex flex-wrap items-center gap-2">
           <select value={planFilter} onChange={(event) => setPlanFilter(event.target.value)} className="control-surface control-surface-compact min-w-24 flex-1">
-            <option value="">{text(language, '全部套餐', 'All plans')}</option><option value="plus">Plus</option><option value="free">Free</option><option value="unknown">Unknown</option>
+            <option value="">{text(language, '全部套餐 / 资格', 'All plans / eligibility')}</option>
+            {filterOptions.plan.map((option) => <option key={option.value} value={option.value}>{accountFilterLabel('plan', option, language)} ({option.count})</option>)}
           </select>
           <select value={validityFilter} onChange={(event) => setValidityFilter(event.target.value)} className="control-surface control-surface-compact min-w-24 flex-1">
-            <option value="">{text(language, '全部有效性', 'All validity')}</option><option value="valid">{text(language, '有效', 'Valid')}</option><option value="invalid">{text(language, '失效', 'Invalid')}</option><option value="unknown">Unknown</option>
-          </select>
-          <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-24 flex-1">
-            <option value="">{text(language, '全部账号状态', 'All account status')}</option><option value="plus">Plus</option><option value="subscribed">Subscribed</option><option value="trial">Trial</option><option value="free">Free</option><option value="registered">Registered</option><option value="active">Active</option><option value="invalid">Invalid</option><option value="expired">Expired</option><option value="unknown">Unknown</option>
+            <option value="">{text(language, '全部 AT 有效性', 'All AT validity')}</option>
+            {filterOptions.validity_status.map((option) => <option key={option.value} value={option.value}>{accountFilterLabel('validity_status', option, language)} ({option.count})</option>)}
           </select>
           {showSort ? <select value={sortBy} onChange={(event) => setSortBy(event.target.value as 'created_at' | 'recent_activity' | 'recent_plus')} className="control-surface control-surface-compact min-w-32 flex-1" aria-label={text(language, '账号排序', 'Account sorting')}>
             <option value="recent_activity">{activityModule === 'kakao' ? text(language, '最近韩国提链优先', 'Latest Kakao run first') : activityModule === 'gopay' ? text(language, '最近 GoPay 提链优先', 'Latest GoPay run first') : text(language, '最近活动优先', 'Recent activity first')}</option><option value="created_at">{text(language, '最近注册优先', 'Newest registration first')}</option><option value="recent_plus">{text(language, '最近生成 Plus 优先', 'Recently generated Plus first')}</option>
@@ -2703,12 +2826,8 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             {UPI_WORKFLOW_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{text(language, option.zh, option.en)}</option>)}
           </select> : null}
           {showOaiChainAudit ? <select value={oaiChainStatusFilter} onChange={(event) => setOaiChainStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-32 flex-1">
-            <option value="">{text(language, '全部 OAI 链状态', 'All OAI chain status')}</option>
-            {OAI_CHAIN_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{text(language, option.zh, option.en)}</option>)}
-          </select> : null}
-          {allowCodexFollowup ? <select value={codexStatusFilter} onChange={(event) => setCodexStatusFilter(event.target.value)} className="control-surface control-surface-compact min-w-32 flex-1">
-            <option value="">{text(language, '全部补跑状态', 'All follow-up status')}</option>
-            {CODEX_FOLLOWUP_STATUS_OPTIONS.map((option) => <option key={option.value} value={option.value}>{text(language, option.zh, option.en)}</option>)}
+            <option value="">{text(language, '全部链接检测状态', 'All link audit status')}</option>
+            {filterOptions.oai_chain_status.map((option) => <option key={option.value} value={option.value}>{accountFilterLabel('oai_chain_status', option, language)} ({option.count})</option>)}
           </select> : null}
         </div>
       ) : null}
@@ -2716,16 +2835,12 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2">
           <div className="flex min-w-0 flex-1 flex-wrap gap-1.5">
             <Badge variant="secondary">{text(language, `匹配 ${total} / 总计 ${summary.total ?? total}`, `${total} matched / ${summary.total ?? total} total`)}</Badge>
-            <Badge variant="success">Plus {summary.plus ?? 0}</Badge>
-            <Badge variant="secondary">Free {summary.free ?? 0}</Badge>
-            <Badge variant="success">{text(language, `有效 ${summary.valid ?? 0}`, `Valid ${summary.valid ?? 0}`)}</Badge>
-            <Badge variant={Number(summary.invalid || 0) ? 'danger' : 'secondary'}>{text(language, `失效 ${summary.invalid ?? 0}`, `Invalid ${summary.invalid ?? 0}`)}</Badge>
-            {showOaiChainAudit ? <>
-              <Badge variant="success">{text(language, `OAI 链 ${summary.oai_oaics ?? 0}`, `OAI chain ${summary.oai_oaics ?? 0}`)}</Badge>
-              <Badge variant="default">{text(language, `Stripe 链 ${summary.oai_stripe ?? 0}`, `Stripe chain ${summary.oai_stripe ?? 0}`)}</Badge>
-              <Badge variant={Number(summary.oai_error || 0) ? 'danger' : 'secondary'}>{text(language, `检测异常 ${summary.oai_error ?? 0}`, `Audit errors ${summary.oai_error ?? 0}`)}</Badge>
-              <Badge variant="secondary">{text(language, `未检测 ${summary.oai_unverified ?? 0}`, `Not audited ${summary.oai_unverified ?? 0}`)}</Badge>
-            </> : null}
+            {filterOptions.plan.map((option) => <Badge key={option.value} variant={option.value === 'plus' ? 'success' : option.value === 'free:eligible' ? 'default' : 'secondary'}>{accountFilterLabel('plan', option, language)} {option.count}</Badge>)}
+            {filterOptions.validity_status.map((option) => <Badge key={option.value} variant={option.value === 'valid' ? 'success' : option.value === 'invalid' && option.count ? 'danger' : 'secondary'}>{accountFilterLabel('validity_status', option, language)} {option.count}</Badge>)}
+            {showOaiChainAudit ? filterOptions.oai_chain_status.map((option) => {
+              const meta = getOaiChainStatus(option.value)
+              return <Badge key={option.value} variant={meta.variant}>{accountFilterLabel('oai_chain_status', option, language)} {option.count}</Badge>
+            }) : null}
           </div>
           <Button type="button" variant="outline" size="sm" onClick={refreshPlans} disabled={refreshing || loading}>
             <RefreshCw className={cn('mr-1.5 h-3.5 w-3.5', refreshing && 'animate-spin')} />{text(language, '刷新套餐', 'Refresh plan')}
@@ -2736,11 +2851,14 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
           {selectable ? <Button type="button" variant="outline" size="sm" onClick={() => { void copySelectedAccessTokens() }} disabled={copyingAccessTokens || loading || selected.size === 0}>
             {copyingAccessTokens ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Copy className="mr-1.5 h-3.5 w-3.5" />}{text(language, `复制已选 AT (${selected.size})`, `Copy selected AT (${selected.size})`)}
           </Button> : null}
+          {activityModule === 'gcash' ? <Button type="button" variant="outline" size="sm" onClick={() => { void checkSelectedGcashEligibility() }} disabled={gcashEligibilityRunning || loading || selected.size === 0}>
+            {gcashEligibilityRunning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="mr-1.5 h-3.5 w-3.5" />}{text(language, `GCash 资格检测(${selected.size})`, `Check GCash eligibility (${selected.size})`)}
+          </Button> : null}
           {showOaiChainAudit ? <Button type="button" variant="outline" size="sm" onClick={() => { void auditOaiChain(Array.from(selected).map(Number).filter(Number.isFinite)) }} disabled={oaiChainRunning || codexRunning || selected.size === 0}>
             {oaiChainRunning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <ScanSearch className="mr-1.5 h-3.5 w-3.5" />}{text(language, `检测选中账号 (${selected.size})`, `Audit selected accounts (${selected.size})`)}
           </Button> : null}
           {allowCodexFollowup ? <Button type="button" variant="outline" size="sm" onClick={runSelectedCodex} disabled={codexRunning || selected.size === 0}>
-            {codexRunning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <FileKey2 className="mr-1.5 h-3.5 w-3.5" />}{text(language, '选中账号补跑 Codex', 'Run Codex for selected')}
+            {codexRunning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <FileKey2 className="mr-1.5 h-3.5 w-3.5" />}{text(language, `选中账号补跑 Codex (${selected.size})`, `Run Codex for selected (${selected.size})`)}
           </Button> : null}
         </div>
       ) : null}
@@ -2751,9 +2869,9 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             <button type="button" onClick={() => setCodexStatusFilter('')} aria-pressed={!codexStatusFilter} className={cn('rounded-md border px-2 py-1 text-[11px] font-medium transition-colors', !codexStatusFilter ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-primary)]')}>
               {text(language, '全部', 'All')}
             </button>
-            {CODEX_FOLLOWUP_STATUS_OPTIONS.map((option) => (
+            {filterOptions.codex_status.map((option) => (
               <button key={option.value} type="button" onClick={() => setCodexStatusFilter(option.value)} aria-pressed={codexStatusFilter === option.value} className={cn('rounded-md border px-2 py-1 text-[11px] font-medium transition-colors', codexStatusFilter === option.value ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : 'border-[var(--border)] text-[var(--text-muted)] hover:text-[var(--text-primary)]')}>
-                {text(language, option.zh, option.en)} {summary[option.summaryKey] ?? 0}
+                {accountFilterLabel('codex_status', option, language)} {option.count}
               </button>
             ))}
             <Badge variant="success">{text(language, `可导出 ${summary.codex_exportable ?? 0}`, `Exportable ${summary.codex_exportable ?? 0}`)}</Badge>
@@ -2775,9 +2893,10 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
       ) : null}
       {actionMessage ? <div className="text-[11px] text-[var(--text-secondary)]">{actionMessage}</div> : null}
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
-        {selectable ? <button type="button" onClick={toggleAll} disabled={disabled || items.length === 0} className="hover:text-[var(--accent)]">
-          {allVisibleSelected ? text(language, '取消当前页', 'Clear visible') : text(language, '选择当前页', 'Select visible')}
-        </button> : <span>{text(language, '账号目录只读', 'Read-only account directory')}</span>}
+        {selectable ? <Button type="button" variant="outline" size="sm" onClick={toggleAll} disabled={disabled || visibleItems.length === 0}>
+          {allVisibleSelected ? <Check className="mr-1.5 h-3.5 w-3.5" /> : null}
+          {allVisibleSelected ? text(language, '取消当前页', 'Clear page') : text(language, '选择当前页', 'Select page')}
+        </Button> : <span>{text(language, '账号目录只读', 'Read-only account directory')}</span>}
         <div className="flex flex-wrap items-center justify-end gap-2">
           {enhanced && selectable ? (
             <span className="text-right">{text(language, `已选总数 ${selected.size} · 当前可见已选 ${visibleSelectedCount}/${items.length} · 隐藏已选 ${hiddenSelectedCount}`, `${selected.size} selected · ${visibleSelectedCount}/${items.length} visible selected · ${hiddenSelectedCount} selected hidden`)}</span>
@@ -2798,14 +2917,14 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             <thead className="sticky top-0 z-10 bg-[var(--bg-pane)]">
               <tr className="border-b border-[var(--border)]">
                 <th className="w-9 px-3 py-2 text-left">
-                  {selectable ? <input type="checkbox" checked={allVisibleSelected} disabled={disabled || items.length === 0} onChange={toggleAll} className="checkbox-accent" aria-label={allVisibleSelected ? text(language, '取消选择当前页账号', 'Clear visible accounts') : text(language, '选择当前页账号', 'Select visible accounts')} /> : null}
+                  {selectable ? <input ref={(input) => { if (input) input.indeterminate = visibleSelectedCount > 0 && !allVisibleSelected }} type="checkbox" checked={allVisibleSelected} disabled={disabled || visibleItems.length === 0} onChange={toggleAll} className="checkbox-accent h-4 w-4" aria-label={allVisibleSelected ? text(language, '取消选择当前页账号', 'Clear current page accounts') : text(language, '选择当前页账号', 'Select current page accounts')} /> : null}
                 </th>
                 <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '账号', 'Account')}</th>
                 {enhanced ? <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '套餐', 'Plan')}</th> : null}
                 {enhanced ? <th className="min-w-32 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '订阅验证', 'Subscription check')}</th> : null}
                 {enhanced ? <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '有效性', 'Validity')}</th> : null}
                 <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '状态', 'Status')}</th>
-                {showOaiChainAudit ? <th className="min-w-52 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, 'OAI 链', 'OAI chain')}</th> : null}
+                {showOaiChainAudit ? <th className="min-w-52 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '试用 / 链接检测', 'Trial / link audit')}</th> : null}
                 {allowCodexFollowup ? <th className="min-w-56 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, 'Codex 补跑', 'Codex follow-up')}</th> : null}
                 {showUpiWorkflow ? <th className="min-w-52 px-3 py-2 text-left font-medium text-[var(--text-muted)]">{text(language, '最近 UPI 自动化', 'Latest UPI workflow')}</th> : null}
                 <th className="px-3 py-2 text-left font-medium text-[var(--text-muted)]">{enhanced ? text(language, '汇总', 'Summary') : 'Token'}</th>
@@ -2814,7 +2933,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
               </tr>
             </thead>
             <tbody>
-              {items.map((item) => {
+              {visibleItems.map((item) => {
                 const id = String(item.id)
                 const persistedSubscriptionResult = item.subscription_check && typeof item.subscription_check === 'object'
                   ? { ...item.subscription_check, ok: item.subscription_check.ok ?? item.subscription_check.status === 'succeeded' }
@@ -2822,15 +2941,28 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const subscriptionResult = subscriptionResults[id] || persistedSubscriptionResult
                 const subscriptionErrorCode = String(subscriptionResult.error_code || subscriptionResult.subscription_check?.error_code || '').trim().toLowerCase()
                 const subscriptionAtInvalid = subscriptionErrorCode === 'unauthorized' || item.validity_status === 'invalid'
+                const subscriptionSucceeded = subscriptionResult.ok === true || subscriptionResult.status === 'succeeded'
+                const trialEligibility = item.trial_eligibility && typeof item.trial_eligibility === 'object' ? item.trial_eligibility : {}
+                const trialEligible = subscriptionResult.trial_eligible === true || trialEligibility.eligible === true
                 const subscriptionPlanRaw = String(subscriptionResult.plan || item.plan_name || item.plan_state || '').trim().toLowerCase()
                 const subscriptionPlanLabel = subscriptionPlanRaw === 'plus' || subscriptionPlanRaw === 'subscribed'
                   ? 'Plus'
                   : ['team', 'business', 'enterprise'].includes(subscriptionPlanRaw)
                     ? 'Team'
                     : subscriptionPlanRaw === 'free' || subscriptionPlanRaw === 'trial'
-                      ? 'Free'
+                      ? subscriptionSucceeded
+                        ? trialEligible
+                          ? text(language, 'Free（有试用）', 'Free (trial)')
+                          : text(language, 'Free（无试用）', 'Free (not trial eligible)')
+                        : 'Free'
                       : String(subscriptionResult.plan || item.plan_name || item.plan_state || 'unknown')
-                const subscriptionSucceeded = subscriptionResult.ok === true || subscriptionResult.status === 'succeeded'
+                const accountPlanLabel = String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus'
+                  ? 'Plus'
+                  : trialEligible && (String(item.plan_state || '').toLowerCase() === 'free' || String(item.plan_name || '').toLowerCase() === 'free')
+                    ? text(language, 'Free（有试用）', 'Free (trial)')
+                    : subscriptionSucceeded && (String(item.plan_state || '').toLowerCase() === 'free' || String(item.plan_name || '').toLowerCase() === 'free')
+                      ? text(language, 'Free（无试用）', 'Free (not trial eligible)')
+                      : String(item.plan_state || 'Unknown')
                 const latestWorkflow = item.latest_workflow && typeof item.latest_workflow === 'object' ? item.latest_workflow : {}
                 const workflowStatus = getUpiWorkflowStatus(latestWorkflow.status)
                 const workflowLabel = latestWorkflow.label || text(language, workflowStatus.zh, workflowStatus.en)
@@ -2845,6 +2977,22 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const oaiChainStatus = getOaiChainStatus(oaiChainAudit.status)
                 const oaiChainTaskStatus = String(oaiChainAudit.task_status || '').trim().toLowerCase()
                 const accountOaiChainActive = ['queued', 'claimed', 'running'].includes(oaiChainTaskStatus)
+                const oaiChainCompleted = Boolean(oaiChainAudit.checked_at)
+                  && ['oaics', 'cs'].includes(oaiChainStatus.value)
+                  && !accountOaiChainActive
+                const oaiTrialChecked = oaiChainCompleted
+                  && Number(oaiChainAudit.trial_http || 0) === 200
+                  && typeof oaiChainAudit.trial_eligible === 'boolean'
+                const subscriptionTrialChecked = subscriptionSucceeded
+                  && typeof subscriptionResult.trial_eligible === 'boolean'
+                const persistedTrialChecked = Boolean(trialEligibility.checked_at)
+                  && typeof trialEligibility.eligible === 'boolean'
+                const displayedTrialChecked = subscriptionTrialChecked || persistedTrialChecked || oaiTrialChecked
+                const displayedTrialEligible = subscriptionTrialChecked
+                  ? subscriptionResult.trial_eligible
+                  : persistedTrialChecked
+                    ? trialEligibility.eligible
+                    : oaiChainAudit.trial_eligible
                 const oaiPaymentMethods = Array.isArray(oaiChainAudit.payment_methods)
                   ? oaiChainAudit.payment_methods.map((method: unknown) => String(method || '').trim()).filter(Boolean)
                   : []
@@ -2854,6 +3002,30 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                 const workbenchFailures = item.link_workbench_failures && typeof item.link_workbench_failures === 'object' ? item.link_workbench_failures : {}
                 const moduleFailure = activityModule ? workbenchFailures[activityModule] : null
                 const upiPool = item.upi_pool && typeof item.upi_pool === 'object' ? item.upi_pool : {}
+                const gcashEligibility = item.gcash_eligibility && typeof item.gcash_eligibility === 'object' ? item.gcash_eligibility : {}
+                const gcashEligibilityState = String(gcashEligibility.status || '').trim().toLowerCase()
+                const gcashEligibilityRiskBlocked = String(gcashEligibility.reason || '').trim() === 'gcash_checkout_unusual_activity'
+                const gcashEligibilityLabel = gcashEligibilityState === 'eligible'
+                  ? text(language, 'GCash 有资格', 'GCash eligible')
+                  : gcashEligibilityState === 'ineligible'
+                    ? text(language, 'GCash 无资格', 'GCash not eligible')
+                    : gcashEligibilityState === 'checking'
+                      ? text(language, 'GCash 检测中', 'GCash checking')
+                      : gcashEligibilityState === 'unknown'
+                        ? text(language, 'GCash 未确认', 'GCash unknown')
+                        : ''
+                const gcashEligibilityBadgeLabel = gcashEligibilityRiskBlocked
+                  ? text(language, 'GCash 未确认（风控拦截）', 'GCash unconfirmed (risk blocked)')
+                  : gcashEligibilityLabel
+                const gcashEligibilityVariant = gcashEligibilityState === 'eligible'
+                  ? 'success'
+                  : gcashEligibilityState === 'ineligible'
+                    ? 'danger'
+                    : gcashEligibilityState === 'checking'
+                      ? 'warning'
+                      : gcashEligibilityRiskBlocked
+                        ? 'warning'
+                        : 'secondary'
                 const upiPoolUnavailable = activityModule === 'upi' && upiPool.selectable === false
                 const selectionBlocked = activityModule === 'upi' ? upiPoolUnavailable : Boolean(moduleFailure?.retry_blocked)
                 const upiPoolLabel = ({
@@ -2890,7 +3062,7 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                         checked={selected.has(id)}
                         disabled={disabled || !selectable || selectionBlocked}
                         onChange={() => toggle(id)}
-                        className="checkbox-accent"
+                        className="checkbox-accent h-4 w-4"
                         aria-label={text(language, `选择账号 ${item.email || id}`, `Select account ${item.email || id}`)}
                       />
                     </td>
@@ -2898,17 +3070,44 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                       <div className="max-w-[280px] truncate font-medium text-[var(--text-primary)]">{item.email || id}</div>
                       <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{shortId(id)}</div>
                     </td>
-                    {enhanced ? <td className="px-3 py-2.5"><Badge variant={String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'success' : 'secondary'}>{String(item.plan_state || '').toLowerCase() === 'subscribed' || String(item.plan_name || '').toLowerCase() === 'plus' ? 'Plus' : String(item.plan_state || 'Unknown')}</Badge></td> : null}
-                    {enhanced ? <td className="px-3 py-2.5 align-top"><Badge variant={subscriptionResult.checking ? 'warning' : subscriptionAtInvalid ? 'danger' : subscriptionSucceeded ? subscriptionPlanLabel === 'Plus' || subscriptionPlanLabel === 'Team' ? 'success' : 'default' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionAtInvalid ? text(language, 'AT 失效', 'AT invalid') : subscriptionSucceeded ? subscriptionPlanLabel : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge>{subscriptionResult.checked_at ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}{subscriptionResult.error ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}</td> : null}
+                    {enhanced ? <td className="px-3 py-2.5"><Badge variant={accountPlanLabel === 'Plus' ? 'success' : trialEligible ? 'default' : 'secondary'}>{accountPlanLabel}</Badge></td> : null}
+                    {enhanced ? <td className="px-3 py-2.5 align-top">
+                      <Badge variant={subscriptionResult.checking ? 'warning' : subscriptionAtInvalid ? 'danger' : subscriptionSucceeded ? subscriptionPlanLabel === 'Plus' || subscriptionPlanLabel === 'Team' ? 'success' : 'default' : subscriptionResult.error ? 'danger' : 'secondary'}>{subscriptionResult.checking ? text(language, '验证中', 'Checking') : subscriptionAtInvalid ? text(language, 'AT 失效', 'AT invalid') : subscriptionSucceeded ? subscriptionPlanLabel : subscriptionResult.error ? text(language, '验证失败', 'Failed') : text(language, '未验证', 'Not checked')}</Badge>
+                      <div className="mt-1 flex items-center gap-1">
+                        <ShieldCheck className={cn('h-3 w-3', item.two_factor_enabled ? 'text-emerald-500' : 'text-[var(--text-muted)]')} aria-hidden="true" />
+                        <span className={cn('text-[10px]', item.two_factor_enabled ? 'text-emerald-500' : 'text-[var(--text-muted)]')}>
+                          {item.two_factor_enabled ? text(language, '2FA 已开启', '2FA enabled') : text(language, '2FA 未开启', '2FA disabled')}
+                        </span>
+                      </div>
+                      {subscriptionResult.checked_at ? <div className="mt-1 font-mono text-[10px] text-[var(--text-muted)]">{formatTime(subscriptionResult.checked_at)}</div> : null}
+                      {subscriptionResult.error ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(subscriptionResult.error)}>{String(subscriptionResult.error)}</div> : null}
+                    </td> : null}
                     {enhanced ? <td className="px-3 py-2.5"><Badge variant={item.validity_status === 'valid' ? 'success' : item.validity_status === 'invalid' ? 'danger' : 'secondary'}>{item.validity_status || 'unknown'}</Badge></td> : null}
-                    <td className="px-3 py-2.5"><Badge variant={selectionBlocked ? 'danger' : 'secondary'}>{selectionBlocked ? upiPoolLabel || text(language, '提链失败', 'Link failed') : item.display_status || item.plan_state || '-'}</Badge>{selectionBlocked ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={selectionReason}>{selectionReason || text(language, '当前不可选择', 'Selection disabled')}</div> : null}</td>
+                    <td className="px-3 py-2.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant={selectionBlocked ? 'danger' : 'secondary'}>{selectionBlocked ? upiPoolLabel || text(language, '提链失败', 'Link failed') : item.display_status || item.plan_state || '-'}</Badge>
+                        {activityModule === 'gcash' && gcashEligibilityBadgeLabel ? <Badge variant={gcashEligibilityVariant}>{gcashEligibilityBadgeLabel}</Badge> : null}
+                      </div>
+                      {selectionBlocked ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={selectionReason}>{selectionReason || text(language, '当前不可选择', 'Selection disabled')}</div> : null}
+                      {activityModule === 'gcash' && gcashEligibility?.reason ? <div className="mt-1 max-w-64 truncate text-[10px] text-[var(--text-muted)]" title={String(gcashEligibility.message || gcashEligibility.reason)}>{String(gcashEligibility.message || gcashEligibility.reason)}</div> : null}
+                    </td>
                     {showOaiChainAudit ? (
                       <td className="px-3 py-2.5 align-top">
                         <div className="flex items-center gap-1.5">
-                          <Badge variant={oaiChainStatus.variant}>{text(language, oaiChainStatus.zh, oaiChainStatus.en)}</Badge>
+                          <Badge variant={accountOaiChainActive ? 'warning' : oaiChainCompleted || oaiChainStatus.value === 'error' ? oaiChainStatus.variant : 'secondary'}>
+                            {accountOaiChainActive
+                              ? text(language, '检测中', 'Auditing')
+                              : oaiChainCompleted || oaiChainStatus.value === 'error'
+                                ? text(language, oaiChainStatus.zh, oaiChainStatus.en)
+                                : text(language, '未检测', 'Not audited')}
+                          </Badge>
                           {accountOaiChainActive ? <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" aria-label={text(language, '检测中', 'Auditing')} /> : null}
                         </div>
-                        {oaiPaymentMethods.length > 0 ? <div className="mt-1 max-w-56 truncate text-[10px] text-[var(--text-secondary)]" title={oaiPaymentMethods.join(', ')}>{text(language, '支付方式', 'Methods')} · {oaiPaymentMethods.join(' · ')}</div> : null}
+                        {oaiChainCompleted ? <div className="mt-1 space-y-0.5 text-[10px] text-[var(--text-secondary)]">
+                          <div>{text(language, '试用', 'Trial')} · {displayedTrialChecked ? displayedTrialEligible ? text(language, '可试用', 'Eligible') : text(language, '不可试用', 'Not eligible') : text(language, '未检测', 'Not audited')}</div>
+                          <div>{text(language, '链接格式', 'Link format')} · {text(language, oaiChainStatus.zh, oaiChainStatus.en)}</div>
+                          {oaiPaymentMethods.length > 0 ? <div className="max-w-56 truncate" title={oaiPaymentMethods.join(', ')}>{text(language, '支付方式', 'Methods')} · {oaiPaymentMethods.join(' · ')}</div> : null}
+                        </div> : null}
                         {oaiChainAudit.error ? <div className="mt-1 max-w-56 truncate text-[10px] text-red-500" title={String(oaiChainAudit.error)}>{String(oaiChainAudit.error)}</div> : null}
                         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--text-muted)]">
                           <span>{oaiChainAudit.checked_at ? formatTime(oaiChainAudit.checked_at) : accountOaiChainActive ? text(language, '检测中', 'Auditing') : text(language, '暂无检测记录', 'No audit yet')}</span>
@@ -2951,8 +3150,13 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
                           <DropdownMenu.Content align="end" sideOffset={6} className="z-50 w-72 rounded-lg border border-[var(--border)] bg-[var(--bg-card)] p-1.5 shadow-2xl">
                             <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '账号与订阅', 'Account and subscription')}</DropdownMenu.Label>
                             <ResultActionMenuItem icon={accountAction === `verify-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />} title={text(language, '验证订阅', 'Verify subscription')} description={text(language, '实时显示 AT 失效、Free、Plus 或 Team', 'Show AT invalid, Free, Plus, or Team in real time')} tone="sky" disabled={!item.has_token || Boolean(accountAction) || codexRunning || oaiChainRunning} onSelect={() => { void verifyAccountSubscription(item) }} />
-                            {showOaiChainAudit ? <ResultActionMenuItem icon={accountOaiChainActive || accountAction === `oai-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />} title={accountOaiChainActive ? text(language, 'OAI 链检测中', 'OAI chain audit running') : oaiChainStatus.value === 'unverified' ? text(language, '检测 OAI 链', 'Audit OAI chain') : text(language, '重新检测 OAI 链', 'Audit OAI chain again')} description={accountOaiChainActive ? text(language, '检测状态会自动同步', 'Audit status refreshes automatically') : text(language, '使用德国账单环境更新链路分类', 'Refresh the chain classification with German billing')} tone="emerald" disabled={!item.has_token || Boolean(accountAction) || oaiChainRunning || codexRunning || accountOaiChainActive} onSelect={() => { void auditOaiChain([Number(id)], `oai-${id}`) }} /> : null}
+                            {showOaiChainAudit ? <ResultActionMenuItem icon={accountOaiChainActive || accountAction === `oai-${id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanSearch className="h-4 w-4" />} title={accountOaiChainActive ? text(language, '试用 / 链接检测中', 'Trial / link audit running') : oaiChainStatus.value === 'unverified' ? text(language, '检测链接格式', 'Audit link format') : text(language, '重新检测链接格式', 'Audit link format again')} description={accountOaiChainActive ? text(language, '检测状态会自动同步', 'Audit status refreshes automatically') : text(language, '检测 Free 试用资格和 OAI / CS 链接格式', 'Audit Free trial eligibility and the OAI / CS link format')} tone="emerald" disabled={!item.has_token || Boolean(accountAction) || oaiChainRunning || codexRunning || accountOaiChainActive} onSelect={() => { void auditOaiChain([Number(id)], `oai-${id}`) }} /> : null}
                             {allowCodexFollowup ? <ResultActionMenuItem icon={accountCodexActive || codexRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : accountCodexRetry ? <RotateCcw className="h-4 w-4" /> : <FileKey2 className="h-4 w-4" />} title={accountCodexActive ? text(language, 'Codex 补跑中', 'Codex follow-up running') : accountCodexRetry ? text(language, '重新补跑 Codex', 'Retry Codex follow-up') : text(language, '补跑 Codex', 'Run Codex follow-up')} description={accountCodexActive ? text(language, '状态会自动刷新', 'Status refreshes automatically') : text(language, '把该账号加入 Codex OAuth 补跑队列', 'Queue this account for Codex OAuth')} tone="violet" disabled={!item.has_token || Boolean(accountAction) || codexRunning || oaiChainRunning || accountCodexActive} onSelect={() => { void submitCodex([Number(id)], accountCodexRetry) }} /> : null}
+                            <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
+                            <DropdownMenu.Label className="px-2.5 py-1.5 text-[10px] font-semibold uppercase text-[var(--text-muted)]">{text(language, '常用操作', 'Common actions')}</DropdownMenu.Label>
+                            <ResultActionMenuItem icon={<Mail className="h-4 w-4" />} title={text(language, '复制邮箱', 'Copy email')} description={text(language, '只复制账号邮箱地址', 'Copy only the account email')} tone="neutral" disabled={!item.email || Boolean(accountAction)} onSelect={() => { void copyAccountMaterial(item, 'email') }} />
+                            <ResultActionMenuItem icon={<FileKey2 className="h-4 w-4" />} title={text(language, '复制 Token', 'Copy token')} description={text(language, '复制 ChatGPT Access Token', 'Copy the ChatGPT access token')} tone="amber" disabled={!item.has_token || Boolean(accountAction)} onSelect={() => { void copyAccountMaterial(item, 'token') }} />
+                            <ResultActionMenuItem icon={<Clipboard className="h-4 w-4" />} title={text(language, '复制整行', 'Copy full row')} description={text(language, '邮箱管理器五段格式：邮箱、密码、Client ID、Refresh Token、AT', 'Five-field mailbox-manager format')} tone="emerald" disabled={!id || Boolean(accountAction)} onSelect={() => { void copyAccountMaterial(item, 'line') }} />
                           </DropdownMenu.Content>
                         </DropdownMenu.Portal>
                       </DropdownMenu.Root>
@@ -2978,6 +3182,31 @@ function AccountSelector({ selected, onSelectedChange, disabled, language, enhan
             </tbody>
           </table>
         )}
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border)] px-3 py-3 text-xs text-[var(--text-muted)]">
+        <div className="flex items-center gap-2">
+          <span>{text(language, '每页', 'Rows per page')}</span>
+          <select
+            value={pageSize}
+            onChange={(event) => {
+              setPageSize(Number(event.target.value))
+              setPage(1)
+            }}
+            className="control-surface control-surface-compact h-7 w-auto min-w-16"
+            aria-label={text(language, '每页显示数量', 'Rows per page')}
+          >
+            {[10, 20, 50, 100].map((size) => <option key={size} value={size}>{size}</option>)}
+          </select>
+          <span>{text(language, `第 ${page}/${totalPages} 页 · 共 ${total} 条`, `Page ${page}/${totalPages} · ${total} total`)}</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.max(1, current - 1))} disabled={page <= 1 || loading} aria-label={text(language, '上一页', 'Previous page')}>
+            <ChevronLeft className="h-3.5 w-3.5" />
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={() => setPage((current) => Math.min(totalPages, current + 1))} disabled={page >= totalPages || loading} aria-label={text(language, '下一页', 'Next page')}>
+            <ChevronRight className="h-3.5 w-3.5" />
+          </Button>
+        </div>
       </div>
     </div>
   )
@@ -3599,7 +3828,7 @@ function ResultActionMenuItem({ icon, title, description, tone, disabled = false
   )
 }
 
-type ResultsTableProps = { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; currentRunId?: string; selectedItemId?: string; paymentEnabled?: boolean; codexEnabled?: boolean; onSelectItem?: (item: any | null, itemId?: string) => void; onCodexStatusesChange?: (statuses: Record<string, any>) => void; onHistoryChanged?: () => void | Promise<void>; onRunCreated?: (response: any) => void; selectedAccountIds?: ReadonlySet<string>; onSelectedAccountIdsChange?: (selected: Set<string>) => void; selectionDisabled?: boolean }
+type ResultsTableProps = { items: any[]; loading: boolean; language: string; moduleKey: WorkbenchKey; entryMode: WorkbenchEntryMode; currentRunId?: string; selectedItemId?: string; paymentEnabled?: boolean; codexEnabled?: boolean; onSelectItem?: (item: any | null, itemId?: string) => void; onCodexStatusesChange?: (statuses: Record<string, any>) => void; onHistoryChanged?: () => void | Promise<void>; onRunCreated?: (response: any) => void; selectedAccountIds?: ReadonlySet<string>; onSelectedAccountIdsChange?: (selected: Set<string>) => void; selectionDisabled?: boolean; compact?: boolean }
 
 function ResultsTable(props: ResultsTableProps) {
   if (props.moduleKey === 'kakao' || props.moduleKey === 'gcash') {
@@ -3611,7 +3840,7 @@ function ResultsTable(props: ResultsTableProps) {
   return <GenericResultsTable {...props} />
 }
 
-function GenericResultsTable({ items, loading, language, moduleKey, entryMode, currentRunId = '', selectedItemId = '', onSelectItem, onHistoryChanged }: ResultsTableProps) {
+function GenericResultsTable({ items, loading, language, moduleKey, entryMode, currentRunId = '', selectedItemId = '', onSelectItem, onHistoryChanged, compact = false }: ResultsTableProps) {
   const [filter, setFilter] = useState(['kakao', 'gopay'].includes(moduleKey) ? 'linked' : 'all')
   const [copied, setCopied] = useState('')
   const [cancellingAccountId, setCancellingAccountId] = useState('')
@@ -3695,6 +3924,9 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
     if (filter === 'failed') return ['failed', 'cancelled', 'interrupted'].includes(status)
     return status === filter
   })
+  const successfulPaypalItems = moduleKey === 'paypal'
+    ? items.filter((item) => String(item.status || item.result_status || '') === 'succeeded')
+    : []
   const failedOrCancelledCount = items.filter((item) => ['failed', 'cancelled', 'interrupted'].includes(String(item.status || item.result_status || ''))).length
   const copy = async (value: string, key: string) => {
     if (!value) return
@@ -3838,8 +4070,31 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
   }
 
   return (
-    <Card className="overflow-hidden p-0">
-      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-3">
+    <Card className={cn('overflow-hidden p-0', compact && 'rounded-none border-0 bg-transparent')}>
+      {!compact && moduleKey === 'paypal' ? <div className="border-b border-[var(--border)] bg-emerald-500/[0.035] px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">{text(language, '成功账号', 'Successful accounts')}</h3>
+            <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, `已完成 ${successfulPaypalItems.length} 个账号，点击可在上方查看对应进度。`, `${successfulPaypalItems.length} completed account(s). Click one to view its progress above.`)}</p>
+          </div>
+          <Badge variant="success">{text(language, `成功 ${successfulPaypalItems.length}`, `${successfulPaypalItems.length} succeeded`)}</Badge>
+        </div>
+        {successfulPaypalItems.length > 0 ? <div className="mt-3 max-h-[26rem] overflow-y-auto border-y border-[var(--border)]">
+          <GenericResultsTable
+            compact
+            items={successfulPaypalItems}
+            loading={loading}
+            language={language}
+            moduleKey={moduleKey}
+            entryMode={entryMode}
+            currentRunId={currentRunId}
+            selectedItemId={selectedItemId}
+            onSelectItem={onSelectItem}
+            onHistoryChanged={onHistoryChanged}
+          />
+        </div> : <div className="mt-3 py-2 text-xs text-[var(--text-muted)]">{text(language, '暂无成功账号', 'No successful accounts yet')}</div>}
+      </div> : null}
+      {!compact ? <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)] px-4 py-3">
         <div>
           <h3 className="text-sm font-semibold text-[var(--text-primary)]">{text(language, '已持久化的提链账号', 'Persistent link history')}</h3>
           <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, `累计 ${items.length} 条 · 当前显示 ${filtered.length} 条`, `${items.length} total · ${filtered.length} visible`)}</p>
@@ -3860,11 +4115,14 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
             <button key={key} type="button" onClick={() => setFilter(key)} className={cn('rounded-md px-2.5 py-1 text-[11px]', filter === key ? 'bg-[var(--accent)] text-white' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]')}>{label}</button>
           ))}
         </div>
-      </div>
-      {subscriptionMessage ? <div className="border-b border-[var(--border)] px-4 py-2 text-xs text-[var(--text-secondary)]">{subscriptionMessage}</div> : null}
-      <div className="overflow-x-auto">
+      </div> : null}
+      {!compact && subscriptionMessage ? <div className="border-b border-[var(--border)] px-4 py-2 text-xs text-[var(--text-secondary)]">{subscriptionMessage}</div> : null}
+      <div className={cn(
+        'overflow-x-auto',
+        !compact && moduleKey === 'paypal' && 'max-h-[min(60vh,42rem)] overflow-y-auto overscroll-contain',
+      )}>
         <table className={cn('w-full text-xs', moduleKey === 'kakao' ? 'min-w-[960px]' : 'min-w-[1050px]')}>
-          <thead>
+          <thead className={cn(!compact && moduleKey === 'paypal' && 'sticky top-0 z-20')}>
             <tr className="border-b border-[var(--border)] bg-[var(--bg-pane)]">
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">#</th>
               <th className="px-4 py-2.5 text-left font-medium text-[var(--text-muted)]">{text(language, '账号', 'Account')}</th>
@@ -3891,6 +4149,14 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
               const rawPlan = String(verifiedPlans[accountId] || item.plan_name || item.plan_state || runItemResult(item).preflight_plan || 'unknown').toLowerCase()
               const planLabel = rawPlan === 'plus' || rawPlan === 'subscribed' ? 'Plus' : rawPlan === 'free' ? 'Free' : rawPlan === 'team' ? 'Team' : text(language, '待验证', 'Unverified')
               const followup = runItemResult(item).codex_followup
+              const rawPaypalItemMode = String(
+                runItemResult(item).paypal_extraction_mode
+                  || runItemResult(item).extraction?.extraction_mode
+                  || '',
+              ).trim().toLowerCase()
+              const paypalItemMode = rawPaypalItemMode === 'global_rotation' || rawPaypalItemMode === 'stripe'
+                ? 'cs'
+                : rawPaypalItemMode
               const cachedCodex = codexByAccount[accountId]
               const cachedStatus = getCodexFollowupStatus(cachedCodex?.status).value
               const latestCodex = followup?.queued && followup?.task_id && ['not_run', 'skipped'].includes(cachedStatus)
@@ -3921,7 +4187,7 @@ function GenericResultsTable({ items, loading, language, moduleKey, entryMode, c
                   )}
                 >
                   <td className="px-4 py-3 font-mono text-[var(--text-muted)]"><span className="inline-flex items-center gap-2">{progressSelectable ? <span className={cn('h-2 w-2 rounded-full border', progressSelected ? 'border-[var(--accent)] bg-[var(--accent)]' : 'border-[var(--text-muted)]')} /> : null}{moduleKey === 'kakao' ? index + 1 : item.sequence || index + 1}</span></td>
-                  <td className="px-4 py-3"><div className="max-w-56 truncate font-medium text-[var(--text-primary)]">{item.email || item.account_email || item.subject || '-'}</div><div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{shortId(item.account_id || item.credential_input_id || id)}</div></td>
+                  <td className="px-4 py-3"><div className="max-w-56 truncate font-medium text-[var(--text-primary)]">{item.email || item.account_email || item.subject || '-'}</div>{moduleKey === 'paypal' && ['oaics', 'cs'].includes(paypalItemMode) ? <div className="mt-1"><Badge variant={paypalItemMode === 'oaics' ? 'success' : 'secondary'}>{paypalItemMode === 'oaics' ? text(language, 'OAI 提链', 'OAI extraction') : text(language, 'CS 提链', 'CS extraction')}</Badge></div> : null}<div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)]">{shortId(item.account_id || item.credential_input_id || id)}</div></td>
                   {moduleKey === 'kakao' ? <td className="px-4 py-3"><Badge variant={planLabel === 'Plus' ? 'success' : planLabel === 'Free' ? 'secondary' : 'warning'}>{planLabel}</Badge>{item.plan_checked_at ? <div className="mt-1 whitespace-nowrap text-[10px] text-[var(--text-muted)]">{formatTime(item.plan_checked_at)}</div> : null}</td> : null}
                   {moduleKey !== 'kakao' ? <td className="px-4 py-3"><Badge variant="secondary">{item.entry_mode || item.mode || '-'}</Badge></td> : null}
                   <td className="px-4 py-3 text-[var(--text-secondary)]">
@@ -4175,7 +4441,10 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       : ['upi', 'kakao', 'gopay', 'ideal', 'gcash', 'paypal'].includes(moduleKey) ? 'existing_accounts' : 'auto_register'
   })
   const [profile, setProfile] = useState<any>(null)
-  const [config, setConfig] = useState<Record<string, any>>(DEFAULT_CONFIG[moduleKey])
+  const [config, setConfig] = useState<Record<string, any>>({
+    ...DEFAULT_POST_REGISTRATION_CONFIG,
+    ...DEFAULT_CONFIG[moduleKey],
+  })
   const [saveState, setSaveState] = useState<SaveState>('loading')
   const lastSavedRef = useRef('')
   const [manualValue, setManualValue] = useState('')
@@ -4184,6 +4453,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const [selectedAccounts, setSelectedAccounts] = useState<Set<string>>(new Set())
   const [selectedMailboxes, setSelectedMailboxes] = useState<Map<string, MailboxPoolItem>>(new Map())
   const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [fingerprintConfigOpen, setFingerprintConfigOpen] = useState(false)
   const [run, setRun] = useState<any>(null)
   const [task, setTask] = useState<any>(null)
   const [runItems, setRunItems] = useState<any[]>([])
@@ -4209,9 +4479,8 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   const runTerminal = Boolean(task?.terminal || (runStatus && TERMINAL_RUN_STATUSES.has(runStatus)))
   const runId = String(run?.id || run?.run_id || '')
   const taskId = String(task?.id || task?.task_id || run?.task_id || '')
-  const isInventoryWorkbench = ['upi', 'kakao', 'gcash'].includes(moduleKey)
+  const isInventoryWorkbench = ['upi', 'kakao'].includes(moduleKey)
   const registrationDriver = String(config.registration_driver || 'headless').trim().toLowerCase()
-  const fingerprintRegistration = ['roxy', 'cloak'].includes(registrationDriver)
   const cloakFreeMode = registrationDriver === 'cloak' && !String(config.cloak_license_key || '').trim()
   const smartAccountRefill = Boolean(config.smart_account_refill ?? true)
   const accountScanLimit = Math.max(1, Number(config.account_scan_limit || 200))
@@ -4297,8 +4566,11 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     if (mode === 'manual_token' && selectedCredentials.size === 0) {
       errors.push(text(language, '尚未选择有效的手动凭证', 'No valid manual credential is selected'))
     }
+    if (mode === 'existing_accounts' && selectedAccounts.size === 0) {
+      errors.push(text(language, '请至少选择一个已有账号', 'Select at least one account'))
+    }
     return { ready: errors.length === 0, errors }
-  }, [config.gcash_checkout_proxy_pool, config.gcash_promotion_proxy_pool, language, mode, moduleKey, selectedCredentials.size])
+  }, [config.gcash_checkout_proxy_pool, config.gcash_promotion_proxy_pool, language, mode, moduleKey, selectedAccounts.size, selectedCredentials.size])
 
   const gopayReadiness = useMemo(() => {
     const errors: string[] = []
@@ -4323,10 +4595,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     if (moduleKey !== 'paypal') return { ready: true, errors }
 
     if (!String(config.paypal_main_proxy_pool || '').trim()) {
-      errors.push(text(language, 'PayPal 主代理池未配置', 'PayPal main proxy pool is not configured'))
-    }
-    if (!String(config.paypal_promotion_proxy_pool || '').trim()) {
-      errors.push(text(language, 'Promotion 跨区代理池未配置', 'Cross-region promotion proxy pool is not configured'))
+      errors.push(text(language, 'Checkout 代理池未配置', 'Checkout proxy pool is not configured'))
     }
     if (mode === 'manual_token' && selectedCredentials.size === 0) {
       errors.push(text(language, '尚未选择有效的手动凭证', 'No valid manual credential is selected'))
@@ -4335,7 +4604,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       errors.push(text(language, '请至少选择一个已有账号', 'Select at least one account'))
     }
     return { ready: errors.length === 0, errors }
-  }, [config.paypal_main_proxy_pool, config.paypal_promotion_proxy_pool, language, mode, moduleKey, paypalOaicsOnly, selectedAccounts.size, selectedCredentials.size])
+  }, [config.paypal_main_proxy_pool, language, mode, moduleKey, selectedAccounts.size, selectedCredentials.size])
   const startDisabled = starting
     || saveState === 'loading'
     || (moduleKey === 'upi' && !upiReadiness.ready)
@@ -4412,6 +4681,33 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     }
   }, [config, moduleKey, profile])
 
+  const saveProfilePatchAfterConflict = useCallback(async (patch: Record<string, any>) => {
+    let lastError: unknown = new Error('profile_revision_conflict')
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const latest = normalizeProfile(await apiFetch(`/workbenches/${moduleKey}/profile`))
+      const rebasedConfig = { ...(latest?.config || {}), ...patch }
+      try {
+        const response = await apiFetch(`/workbenches/${moduleKey}/profile`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            config: rebasedConfig,
+            expected_revision: Number(latest?.revision || 0),
+          }),
+        })
+        const next = normalizeProfile(response)
+        setProfile(next)
+        setConfig(next?.config || rebasedConfig)
+        lastSavedRef.current = JSON.stringify(next?.config || rebasedConfig)
+        setSaveState('saved')
+        return next
+      } catch (caught) {
+        lastError = caught
+        if (!isProfileRevisionConflict(caught)) throw caught
+      }
+    }
+    throw lastError
+  }, [moduleKey])
+
   const saveProxyPool = useCallback(async (key: string, value: string) => {
     const nextConfig = { ...config, [key]: value }
     setConfig(nextConfig)
@@ -4425,10 +4721,23 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       }))
       return true
     } catch (caught) {
-      setPageError(caught instanceof Error ? caught.message : String(caught))
+      let finalError = caught
+      if (isProfileRevisionConflict(caught)) {
+        try {
+          const savedProfile = await saveProfilePatchAfterConflict({ [key]: value })
+          setProxySavedAt((current) => ({
+            ...current,
+            [key]: String(savedProfile.updated_at || new Date().toISOString()),
+          }))
+          return true
+        } catch (retryError) {
+          finalError = retryError
+        }
+      }
+      setPageError(finalError instanceof Error ? finalError.message : String(finalError))
       return false
     }
-  }, [config, saveProfile])
+  }, [config, saveProfile, saveProfilePatchAfterConflict])
 
   const saveSettingsSection = useCallback(async (key: string, value: Record<string, any>) => {
     const nextConfig = { ...config, [key]: value }
@@ -4440,10 +4749,23 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       setProxySavedAt((current) => ({ ...current, [key]: String(savedProfile.updated_at || new Date().toISOString()) }))
       return true
     } catch (caught) {
-      setPageError(caught instanceof Error ? caught.message : String(caught))
+      let finalError = caught
+      if (isProfileRevisionConflict(caught)) {
+        try {
+          const savedProfile = await saveProfilePatchAfterConflict({ [key]: value })
+          setProxySavedAt((current) => ({
+            ...current,
+            [key]: String(savedProfile.updated_at || new Date().toISOString()),
+          }))
+          return true
+        } catch (retryError) {
+          finalError = retryError
+        }
+      }
+      setPageError(finalError instanceof Error ? finalError.message : String(finalError))
       return false
     }
-  }, [config, saveProfile])
+  }, [config, saveProfile, saveProfilePatchAfterConflict])
 
   const loadRun = useCallback(async (
     id: string,
@@ -4481,13 +4803,14 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
     ]).then(([profileResponse, activeResponse, poolResponse]) => {
       if (!alive) return
       const nextProfile = normalizeProfile(profileResponse)
-      const merged = { ...DEFAULT_CONFIG[moduleKey], ...(nextProfile?.config || {}) }
+      const merged = { ...DEFAULT_POST_REGISTRATION_CONFIG, ...DEFAULT_CONFIG[moduleKey], ...(nextProfile?.config || {}) }
       setProfile(nextProfile)
       setConfig(merged)
       if (poolResponse) setFoargePool(poolResponse)
       if (nextProfile?.updated_at) {
         setProxySavedAt({
           registration_proxy_pool: String(nextProfile.updated_at),
+          trial_proxy_pool: String(nextProfile.updated_at),
           upi_inout_proxy_pool: String(nextProfile.updated_at),
           upi_promotion_proxy_pool: String(nextProfile.updated_at),
           kakao_kr_proxy_pool: String(nextProfile.updated_at),
@@ -4593,7 +4916,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
       .then((response) => {
         const nextProfile = normalizeProfile(response)
         if (!nextProfile) return
-        const merged = { ...DEFAULT_CONFIG[moduleKey], ...(nextProfile.config || {}) }
+        const merged = { ...DEFAULT_POST_REGISTRATION_CONFIG, ...DEFAULT_CONFIG[moduleKey], ...(nextProfile.config || {}) }
         setProfile(nextProfile)
         setConfig(merged)
         lastSavedRef.current = JSON.stringify(merged)
@@ -4932,8 +5255,6 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
   }
 
   const paypalCountry = String(config.paypal_billing_country || 'JP').toUpperCase()
-  const paypalCountryOption = PAYPAL_BILLING_COUNTRIES.find(([code]) => code === paypalCountry) || PAYPAL_BILLING_COUNTRIES.find(([code]) => code === 'JP')!
-  const paypalCountryName = language === 'zh-CN' ? paypalCountryOption[1] : paypalCountryOption[2]
   const paypalCurrency = PAYPAL_COUNTRY_CURRENCIES[paypalCountry] || 'USD'
   const paypalDisplayedCountry = paypalOaicsOnly ? 'DE' : paypalCountry
   const paypalDisplayedCurrency = paypalOaicsOnly ? 'EUR' : paypalCurrency
@@ -5163,7 +5484,32 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                   </div>
                 ) : null}
                 {moduleKey === 'register' && String(config.registration_driver || 'headless') === 'roxy' ? (
-                  <div className="space-y-3 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 p-3">
+                  <>
+                    {!fingerprintConfigOpen ? (
+                      <button
+                        type="button"
+                        onClick={() => setFingerprintConfigOpen(true)}
+                        aria-expanded={false}
+                        className="flex w-full items-center gap-2 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 px-3 py-2 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        <Fingerprint className="h-4 w-4 text-[var(--accent)]" />
+                        <span className="font-semibold text-[var(--text-primary)]">{text(language, 'RoxyBrowser 连接配置', 'RoxyBrowser connection')}</span>
+                        <ChevronDown className="ml-auto h-4 w-4" />
+                      </button>
+                    ) : null}
+                    <div className={cn('space-y-3 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 p-3', !fingerprintConfigOpen && 'hidden')}>
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setFingerprintConfigOpen(false)}
+                          aria-expanded={true}
+                          aria-label={text(language, '收起 RoxyBrowser 配置', 'Collapse RoxyBrowser configuration')}
+                          title={text(language, '收起配置', 'Collapse configuration')}
+                          className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <ChevronDown className="h-4 w-4 rotate-180" />
+                        </button>
+                      </div>
                     <div className="flex items-start gap-2"><Fingerprint className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" /><div><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, 'RoxyBrowser 连接配置', 'RoxyBrowser connection')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, 'Token 留空时沿用旧项目运行目录中的 .env；建议保持“一号一环境”和完成后删除。', 'Leave the token empty to reuse the legacy runtime .env; keeping one profile per account and deleting it afterwards is recommended.')}</div></div></div>
                     <div className="grid gap-3 sm:grid-cols-2">
                       <div><FieldLabel>{text(language, 'Roxy API 地址', 'Roxy API address')}</FieldLabel><input value={String(config.roxy_api_base || '')} disabled={runActive} onChange={(event) => updateConfig('roxy_api_base', event.target.value)} placeholder="http://127.0.0.1:50000" className="control-surface" /></div>
@@ -5180,10 +5526,36 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       <Checkbox checked={Boolean(config.roxy_delete_profile_after_run ?? true)} disabled={runActive || !(config.roxy_one_profile_per_account ?? true)} onChange={(value) => updateConfig('roxy_delete_profile_after_run', value)} label={text(language, '完成后删除环境', 'Delete profile afterwards')} description={text(language, '注册结束后清理临时环境。', 'Clean up the temporary profile after registration.')} />
                       <Checkbox checked={Boolean(config.roxy_keep_browser_open)} disabled={runActive} onChange={(value) => updateConfig('roxy_keep_browser_open', value)} label={text(language, '保留浏览器窗口', 'Keep browser open')} description={text(language, '仅用于人工调试，批量注册建议关闭。', 'For manual debugging only; disable for batch registration.')} />
                     </div>
-                  </div>
+                    </div>
+                  </>
                 ) : null}
                 {moduleKey === 'register' && registrationDriver === 'cloak' ? (
-                  <div className="space-y-3 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 p-3">
+                  <>
+                    {!fingerprintConfigOpen ? (
+                      <button
+                        type="button"
+                        onClick={() => setFingerprintConfigOpen(true)}
+                        aria-expanded={false}
+                        className="flex w-full items-center gap-2 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 px-3 py-2 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                      >
+                        <ShieldCheck className="h-4 w-4 text-[var(--accent)]" />
+                        <span className="font-semibold text-[var(--text-primary)]">{text(language, 'CloakBrowser 随机指纹配置', 'CloakBrowser random fingerprint')}</span>
+                        <ChevronDown className="ml-auto h-4 w-4" />
+                      </button>
+                    ) : null}
+                    <div className={cn('space-y-3 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/40 p-3', !fingerprintConfigOpen && 'hidden')}>
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setFingerprintConfigOpen(false)}
+                          aria-expanded={true}
+                          aria-label={text(language, '收起 CloakBrowser 配置', 'Collapse CloakBrowser configuration')}
+                          title={text(language, '收起配置', 'Collapse configuration')}
+                          className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                        >
+                          <ChevronDown className="h-4 w-4 rotate-180" />
+                        </button>
+                      </div>
                     <div className="flex items-start gap-2"><ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" /><div><div className="text-xs font-semibold text-[var(--text-primary)]">{text(language, 'CloakBrowser 随机指纹配置', 'CloakBrowser random fingerprint')}</div><div className="mt-0.5 text-[11px] text-[var(--text-muted)]">{text(language, '随机指纹开启时会清空固定 Seed，让 CloakBrowser 每次启动生成新画像；原有省流无头和 Roxy 流程保持不变。', 'When random fingerprinting is enabled, the fixed seed is cleared so CloakBrowser generates a new profile on every launch; the existing headless and Roxy flows remain unchanged.')}</div></div></div>
                     <div className="grid gap-3 sm:grid-cols-2">
                       {!(config.cloak_random_fingerprint ?? true) ? <div><FieldLabel>{text(language, '固定指纹 Seed', 'Fixed fingerprint seed')}</FieldLabel><input value={String(config.cloak_fingerprint_seed || '')} disabled={runActive} onChange={(event) => updateConfig('cloak_fingerprint_seed', event.target.value)} placeholder="123456789" className="control-surface" /></div> : null}
@@ -5200,17 +5572,22 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       <Checkbox checked={Boolean(config.cloak_keep_browser_open)} disabled={runActive} onChange={(value) => updateConfig('cloak_keep_browser_open', value)} label={text(language, '保留浏览器窗口', 'Keep browser open')} description={text(language, '仅用于人工调试，批量注册建议关闭。', 'For manual debugging only; disable for batch registration.')} />
                     </div>
                   </div>
+                  </>
                 ) : null}
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div><FieldLabel>{selectedMailboxes.size ? text(language, '已选注册数量', 'Selected registration count') : text(language, '注册数量', 'Registration count')}</FieldLabel><input type="number" min="1" max="1000" value={selectedMailboxes.size || config.count || 1} disabled={runActive || selectedMailboxes.size > 0} onChange={(event) => updateConfig('count', Number(event.target.value))} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, '并发数', 'Concurrency')}</FieldLabel><input type="number" min="1" max={cloakFreeMode ? 1 : 10} value={cloakFreeMode ? 1 : config.concurrency || 1} disabled={runActive || cloakFreeMode} onChange={(event) => updateConfig('concurrency', Number(event.target.value))} className="control-surface" />{cloakFreeMode ? <div className="mt-1 text-[10px] leading-4 text-[var(--text-muted)]">{text(language, '未填写 Pro License 时按 Cloak 免费版限制串行运行，账号数量不受影响。', 'Without a Pro license, Cloak runs serially; the account count is unchanged.')}</div> : null}</div>
                 </div>
                 <div className="grid gap-2 sm:grid-cols-3">
-                  <Checkbox checked={Boolean(config.low_traffic)} disabled={runActive || fingerprintRegistration} onChange={(value) => updateConfig('low_traffic', value)} label={text(language, '省流模式', 'Low traffic')} description={registrationDriver === 'roxy' ? text(language, '仅适用于省流无头注册。', 'Available only for low-traffic headless registration.') : registrationDriver === 'cloak' ? text(language, 'Cloak 使用自身网络与指纹环境，不启用省流拦截。', 'Cloak uses its own network and fingerprint environment without low-traffic interception.') : text(language, '拦截非必要图片、字体和遥测。', 'Block nonessential images, fonts, and telemetry.')} />
-                  <Checkbox checked={Boolean(config.static_cache)} disabled={runActive || fingerprintRegistration} onChange={(value) => updateConfig('static_cache', value)} label={text(language, '共享 JS/CSS 缓存', 'Shared JS/CSS cache')} description={registrationDriver === 'roxy' ? text(language, 'Roxy 环境不使用工作台静态缓存。', 'Roxy profiles do not use the workbench static cache.') : registrationDriver === 'cloak' ? text(language, 'Cloak 每个账号使用独立临时持久化画像，不复用工作台静态缓存。', 'Cloak uses a separate temporary persistent profile per account and does not reuse the workbench cache.') : text(language, '跨任务复用公开 JS/CSS；不共享 Cookie、登录态或指纹上下文。', 'Reuse public JS/CSS across tasks; never share cookies, sessions, or fingerprint context.')} />
+                  <Checkbox checked={Boolean(config.low_traffic)} disabled={runActive || registrationDriver === 'cloak'} onChange={(value) => updateConfig('low_traffic', value)} label={text(language, '省流模式', 'Low traffic')} description={registrationDriver === 'roxy' ? text(language, '拦截遥测及非必要图片、字体和媒体，并跨独立环境复用公开 HTTP 缓存；不共享 Cookie 或登录态，安全验证资源保持放行。', 'Block telemetry and nonessential assets and reuse a public HTTP cache across isolated profiles; cookies and sessions stay isolated, and security challenges remain allowed.') : registrationDriver === 'cloak' ? text(language, 'Cloak 使用自身网络与指纹环境，不启用省流拦截。', 'Cloak uses its own network and fingerprint environment without low-traffic interception.') : text(language, '拦截非必要图片、字体和遥测。', 'Block nonessential images, fonts, and telemetry.')} />
+                  <Checkbox checked={Boolean(config.static_cache)} disabled={runActive || registrationDriver === 'cloak'} onChange={(value) => updateConfig('static_cache', value)} label={text(language, '共享 JS/CSS 缓存', 'Shared JS/CSS cache')} description={registrationDriver === 'roxy' ? text(language, '仅复用公开 JS/CSS；不共享 Cookie、登录态或每个账号的随机指纹。', 'Reuse public JS/CSS only; cookies, sessions, and each account fingerprint remain isolated.') : registrationDriver === 'cloak' ? text(language, 'Cloak 每个账号使用独立临时持久化画像，不复用工作台静态缓存。', 'Cloak uses a separate temporary persistent profile per account and does not reuse the workbench cache.') : text(language, '跨任务复用公开 JS/CSS；不共享 Cookie、登录态或指纹上下文。', 'Reuse public JS/CSS across tasks; never share cookies, sessions, or fingerprint context.')} />
                   <Checkbox checked={registrationDriver === 'cloak' ? Boolean(config.cloak_headless) : Boolean(config.headless)} disabled={runActive} onChange={(value) => updateConfig(registrationDriver === 'cloak' ? 'cloak_headless' : 'headless', value)} label={registrationDriver === 'roxy' ? text(language, 'Roxy 无头启动', 'Open Roxy headless') : registrationDriver === 'cloak' ? text(language, 'Cloak 无头启动', 'Open Cloak headless') : text(language, '无头浏览器', 'Headless')} description={registrationDriver === 'roxy' ? text(language, '由 Roxy /browser/open 的 headless 参数控制。', 'Controls the headless flag sent to Roxy /browser/open.') : registrationDriver === 'cloak' ? text(language, '控制 CloakBrowser 后台运行；默认关闭以便观察首次运行和依赖下载。', 'Run CloakBrowser in the background; disabled by default so the first run and dependency download remain visible.') : text(language, '后台运行；每个账号独立启动浏览器和上下文。', 'Run in background with a fresh browser and context per account.')} />
                 </div>
-                <div className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-input)]">
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <Checkbox checked={Boolean(config.post_registration_trial_check)} disabled={runActive} onChange={(value) => updateConfig('post_registration_trial_check', value)} label={text(language, '注册后检测试用资格', 'Check trial eligibility after registration')} description={text(language, '可选。开启后才会验证套餐和 Free 试用优惠。', 'Optional. Verify the plan and Free trial offers only when enabled.')} />
+                  <Checkbox checked={Boolean(config.post_registration_oai_chain_audit)} disabled={runActive} onChange={(value) => updateConfig('post_registration_oai_chain_audit', value)} label={text(language, '注册后检测 OAI 链接', 'Audit OAI link after registration')} description={text(language, '可选。开启后会为新账号提交 OAI / CS 链接格式检测任务。', 'Optional. Queue an OAI / CS link-format audit for each new account.')} />
+                </div>
+<div className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-input)]">
                   <CompactProxyPoolRow
                     label={text(language, '自动注册代理', 'Registration proxy')}
                     description={text(language, '仅用于自动注册和账号准备', 'Used for automatic registration and account preparation')}
@@ -5223,6 +5600,18 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                     testKind="registration"
                     onSave={(value) => saveProxyPool('registration_proxy_pool', value)}
                   />
+                  {config.post_registration_trial_check ? <CompactProxyPoolRow
+                    label={text(language, '试用检测代理（日本）', 'Trial check proxy (Japan)')}
+                    description={text(language, '注册后检测 Free 试用优惠；留空时回退注册代理', 'Checks Free trial offers after registration; falls back to the registration proxy when empty')}
+                    routeLabel={text(language, '日本出口 → 套餐与优惠资格检测', 'Japan exit → plan and trial eligibility')}
+                    value={String(config.trial_proxy_pool || '')}
+                    savedAt={proxySavedAt.trial_proxy_pool || profile?.updated_at}
+                    disabled={runActive}
+                    placeholder="http://user-region-JP-session-id:pass@host:port"
+                    language={language}
+                    testKind="registration"
+                    onSave={(value) => saveProxyPool('trial_proxy_pool', value)}
+                  /> : null}
                 </div>
               </div>
             ) : mode === 'existing_accounts' ? (
@@ -5385,37 +5774,25 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                       language={language}
                     />
                     <CompactProxyPoolRow
-                      label={paypalOaicsOnly ? text(language, '巴西 BR 全程代理池', 'Brazil BR end-to-end proxy pool') : text(language, `${paypalCountryName} ${paypalCountry} 主代理池`, `${paypalCountryName} ${paypalCountry} main proxy pool`)}
-                      description={paypalOaicsOnly ? text(language, '同一尝试全程复用一个 BR 出口', 'Reuse one BR exit for the complete attempt') : text(language, '同一次尝试内固定复用，贯穿 Checkout、Stripe init/tax、PayPal confirm、OpenAI approve 与最终解析', 'Held sticky within an attempt and reused for checkout, Stripe init/tax, PayPal confirm, OpenAI approve, and final resolution')}
-                      routeLabel={paypalOaicsOnly ? 'BR Checkout / Promotion / Sentinel / Confirm / PayPal' : `${paypalCountry} Checkout / Stripe / Confirm / Approve / Resolve`}
+                      label={text(language, 'Checkout 代理池', 'Checkout proxy pool')}
+                      description={text(language, 'OAI 和 CS 均从此池取一个代理，并在 Checkout、更新、Stripe、PayPal 确认、Approve 和最终解析全程复用', 'OAI and CS each take one proxy from this pool and reuse it for checkout, update, Stripe, PayPal confirmation, approval, and final resolution')}
+                      routeLabel="Checkout / Update / Stripe / Confirm / Approve / Resolve"
                       value={String(config.paypal_main_proxy_pool || '')}
                       savedAt={proxySavedAt.paypal_main_proxy_pool || profile?.updated_at}
                       disabled={runActive}
-                      placeholder={`http://user-region-${paypalOaicsOnly ? 'BR' : paypalCountry}-session-id:pass@host:10000`}
+                      placeholder="http://user-region-XX-session-id:pass@host:10000"
                       language={language}
                       testKind={paypalMode === 'oaics' ? 'paypal_oaics_main' : paypalMode === 'auto' ? 'paypal_auto_main' : 'paypal_main'}
                       onSave={(value) => saveProxyPool('paypal_main_proxy_pool', value)}
                     />
-                    <CompactProxyPoolRow
-                      label={text(language, '优惠代理池', 'Promotion proxy pool')}
-                      description={text(language, '仅用于 checkout/update Promotion 到 0；源码内依次尝试 standard、page-route、full-profile、custom-ui 四种回退', 'Used only for checkout/update promotion to zero, with standard, page-route, full-profile, and custom-ui fallbacks from the source')}
-                      routeLabel="Promotion"
-                      value={String(config.paypal_promotion_proxy_pool || '')}
-                      savedAt={proxySavedAt.paypal_promotion_proxy_pool || profile?.updated_at}
-                      disabled={runActive}
-                      placeholder="http://user-region-TR-session-id:pass@host:10000"
-                      language={language}
-                      testKind="paypal_promotion"
-                      onSave={(value) => saveProxyPool('paypal_promotion_proxy_pool', value)}
-                    />
+                    <UpiServiceDialogRow kind="codex" value={config.codex_followup || {}} savedAt={proxySavedAt.codex_followup || profile?.updated_at} disabled={runActive} language={language} onSave={(value) => saveSettingsSection('codex_followup', value)} />
                     <div className="border-t border-[var(--border)] px-3 py-2.5 text-xs text-[var(--text-secondary)]">
                       <div className="flex flex-wrap items-center gap-2">
                         <Route className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        <span className="font-semibold text-[var(--text-primary)]">{paypalOaicsOnly ? text(language, 'OAI 九步路由', 'OAI nine-step route') : text(language, '轮转路由', 'Rotation route')}</span>
-                        <Badge variant="secondary">{paypalOaicsOnly ? 'BR End-to-end' : `${paypalCountry} Checkout`}</Badge>
-                        {!paypalOaicsOnly ? <><span>→</span><Badge variant="secondary">Promotion</Badge><span>→</span><Badge variant="secondary">{paypalCountry} Stripe / Approve</Badge></> : null}
+                        <span className="font-semibold text-[var(--text-primary)]">{paypalOaicsOnly ? text(language, 'OAI 九步路由', 'OAI nine-step route') : paypalMode === 'cs' ? text(language, 'CS 提链路由', 'CS extraction route') : text(language, '自动 OAI / CS 路由', 'Automatic OAI / CS route')}</span>
+                        <Badge variant="secondary">Checkout End-to-end</Badge>
                         <Badge variant="success">{paypalDisplayedCountry} / {paypalDisplayedCurrency}</Badge>
-                        <Badge variant="default">{paypalOaicsOnly ? 'BA' : 'BA / PM'}</Badge>
+                        <Badge variant="default">BA</Badge>
                       </div>
                     </div>
                   </>
@@ -5457,12 +5834,12 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
                 {['paypal'].includes(moduleKey) ? <>
                 {moduleKey === 'kakao' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="100" value={config.kakao_max_attempts || 5} disabled={runActive} onChange={(event) => updateConfig('kakao_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '候选预检并发', 'Preflight workers')}</FieldLabel><input type="number" min="1" max="8" value={config.kakao_preflight_workers || 3} disabled={runActive} onChange={(event) => updateConfig('kakao_preflight_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 并发出口', 'Approve workers')}</FieldLabel><input type="number" min="1" max="12" value={config.kakao_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('kakao_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Nicepay 轮询秒数', 'Nicepay poll seconds')}</FieldLabel><input type="number" min="15" max="300" value={config.kakao_poll_timeout || 45} disabled={runActive} onChange={(event) => updateConfig('kakao_poll_timeout', Number(event.target.value))} className="control-surface" /></div></> : moduleKey === 'ideal' ? <><div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="10" value={config.ideal_max_attempts || 3} disabled={runActive} onChange={(event) => updateConfig('ideal_max_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '单次提链超时（秒）', 'Extract timeout (s)')}</FieldLabel><input type="number" min="60" max="900" value={config.ideal_timeout || 240} disabled={runActive} onChange={(event) => updateConfig('ideal_timeout', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 出口数量', 'Approve exits')}</FieldLabel><input type="number" min="1" max="16" value={config.ideal_approve_workers || 6} disabled={runActive} onChange={(event) => updateConfig('ideal_approve_workers', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Approve 尝试数量', 'Approve attempts')}</FieldLabel><input type="number" min="1" max="32" value={config.ideal_approve_attempts || 8} disabled={runActive} onChange={(event) => updateConfig('ideal_approve_attempts', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, 'Stripe 物化轮询秒数', 'Stripe materialization poll seconds')}</FieldLabel><input type="number" min="1" max="300" value={config.ideal_poll_seconds || 40} disabled={runActive} onChange={(event) => updateConfig('ideal_poll_seconds', Number(event.target.value))} className="control-surface" /></div><div><FieldLabel>{text(language, '外层出口代理', 'Outer proxy')}</FieldLabel><input type="text" value={config.ideal_outer_proxy || 'auto'} disabled={runActive} onChange={(event) => updateConfig('ideal_outer_proxy', event.target.value)} placeholder="auto / direct / http://127.0.0.1:7890" className="control-surface" /></div><div><FieldLabel>{text(language, 'VN 无优惠尝试', 'VN no-discount attempts')}</FieldLabel><input type="number" value={2} readOnly className="control-surface opacity-75" /></div></> : moduleKey === 'paypal' ? <>
                   <div><FieldLabel>{text(language, '单账号完整链路尝试', 'Full-chain attempts')}</FieldLabel><input type="number" min="1" max="500" value={config.paypal_max_attempts || 100} disabled={runActive} onChange={(event) => updateConfig('paypal_max_attempts', Number(event.target.value))} className="control-surface" /></div>
-                  <div><FieldLabel>{text(language, '账单国家', 'Billing country')}</FieldLabel>{paypalOaicsOnly ? <input type="text" value="DE · Germany" readOnly className="control-surface opacity-75" /> : <select value={paypalCountry} disabled={runActive} onChange={(event) => updateConfig('paypal_billing_country', event.target.value)} className="control-surface">{PAYPAL_BILLING_COUNTRIES.map(([code, zh, en]) => <option key={code} value={code}>{code} · {text(language, zh, en)}</option>)}</select>}</div>
+                  <div><FieldLabel>{text(language, '账单国家', 'Billing country')}</FieldLabel><select value={paypalCountry} disabled={runActive} onChange={(event) => updateConfig('paypal_billing_country', event.target.value)} className="control-surface">{PAYPAL_BILLING_COUNTRIES.map(([code, zh, en]) => <option key={code} value={code}>{code} · {text(language, zh, en)}</option>)}</select></div>
                   {!paypalOaicsOnly ? <div><FieldLabel>{text(language, '支付页语言', 'Payment locale')}</FieldLabel><select value={String(config.paypal_payment_locale || 'en')} disabled={runActive} onChange={(event) => updateConfig('paypal_payment_locale', event.target.value)} className="control-surface">{PAYPAL_PAYMENT_LOCALES.map(([value, label]) => <option key={value} value={value}>{label} · {value}</option>)}</select></div> : null}
                   <div><FieldLabel>{text(language, '账单币种', 'Billing currency')}</FieldLabel><input type="text" value={paypalDisplayedCurrency} readOnly className="control-surface opacity-75" /></div>
                   <div><FieldLabel>{text(language, '付款邮箱（可选）', 'Billing email (optional)')}</FieldLabel><input type="email" value={String(config.paypal_billing_email || '')} disabled={runActive} onChange={(event) => updateConfig('paypal_billing_email', event.target.value)} placeholder={text(language, '留空则每次随机生成', 'Randomly generated when empty')} className="control-surface" /></div>
                   <div><FieldLabel>{text(language, 'ChatGPT Cookie（可选）', 'ChatGPT cookie (optional)')}</FieldLabel><input type="password" value={String(config.paypal_chatgpt_cookie || '')} disabled={runActive} onChange={(event) => updateConfig('paypal_chatgpt_cookie', event.target.value)} placeholder={text(language, 'Access Token approve 受限时使用', 'Used when access-token approve is restricted')} className="control-surface" /></div>
-                  <div className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-[11px] leading-5 text-[var(--text-muted)]">{paypalOaicsOnly ? text(language, 'OAI 九步模式固定使用 BR 全程出口和 DE/EUR 账单，结果只接受严格 PayPal BA 链接。', 'OAI nine-step mode uses a BR exit end to end with DE/EUR billing and accepts only a strict PayPal BA link.') : text(language, `账单国家由此处直接指定，不读取代理地区。每次尝试从 ${paypalCountry} 资料池随机生成完整账单并全程复用；GB 保留源码的 PayPal 早期可用性门控，其他国家使用显式 PayPal PaymentMethod 回退。`, `Billing country is selected here rather than inferred from the proxy. Each attempt generates one ${paypalCountry} billing profile and reuses it throughout. GB keeps the source's early PayPal availability gate; other countries use the explicit PayPal PaymentMethod fallback.`)}</div>
+                  <div className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-[11px] leading-5 text-[var(--text-muted)]">{text(language, `自动模式按每个账号的检测结果分别选择 OAI 或 CS。两种提链都只使用 Checkout 代理池中的一个代理，并在整条链路中保持不变。账单国家 ${paypalDisplayedCountry} 与代理出口国家相互独立。`, `Automatic mode selects OAI or CS separately for each account. Both flows use one proxy from the Checkout pool and keep it unchanged throughout the complete chain. Billing country ${paypalDisplayedCountry} is independent of the proxy exit country.`)}</div>
                 </> : null}
                 </> : null}
                 <div className="sm:col-span-2 rounded-lg border border-[var(--border)] bg-[var(--bg-input)] px-3 py-2 text-[11px] text-[var(--text-muted)]">
@@ -5641,7 +6018,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
         ? <RegistrationBatchAccounts items={progressItems} loading={resultsLoading} language={language} runId={runId} stages={stages} selectedItemId={selectedProgressItemId} onSelectItem={selectProgressItem} />
         : <ResultsTable items={runItems} loading={resultsLoading} language={language} moduleKey={moduleKey} entryMode={runEntryMode} currentRunId={runId} selectedItemId={selectedProgressItemId} paymentEnabled={['upi', 'kakao'].includes(moduleKey) ? paymentEnabledForRun : undefined} codexEnabled={['upi', 'kakao', 'gcash'].includes(moduleKey) ? codexEnabledForRun : undefined} onSelectItem={selectProgressItem} onCodexStatusesChange={['upi', 'kakao', 'gcash'].includes(moduleKey) ? setUpiCodexByAccount : undefined} onHistoryChanged={['upi', 'kakao', 'gcash'].includes(moduleKey) && runId ? () => loadResults(runId) : undefined} onRunCreated={['upi', 'kakao'].includes(moduleKey) ? adoptCreatedRun : undefined} selectedAccountIds={['kakao', 'gcash', 'gopay'].includes(moduleKey) ? selectedAccounts : undefined} onSelectedAccountIdsChange={['kakao', 'gcash', 'gopay'].includes(moduleKey) ? setSelectedAccounts : undefined} selectionDisabled={runActive} />}
 
-      {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' || moduleKey === 'gcash' || (moduleKey === 'gopay' && mode !== 'existing_accounts') ? null : (
+      {moduleKey === 'register' || moduleKey === 'upi' || moduleKey === 'kakao' || (moduleKey === 'gopay' && mode !== 'existing_accounts') ? null : (
         <Card className="overflow-hidden p-0">
           <div className="flex flex-wrap items-center gap-3 border-b border-[var(--border)] px-4 py-3">
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)]"><Users className="h-4 w-4" /></span>
@@ -5662,7 +6039,7 @@ export default function Workbench({ moduleKey }: WorkbenchProps) {
               showSort={['pix', 'ideal', 'gcash', 'paypal', 'gopay'].includes(moduleKey)}
               activityModule={moduleKey}
               showOaiChainAudit={moduleKey === 'paypal'}
-              allowCodexFollowup={moduleKey === 'paypal'}
+              allowCodexFollowup={['paypal', 'gcash'].includes(moduleKey)}
               codexFollowup={config.codex_followup || {}}
             />
           </div>

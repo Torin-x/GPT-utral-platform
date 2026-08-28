@@ -28,6 +28,8 @@ PERSISTED_ACTION_DATA_KEYS = {
     "client_id",
     "client_secret",
     "workspace_id",
+    "expires_at",
+    "expiresAt",
     "accessToken",
     "refreshToken",
     "sessionToken",
@@ -37,8 +39,12 @@ PERSISTED_ACTION_DATA_KEYS = {
     "workspaceId",
     "account_id",
     "accountId",
+    "chatgpt_account_id",
+    "chatgptAccountId",
     "org_id",
     "orgId",
+    "expired",
+    "expires",
     "auth_token",
     "authToken",
 }
@@ -333,6 +339,15 @@ class PlatformRuntime:
                 if credential_updates:
                     needs_save = True
                 if needs_save:
+                    refreshed_account_id = str(
+                        data.get("account_id")
+                        or data.get("accountId")
+                        or data.get("chatgpt_account_id")
+                        or data.get("chatgptAccountId")
+                        or ""
+                    ).strip()
+                    if refreshed_account_id:
+                        model.user_id = refreshed_account_id
                     model.updated_at = datetime.now(timezone.utc)
                     patch_account_graph(
                         session,

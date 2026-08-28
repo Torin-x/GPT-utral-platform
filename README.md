@@ -5,10 +5,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/asz798838958/aBaiAutoplus/stargazers"><img src="https://img.shields.io/github/stars/asz798838958/aBaiAutoplus?style=for-the-badge&logo=github&color=FFB003" alt="Stars" /></a>
-  <a href="https://github.com/asz798838958/aBaiAutoplus/network/members"><img src="https://img.shields.io/github/forks/asz798838958/aBaiAutoplus?style=for-the-badge&logo=github&color=blue" alt="Forks" /></a>
-  <a href="https://github.com/asz798838958/aBaiAutoplus/releases"><img src="https://img.shields.io/github/v/release/asz798838958/aBaiAutoplus?style=for-the-badge&logo=github&color=green" alt="Release" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/asz798838958/aBaiAutoplus?style=for-the-badge&color=orange" alt="License" /></a>
+  <a href="https://github.com/Torin-x/GPT-utral-platform/stargazers"><img src="https://img.shields.io/github/stars/Torin-x/GPT-utral-platform?style=for-the-badge&logo=github&color=FFB003" alt="Stars" /></a>
+  <a href="https://github.com/Torin-x/GPT-utral-platform/network/members"><img src="https://img.shields.io/github/forks/Torin-x/GPT-utral-platform?style=for-the-badge&logo=github&color=blue" alt="Forks" /></a>
+  <a href="https://github.com/Torin-x/GPT-utral-platform/releases"><img src="https://img.shields.io/github/v/release/Torin-x/GPT-utral-platform?style=for-the-badge&logo=github&color=green" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Torin-x/GPT-utral-platform?style=for-the-badge&color=orange" alt="License" /></a>
 </p>
 
 <p align="center">
@@ -16,9 +16,9 @@
   <b>协议 / 浏览器双模式 · PayPal浏览器注册+内置 GoPay 协议付款 ChatGPT Plus · Mac / Windows 桌面版一键启动</b>
 </p>
 
-> ⚠️ **免责声明**：本项目仅供学习和研究使用，不得用于任何商业用途，也不得用于违反目标平台服务条款（ToS）的行为。使用本项目所产生的一切后果由使用者自行承担。
+> ⚠️ **免责声明**：使用本项目之前，请先阅读 [免责声明](DISCLAIMER.md)。本项目不代表任何目标平台，也不保证第三方服务持续可用；使用者须自行确认用途、授权和合规性。
 
-> 🙏 **致谢**：本项目基于 [`lxf746/any-auto-register`](https://github.com/lxf746/any-auto-register) 二次开发，在其插件化注册框架之上扩展了 **GoPay 协议付款 ChatGPT Plus** 等能力。感谢原作者的开源工作。本仓库与上游各自独立维护。
+> 🙏 **来源与致谢**：本项目基于 [`lxf746/any-auto-register`](https://github.com/lxf746/any-auto-register) 二次开发，沿用其插件化注册框架并扩展多平台工作台、账号生命周期管理及支付流程等能力。仓库中还包含来自 [`myfanhua/turb-gpt-free-register`](https://github.com/myfanhua/turb-gpt-free-register) 的独立组件，具体版权和许可信息以对应目录中的说明为准。本仓库与上述上游项目独立维护。
 
 多平台账号自动注册与管理系统，支持插件化扩展，内置 Web UI 与桌面客户端。
 
@@ -45,11 +45,12 @@
 - [安全说明](#安全说明)
 - [常见问题](#常见问题)
 - [参与贡献](#参与贡献)
-- [License](#license)
+- [来源与许可证](#来源与许可证)
+- [免责声明](DISCLAIMER.md)
 
 ## 相比上游的新增能力
 
-本项目在 [`any-auto-register`](https://github.com/lxf746/any-auto-register) 基础上重点扩展：
+本项目在 [`lxf746/any-auto-register`](https://github.com/lxf746/any-auto-register) 基础上重点扩展：
 
 | 新增能力                       | 说明                                                                          |
 | ------------------------------ | ----------------------------------------------------------------------------- |
@@ -60,6 +61,13 @@
 | 🌐 **C 端 / 管理端独立 API**   | `customer_portal_api/` 提供可独立部署的多租户门户后端                          |
 
 > 其余平台注册、邮箱 / 验证码 / 代理 provider、生命周期管理、成功率仪表盘等能力沿用并兼容上游框架。
+
+### 上游与二次开发边界
+
+- **主要上游**：[`lxf746/any-auto-register`](https://github.com/lxf746/any-auto-register)，本项目在其插件注册、邮箱/验证码/代理 provider 和账号管理框架上进行二次开发。
+- **本项目新增**：多平台 Workbench、GoPay/PayPal 等支付工作流、C 端门户 API、前端管理界面、桌面端打包以及与 Any2API 的联动。
+- **独立组件**：`vendor/turb_gpt_free_register/` 中的代码来自 [`myfanhua/turb-gpt-free-register`](https://github.com/myfanhua/turb-gpt-free-register)，来源提交记录见 [`SOURCE_COMMIT`](vendor/turb_gpt_free_register/SOURCE_COMMIT)，其许可证与 NOTICE 以该目录文件为准。
+- **维护关系**：本仓库不是上游项目的官方发行版；上游更新不会自动同步，问题请分别向对应仓库反馈。
 
 ## 功能特性
 
@@ -96,13 +104,7 @@
 
 > 各平台实际支持的执行器以插件 `supported_executors` 声明为准，可在 Web UI「平台能力」页查看与覆盖。
 
-## 界面预览
 
-> 📸 _截图将随版本迭代持续更新。_
-
-### QQ群交流
-点击链接加入群聊【GPT PLUS交流群aBaiAutoplus】：https://qm.qq.com/q/MfuBG14aI
-![gopay注册生成gptplus](assets/screenshots/QQ群交流.jpg)
 
 ### gopay注册生成gptplus
 
@@ -144,7 +146,7 @@
 
 ```bash
 # 克隆项目
-git clone https://github.com/asz798838958/aBaiAutoplus.git
+git clone https://github.com/Torin-x/GPT-utral-platform.git
 cd aBaiAutoplus
 
 # 创建虚拟环境
@@ -165,7 +167,7 @@ cd ..
 
 ```bat
 :: 克隆项目
-git clone https://github.com/asz798838958/aBaiAutoplus.git
+git clone https://github.com/Torin-x/GPT-utral-platform.git
 cd aBaiAutoplus
 
 :: 创建虚拟环境
@@ -240,8 +242,8 @@ npm run dev
 
 | 平台                              | 下载                                                                                |
 | --------------------------------- | ----------------------------------------------------------------------------------- |
-| 🍎 macOS（Intel / Apple Silicon） | [前往 Releases 下载 `.dmg`](https://github.com/asz798838958/aBaiAutoplus/releases/latest) |
-| 🪟 Windows                        | [前往 Releases 下载 `.exe`](https://github.com/asz798838958/aBaiAutoplus/releases/latest) |
+| 🍎 macOS（Intel / Apple Silicon） | [前往 Releases 下载 `.dmg`](https://github.com/Torin-x/GPT-utral-platform/releases/latest) |
+| 🪟 Windows                        | [前往 Releases 下载 `.exe`](https://github.com/Torin-x/GPT-utral-platform/releases/latest) |
 
 桌面客户端基于 Electron 打包，内置完整的 Python 后端 + React 前端，开箱即用。每次发布新版本（`v*` tag）会自动构建并发布到 Releases。
 
@@ -252,7 +254,7 @@ npm run dev
 ### 从源码构建
 
 ```bash
-git clone https://github.com/asz798838958/aBaiAutoplus.git
+git clone https://github.com/Torin-x/GPT-utral-platform.git
 cd aBaiAutoplus
 docker compose up -d --build
 ```
@@ -656,8 +658,8 @@ ChatGPT 注册 / 生成支付链接 / PayPal 自动结账全程都支持把浏�
 
 提交规范建议使用 [Conventional Commits](https://www.conventionalcommits.org/)：`feat:` / `fix:` / `docs:` / `refactor:` / `test:`。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## License
+## 来源与许可证
 
-本项目采用 [AGPL-3.0](LICENSE) 许可证。个人学习和研究可自由使用；商业使用需遵守 AGPL-3.0 条款（衍生作品须开源）。
+本项目原创及修改部分采用 [GNU AGPL-3.0](LICENSE) 许可证。AGPL-3.0 不禁止商业使用，但商业分发、提供网络服务或发布衍生作品时必须遵守其源代码提供、版权声明和许可证通知等义务。
 
-本项目基于 [`lxf746/any-auto-register`](https://github.com/lxf746/any-auto-register)（同样为 AGPL-3.0）二次开发，衍生代码遵循相同许可证。
+本项目基于 [`lxf746/any-auto-register`](https://github.com/lxf746/any-auto-register)（AGPL-3.0）二次开发；第三方组件的许可优先适用其各自的许可证和 NOTICE 文件。详见 [免责声明](DISCLAIMER.md) 与 [安全策略](SECURITY.md)。

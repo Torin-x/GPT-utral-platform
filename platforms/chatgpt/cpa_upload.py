@@ -151,9 +151,42 @@ def generate_token_json(account) -> dict:
         except Exception as e:
             logger.error(f"[CPA] /backend-api/me 失败: {e}")
 
-    # 4) fallback: session_token 刷新拿新 access_token
+    # 4) Refresh Token 优先，失败后再回退 Session Token。
     if not account_id:
-        if session_token:
+        if refresh_token:
+            logger.info("[CPA] 尝试 OAuth refresh_token 刷新获取 account_id")
+            try:
+                from platforms.chatgpt.token_refresh import TokenRefreshManager
+
+                client_id = str(getattr(account, "client_id", "") or "").strip()
+                refresh = TokenRefreshManager().refresh_by_oauth_token(
+                    refresh_token=refresh_token,
+                    client_id=client_id or None,
+                )
+                if refresh.success and refresh.access_token:
+                    access_token = refresh.access_token
+                    refresh_token = refresh.refresh_token or refresh_token
+                    id_token = refresh.id_token or access_token
+                    payload = _decode_jwt_payload(access_token)
+                    auth_info = payload.get("https://api.openai.com/auth", {})
+                    account_id = refresh.account_id or auth_info.get("chatgpt_account_id", "")
+                    if account_id:
+                        logger.info(f"[CPA] OAuth refresh_token 刷新成功: {account_id}")
+                        exp2 = payload.get("exp")
+                        if isinstance(exp2, int) and exp2 > 0:
+                            expired_str = datetime.fromtimestamp(
+                                exp2,
+                                tz=CPA_TIMEZONE,
+                            ).strftime("%Y-%m-%dT%H:%M:%S+08:00")
+                else:
+                    logger.warning(
+                        "[CPA] OAuth refresh_token 刷新失败: %s",
+                        refresh.error_message,
+                    )
+            except Exception as e:
+                logger.error(f"[CPA] OAuth refresh_token 刷新异常: {e}")
+
+        if not account_id and session_token:
             logger.info("[CPA] 尝试 session_token 刷新获取 account_id")
             try:
                 s = cffi_requests.Session(impersonate="chrome120")
@@ -171,6 +204,7 @@ def generate_token_json(account) -> dict:
                         account_id = ai2.get("chatgpt_account_id", "")
                         if account_id:
                             access_token = new_at  # 用新 token
+                            id_token = new_at
                             logger.info(f"[CPA] session 刷新成功: {account_id}")
                             exp2 = p2.get("exp")
                             if isinstance(exp2, int) and exp2 > 0:
@@ -183,12 +217,46 @@ def generate_token_json(account) -> dict:
     if not account_id:
         logger.warning("[CPA] ⚠️ account_id 最终为空! CPA 上传将失败")
 
+    # Direct CPA callers may bypass the shared export normalizer. Keep an
+    # older or opaque stored ID token from being paired with a newer access token.
+    if access_token:
+        access_payload = _decode_jwt_payload(access_token)
+        id_payload = _decode_jwt_payload(id_token)
+        if not id_token or not id_payload:
+            id_token = access_token
+        else:
+            access_auth = access_payload.get("https://api.openai.com/auth", {})
+            id_auth = id_payload.get("https://api.openai.com/auth", {})
+            access_account_id = access_auth.get("chatgpt_account_id") if isinstance(access_auth, dict) else ""
+            id_account_id = id_auth.get("chatgpt_account_id") if isinstance(id_auth, dict) else ""
+            access_iat = access_payload.get("iat")
+            id_iat = id_payload.get("iat")
+            if (
+                (access_account_id and id_account_id and access_account_id != id_account_id)
+                or (
+                    isinstance(access_iat, int)
+                    and isinstance(id_iat, int)
+                    and id_iat < access_iat
+                )
+            ):
+                id_token = access_token
+
+    access_payload = _decode_jwt_payload(access_token) if access_token else {}
+    access_auth = access_payload.get("https://api.openai.com/auth", {})
+    if isinstance(access_auth, dict):
+        account_id = _first_text(
+            access_auth.get("chatgpt_account_id"),
+            access_auth.get("account_id"),
+            account_id,
+        )
+    exp_timestamp = access_payload.get("exp")
+    if isinstance(exp_timestamp, (int, float)) and exp_timestamp > 0:
+        expired_str = _format_cpa_timestamp(exp_timestamp)
+
     last_refresh = _format_cpa_timestamp(getattr(account, "last_refresh", None))
-    if not last_refresh and access_token:
-        payload = _decode_jwt_payload(access_token)
-        iat_timestamp = payload.get("iat")
-        if isinstance(iat_timestamp, int) and iat_timestamp > 0:
-            last_refresh = _format_cpa_timestamp(iat_timestamp)
+    iat_timestamp = access_payload.get("iat")
+    if isinstance(iat_timestamp, (int, float)) and iat_timestamp > 0:
+        last_refresh = _format_cpa_timestamp(iat_timestamp)
     if not last_refresh:
         last_refresh = datetime.now(tz=CPA_TIMEZONE).strftime("%Y-%m-%dT%H:%M:%S+08:00")
 

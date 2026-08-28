@@ -76,14 +76,21 @@ def _login_existing_account(
     *,
     otp_provider=None,
     session_timeout: int = 120,
+    password: str = "",
+    totp_secret: str = "",
 ) -> dict[str, Any]:
     from core import roxy_codex_oauth
 
+    login_kwargs = {
+        "otp_provider": otp_provider,
+        "session_timeout": session_timeout,
+    }
+    if password and totp_secret:
+        login_kwargs.update(password=password, totp_secret=totp_secret)
     return roxy_codex_oauth.login_existing_chatgpt_account(
         driver,
         email,
-        otp_provider=otp_provider,
-        session_timeout=session_timeout,
+        **login_kwargs,
     )
 
 
@@ -898,6 +905,8 @@ def run_gcash_browser_login(
     saved_cookies: str = "",
     saved_storage_state: dict[str, Any] | str | None = None,
     expected_account_id: str = "",
+    password: str = "",
+    totp_secret: str = "",
     saved_session_timeout: float = 25,
     session_timeout: float = 180,
     headless: bool = True,
@@ -1000,6 +1009,8 @@ def run_gcash_browser_login(
                 email,
                 otp_provider=otp_provider,
                 session_timeout=max(30, int(session_timeout)),
+                password=password,
+                totp_secret=totp_secret,
             )
         material = _session_material(driver, login_session)
         if not material["access_token"]:
@@ -1060,6 +1071,8 @@ def run_gcash_browser_checkout(
     saved_cookies: str = "",
     saved_storage_state: dict[str, Any] | str | None = None,
     expected_account_id: str = "",
+    password: str = "",
+    totp_secret: str = "",
     saved_session_timeout: float = 25,
     poll_interval: float = 10,
     payment_timeout: float = 3600,
@@ -1153,12 +1166,56 @@ def run_gcash_browser_checkout(
                 driver,
                 str(driver.current_window_handle or ""),
             )
+        elif saved_session_token or saved_cookies or saved_storage_state:
+            restore_timeout = max(10.0, min(45.0, float(saved_session_timeout)))
+            session_restored = False
+            driver.set_page_load_timeout(restore_timeout)
+            try:
+                try:
+                    login_session = _restore_saved_session(
+                        driver,
+                        email,
+                        expected_account_id=expected_account_id,
+                        storage_state=saved_storage_state,
+                        cookie_header=saved_cookies,
+                        session_token=saved_session_token,
+                        timeout=restore_timeout,
+                    )
+                    session_restored = True
+                except Exception as restore_error:
+                    _emit(
+                        progress,
+                        "gcash_browser_session_fallback",
+                        "原有 ChatGPT Session 已失效，正在复用 Codex 补跑登录流程",
+                        error_type=type(restore_error).__name__,
+                        uses_totp=bool(password and totp_secret),
+                    )
+                    login_session = _login_existing_account(
+                        driver,
+                        email,
+                        otp_provider=otp_provider,
+                        session_timeout=max(30, int(session_timeout)),
+                        password=password,
+                        totp_secret=totp_secret,
+                    )
+            finally:
+                driver.set_page_load_timeout(120)
+            if session_restored:
+                _emit(
+                    progress,
+                    "gcash_browser_session_restored",
+                    "已恢复账号原有 ChatGPT Session，正在打开 GCash 链接",
+                    roxy_profile_id=str(opened.profile_id or ""),
+                    login_confirmed=True,
+                )
         else:
             login_session = _login_existing_account(
                 driver,
                 email,
                 otp_provider=otp_provider,
                 session_timeout=max(30, int(session_timeout)),
+                password=password,
+                totp_secret=totp_secret,
             )
         _emit(
             progress,
@@ -1263,6 +1320,8 @@ def run_gcash_browser_checkout(
                             email,
                             otp_provider=otp_provider,
                             session_timeout=max(30, int(session_timeout)),
+                            password=password,
+                            totp_secret=totp_secret,
                         )
                         session_restored = False
                     chatgpt_handle = _open_checkout_in_new_tab(driver)
@@ -1319,8 +1378,11 @@ def run_gcash_browser_checkout(
                 == old_access_token
             ),
         )
+        payment_access_token = str(login_session.get("accessToken") or "").strip()
+        if not payment_access_token:
+            payment_access_token = old_access_token
         invalidation = _wait_for_old_token_invalidation(
-            old_access_token,
+            payment_access_token,
             proxy=active_request_proxy,
             proxy_getter=request_proxy_getter,
             rotate_proxy=rotate_request_proxy,
@@ -1337,7 +1399,7 @@ def run_gcash_browser_checkout(
         )
         fresh_session, subscription = _wait_for_fresh_plus_session(
             driver,
-            old_access_token,
+            payment_access_token,
             proxy=active_request_proxy,
             proxy_getter=request_proxy_getter,
             rotate_proxy=rotate_request_proxy,

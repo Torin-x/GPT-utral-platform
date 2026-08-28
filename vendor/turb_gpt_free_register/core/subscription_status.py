@@ -15,6 +15,12 @@ from curl_cffi import requests as curl_requests
 CHECK_URL = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27"
 SUBSCRIPTIONS_URL = "https://chatgpt.com/backend-api/subscriptions"
 CANCEL_SUBSCRIPTION_URL = "https://chatgpt.com/backend-api/subscriptions/cancel"
+TRIAL_COUPON_URL = "https://chatgpt.com/backend-api/promo_campaign/check_coupon"
+TRIAL_COUPONS = (
+    "plus-1-month-free",
+    "team-1-month-free",
+    "pro-1-month-free",
+)
 _TRANSIENT_PROXY_ERRORS = {
     "network_error",
     "http_403",
@@ -65,6 +71,98 @@ def validate_access_token(access_token: str) -> dict[str, Any]:
     return _token_payload(access_token)
 
 
+def probe_trial_eligibility(
+    access_token: str,
+    *,
+    timeout: float = 25.0,
+    proxy: str = "",
+    session_token: str = "",
+    cookies: str = "",
+    coupons: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Check the coupon endpoint without creating a checkout session."""
+
+    token = str(access_token or "").strip()
+    token_payload = _token_payload(token)
+    token_auth = token_payload.get("https://api.openai.com/auth")
+    token_auth = token_auth if isinstance(token_auth, dict) else {}
+    account_id = str(token_auth.get("chatgpt_account_id") or "").strip()
+    offers: list[dict[str, Any]] = []
+    for raw_coupon in coupons or TRIAL_COUPONS:
+        coupon = str(raw_coupon or "").strip()
+        if not coupon:
+            continue
+        request_kwargs: dict[str, Any] = {
+            "headers": {
+                **_subscription_headers(token, account_id, session_token, cookies),
+                "Accept": "application/json",
+                "Accept-Language": "en-US,en;q=0.9",
+                "OAI-Language": "en-US",
+                "Origin": "https://chatgpt.com",
+                "Referer": "https://chatgpt.com/",
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+                ),
+            },
+            "params": {
+                "coupon": coupon,
+                "is_coupon_from_query_param": "true",
+            },
+            "impersonate": "chrome136",
+            "timeout": max(3.0, float(timeout)),
+        }
+        if str(proxy or "").strip():
+            request_kwargs["proxy"] = str(proxy).strip()
+        try:
+            response = curl_requests.get(TRIAL_COUPON_URL, **request_kwargs)
+            status_code = int(response.status_code)
+            if status_code in {401, 403}:
+                _raise_subscription_http_error(response, "trial eligibility check")
+            try:
+                payload = response.json()
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            state = str(payload.get("state") or "").strip().lower()
+            offers.append(
+                {
+                    "coupon": coupon,
+                    "http": status_code,
+                    "state": state,
+                    "eligible": status_code == 200 and state == "eligible",
+                }
+            )
+        except SubscriptionStatusError:
+            raise
+        except Exception as exc:
+            offers.append(
+                {
+                    "coupon": coupon,
+                    "http": 0,
+                    "state": "",
+                    "eligible": False,
+                    "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+                }
+            )
+
+    eligible_offers = [str(item["coupon"]) for item in offers if item.get("eligible")]
+    primary = next(
+        (item for item in offers if item.get("coupon") == "plus-1-month-free"),
+        offers[0] if offers else {},
+    )
+    successful = [item for item in offers if int(item.get("http") or 0) > 0]
+    return {
+        "ok": bool(successful),
+        "eligible": bool(eligible_offers) if successful else None,
+        "state": str(primary.get("state") or ""),
+        "offers": eligible_offers,
+        "probes": offers,
+        "source": "chatgpt_check_coupon",
+    }
+
+
 def _chatgpt_account_id(access_token: str, explicit_account_id: str = "") -> str:
     explicit = str(explicit_account_id or "").strip()
     if explicit:
@@ -86,6 +184,7 @@ def _subscription_headers(
     access_token: str,
     account_id: str,
     session_token: str = "",
+    cookies: str = "",
 ) -> dict[str, str]:
     headers = {
         "Accept": "application/json",
@@ -102,8 +201,11 @@ def _subscription_headers(
     token = str(access_token or "").strip()
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    cookie_header = str(cookies or "").strip()
     browser_session = str(session_token or "").strip()
-    if browser_session:
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+    elif browser_session:
         headers["Cookie"] = f"__Secure-next-auth.session-token={browser_session}"
     return headers
 
@@ -142,6 +244,7 @@ def fetch_subscription_details(
     *,
     account_id: str = "",
     session_token: str = "",
+    cookies: str = "",
     timeout: float = 25.0,
     proxy: str = "",
 ) -> dict[str, Any]:
@@ -150,7 +253,7 @@ def fetch_subscription_details(
     token = str(access_token or "").strip()
     resolved_account_id = _chatgpt_account_id(token, account_id)
     request_kwargs: dict[str, Any] = {
-        "headers": _subscription_headers(token, resolved_account_id, session_token),
+        "headers": _subscription_headers(token, resolved_account_id, session_token, cookies),
         "params": {"account_id": resolved_account_id},
         "impersonate": "chrome136",
         "timeout": max(3.0, float(timeout)),
@@ -195,6 +298,7 @@ def cancel_subscription(
     *,
     account_id: str = "",
     session_token: str = "",
+    cookies: str = "",
     timeout: float = 25.0,
     proxy: str = "",
 ) -> dict[str, Any]:
@@ -206,6 +310,7 @@ def cancel_subscription(
         token,
         account_id=resolved_account_id,
         session_token=session_token,
+        cookies=cookies,
         timeout=timeout,
         proxy=proxy,
     )
@@ -220,7 +325,7 @@ def cancel_subscription(
         }
 
     request_kwargs: dict[str, Any] = {
-        "headers": _subscription_headers(token, resolved_account_id, session_token),
+        "headers": _subscription_headers(token, resolved_account_id, session_token, cookies),
         "json": {"account_id": resolved_account_id},
         "impersonate": "chrome136",
         "timeout": max(3.0, float(timeout)),
@@ -440,6 +545,8 @@ def _verify_subscription_once(
     *,
     timeout: float = 25.0,
     proxy: str = "",
+    session_token: str = "",
+    cookies: str = "",
 ) -> dict[str, Any]:
     token = str(access_token or "").strip()
     payload = _token_payload(token)
@@ -458,6 +565,10 @@ def _verify_subscription_once(
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
         ),
     }
+    if str(cookies or "").strip():
+        headers["Cookie"] = str(cookies).strip()
+    elif str(session_token or "").strip():
+        headers["Cookie"] = f"__Secure-next-auth.session-token={str(session_token).strip()}"
     try:
         request_kwargs: dict[str, Any] = {
             "headers": headers,
@@ -524,11 +635,13 @@ def verify_subscription(
     fallback_proxies: Iterable[str] | None = None,
     use_proxy_pool: bool = False,
     proxy_attempts: int = 3,
+    session_token: str = "",
+    cookies: str = "",
 ) -> dict[str, Any]:
     """Verify through the proxy pool first, then optional fallback routes."""
     token = str(access_token or "").strip()
     if proxy:
-        return _verify_subscription_once(token, timeout=timeout, proxy=proxy)
+        return _verify_subscription_once(token, timeout=timeout, proxy=proxy, session_token=session_token, cookies=cookies)
 
     fallbacks: list[str] = []
     for value in fallback_proxies or ():
@@ -536,7 +649,7 @@ def verify_subscription(
         if candidate and candidate not in fallbacks:
             fallbacks.append(candidate)
     if not fallbacks and not use_proxy_pool:
-        return _verify_subscription_once(token, timeout=timeout)
+        return _verify_subscription_once(token, timeout=timeout, session_token=session_token, cookies=cookies)
 
     # Reject malformed/expired tokens before claiming any shared proxy cursor.
     _token_payload(token)
@@ -579,6 +692,8 @@ def verify_subscription(
                     token,
                     timeout=timeout,
                     proxy=request_proxy,
+                    session_token=session_token,
+                    cookies=cookies,
                 )
             except SubscriptionStatusError as exc:
                 last_error = exc
@@ -606,6 +721,8 @@ def verify_subscription(
                 token,
                 timeout=timeout,
                 proxy=fallback_proxy,
+                session_token=session_token,
+                cookies=cookies,
             )
         except SubscriptionStatusError as exc:
             last_error = exc

@@ -15,8 +15,8 @@ OFFER_COUPONS = (
     "pro-1-month-free",
 )
 USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) "
+    "Gecko/20100101 Firefox/133.0"
 )
 DEFAULT_TIMEOUT_SECONDS = 30.0
 
@@ -78,7 +78,7 @@ def extract_checkout_details(payload: Any) -> dict[str, Any]:
     if checkout_id.startswith("oaics_"):
         kind = "oaics"
     elif checkout_id.startswith("cs_"):
-        kind = "stripe"
+        kind = "cs"
     else:
         kind = ""
     return {
@@ -109,7 +109,7 @@ def _base_result(access_token: str) -> dict[str, Any]:
         "checkout_kind": "",
         "payment_methods": [],
         "trial_state": "",
-        "trial_eligible": False,
+        "trial_eligible": None,
         "trial_offers": [],
         "trial_http": 0,
         "checkout_http": 0,
@@ -118,6 +118,33 @@ def _base_result(access_token: str) -> dict[str, Any]:
         "error": "",
         "checked_at": _utcnow_iso(),
     }
+
+
+def _probe_coupon(
+    session: Any,
+    coupon: str,
+    *,
+    headers: dict[str, str],
+    timeout_seconds: float,
+) -> tuple[int, str]:
+    try:
+        response = session.get(
+            COUPON_URL,
+            params={
+                "coupon": coupon,
+                "is_coupon_from_query_param": "true",
+            },
+            headers=headers,
+            timeout=timeout_seconds,
+        )
+        try:
+            payload = response.json()
+        except Exception:
+            payload = {}
+        state = str(payload.get("state") or "") if isinstance(payload, dict) else ""
+        return int(response.status_code or 0), state
+    except Exception:
+        return 0, ""
 
 
 def audit_account(
@@ -145,27 +172,16 @@ def audit_account(
     own_session = session is None
     active_session = session or _session(proxy)
     try:
-        for coupon in OFFER_COUPONS:
-            response = active_session.get(
-                COUPON_URL,
-                params={
-                    "coupon": coupon,
-                    "is_coupon_from_query_param": "true",
-                },
-                headers=headers,
-                timeout=timeout_seconds,
-            )
-            try:
-                payload = response.json()
-            except Exception:
-                payload = {}
-            state = str(payload.get("state") or "") if isinstance(payload, dict) else ""
-            if coupon == "plus-1-month-free":
-                result["trial_http"] = int(response.status_code or 0)
-                result["trial_state"] = state
-                result["trial_eligible"] = response.status_code == 200 and state == "eligible"
-            if response.status_code == 200 and state == "eligible":
-                result["trial_offers"].append(coupon)
+        trial_http, trial_state = _probe_coupon(
+            active_session,
+            "plus-1-month-free",
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+        )
+        result["trial_http"] = trial_http
+        result["trial_state"] = trial_state
+        if trial_http == 200 and trial_state:
+            result["trial_eligible"] = trial_state == "eligible"
 
         checkout_headers = {
             **headers,
@@ -178,7 +194,6 @@ def audit_account(
             json={
                 "entry_point": "all_plans_pricing_modal",
                 "plan_name": "chatgptplusplan",
-                "request_country": country,
                 "billing_details": {"country": country, "currency": currency},
                 "checkout_ui_mode": "custom",
             },
@@ -206,14 +221,26 @@ def audit_account(
             )
         elif result["checkout_kind"] == "oaics":
             result["status"] = "oaics"
-        elif result["checkout_kind"] == "stripe":
-            result["status"] = "stripe"
+        elif result["checkout_kind"] == "cs":
+            result["status"] = "cs"
         else:
             result.update(
                 status="error",
                 error_code="unknown_checkout_kind",
                 error="checkout response did not contain a recognized session id",
             )
+
+        for coupon in OFFER_COUPONS:
+            offer_http, offer_state = _probe_coupon(
+                active_session,
+                coupon,
+                headers=headers,
+                timeout_seconds=timeout_seconds,
+            )
+            if offer_http == 200 and offer_state == "eligible":
+                result["trial_offers"].append(coupon)
+        if result["trial_eligible"] and "plus-1-month-free" not in result["trial_offers"]:
+            result["trial_offers"].insert(0, "plus-1-month-free")
     except Exception as exc:
         result.update(
             status="error",

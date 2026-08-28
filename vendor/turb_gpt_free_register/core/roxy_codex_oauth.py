@@ -3,13 +3,26 @@
 from __future__ import annotations
 
 import logging
+import json
 import random
 import time
 from contextvars import ContextVar
+from pathlib import Path
 from urllib.parse import urlparse
 
+import pyotp
+
+from config import codex as _codex_cfg
 from config import roxybrowser as _roxy_cfg
 from core.codex_timing import timed_codex_result
+from core.browser_traffic import (
+    finalize_selenium_traffic_meter,
+    install_playwright_low_traffic,
+    install_selenium_low_traffic,
+    install_selenium_static_cache,
+    install_selenium_traffic_meter,
+    traffic_budget_status,
+)
 from core.email_provider import wait_for_otp
 from core.humanize import delay as human_delay
 from core import sms_provider
@@ -29,6 +42,7 @@ from core.roxy_registration import (
     _click_resend_email_otp,
     _email_input_value_state,
     _email_otp_page_state,
+    _format_bytes,
     _is_cloudflare_challenge_state,
     _click_passwordless_signup_if_present,
 )
@@ -85,6 +99,115 @@ class _CodexLogger:
 logger = _CodexLogger(_base_logger)
 
 
+def _install_codex_traffic_controls(
+    driver,
+    *,
+    reuse_existing_filters: bool = False,
+) -> dict:
+    """Install the registration flow's conservative filters before OAuth."""
+    capture = bool(getattr(_codex_cfg, "CODEX_TRAFFIC_CAPTURE", True))
+    low_traffic = bool(getattr(_codex_cfg, "CODEX_LOW_TRAFFIC", True))
+    static_cache_enabled = bool(getattr(_codex_cfg, "CODEX_STATIC_CACHE", True))
+    state = {
+        "meter": install_selenium_traffic_meter(driver) if capture else None,
+        "filter": {"enabled": False},
+        "cache": {"enabled": False},
+    }
+    if reuse_existing_filters:
+        state["filter"] = {"enabled": low_traffic, "reused": True}
+        state["cache"] = {"enabled": low_traffic and static_cache_enabled, "reused": True}
+        logger.info("[Codex][Browser][省流] 复用注册阶段已安装的请求拦截和静态缓存")
+        return state
+
+    context = getattr(driver, "context", None)
+    if context is not None and callable(getattr(context, "route", None)):
+        cache_urls = getattr(driver, "_roxy_static_cache_fulfilled_urls", None)
+        if not isinstance(cache_urls, dict):
+            cache_urls = {}
+            setattr(driver, "_roxy_static_cache_fulfilled_urls", cache_urls)
+        shared = install_playwright_low_traffic(
+            context,
+            enabled=low_traffic,
+            static_cache=static_cache_enabled,
+            cache_url_counter=cache_urls,
+            cache_max_age=30 * 24 * 60 * 60,
+        )
+        state["filter"] = shared
+        state["cache"] = shared
+        if low_traffic:
+            logger.info(
+                "[Codex][Browser][省流] 已启用请求拦截和公开 JS/CSS 共享缓存；安全验证资源保持放行"
+            )
+    else:
+        state["filter"] = install_selenium_low_traffic(driver, enabled=low_traffic)
+        state["cache"] = install_selenium_static_cache(
+            driver,
+            enabled=low_traffic and static_cache_enabled,
+            cache_max_age=30 * 24 * 60 * 60,
+        )
+        if state["filter"].get("enabled"):
+            logger.info(
+                "[Codex][Browser][省流] 已启用 CDP 请求拦截：patterns=%s；安全验证资源保持放行",
+                state["filter"].get("patterns", 0),
+            )
+        elif state["filter"].get("error"):
+            logger.warning(
+                "[Codex][Browser][省流] 请求拦截不可用，继续正常加载：%s",
+                state["filter"]["error"],
+            )
+    return state
+
+
+def _finalize_codex_traffic_controls(driver, state: dict | None) -> dict:
+    if not state or not state.get("meter"):
+        return {}
+    summary = finalize_selenium_traffic_meter(driver, state["meter"])
+    cache = dict(state.get("cache") or {})
+    summary.update(
+        blocked=int(dict(state.get("filter") or {}).get("blocked") or 0),
+        cache_hits=int(cache.get("cache_hits") or 0),
+        cache_misses=int(cache.get("cache_misses") or 0),
+        cache_saved_bytes=int(cache.get("cache_saved_bytes") or 0),
+    )
+    budget = traffic_budget_status(summary)
+    logger.info(
+        "[Codex][Browser][流量] 下载=%s 请求=%s 网络请求=%s 拦截=%s 缓存命中=%s 节省=%s 预算=%s",
+        _format_bytes(int(summary.get("downloaded") or 0)),
+        summary.get("requests", 0),
+        summary.get("network_requests", 0),
+        summary.get("blocked", 0),
+        summary.get("cache_hits", 0),
+        _format_bytes(int(summary.get("cache_saved_bytes") or 0)),
+        "正常" if budget["within_budget"] else f"超出 {_format_bytes(int(budget['over_by']))}",
+    )
+    top_hosts = sorted(
+        dict(summary.get("by_host") or {}).items(),
+        key=lambda item: int(item[1].get("downloaded") or 0),
+        reverse=True,
+    )[:8]
+    if top_hosts:
+        logger.info(
+            "[Codex][Browser][流量域名] %s",
+            "，".join(
+                f"{host}={_format_bytes(int(values.get('downloaded') or 0))}"
+                for host, values in top_hosts
+            ),
+        )
+    output_path = str(getattr(_codex_cfg, "CODEX_TRAFFIC_OUTPUT", "") or "").strip()
+    if output_path:
+        try:
+            target = Path(output_path).expanduser().resolve()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            logger.info("[Codex][Browser][流量] 逐路径摘要已保存：%s", target)
+        except Exception as exc:
+            logger.warning("[Codex][Browser][流量] 保存逐路径摘要失败：%s", str(exc)[:160])
+    return summary
+
+
 def _raise_if_codex_cancelled() -> None:
     from core.codex_oauth import raise_if_codex_cancelled
 
@@ -102,6 +225,14 @@ def _is_callback_url(url: str) -> bool:
         and parsed.port == 1455
         and parsed.path == "/auth/callback"
     )
+
+
+def _is_chatgpt_home_state(state: dict) -> bool:
+    try:
+        parsed = urlparse(str(state.get("url") or ""))
+    except Exception:
+        return False
+    return parsed.hostname in {"chatgpt.com", "www.chatgpt.com"} and parsed.path in {"", "/"}
 
 
 def _classify_oauth_page_state(state: dict) -> str:
@@ -180,6 +311,20 @@ def _classify_oauth_page_state(state: dict) -> str:
         or str(item.get("name") or "").lower() in ("code", "otp", "verification_code")
         for item in normalized_inputs
     )
+    if has_otp_input and (
+        any(marker in lower_url for marker in ("/mfa", "totp", "authenticator"))
+        or any(
+            marker in body
+            for marker in (
+                "authenticator app",
+                "two-factor authentication",
+                "two factor authentication",
+                "verification code from your authenticator",
+                "authentication code",
+            )
+        )
+    ):
+        return "totp_otp"
     if "email-verification" in lower_url or (
         has_otp_input and any(marker in body for marker in ("email", "邮箱", "電子郵件", "メール"))
     ):
@@ -490,7 +635,7 @@ def _wait_after_oauth_email_submit(driver, timeout: int = 20) -> tuple[str, dict
         if last_classification == "cloudflare_challenge":
             return _wait_for_oauth_page_state(driver, timeout=15)
         if last_classification in (
-            "email_otp", "login_password", "callback", "phone_input", "phone_otp", "consent_workspace", "auth_error",
+            "email_otp", "login_password", "totp_otp", "callback", "phone_input", "phone_otp", "consent_workspace", "auth_error",
         ):
             return last_classification, last_state
         # email_login/unknown are common SPA intermediate states immediately
@@ -595,7 +740,164 @@ def _switch_login_password_to_email_otp(driver, timeout: int = 25) -> tuple[str,
     )
 
 
-def _prepare_oauth_email_login(driver, email: str, max_attempts: int = 4) -> str:
+def _switch_email_otp_to_login_password(driver, timeout: int = 20) -> tuple[str, dict]:
+    """Use the exact password-login branch without consuming an email OTP."""
+    state = _phone_page_state(driver)
+    if _classify_oauth_page_state(state) != "email_otp":
+        return _classify_oauth_page_state(state), state
+    clicked = bool(driver.execute_script(r"""
+    const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+      && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none';
+    const link = [...document.querySelectorAll('a[href]')].find(el => {
+      try {
+        return visible(el) && new URL(el.href, location.href).pathname === '/log-in/password';
+      } catch (_) {
+        return false;
+      }
+    });
+    if (!link) return false;
+    link.scrollIntoView({block:'center'});
+    link.click();
+    return true;
+    """))
+    if not clicked:
+        return "email_otp", state
+    classification, state = _wait_for_oauth_page_state(driver, timeout=timeout)
+    if classification != "login_password":
+        raise RuntimeError(
+            "Codex email OTP page did not switch to password login: "
+            + _oauth_state_for_log(state, classification)
+        )
+    logger.info("[Codex][Browser] switched email OTP page to /log-in/password")
+    return classification, state
+
+
+def _wait_after_auth_form_submit(
+    driver,
+    stale_classification: str,
+    *,
+    timeout: int,
+) -> tuple[str, dict]:
+    """Wait until React leaves the just-submitted auth form's stale DOM."""
+    end = time.time() + max(5, int(timeout))
+    last_classification = stale_classification
+    last_state: dict = {}
+    while time.time() < end:
+        _raise_if_codex_cancelled()
+        callback = _extract_callback_url_from_any_window(driver)
+        if callback:
+            return "callback", {"url": callback, "title": "", "inputs": [], "actions": [], "bodyText": ""}
+        last_state = _phone_page_state(driver)
+        last_classification = _classify_oauth_page_state(last_state)
+        if last_classification == "cloudflare_challenge":
+            return _wait_for_oauth_page_state(driver, timeout=timeout)
+        if last_classification not in (stale_classification, "unknown"):
+            return last_classification, last_state
+        time.sleep(0.35)
+    return last_classification, last_state
+
+
+def _submit_password_and_totp_login(
+    driver,
+    password: str,
+    totp_secret: str,
+    *,
+    timeout: int = 30,
+    allow_chatgpt_home: bool = False,
+) -> tuple[str, dict]:
+    """Complete password and authenticator-code login without email OTP."""
+    if not str(password or "").strip() or not str(totp_secret or "").strip():
+        raise ValueError("password and totp_secret are both required")
+
+    _type_any(
+        driver,
+        [
+            "input[type='password']",
+            "input[name='password']",
+            "input[autocomplete='current-password']",
+        ],
+        password,
+        timeout=10,
+    )
+    if not _click_if_present(
+        driver,
+        [
+            "button[type='submit']",
+            "input[type='submit']",
+            "//button[contains(., 'Continue')]",
+            "//button[contains(., 'Log in')]",
+            "//button[contains(., 'Sign in')]",
+        ],
+        timeout=8,
+    ):
+        raise RuntimeError("Codex password login submit control was not found")
+    logger.info("[Codex][Browser] 已提交账号密码，等待身份验证器验证码页")
+
+    classification, page_state = _wait_after_auth_form_submit(
+        driver,
+        "login_password",
+        timeout=timeout,
+    )
+    if classification == "email_otp":
+        logger.info("[Codex][Browser] 密码提交后服务端仍要求邮箱验证码，回退邮箱 OTP 流程")
+        return classification, page_state
+    if classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+        return classification, page_state
+    if classification != "totp_otp":
+        raise RuntimeError(
+            "Codex password login did not reach the authenticator step: "
+            + _oauth_state_for_log(page_state, classification)
+        )
+
+    _clear_otp_inputs(driver)
+    _type_otp(driver, pyotp.TOTP(totp_secret).now())
+    if not _click_if_present(
+        driver,
+        [
+            "button[type='submit']",
+            "input[type='submit']",
+            "//button[contains(., 'Continue')]",
+            "//button[contains(., 'Verify')]",
+        ],
+        timeout=8,
+    ):
+        logger.info("[Codex][Browser] TOTP 页面未找到显式提交按钮，等待自动提交")
+    else:
+        logger.info("[Codex][Browser] 已提交身份验证器动态验证码")
+
+    classification, page_state = _wait_after_auth_form_submit(
+        driver,
+        "totp_otp",
+        timeout=timeout,
+    )
+    if classification == "unknown" and allow_chatgpt_home and _is_chatgpt_home_state(page_state):
+        classification = "chatgpt_home"
+    if classification == "email_otp":
+        logger.info("[Codex][Browser] TOTP 提交后服务端仍要求邮箱验证码，回退邮箱 OTP 流程")
+        return classification, page_state
+    if classification not in (
+        "callback",
+        "phone_input",
+        "phone_otp",
+        "consent_workspace",
+        "chatgpt_home",
+    ):
+        raise RuntimeError(
+            "Codex TOTP login did not reach an authorized step: "
+            + _oauth_state_for_log(page_state, classification)
+        )
+    return classification, page_state
+
+
+def _prepare_oauth_email_login(
+    driver,
+    email: str,
+    max_attempts: int = 4,
+    *,
+    password: str = "",
+    totp_secret: str = "",
+    allow_chatgpt_home: bool = False,
+) -> str:
     """Prepare the OAuth email step and return submitted/email_otp/downstream."""
     last_error: Exception | None = None
     for attempt in range(1, max(1, max_attempts) + 1):
@@ -606,12 +908,29 @@ def _prepare_oauth_email_login(driver, email: str, max_attempts: int = 4) -> str
             _submit_email_step(driver)
             logger.info("[Codex][Browser] 已提交邮箱，确认页面进入邮箱 OTP 或后续步骤")
             classification, page_state = _wait_after_oauth_email_submit(driver, timeout=20)
+            if classification == "email_otp" and password and totp_secret:
+                classification, page_state = _switch_email_otp_to_login_password(driver)
             if classification == "login_password":
-                classification, page_state = _switch_login_password_to_email_otp(driver, timeout=25)
+                if password and totp_secret:
+                    classification, page_state = _submit_password_and_totp_login(
+                        driver,
+                        password,
+                        totp_secret,
+                        timeout=30,
+                        allow_chatgpt_home=allow_chatgpt_home,
+                    )
+                else:
+                    classification, page_state = _switch_login_password_to_email_otp(driver, timeout=25)
             if classification == "email_otp":
                 logger.info("[Codex][Browser] 邮箱提交后已进入验证码页")
                 return "email_otp"
-            if classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+            if classification in (
+                "callback",
+                "phone_input",
+                "phone_otp",
+                "consent_workspace",
+                "chatgpt_home",
+            ):
                 logger.info(
                     "[Codex][Browser] 邮箱提交后已进入后续授权步骤：%s",
                     _oauth_state_for_log(page_state, classification),
@@ -635,10 +954,18 @@ def _prepare_oauth_email_login(driver, email: str, max_attempts: int = 4) -> str
             classification, page_state = _wait_for_oauth_page_state(driver, timeout=15)
             if classification == "login_password":
                 try:
-                    classification, page_state = _switch_login_password_to_email_otp(driver, timeout=25)
+                    if password and totp_secret:
+                        classification, page_state = _submit_password_and_totp_login(
+                            driver,
+                            password,
+                            totp_secret,
+                            timeout=30,
+                        )
+                    else:
+                        classification, page_state = _switch_login_password_to_email_otp(driver, timeout=25)
                 except Exception as password_exc:
                     raise RuntimeError(
-                        "Codex 已进入登录密码页，但切换邮箱验证码登录失败："
+                        "Codex 已进入登录密码页，但登录处理失败："
                         + _oauth_state_for_log(page_state, "login_password")
                     ) from password_exc
             if classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
@@ -693,7 +1020,15 @@ def _prepare_oauth_email_login(driver, email: str, max_attempts: int = 4) -> str
     raise RuntimeError(f"Codex 邮箱登录步骤未就绪：{str(last_error)[:180]}")
 
 
-def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None:
+def _fill_email_and_otp(
+    driver,
+    email: str,
+    otp_provider,
+    auth_url: str,
+    *,
+    password: str = "",
+    totp_secret: str = "",
+) -> None:
     _raise_if_codex_cancelled()
     otp_after_ts = time.time()
     logger.info("[Codex][Browser] 打开授权地址")
@@ -722,7 +1057,17 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
     # 可能已经处于账号选择/授权页；如果有邮箱输入框则完整登录。
     # 非日本出口时按钮文案/顺序会变，不能按可见文字点“继续”，否则可能误点 Google。
     if landing_classification == "login_password":
-        landing_classification, landing_state = _switch_login_password_to_email_otp(driver, timeout=25)
+        if password and totp_secret:
+            landing_classification, landing_state = _submit_password_and_totp_login(
+                driver,
+                password,
+                totp_secret,
+                timeout=30,
+            )
+            if landing_classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+                return
+        else:
+            landing_classification, landing_state = _switch_login_password_to_email_otp(driver, timeout=25)
         if landing_classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
             return
         if landing_classification != "email_otp":
@@ -732,9 +1077,25 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
             )
         email_state = "email_otp"
     elif landing_classification == "email_otp":
+        if password and totp_secret:
+            landing_classification, landing_state = _switch_email_otp_to_login_password(driver)
+            if landing_classification == "login_password":
+                landing_classification, landing_state = _submit_password_and_totp_login(
+                    driver,
+                    password,
+                    totp_secret,
+                    timeout=30,
+                )
+            if landing_classification in ("callback", "phone_input", "phone_otp", "consent_workspace"):
+                return
         email_state = "email_otp"
     else:
-        email_state = _prepare_oauth_email_login(driver, email)
+        email_state = _prepare_oauth_email_login(
+            driver,
+            email,
+            password=password,
+            totp_secret=totp_secret,
+        )
     if email_state == "downstream":
         return
 
@@ -818,11 +1179,15 @@ def login_existing_chatgpt_account(
     *,
     otp_provider=None,
     session_timeout: int = 120,
+    password: str = "",
+    totp_secret: str = "",
 ) -> dict:
     """Log an existing account into an already-open Roxy driver.
 
     This is the reusable browser-login portion of the Codex retry flow.  The
     caller owns the driver/profile so GCash can continue in the same browser.
+    Password plus TOTP is preferred when both are supplied; email OTP remains
+    the fallback for legacy accounts and server-side step-up challenges.
     """
     from core import roxy_registration
 
@@ -837,6 +1202,8 @@ def login_existing_chatgpt_account(
     _maybe_accept(driver)
 
     classification, page_state = _wait_for_oauth_page_state(driver, timeout=15)
+    if classification == "unknown" and _is_chatgpt_home_state(page_state):
+        classification = "chatgpt_home"
     if classification == "auth_error":
         raise RuntimeError(
             "现有账号登录返回认证错误：" + _oauth_state_for_log(page_state, classification)
@@ -847,13 +1214,38 @@ def login_existing_chatgpt_account(
         )
 
     if classification == "login_password":
-        classification, page_state = _switch_login_password_to_email_otp(
-            driver,
-            timeout=25,
-        )
+        if password and totp_secret:
+            classification, page_state = _submit_password_and_totp_login(
+                driver,
+                password,
+                totp_secret,
+                timeout=30,
+                allow_chatgpt_home=True,
+            )
+        else:
+            classification, page_state = _switch_login_password_to_email_otp(
+                driver,
+                timeout=25,
+            )
     elif classification == "email_login":
-        email_state = _prepare_oauth_email_login(driver, email)
+        email_state = _prepare_oauth_email_login(
+            driver,
+            email,
+            password=password,
+            totp_secret=totp_secret,
+            allow_chatgpt_home=True,
+        )
         classification = "email_otp" if email_state == "email_otp" else "downstream"
+    elif classification == "email_otp" and password and totp_secret:
+        classification, page_state = _switch_email_otp_to_login_password(driver)
+        if classification == "login_password":
+            classification, page_state = _submit_password_and_totp_login(
+                driver,
+                password,
+                totp_secret,
+                timeout=30,
+                allow_chatgpt_home=True,
+            )
 
     if classification == "email_otp":
         _complete_email_otp_with_retry(
@@ -868,6 +1260,7 @@ def login_existing_chatgpt_account(
         "phone_otp",
         "consent_workspace",
         "downstream",
+        "chatgpt_home",
     }:
         raise RuntimeError(
             "现有账号登录页面状态不明确："
@@ -1318,7 +1711,62 @@ def _set_phone_value(
     visible_digits = ''.join(ch for ch in visible_value if ch.isdigit())
     e164_digits = ''.join(ch for ch in e164 if ch.isdigit())
     hidden_digits = ''.join(ch for ch in hidden_value if ch.isdigit())
-    expected_visible_ok = bool(actual_digits) and (actual_digits == visible_digits or actual_digits == e164_digits)
+    dial_code_digits = ''.join(ch for ch in str(result.get("dialCode") or "") if ch.isdigit())
+    national_digits = e164_digits[len(dial_code_digits):] if dial_code_digits and e164_digits.startswith(dial_code_digits) else ""
+    expected_visible_ok = bool(actual_digits) and (
+        actual_digits == visible_digits or actual_digits == e164_digits or
+        (national_digits and actual_digits == national_digits)
+    )
+    if not expected_visible_ok:
+        # A country change can asynchronously rebuild the tel input. In that
+        # window React may preserve a stale, truncated value. Re-find the current
+        # input and retry once with the complete E.164 value.
+        retry = driver.execute_script(r"""
+        const e164 = String(arguments[0] || '').trim();
+        const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+        const form = document.querySelector('form[action*="/add-phone" i]')
+          || [...document.querySelectorAll('form')].find(f => /add-phone/i.test(f.getAttribute('action') || ''));
+        if (!form) return null;
+        const input = [...form.querySelectorAll('input[type="tel"], input[name="__reservedForPhoneNumberInput_tel"], input[autocomplete="tel"], input[name="phone"], input[name="phone_number"]')].find(visible);
+        if (!input) return null;
+        const hidden = form.querySelector('input[name="phoneNumber"]');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        input.focus();
+        if (setter) setter.call(input, e164); else input.value = e164;
+        input.dispatchEvent(new Event('input', {bubbles:true}));
+        input.dispatchEvent(new Event('change', {bubbles:true}));
+        if (hidden) {
+          if (setter) setter.call(hidden, e164); else hidden.value = e164;
+          hidden.dispatchEvent(new Event('input', {bubbles:true}));
+          hidden.dispatchEvent(new Event('change', {bubbles:true}));
+        }
+        input.blur();
+        document.body?.focus?.();
+        return {actualVisible: input.value || '', visibleValue: e164, hiddenValue: hidden ? (hidden.value || '') : ''};
+        """, e164)
+        if retry:
+            time.sleep(0.35)
+            settled = driver.execute_script(r"""
+            const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
+            const form = document.querySelector('form[action*="/add-phone" i]')
+              || [...document.querySelectorAll('form')].find(f => /add-phone/i.test(f.getAttribute('action') || ''));
+            if (!form) return null;
+            const input = [...form.querySelectorAll('input[type="tel"], input[name="__reservedForPhoneNumberInput_tel"], input[autocomplete="tel"], input[name="phone"], input[name="phone_number"]')].find(visible);
+            if (!input) return null;
+            const hidden = form.querySelector('input[name="phoneNumber"]');
+            return {actualVisible: input.value || '', visibleValue: String(arguments[0] || ''), hiddenValue: hidden ? (hidden.value || '') : ''};
+            """, e164)
+            result.update(settled or retry)
+            actual = str(result.get("actualVisible") or "").strip()
+            visible_value = str(result.get("visibleValue") or "").strip()
+            hidden_value = str(result.get("hiddenValue") or "").strip()
+            actual_digits = ''.join(ch for ch in actual if ch.isdigit())
+            visible_digits = ''.join(ch for ch in visible_value if ch.isdigit())
+            hidden_digits = ''.join(ch for ch in hidden_value if ch.isdigit())
+            expected_visible_ok = bool(actual_digits) and (
+                actual_digits == visible_digits or actual_digits == e164_digits or
+                (national_digits and actual_digits == national_digits)
+            )
     if not expected_visible_ok:
         raise RuntimeError(f"手机号可见输入框校验失败 expected_digits={visible_digits or e164_digits} actual={actual} result={result} state={_phone_page_state(driver)}")
     if hidden_value and hidden_digits != e164_digits:
@@ -1358,8 +1806,16 @@ def _verify_add_phone_value_before_submit(driver, expected_e164: str) -> dict:
     const hiddenDigits = digits(hiddenValue);
     const expectedDigits = digits(expected);
     // 输入框可能被自动格式化，按数字比较；隐藏字段如果存在必须等于完整 E.164。
-    const ok = !!visibleDigits && visibleDigits === expectedDigits && (!hidden || hiddenDigits === expectedDigits);
-    return {ok, visibleValue, hiddenValue, expected, visibleDigits, hiddenDigits, expectedDigits, url: location.href};
+    const select = form.querySelector('select');
+    const selectedText = String(select?.selectedOptions?.[0]?.textContent || select?.selectedOptions?.[0]?.label || '').replace(/\s+/g, ' ').trim();
+    const dialCode = (selectedText.match(/\+(\d{1,4})\b/) || [,''])[1];
+    const nationalExpected = dialCode && expectedDigits.startsWith(dialCode)
+      ? expectedDigits.slice(dialCode.length) : '';
+    // The visible field may contain either E.164 or the national part. When the
+    // hidden phoneNumber field exists it must still retain the complete E.164 value.
+    const visibleOk = !!visibleDigits && (visibleDigits === expectedDigits || (!!nationalExpected && visibleDigits === nationalExpected));
+    const ok = visibleOk && (!hidden || hiddenDigits === expectedDigits);
+    return {ok, visibleValue, hiddenValue, expected, visibleDigits, hiddenDigits, expectedDigits, nationalExpected, dialCode, url: location.href};
     """, expected_e164)
     if not result or not result.get("ok"):
         raise RuntimeError(f"手机号提交前校验失败 result={result} state={_phone_page_state(driver)}")
@@ -1377,7 +1833,10 @@ def _refresh_add_phone_for_retry(driver, *, reason: str = "") -> None:
     """发送失败/换号前刷新手机号页，避免旧错误状态和旧号码残留。"""
     try:
         logger.info("[Codex][Browser] 发送失败/准备换号，刷新手机号页面：%s", reason or "retry")
-        driver.refresh()
+        # Refreshing phone-verification preserves the rejected OTP flow in
+        # React state, so the next number can be displayed while its submit is
+        # ignored. A direct navigation creates a fresh add-phone form.
+        driver.get(_auth_origin(driver).rstrip("/") + "/add-phone")
         human_delay("navigate")
         try:
             _find_any(driver, _PHONE_INPUT_SELECTORS, timeout=8)
@@ -1590,9 +2049,6 @@ def _sleep_before_phone_retry(attempt: int, max_retries: int, *, prefix: str = "
 
 def _do_phone_verification_if_present(driver) -> None:
     """如果页面要求手机号验证，则用当前 sms_provider 自动完成。"""
-    provider = str(getattr(sms_provider._cfg, "SMS_PROVIDER", "") or "").strip().lower() if hasattr(sms_provider, "_cfg") else ""
-    http = sms_provider._http()
-    max_retries = int(getattr(sms_provider._cfg, "SMS_MAX_RETRIES", 10) or 10) if hasattr(sms_provider, "_cfg") else 10
     try:
         # 如果页面没有手机号输入框，直接返回。
         classification, oauth_state = _wait_for_oauth_page_state(driver, timeout=12)
@@ -1611,6 +2067,16 @@ def _do_phone_verification_if_present(driver) -> None:
                 "手机号步骤前的授权页状态不明确，停止等待 callback："
                 + _oauth_state_for_log(oauth_state, classification)
             )
+        if bool(getattr(_codex_cfg, "CODEX_STOP_BEFORE_PHONE", False)):
+            logger.info(
+                "[Codex][Browser][检查点] 已确认到达手机号步骤，按安全开关停止；未创建接码客户端、未取号、未提交手机号：%s",
+                _oauth_state_for_log(oauth_state, classification),
+            )
+            raise RuntimeError("CODEX_PHONE_CHECKPOINT_REACHED")
+
+        provider = str(getattr(sms_provider._cfg, "SMS_PROVIDER", "") or "").strip().lower() if hasattr(sms_provider, "_cfg") else ""
+        http = sms_provider._http()
+        max_retries = int(getattr(sms_provider._cfg, "SMS_MAX_RETRIES", 10) or 10) if hasattr(sms_provider, "_cfg") else 10
 
         last_err = None
         last_number_err = None
@@ -1667,7 +2133,9 @@ def _do_phone_verification_if_present(driver) -> None:
                 logger.warning("[Codex][Browser] 手机验证尝试失败，换号：%s", str(exc)[:240])
                 if activation_id:
                     try:
-                        sms_provider.cancel(activation_id, http)
+                        # Keep retries single-activation: the provider must
+                        # acknowledge cancellation before another number is acquired.
+                        sms_provider.cancel(activation_id, http, background=False)
                     except Exception:
                         pass
                 if "invalid_auth_step" in str(exc):
@@ -1794,6 +2262,8 @@ def _run_roxy_codex_oauth_once(
     otp_provider=None,
     proxy: str | None = None,
     force: bool = False,
+    password: str = "",
+    totp_secret: str = "",
     existing_driver=None,
     existing_opened=None,
     reuse_existing_profile: bool = False,
@@ -1821,6 +2291,7 @@ def _run_roxy_codex_oauth_once(
     driver = existing_driver if reuse_existing_profile else None
     owns_driver = not reuse_existing_profile
     unregister_cancel = lambda: None
+    traffic_controls = None
     try:
         proto.raise_if_codex_cancelled()
         auth_source = proto._codex_auth_url_source()
@@ -1840,6 +2311,12 @@ def _run_roxy_codex_oauth_once(
 
         if not driver:
             driver = _build_driver(opened)
+        traffic_controls = _install_codex_traffic_controls(
+            driver,
+            reuse_existing_filters=(
+                reuse_existing_profile and _detect_browser_kind(opened) == "Roxy"
+            ),
+        )
         unregister_cancel = proto.register_codex_cancel_callback(lambda: driver.quit())
         proto.raise_if_codex_cancelled()
         driver.set_page_load_timeout(int(_roxy_cfg.ROXY_SELENIUM_TIMEOUT))
@@ -1847,7 +2324,14 @@ def _run_roxy_codex_oauth_once(
         if reuse_existing_profile and clear_existing_state:
             clear_roxy_browser_auth_state(driver)
 
-        _fill_email_and_otp(driver, email, otp_provider, auth_url)
+        _fill_email_and_otp(
+            driver,
+            email,
+            otp_provider,
+            auth_url,
+            password=password,
+            totp_secret=totp_secret,
+        )
         human_delay("api")
         logger.info("[Codex][Browser] 检查是否需要手机号验证")
         _do_phone_verification_if_present(driver)
@@ -1900,6 +2384,11 @@ def _run_roxy_codex_oauth_once(
         return proto._codex_result(status="failed", email=email, message=f"{type(exc).__name__}: {str(exc)[:220]}")
     finally:
         unregister_cancel()
+        if driver is not None:
+            try:
+                _finalize_codex_traffic_controls(driver, traffic_controls)
+            except Exception as exc:
+                logger.info("[Codex][Browser][流量] 汇总失败：%s", str(exc)[:160])
         # 注册后复用窗口时，driver/profile 生命周期由注册流程统一清理，
         # 这里不能 quit/delete，否则会提前销毁注册环境。
         if owns_driver and driver and not bool(_roxy_cfg.ROXY_KEEP_BROWSER_OPEN):
@@ -1921,6 +2410,8 @@ def run_roxy_codex_oauth(
     otp_provider=None,
     proxy: str | None = None,
     force: bool = False,
+    password: str = "",
+    totp_secret: str = "",
     existing_driver=None,
     existing_opened=None,
     reuse_existing_profile: bool = False,
@@ -1942,6 +2433,8 @@ def run_roxy_codex_oauth(
             otp_provider=otp_provider,
             proxy=proxy,
             force=force,
+            password=password,
+            totp_secret=totp_secret,
             existing_driver=existing_driver,
             existing_opened=existing_opened,
             reuse_existing_profile=reuse_existing_profile,

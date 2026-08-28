@@ -1,0 +1,10 @@
+body { margin: 0; width: 320px; font: 13px/1.45 system-ui, sans-serif; color: #202124; }
+main { padding: 14px 16px; }
+h1 { margin: 0 0 8px; font-size: 16px; }
+#scope { color: #5f6368; margin: 0 0 12px; }
+ol { padding-left: 22px; margin: 0 0 12px; }
+li { padding: 3px 0; }
+li.ok { color: #137333; }
+li.fail { color: #c5221f; }
+#result { min-height: 18px; }
+button { border: 1px solid #dadce0; background: #fff; border-radius: 4px; padding: 6px 9px; cursor: pointer; }

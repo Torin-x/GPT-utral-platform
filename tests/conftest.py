@@ -18,6 +18,7 @@ os.environ["ACCOUNT_MANAGER_DATABASE_URL"] = f"sqlite:///{_TEST_DB_PATH}"
 os.environ["APP_DATA_DIR"] = _TEST_DATA_DIR
 
 import pytest
+from sqlalchemy import event
 from sqlmodel import SQLModel, create_engine
 
 # Patch the engine before the app is created
@@ -29,6 +30,7 @@ _db_module.engine = create_engine(
     echo=False,
     connect_args={"check_same_thread": False},
 )
+event.listen(_db_module.engine, "connect", _db_module.register_sqlite_functions)
 
 
 @pytest.fixture(autouse=True)

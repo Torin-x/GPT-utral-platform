@@ -15,7 +15,7 @@ from config.env_loader import env_str, apply_env_overrides
 #   "roxy"         = 调用 RoxyBrowser 指纹浏览器 + Selenium 自动化注册
 #   "cloak"        = 调用 CloakBrowser + Playwright/Selenium 适配层注册
 #   "browser_use"  = Browser Use Cloud stealth Chromium + Playwright
-REGISTRATION_DRIVER: str = "browser_use"
+REGISTRATION_DRIVER: str = "roxy"
 
 # RoxyBrowser 本地 API
 ROXY_API_BASE: str = "http://127.0.0.1:50000"
@@ -28,10 +28,10 @@ ROXY_PROFILE_ID: str = ""
 
 # Roxy 工作区 ID。Roxy 创建 Profile 时接口要求 workspaceId，必须填写。
 # 可在 Roxy 工作区/团队页面或 API 返回中查看。
-ROXY_WORKSPACE_ID: str = ""
+ROXY_WORKSPACE_ID: str = "138324"
 
 # Roxy 项目 ID。/browser/workspace 返回 project_details.projectId；创建 Profile 时一并提交。
-ROXY_PROJECT_ID: str = ""
+ROXY_PROJECT_ID: str = "148345"
 
 # 获取团队/工作区列表接口路径。不同版本若不同，可在 WebUI 修改；客户端也会自动尝试多个常见路径。
 ROXY_WORKSPACE_LIST_PATH: str = "/browser/workspace"
@@ -61,7 +61,13 @@ ROXY_OPEN_EXTRA_PARAMS: dict = {}
 
 # Selenium 行为
 ROXY_SELENIUM_TIMEOUT: int = 90
-ROXY_KEEP_BROWSER_OPEN: bool = False
+ROXY_KEEP_BROWSER_OPEN: bool = True
+
+# Block nonessential telemetry and heavy first-party assets through CDP.  The
+# bridge maps the workbench's shared ``low_traffic`` switch onto this setting.
+ROXY_LOW_TRAFFIC: bool = False
+# Public JS/CSS cache is independently controllable from URL blocking.
+ROXY_STATIC_CACHE: bool = True
 
 # Roxy API transient 错误重试。create 接口默认不重试，避免超时后重复创建孤儿环境；open/close/delete 会重试。
 ROXY_API_RETRIES: int = 3
@@ -78,7 +84,7 @@ ROXY_CREATE_RETRY_DELAY: int = 5
 ROXY_ONE_PROFILE_PER_ACCOUNT: bool = True
 
 # 一号一环境结束后是否删除 Profile。建议保持 True。
-ROXY_DELETE_PROFILE_AFTER_RUN: bool = True
+ROXY_DELETE_PROFILE_AFTER_RUN: bool = False
 
 # 删除环境接口路径/方法；如你的 Roxy 版本不同，只改这里。
 ROXY_DELETE_PATH: str = "/browser/delete"
@@ -93,6 +99,10 @@ ROXY_DEFAULT_OS_VERSION: str = ""
 # 保持 Roxy 自身邮箱注册流程，并复用宿主现有邮箱/验证码适配层。
 ROXY_USE_K12_OTP_PRELUDE: bool = False
 
+# Keep the proven K12-style same-page CSRF/signin bootstrap as the default
+# entry, then complete email/OTP/profile steps in the real Roxy browser.
+ROXY_SIGNUP_ENTRY_MODE: str = "k12_bootstrap"
+
 # 注册环境不要复用同一套粗粒度设备模板。Roxy 会成套生成 UA、WebGL、
 # Canvas、设备名等字段；浏览器启动后不要再由 Selenium 单独篡改 navigator。
 ROXY_RANDOM_FINGERPRINT: bool = True
@@ -105,14 +115,17 @@ ROXY_DEVICE_OS_POOL: str = "Windows"
 # 创建 Roxy 环境时是否使用 config/proxy.py 的 PROXY_POOL：
 #   False = 不主动给 Roxy 环境设置代理
 #   True  = 每次创建环境时从 PROXY_POOL 随机取一个代理写入 proxyInfo
-ROXY_CREATE_USE_PROXY_POOL: bool = False
+ROXY_CREATE_USE_PROXY_POOL: bool = True
 
 # Roxy 代理检测通道；留空则不传 checkChannel。
 ROXY_PROXY_CHECK_CHANNEL: str = "IPRust.io"
 
-# Strict proxy verification. The provider exit is checked through the exact
-# per-account route before profile creation and again inside the Roxy browser.
-ROXY_VERIFY_PROXY_EXIT: bool = True
+# Optional strict proxy verification.  Some provider gateways work in Roxy
+# but reject requests to public IP-check services, so this must not block the
+# normal registration path unless explicitly enabled for diagnostics.
+# Strict browser/public-IP exit verification remains opt-in: some provider
+# gateways reject public IP-check services while working in Roxy itself.
+ROXY_VERIFY_PROXY_EXIT: bool = False
 ROXY_PROXY_PREFLIGHT_TIMEOUT: int = 20
 ROXY_PROXY_EXIT_CHECK_URL: str = "https://ipinfo.io/json"
 
@@ -140,4 +153,4 @@ ROXY_PROFILE_CREATE_PAYLOAD: dict = {
 ROXY_CODEX_CALLBACK_TIMEOUT: int = 180
 
 # ---- .env overrides for WebUI editable fields ----
-apply_env_overrides(globals(), {'REGISTRATION_DRIVER': 'str', 'ROXY_API_BASE': 'str', 'ROXY_API_TOKEN': 'str', 'ROXY_CHROMEDRIVER_PATH': 'str', 'ROXY_PROFILE_ID': 'str', 'ROXY_WORKSPACE_ID': 'str', 'ROXY_PROJECT_ID': 'str', 'ROXY_WORKSPACE_LIST_PATH': 'str', 'ROXY_OPEN_PATH': 'str', 'ROXY_OPEN_HEADLESS': 'bool', 'ROXY_TOKEN_REFRESH_HEADLESS': 'bool', 'ROXY_CLOSE_PATH': 'str', 'ROXY_KEEP_BROWSER_OPEN': 'bool', 'ROXY_ONE_PROFILE_PER_ACCOUNT': 'bool', 'ROXY_DELETE_PROFILE_AFTER_RUN': 'bool', 'ROXY_RANDOM_FINGERPRINT': 'bool', 'ROXY_RANDOM_DEVICE': 'bool', 'ROXY_DEVICE_OS_POOL': 'str', 'ROXY_DEFAULT_OS': 'str', 'ROXY_DEFAULT_OS_VERSION': 'str', 'ROXY_USE_K12_OTP_PRELUDE': 'bool', 'ROXY_CREATE_USE_PROXY_POOL': 'bool', 'ROXY_PROXY_CHECK_CHANNEL': 'str', 'ROXY_VERIFY_PROXY_EXIT': 'bool', 'ROXY_PROXY_PREFLIGHT_TIMEOUT': 'int', 'ROXY_PROXY_EXIT_CHECK_URL': 'str', 'ROXY_PROXY_CHAIN_ENABLED': 'bool', 'ROXY_PROXY_CHAIN_CLASH_URL': 'str', 'ROXY_CHALLENGE_WAIT_SECONDS': 'int', 'ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS': 'int', 'ROXY_PROXY_COOLDOWN_SECONDS': 'int', 'ROXY_SIGNIN_CF_RETRIES': 'int', 'ROXY_SIGNIN_CF_RETRY_DELAY': 'int', 'ROXY_REFRESH_SYSTEM_FALLBACK': 'bool', 'ROXY_DELETE_PATH': 'str', 'ROXY_CREATE_WAIT_TIMEOUT': 'int', 'ROXY_CREATE_RETRY_DELAY': 'int', 'ROXY_CODEX_CALLBACK_TIMEOUT': 'int'})
+apply_env_overrides(globals(), {'REGISTRATION_DRIVER': 'str', 'ROXY_API_BASE': 'str', 'ROXY_API_TOKEN': 'str', 'ROXY_CHROMEDRIVER_PATH': 'str', 'ROXY_PROFILE_ID': 'str', 'ROXY_WORKSPACE_ID': 'str', 'ROXY_PROJECT_ID': 'str', 'ROXY_WORKSPACE_LIST_PATH': 'str', 'ROXY_OPEN_PATH': 'str', 'ROXY_OPEN_HEADLESS': 'bool', 'ROXY_TOKEN_REFRESH_HEADLESS': 'bool', 'ROXY_CLOSE_PATH': 'str', 'ROXY_KEEP_BROWSER_OPEN': 'bool', 'ROXY_LOW_TRAFFIC': 'bool', 'ROXY_STATIC_CACHE': 'bool', 'ROXY_ONE_PROFILE_PER_ACCOUNT': 'bool', 'ROXY_DELETE_PROFILE_AFTER_RUN': 'bool', 'ROXY_RANDOM_FINGERPRINT': 'bool', 'ROXY_RANDOM_DEVICE': 'bool', 'ROXY_DEVICE_OS_POOL': 'str', 'ROXY_DEFAULT_OS': 'str', 'ROXY_DEFAULT_OS_VERSION': 'str', 'ROXY_USE_K12_OTP_PRELUDE': 'bool', 'ROXY_SIGNUP_ENTRY_MODE': 'str', 'ROXY_CREATE_USE_PROXY_POOL': 'bool', 'ROXY_PROXY_CHECK_CHANNEL': 'str', 'ROXY_VERIFY_PROXY_EXIT': 'bool', 'ROXY_PROXY_PREFLIGHT_TIMEOUT': 'int', 'ROXY_PROXY_EXIT_CHECK_URL': 'str', 'ROXY_PROXY_CHAIN_ENABLED': 'bool', 'ROXY_PROXY_CHAIN_CLASH_URL': 'str', 'ROXY_CHALLENGE_WAIT_SECONDS': 'int', 'ROXY_CHALLENGE_MAX_PROFILE_ATTEMPTS': 'int', 'ROXY_PROXY_COOLDOWN_SECONDS': 'int', 'ROXY_SIGNIN_CF_RETRIES': 'int', 'ROXY_SIGNIN_CF_RETRY_DELAY': 'int', 'ROXY_REFRESH_SYSTEM_FALLBACK': 'bool', 'ROXY_DELETE_PATH': 'str', 'ROXY_CREATE_WAIT_TIMEOUT': 'int', 'ROXY_CREATE_RETRY_DELAY': 'int', 'ROXY_CODEX_CALLBACK_TIMEOUT': 'int'})

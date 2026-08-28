@@ -8,6 +8,8 @@ from datetime import date
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR_ROOT = ROOT / "vendor" / "turb_gpt_free_register"
@@ -92,6 +94,8 @@ def test_roxy_and_headless_fill_missing_identity_independently(monkeypatch):
 
     email_config = ModuleType("config.email")
     email_config.OTP_MAX_WAIT = 90
+    twofa_config = ModuleType("config.twofa")
+    twofa_config.ENABLE_2FA = True
     proxy_config = ModuleType("config.proxy")
     proxy_config.pick_proxy = lambda: ""
     roxy_config = ModuleType("config.roxybrowser")
@@ -100,6 +104,7 @@ def test_roxy_and_headless_fill_missing_identity_independently(monkeypatch):
     config_package.email = email_config
     config_package.proxy = proxy_config
     config_package.roxybrowser = roxy_config
+    config_package.twofa = twofa_config
 
     for key, value in {
         "core": core_package,
@@ -110,12 +115,25 @@ def test_roxy_and_headless_fill_missing_identity_independently(monkeypatch):
         "config.email": email_config,
         "config.proxy": proxy_config,
         "config.roxybrowser": roxy_config,
+        "config.twofa": twofa_config,
     }.items():
         monkeypatch.setitem(sys.modules, key, value)
 
     monkeypatch.setattr(bridge_runner, "configure_legacy_runtime", lambda _config: ROOT)
     monkeypatch.setattr(bridge_runner, "_install_icloud_mailbox_adapter", lambda: None)
     monkeypatch.setattr(bridge_runner, "emit", lambda *_args, **_kwargs: None)
+    proxy_probes = []
+    monkeypatch.setattr(
+        bridge_runner,
+        "_probe_roxy_proxy_latency",
+        lambda proxy, **kwargs: proxy_probes.append((proxy, kwargs))
+        or {
+            "reachable": True,
+            "latency_ms": 12.0,
+            "check_status": 1,
+            "error_type": "",
+        },
+    )
     monkeypatch.setattr(
         bridge_runner,
         "_instrument_headless_registration",
@@ -152,9 +170,13 @@ def test_roxy_and_headless_fill_missing_identity_independently(monkeypatch):
             {
                 "email": "selected-mailbox@example.com",
                 "name": "Olivia Parker",
-                "birthday": "1992-04-18",
-                "proxy": "http://proxy.example:8080",
-            },
+                    "birthday": "1992-04-18",
+                    "proxy": "http://proxy.example:8080",
+                    "release_email_on_failure": False,
+                    "excluded_proxies": {"http://proxy.example:8080"},
+                    "proxy_scope": "",
+                    "proxy_owner": "",
+                },
         ),
         (
             "headless",
@@ -166,6 +188,37 @@ def test_roxy_and_headless_fill_missing_identity_independently(monkeypatch):
             },
         ),
     ]
+    assert proxy_probes == []
+
+    registration_service = ModuleType("core.registration_service")
+    registration_service._prepare_registration_args = lambda: (_ for _ in ()).throw(
+        AssertionError("mailbox must not be claimed after a failed proxy probe")
+    )
+    monkeypatch.setitem(sys.modules, "core.registration_service", registration_service)
+    monkeypatch.setattr(
+        bridge_runner,
+        "_probe_roxy_proxy_latency",
+        lambda *_args, **_kwargs: {
+            "reachable": False,
+            "latency_ms": 25000.0,
+            "check_status": None,
+            "error_type": "ReadTimeout",
+        },
+    )
+    with pytest.raises(RuntimeError, match="尚未领取邮箱"):
+        bridge_runner.run_register(
+            {
+                "input": {
+                    "email": "",
+                    "proxy": "http://proxy.example:8080",
+                },
+                "config": {
+                    "registration_driver": "roxy",
+                    "registration_proxy_quality_check": True,
+                    "max_retries": 0,
+                },
+            }
+        )
 
 
 def test_explicit_registration_identity_is_preserved(monkeypatch):

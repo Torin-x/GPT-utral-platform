@@ -67,6 +67,22 @@ def _codex_mailbox_material(account: Any) -> dict[str, str]:
     return {}
 
 
+def _codex_password_totp_material(account: Any) -> dict[str, str]:
+    password = str(getattr(account, "password", "") or "").strip()
+    totp_secret = ""
+    for item in list(getattr(account, "credentials", None) or []):
+        if str(item.get("scope") or "").strip().lower() != "platform":
+            continue
+        if str(item.get("key") or "").strip().lower() not in {"totp", "totp_secret"}:
+            continue
+        totp_secret = str(item.get("value") or "").strip()
+        if totp_secret:
+            break
+    if not password or not totp_secret:
+        return {}
+    return {"password": password, "totp_secret": totp_secret}
+
+
 def _legacy_sms_bridge_config(
     *,
     sms_provider: str,
@@ -354,6 +370,7 @@ class CtfPlusAccountsService:
             if cloak_headed:
                 bridge_config["cloak_headless"] = False
             input_data: dict[str, Any] = {"email": account.email}
+            input_data.update(_codex_password_totp_material(account))
             mailbox = _codex_mailbox_material(account)
             if mailbox:
                 input_data["mailbox"] = mailbox
@@ -499,6 +516,25 @@ class CtfPlusAccountsService:
             }.items()
             if value
         }
+        access_token = str(credential_updates.get("access_token") or "").strip()
+        expires_at = str(
+            payload.get("expires_at")
+            or payload.get("expired")
+            or ""
+        ).strip()
+        if expires_at:
+            credential_updates["expires_at"] = expires_at
+        if access_token and not credential_updates.get("id_token"):
+            credential_updates["id_token"] = access_token
+        if access_token and not credential_updates.get("account_id"):
+            try:
+                from platforms.chatgpt.token_refresh import account_id_from_token
+
+                derived_account_id = account_id_from_token(access_token)
+            except Exception:
+                derived_account_id = ""
+            if derived_account_id:
+                credential_updates["account_id"] = derived_account_id
         if not credential_updates:
             raise ValueError("callback url did not contain usable tokens")
         codex_overview = dict((account.overview or {}).get("codex_oauth") or {})

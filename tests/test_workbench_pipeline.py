@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from sqlmodel import Session
@@ -48,6 +49,67 @@ class FakeLogger:
 
     def finish(self, status, *, error=""):
         self.finished = status
+
+
+def test_registration_start_gate_spaces_starts_without_serializing_work():
+    from application.workbench_pipeline import _RegistrationStartGate
+
+    gate = _RegistrationStartGate(0.04, 0.0, 3)
+    starts: list[float] = []
+    active = 0
+    peak = 0
+    lock = threading.Lock()
+
+    def run_one():
+        nonlocal active, peak
+        gate.wait(lambda: False)
+        started = time.monotonic()
+        with lock:
+            starts.append(started)
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.12)
+        with lock:
+            active -= 1
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        list(executor.map(lambda _index: run_one(), range(3)))
+
+    ordered = sorted(starts)
+    assert len(ordered) == 3
+    assert all(later - earlier >= 0.03 for earlier, later in zip(ordered, ordered[1:]))
+    assert peak >= 2
+
+
+def test_registration_start_gate_only_staggers_initial_wave():
+    from application.workbench_pipeline import _RegistrationStartGate
+
+    gate = _RegistrationStartGate(0.04, 0.0, 2)
+    gate.wait(lambda: False)
+    assert gate.wait(lambda: False) >= 0.03
+
+    started = time.monotonic()
+    assert gate.wait(lambda: False) == 0.0
+    assert time.monotonic() - started < 0.02
+
+
+def test_registration_start_gate_honors_cancellation_while_waiting():
+    from application import workbench_pipeline as pipeline
+
+    gate = pipeline._RegistrationStartGate(0.5, 0.0, 2)
+    gate.wait(lambda: False)
+    cancelled = threading.Event()
+
+    def wait_for_cancelled_slot():
+        with pytest.raises(pipeline.LegacyBridgeError, match="取消"):
+            gate.wait(cancelled.is_set)
+
+    thread = threading.Thread(target=wait_for_cancelled_slot)
+    thread.start()
+    time.sleep(0.04)
+    cancelled.set()
+    thread.join(timeout=0.4)
+    assert not thread.is_alive()
 
 
 def _seed_run(module_key: str, entry_mode: str, total: int):
@@ -131,9 +193,50 @@ def test_paypal_oai_chain_route_requires_the_current_access_token_fingerprint():
 
     assert _paypal_oai_chain_route_status(token, matching) == "oaics"
     assert _paypal_oai_chain_route_status("ROTATED_ACCESS_TOKEN", matching) == "unverified"
-    assert _paypal_oai_chain_route_status(token, {**matching, "status": "stripe"}) == "stripe"
+    assert _paypal_oai_chain_route_status(token, {**matching, "status": "cs"}) == "cs"
+    assert _paypal_oai_chain_route_status(token, {**matching, "status": "stripe"}) == "cs"
     assert _paypal_oai_chain_route_status(token, {**matching, "task_status": "queued"}) == "unverified"
     assert _paypal_oai_chain_route_status(token, {"status": "oaics"}) == "unverified"
+
+
+def test_standard_registration_post_checks_are_opt_in(monkeypatch):
+    from application.tasks import _run_chatgpt_post_registration_checks
+    from application.workbenches import WorkbenchesService
+
+    trial_checks: list[int] = []
+    oai_audits: list[int] = []
+    monkeypatch.setattr(
+        WorkbenchesService,
+        "verify_account_subscription",
+        lambda _self, account_id: trial_checks.append(account_id)
+        or {"plan": "free", "trial_eligible": True},
+    )
+    monkeypatch.setattr(
+        "application.oai_chain_audits.schedule_registered_account_audit",
+        lambda account_id: oai_audits.append(account_id) or {},
+    )
+
+    logger = FakeLogger()
+    _run_chatgpt_post_registration_checks(
+        "unchecked@example.com",
+        {},
+        logger,
+        account_id=41,
+    )
+    assert trial_checks == []
+    assert oai_audits == []
+
+    _run_chatgpt_post_registration_checks(
+        "checked@example.com",
+        {
+            "post_registration_trial_check": True,
+            "post_registration_oai_chain_audit": True,
+        },
+        logger,
+        account_id=42,
+    )
+    assert trial_checks == [42]
+    assert oai_audits == [42]
 
 
 def test_concurrency_slot_covers_complete_account_flow(monkeypatch):
@@ -271,22 +374,32 @@ def test_paypal_pipeline_dispatches_extract_and_saves_ba_link(monkeypatch):
     from services import workbench_backup
     from workbenches import paypal_proxy_allocator
 
-    repository, run, stored = _seed_run("paypal", "manual_token", 1)
+    repository, run, stored = _seed_run("paypal", "manual_token", 2)
     operations = []
+    routed_modes = []
 
     def fake_bridge(operation, *, config, input_data, **_kwargs):
         operations.append(operation)
-        assert config["paypal_main_proxy_pool"] == "http://gb.example:10000"
-        assert config["paypal_promotion_proxy_pool"] == "http://jp.example:10000"
+        expected_proxy = (
+            "http://gb.example:10000"
+            if input_data["access_token"] == "TOKEN_1"
+            else "http://us.example:10000"
+        )
+        assert config["paypal_main_proxy_pool"] == expected_proxy
+        assert config["paypal_promotion_proxy_pool"] == expected_proxy
         assert config["paypal_billing_country"] == "GB"
         assert config["paypal_payment_locale"] == "en"
         assert config["paypal_extraction_mode"] == "auto"
         assert "paypal_gb_proxy_pool" not in config
         assert "paypal_jp_proxy_pool" not in config
-        assert input_data["oai_chain_status"] == "oaics"
+        assert input_data["oai_chain_status"] in {"oaics", "cs"}
+        routed_modes.append(input_data["oai_chain_status"])
         return {
             "ok": True,
-            "link": "https://www.paypal.com/agreements/approve?ba_token=BA-TEST",
+            "link": (
+                "https://www.paypal.com/agreements/approve?ba_token="
+                f"BA-{input_data['oai_chain_status'].upper()}"
+            ),
             "extraction": {"payment_method": "paypal"},
         }
 
@@ -294,7 +407,7 @@ def test_paypal_pipeline_dispatches_extract_and_saves_ba_link(monkeypatch):
     monkeypatch.setattr(
         pipeline_module,
         "_paypal_oai_chain_status_for_account",
-        lambda _account_id, _token: "oaics",
+        lambda _account_id, token: "oaics" if token == "TOKEN_1" else "cs",
     )
     monkeypatch.setattr(
         paypal_proxy_allocator,
@@ -303,10 +416,16 @@ def test_paypal_pipeline_dispatches_extract_and_saves_ba_link(monkeypatch):
             [
                 {
                     "paypal_main_proxy_pool": "http://gb.example:10000",
-                    "paypal_promotion_proxy_pool": "http://jp.example:10000",
+                    "paypal_promotion_proxy_pool": "http://gb.example:10000",
                     "paypal_billing_country": "GB",
                     "paypal_payment_locale": "en",
-                }
+                },
+                {
+                    "paypal_main_proxy_pool": "http://us.example:10000",
+                    "paypal_promotion_proxy_pool": "http://us.example:10000",
+                    "paypal_billing_country": "GB",
+                    "paypal_payment_locale": "en",
+                },
             ],
             {"main": {}, "promotion": {}},
         ),
@@ -336,19 +455,27 @@ def test_paypal_pipeline_dispatches_extract_and_saves_ba_link(monkeypatch):
                     "sequence": stored[0]["sequence"],
                     "email": stored[0]["email"],
                     "access_token": stored[0]["credential"]["access_token"],
-                }
+                },
+                {
+                    "run_item_id": stored[1]["id"],
+                    "sequence": stored[1]["sequence"],
+                    "email": stored[1]["email"],
+                    "access_token": stored[1]["credential"]["access_token"],
+                },
             ],
         },
         logger,
     )
 
-    assert operations == ["paypal.extract"]
-    assert logger.success == 1
+    assert operations == ["paypal.extract", "paypal.extract"]
+    assert sorted(routed_modes) == ["cs", "oaics"]
+    assert logger.success == 2
     assert logger.finished == "succeeded"
-    saved = repository.list_items(run.id, include_secret=True)[0]
-    assert saved["result"]["link"] == (
-        "https://www.paypal.com/agreements/approve?ba_token=BA-TEST"
-    )
+    saved = repository.list_items(run.id, include_secret=True)
+    assert {item["result"]["paypal_extraction_mode"] for item in saved} == {
+        "oaics",
+        "cs",
+    }
 
 
 def test_kakao_stop_request_drains_running_item_and_cancels_unstarted(monkeypatch):
@@ -517,10 +644,12 @@ def test_auto_register_extracts_before_next_account_gets_slot(monkeypatch):
 
     repository, run, stored = _seed_run("pix", "auto_register", 2)
     operations: list[tuple[str, int]] = []
+    registration_configs: list[dict] = []
 
-    def fake_bridge(operation, *, run_item_id, **_kwargs):
+    def fake_bridge(operation, *, run_item_id, config, **_kwargs):
         operations.append((operation, run_item_id))
         if operation == "register.headless":
+            registration_configs.append(dict(config))
             return {
                 "ok": True,
                 "registration": {
@@ -557,6 +686,83 @@ def test_auto_register_extracts_before_next_account_gets_slot(monkeypatch):
         ("register.headless", second_id),
         ("pix.extract", second_id),
     ]
+    assert [item["_registration_proxy_scope"] for item in registration_configs] == [
+        run.id,
+        run.id,
+    ]
+    assert [item["_registration_proxy_owner"] for item in registration_configs] == [
+        str(first_id),
+        str(second_id),
+    ]
+    assert logger.finished == "succeeded"
+
+
+def test_auto_register_runs_only_selected_post_registration_checks(monkeypatch):
+    from application.workbench_pipeline import execute_workbench_pipeline
+    from services import workbench_backup
+    from services import legacy_engine_bridge as bridge_module
+
+    repository, run, stored = _seed_run("pix", "auto_register", 1)
+    item = stored[0]
+    operations: list[str] = []
+    scheduled_audits: list[int] = []
+
+    def fake_bridge(operation, *, run_item_id, **_kwargs):
+        operations.append(operation)
+        if operation == "register.headless":
+            return {
+                "ok": True,
+                "registration": {
+                    "success": True,
+                    "email": f"selected-checks-{run_item_id}@example.com",
+                    "access_token": f"SELECTED_CHECKS_TOKEN_{run_item_id}",
+                    "extra": {"registration_password": "pw"},
+                },
+            }
+        if operation == "upi.subscription":
+            return {
+                "ok": True,
+                "subscription": {
+                    "status": "free",
+                    "source": "test",
+                    "trial_eligible": True,
+                    "trial_state": "eligible",
+                    "trial_offers": ["plus-1-month-free"],
+                },
+            }
+        return {"ok": True, "link": f"https://example.test/{run_item_id}"}
+
+    monkeypatch.setattr(bridge_module.legacy_engine_bridge, "run", fake_bridge)
+    monkeypatch.setattr(
+        "application.oai_chain_audits.schedule_registered_account_audit",
+        lambda account_id: scheduled_audits.append(account_id)
+        or {"task": None},
+    )
+    monkeypatch.setattr(workbench_backup.workbench_backup, "request_snapshot", lambda *_a, **_k: None)
+
+    logger = FakeLogger()
+    log_messages: list[str] = []
+    logger.log = lambda message, *_args, **_kwargs: log_messages.append(str(message))
+    execute_workbench_pipeline(
+        {
+            "run_id": run.id,
+            "module_key": "pix",
+            "entry_mode": "auto_register",
+            "concurrency": 1,
+            "config_snapshot": {
+                "post_registration_trial_check": True,
+                "post_registration_oai_chain_audit": True,
+            },
+            "items": [
+                {"run_item_id": item["id"], "sequence": item["sequence"]}
+            ],
+        },
+        logger,
+    )
+
+    assert operations == ["register.headless", "upi.subscription", "pix.extract"]
+    assert len(scheduled_audits) == 1
+    assert not any("NoneType" in message for message in log_messages)
     assert logger.finished == "succeeded"
 
 

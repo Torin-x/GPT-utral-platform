@@ -5,7 +5,7 @@ import json
 
 from sqlmodel import Session, select
 
-from core.db import AccountCredentialModel, WorkbenchRunItemModel, engine
+from core.db import AccountCredentialModel, AccountModel, WorkbenchRunItemModel, engine
 from infrastructure.workbenches_repository import _item_dict
 from workbenches.credential_parser import parse_credentials
 
@@ -85,7 +85,9 @@ def test_registered_chatgpt_session_is_saved_as_secret_credential():
     account_id = _persist_chatgpt_credential(
         token=token,
         email="session-save@example.com",
+        password="AccountPassword123!",
         registration={
+            "totp_secret": "JBSWY3DPEHPK3PXP",
             "extra": {
                 "session": session_json,
                 "session_token": "session-token-value",
@@ -105,6 +107,13 @@ def test_registered_chatgpt_session_is_saved_as_secret_credential():
     assert by_key["session"].credential_type == "cookie"
     assert by_key["session_token"].value == "session-token-value"
     assert by_key["cookies"].credential_type == "cookie"
+    assert by_key["totp_secret"].value == "JBSWY3DPEHPK3PXP"
+    assert by_key["totp_secret"].credential_type == "secret"
+
+    with Session(engine) as session:
+        account = session.get(AccountModel, account_id)
+    assert account is not None
+    assert account.password == "AccountPassword123!"
 
 
 def test_public_workbench_item_hides_session_storage_and_proxy_credentials():

@@ -25,7 +25,7 @@ _SOURCE_CORE_PATH = _SOURCE_ROOT / "core.py"
 _SOURCE_MODULE_NAME = "_paypal_global_rotation_sanitized_core"
 _SOURCE_LOCK = threading.Lock()
 _SOURCE_CORE: ModuleType | None = None
-_SOURCE_PAYMENT_MODE = "PAYPAL全球轮转"
+_CS_FLOW_BUILD = "oai-paypal-extractor-sanitized-20260813-cs_live"
 _PUBLIC_RESULT_KEYS = (
     "paypal_result_kind",
     "paypal_result_mode",
@@ -221,29 +221,30 @@ def run_paypal_extract(
             error_code="missing_access_token",
         )
     main_pool = _pool_from_text(main_proxy_pool)
-    promotion_pool = _pool_from_text(promotion_proxy_pool)
     route_status = str(oai_chain_status or "unverified").strip().lower()
+    if route_status == "stripe":
+        route_status = "cs"
     configured_mode = str(extraction_mode or "auto").strip().lower()
-    if configured_mode not in {"auto", "oaics", "global_rotation"}:
+    if configured_mode == "global_rotation":
+        configured_mode = "cs"
+    if configured_mode not in {"auto", "oaics", "cs"}:
         configured_mode = "auto"
-    resolved_mode = (
-        "oaics"
-        if configured_mode == "oaics"
-        or (configured_mode == "auto" and route_status == "oaics")
-        else "global_rotation"
-    )
+    if configured_mode == "auto":
+        if route_status not in {"oaics", "cs"}:
+            raise PaypalExtractError(
+                "PayPal automatic extraction requires a current OAI/CS link audit",
+                error_code="paypal_chain_unverified",
+            )
+        resolved_mode = route_status
+    else:
+        resolved_mode = configured_mode
     use_oaics = resolved_mode == "oaics"
+    use_cs = resolved_mode == "cs"
     if not main_pool:
         raise PaypalExtractError(
-            "PAYPAL global rotation requires a main proxy pool",
+            "PayPal extraction requires a main proxy pool",
             error_code="paypal_main_proxy_empty",
         )
-    if not use_oaics and not promotion_pool:
-        raise PaypalExtractError(
-            "PAYPAL global rotation requires a promotion proxy pool",
-            error_code="paypal_promotion_proxy_empty",
-        )
-
     core = load_paypal_global_source_core()
     normalized_country = core.normalize_paypal_global_billing_country(
         str(billing_country or "JP")
@@ -253,9 +254,7 @@ def run_paypal_extract(
     )
     attempts = max(1, min(500, int(max_attempts or 100)))
     main_candidates = list(main_pool)
-    promotion_candidates = list(promotion_pool or main_pool)
     random.shuffle(main_candidates)
-    random.shuffle(promotion_candidates)
     failures: list[str] = []
 
     def cancelled() -> bool:
@@ -282,26 +281,14 @@ def run_paypal_extract(
                 selected_main_proxy,
                 default_scheme=_default_proxy_scheme(selected_main_proxy),
             )
-            promotion_proxy = (
-                core.normalize_proxy_url(
-                    selected_promotion_proxy,
-                    default_scheme=_default_proxy_scheme(selected_promotion_proxy),
-                )
-                if (
-                    promotion_pool
-                    and (
-                        selected_promotion_proxy := promotion_candidates[
-                            (attempt - 1) % len(promotion_candidates)
-                        ]
-                    )
-                )
-                else ""
-            )
             # Match the standalone source app's _build_stage_proxy path. Some
             # providers expose a sid token in userinfo/query which must rotate
             # once per attempt while remaining sticky within that attempt.
             main_proxy = core.randomize_proxy_sid(main_proxy)
-            promotion_proxy = core.randomize_proxy_sid(promotion_proxy)
+            # One sticky checkout identity must survive every stage. The legacy
+            # promotion pool argument is intentionally ignored for compatibility.
+            promotion_proxy = main_proxy
+
             def emit(payload: dict[str, Any]) -> None:
                 report(
                     str(payload.get("stage_key") or payload.get("event") or "extracting"),
@@ -313,25 +300,20 @@ def run_paypal_extract(
                     runtime_main_proxy = stack.enter_context(
                         _proxy_route(main_proxy, outer_proxy)
                     )
-                    runtime_promotion_proxy = ""
-                    if not use_oaics:
-                        runtime_promotion_proxy = stack.enter_context(
-                            _proxy_route(promotion_proxy, outer_proxy)
-                        )
+                    runtime_promotion_proxy = runtime_main_proxy
                     route_label = (
                         f"oaics main {core.mask_proxy_url(main_proxy)}"
                         if use_oaics
                         else (
-                            f"main {core.mask_proxy_url(main_proxy)} | "
-                            f"promotion {core.mask_proxy_url(promotion_proxy)} | "
-                            "final reuses main"
+                            f"checkout {core.mask_proxy_url(main_proxy)} | "
+                            "reused end-to-end"
                         )
                     )
                     if str(outer_proxy or "").strip():
                         route_label += f" | chained via {core.mask_proxy_url(outer_proxy)}"
                     report(
                         "attempt",
-                        f"PayPal {'oaics' if use_oaics else 'global rotation'} "
+                        f"PayPal {'oaics' if use_oaics else 'cs_live'} "
                         f"attempt {attempt}/{attempts}: {route_label}",
                     )
                     if use_oaics:
@@ -349,17 +331,36 @@ def run_paypal_extract(
                             billing_country=normalized_country,
                         )
                     else:
-                        result = core.generate_payment_link(
-                            access_token,
-                            _SOURCE_PAYMENT_MODE,
-                            runtime_main_proxy,
-                            provider_proxy_url=runtime_promotion_proxy,
-                            progress_callback=emit,
-                            chatgpt_cookie=str(chatgpt_cookie or ""),
-                            paypal_billing_email=str(billing_email or "").strip(),
-                            paypal_billing_country=normalized_country,
-                            paypal_payment_locale=normalized_locale,
+                        try:
+                            from ..paypal_cs_source.application import (
+                                extract_cs_payment_link,
+                            )
+                            from ..paypal_cs_source.models import ExtractionConfig
+                        except ImportError:
+                            # bridge_runner loads this module as top-level `core.*`.
+                            from paypal_cs_source.application import (
+                                extract_cs_payment_link,
+                            )
+                            from paypal_cs_source.models import ExtractionConfig
+
+                        cs_result = extract_cs_payment_link(
+                            ExtractionConfig(
+                                access_token=access_token,
+                                checkout_proxy=runtime_main_proxy,
+                                update_proxy=runtime_promotion_proxy,
+                                country=normalized_country,
+                                payment_method="paypal",
+                                apply_checkout_update=True,
+                                verbose=False,
+                            ),
+                            stage_callback=lambda stage: report(
+                                str(stage or "extracting"),
+                                f"PayPal CS: {stage or 'extracting'}",
+                            ),
                         )
+                        result = cs_result.to_dict()
+                        result["long_url"] = str(result.get("paypal_url") or "")
+                        result["paypal_result_kind"] = "ba"
                 link = str(result.get("long_url") or "").strip()
                 result_kind = str(result.get("paypal_result_kind") or "").strip()
                 if use_oaics and (
@@ -368,12 +369,12 @@ def run_paypal_extract(
                     or not core.opll_is_paypal_ba_approve_url(link)
                 ):
                     raise RuntimeError("PayPal oaics flow did not return a strict BA link")
-                if not use_oaics and (
-                    not link or (result_kind and result_kind not in {"ba", "pm_redirect"})
+                if use_cs and (
+                    not link
+                    or result_kind != "ba"
+                    or not core.opll_is_paypal_ba_approve_url(link)
                 ):
-                    raise RuntimeError(
-                        "PAYPAL global rotation did not return an accepted BA or PM link"
-                    )
+                    raise RuntimeError("PayPal CS flow did not return a strict BA link")
                 report("saving", f"PayPal {result_kind} link extracted")
                 return {
                     "ok": True,
@@ -381,10 +382,14 @@ def run_paypal_extract(
                     "extraction": {
                         **_public_result_metadata(result),
                         "payment_method": "paypal",
-                        "source_flow_build": str(core.PAYPAL_GLOBAL_FLOW_BUILD),
+                        "source_flow_build": (
+                            str(core.PAYPAL_GLOBAL_FLOW_BUILD)
+                            if use_oaics
+                            else _CS_FLOW_BUILD
+                        ),
                         "main_proxy": str(core.mask_proxy_url(main_proxy)),
                         "promotion_proxy": str(core.mask_proxy_url(promotion_proxy)),
-                        "route": "oaics-main" if use_oaics else "main -> promotion -> main",
+                        "route": "checkout end-to-end",
                         "extraction_mode": resolved_mode,
                         "configured_extraction_mode": configured_mode,
                         "oai_chain_status": route_status,

@@ -9441,19 +9441,30 @@ def check_opll_ph_gcash_eligibility(
 
     stripe_init_payload: dict = {}
     stripe_init_error = ""
-    try:
-        stripe_init_payload = opll_stripe_init(
-            checkout_id,
-            "PH",
-            "PHP",
-            checkout_proxy_url,
-            payment_locale="en",
-            stripe=opll_build_stripe_session(checkout_proxy_url),
-            checkout=checkout,
-            browser_timezone="Asia/Manila",
-        )
-    except Exception as exc:
-        stripe_init_error = opll_short_error(str(exc), 220)
+    # Most checkouts expose payment methods in the ChatGPT checkout/promotion
+    # payloads. Inspect those first and only make the extra Stripe init call
+    # when the method is not present yet.
+    method_id = opll_find_gcash_custom_payment_method_id(
+        checkout.get("raw_checkout"),
+        promotion,
+        state_payload,
+        {},
+        page_text,
+    )
+    if not method_id:
+        try:
+            stripe_init_payload = opll_stripe_init(
+                checkout_id,
+                "PH",
+                "PHP",
+                checkout_proxy_url,
+                payment_locale="en",
+                stripe=opll_build_stripe_session(checkout_proxy_url),
+                checkout=checkout,
+                browser_timezone="Asia/Manila",
+            )
+        except Exception as exc:
+            stripe_init_error = opll_short_error(str(exc), 220)
 
     amount, amount_source = opll_gcash_checkout_amount_info(state_payload)
     if amount_source in {"missing_payload", "fallback_zero"}:
@@ -9464,13 +9475,14 @@ def check_opll_ph_gcash_eligibility(
                 break
     amount_observed = amount_source not in {"missing_payload", "fallback_zero"}
     amount_is_zero = bool(amount_observed and opll_amount_is_zero(amount))
-    method_id = opll_find_gcash_custom_payment_method_id(
-        checkout.get("raw_checkout"),
-        promotion,
-        state_payload,
-        stripe_init_payload,
-        page_text,
-    )
+    if not method_id:
+        method_id = opll_find_gcash_custom_payment_method_id(
+            checkout.get("raw_checkout"),
+            promotion,
+            state_payload,
+            stripe_init_payload,
+            page_text,
+        )
     base = {
         "checkout_amount": amount if amount_observed else "",
         "checkout_amount_display": (
@@ -9490,67 +9502,15 @@ def check_opll_ph_gcash_eligibility(
                 + (f" ({stripe_init_error})" if stripe_init_error else "")
             ),
         }
-    if amount_observed and not amount_is_zero:
-        return {
-            **base,
-            "eligible": False,
-            "reason": "gcash_zero_trial_unavailable",
-            "message": f"GCash checkout is not zero-price: {amount} PHP minor units",
-        }
-
-    confirm_headers = dict(route_headers)
-    confirm_headers.update(opll_gcash_checkout_approval_headers(chatgpt))
-    confirm = opll_gcash_post_with_proxy_retry(
-        chatgpt,
-        "https://chatgpt.com/backend-api/payments/checkout/confirm",
-        operation="eligibility confirm",
-        json={
-            "checkout_session_id": checkout_id,
-            "selected_payment_method_type": method_id,
-        },
-        headers=confirm_headers,
-        timeout=PAY_LONG_LINK_TIMEOUT,
-    )
-    confirm_payload = decode(confirm)
-    confirm_state = str(
-        confirm_payload.get("result") or confirm_payload.get("status") or ""
-    ).strip().lower()
-    approval_states = {
-        "blocked",
-        "requires_approval",
-        "requires-approval",
-        "pending_approval",
-    }
-    confirm_accepted = bool(
-        confirm.status_code < 400
-        or confirm.status_code == 409
-        or confirm_state in approval_states
-    )
-    if not confirm_accepted:
-        detail = str(confirm_payload.get("detail") or "").strip()
-        reason = (
-            "gcash_billing_currency_incompatible"
-            if "currency is incompatible" in detail.lower()
-            else "gcash_confirm_rejected"
-        )
-        return {
-            **base,
-            "eligible": False,
-            "reason": reason,
-            "message": detail or f"GCash eligibility confirm failed: HTTP {confirm.status_code}",
-        }
-    if not amount_observed:
-        return {
-            **base,
-            "eligible": None,
-            "reason": "gcash_zero_amount_unverified",
-            "message": "GCash is available, but the zero-price amount could not be verified",
-        }
+    # Eligibility now means only that GCash is offered by this checkout.
+    # Do not gate the result on the checkout amount and do not submit the
+    # payment confirmation request; both are unrelated to payment-method
+    # availability and add latency/risk-control failures.
     return {
         **base,
         "eligible": True,
         "reason": "",
-        "message": "GCash zero-price checkout is eligible",
+        "message": "GCash payment method is available",
     }
 
 

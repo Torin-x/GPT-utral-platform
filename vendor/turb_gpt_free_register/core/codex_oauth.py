@@ -1029,6 +1029,8 @@ def run_codex_oauth(
     otp_provider=None,
     proxy: str | None = None,
     force: bool = False,
+    password: str = "",
+    totp_secret: str = "",
     _cpa_reauth_round: int = 1,
     cancel_event=None,
 ) -> dict:
@@ -1064,7 +1066,14 @@ def run_codex_oauth(
             oauth_driver = str(getattr(_roxy_cfg, "REGISTRATION_DRIVER", "protocol") or "protocol").strip().lower()
         if oauth_driver in ("roxy", "roxybrowser", "fingerprint", "browser"):
             from core.roxy_codex_oauth import run_roxy_codex_oauth
-            return run_roxy_codex_oauth(email, otp_provider=otp_provider, proxy=proxy, force=True)
+            return run_roxy_codex_oauth(
+                email,
+                otp_provider=otp_provider,
+                proxy=proxy,
+                force=True,
+                password=password,
+                totp_secret=totp_secret,
+            )
         if oauth_driver in ("browser_use", "browseruse", "browser-use", "bu"):
             from core.browser_use_codex_oauth import run_browser_use_codex_oauth
             return run_browser_use_codex_oauth(email, otp_provider=otp_provider, proxy=proxy, force=True)
@@ -1095,6 +1104,8 @@ def run_codex_oauth(
                     otp_provider=otp_provider,
                     proxy=token_proxy,
                     force=True,
+                    password=password,
+                    totp_secret=totp_secret,
                     existing_driver=driver,
                     existing_opened=opened,
                     reuse_existing_profile=True,
@@ -1237,6 +1248,8 @@ def run_codex_oauth(
                 otp_provider=otp_provider,
                 proxy=proxy,
                 force=force,
+                password=password,
+                totp_secret=totp_secret,
                 _cpa_reauth_round=_cpa_reauth_round + 1,
             )
         logger.warning(f"[Codex] 失败：{email}，{type(exc).__name__}: {str(exc)[:200]}")

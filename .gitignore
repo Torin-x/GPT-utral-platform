@@ -81,3 +81,34 @@ tools/captures/
 
 # 敏感文件
 *.har
+acc*.json
+**/gopay_worker_accounts.json
+*_inspect.txt
+otp_*.txt
+har_*.txt
+logger.txt
+tsrce_origin.txt
+task_events.txt
+tax.txt
+progress.txt
+pytest_out.txt
+*.cookie
+*.cookies
+
+# 本地迁移包、邮箱导入、抓包文本和构建产物
+*.zip
+*.zip.sha256
+*邮箱*.txt
+*邮箱*.json
+pasted-text-socks5h.txt
+migration-packages/
+output/
+.research/
+.tools/
+.codex-worktrees/
+vendor/**/artifacts/
+analysis/
+kakao-link-flow-package/
+vendor/turb_gpt_free_register/ideal_link_extractor_rust/bin/*.bak-*
+vendor/turb_gpt_free_register/*状态*.json
+vendor/turb_gpt_free_register/*状态*.json.lock

@@ -534,3 +534,138 @@ def test_platform_runtime_persists_cashier_url_even_when_action_fails_after_link
     assert result.error == "checkout failed"
     assert patched["cashier_url"] == "https://checkout.stripe.com/c/pay/cs_test_link"
     assert patched["summary_updates"]["cashier_url"] == "https://checkout.stripe.com/c/pay/cs_test_link"
+
+
+def test_platform_runtime_persists_refreshed_expiration_metadata(monkeypatch):
+    patched = {}
+
+    class Model:
+        id = 123
+        platform = "chatgpt"
+        user_id = "acct-old"
+        updated_at = None
+
+    class FakeSession:
+        def __init__(self, engine):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, model_cls, account_id):
+            return Model()
+
+        def add(self, model):
+            pass
+
+        def commit(self):
+            pass
+
+    class FakePlatform:
+        def __init__(self, config=None):
+            pass
+
+        def execute_action(self, action_id, account, params):
+            return {
+                "ok": True,
+                "data": {
+                    "access_token": "fresh-at",
+                    "id_token": "fresh-id",
+                    "account_id": "acct-fresh",
+                    "expires_at": "2030-03-17T17:46:40Z",
+                },
+            }
+
+    def fake_patch_account_graph(session, model, **kwargs):
+        patched.update(kwargs)
+
+    monkeypatch.setattr(runtime_module, "Session", FakeSession)
+    monkeypatch.setattr(runtime_module, "load_all", lambda: None)
+    monkeypatch.setattr(runtime_module, "get", lambda platform: FakePlatform)
+    monkeypatch.setattr(runtime_module, "build_platform_account", lambda session, model: object())
+    monkeypatch.setattr(runtime_module, "patch_account_graph", fake_patch_account_graph)
+
+    result = runtime_module.PlatformRuntime().execute_action(
+        ActionExecutionCommand(
+            platform="chatgpt",
+            account_id=123,
+            action_id="refresh_token",
+            params={},
+        )
+    )
+
+    assert result.ok is True
+    assert patched["credential_updates"]["expires_at"] == "2030-03-17T17:46:40Z"
+
+
+def test_platform_runtime_persists_chatgpt_generation_aliases(monkeypatch):
+    patched = {}
+
+    class Model:
+        id = 123
+        platform = "chatgpt"
+        user_id = "acct-old"
+        updated_at = None
+
+    class FakeSession:
+        def __init__(self, engine):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, model_cls, account_id):
+            return Model()
+
+        def add(self, model):
+            pass
+
+        def commit(self):
+            pass
+
+    class FakePlatform:
+        def __init__(self, config=None):
+            pass
+
+        def execute_action(self, action_id, account, params):
+            return {
+                "ok": True,
+                "data": {
+                    "access_token": "fresh-at",
+                    "id_token": "fresh-id",
+                    "chatgpt_account_id": "acct-fresh",
+                    "expired": "2030-03-17T17:46:40Z",
+                },
+            }
+
+    def fake_patch_account_graph(session, model, **kwargs):
+        patched.update(kwargs)
+
+    monkeypatch.setattr(runtime_module, "Session", FakeSession)
+    monkeypatch.setattr(runtime_module, "load_all", lambda: None)
+    monkeypatch.setattr(runtime_module, "get", lambda platform: FakePlatform)
+    monkeypatch.setattr(runtime_module, "build_platform_account", lambda session, model: object())
+    monkeypatch.setattr(runtime_module, "patch_account_graph", fake_patch_account_graph)
+
+    result = runtime_module.PlatformRuntime().execute_action(
+        ActionExecutionCommand(
+            platform="chatgpt",
+            account_id=123,
+            action_id="get_account_state",
+            params={},
+        )
+    )
+
+    assert result.ok is True
+    assert patched["credential_updates"] == {
+        "access_token": "fresh-at",
+        "id_token": "fresh-id",
+        "chatgpt_account_id": "acct-fresh",
+        "expired": "2030-03-17T17:46:40Z",
+    }

@@ -991,11 +991,48 @@ print(json.dumps({
             "http://oauth-two.example:8080",
             "http://register-one.example:8080",
         ],
-        "version": 2,
+        "version": 3,
         "pool_count": 2,
         "cursor_a": 4,
         "cursor_b": 2,
     }
+
+
+def test_scheme_less_proxy_uses_configured_default_scheme():
+    result = _run_legacy(
+        """
+from config import proxy
+
+print(proxy.normalize_proxy_url("user:pass@proxy.example:1080"))
+""",
+        PROXY_POOL_DEFAULT_SCHEME="socks5h",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "socks5h://user:pass@proxy.example:1080"
+
+
+def test_runtime_resets_scheme_less_registration_pool_to_http():
+    result = _run_legacy(
+        """
+from types import SimpleNamespace
+import bridge_runner
+from config import proxy
+
+proxy.PROXY_POOL_DEFAULT_SCHEME = "socks5h"
+bridge_runner.configure_legacy_runtime({
+    "registration_proxy_pool": "user:pass@proxy.example:10000",
+})
+print(proxy.PROXY_POOL_DEFAULT_SCHEME)
+print(proxy.PROXY)
+""",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines() == [
+        "http",
+        "http://user:pass@proxy.example:10000",
+    ]
 
 
 def test_proxy_state_migrates_legacy_cursor_without_rewinding(tmp_path):
@@ -1044,7 +1081,7 @@ print(json.dumps({
             "http://oauth-one.example:8080",
             "http://register-one.example:8080",
         ],
-        "version": 2,
+        "version": 3,
         "cursor_a": 4,
         "cursor_b": 1,
     }
@@ -1079,3 +1116,48 @@ print(json.dumps({
     assert payload["selected"] == "http://proxy-three.example:8080"
     assert len(payload["state"]["cooldowns"]) == 1
     assert "proxy-one" not in json.dumps(payload["state"])
+
+
+def test_registration_proxy_claims_are_unique_within_run_scope(tmp_path):
+    result = _run_legacy(
+        """
+import json
+import os
+from pathlib import Path
+from config import proxy
+
+proxy._PROXY_STATE_FILE = Path(os.environ["PROXY_STATE_PATH"])
+proxy.PROXY_POOL = [
+    "http://proxy-one.example:8080",
+    "http://proxy-two.example:8080",
+    "http://proxy-three.example:8080",
+]
+first = proxy.pick_proxy(allocation_scope="run-1", allocation_owner="account-1")
+second = proxy.pick_proxy(allocation_scope="run-1", allocation_owner="account-2")
+third = proxy.pick_proxy(
+    exclude={first},
+    allocation_scope="run-1",
+    allocation_owner="account-1",
+)
+exhausted = proxy.pick_proxy(allocation_scope="run-1", allocation_owner="account-3")
+next_run = proxy.pick_proxy(allocation_scope="run-2", allocation_owner="account-4")
+state = json.loads(proxy._PROXY_STATE_FILE.read_text(encoding="utf-8"))
+fingerprint = proxy._pool_fingerprint(proxy._normalized_pool())
+print(json.dumps({
+    "claims": [first, second, third, exhausted, next_run],
+    "owners": state["pools"][fingerprint]["claim_scopes"]["run-1"]["owners"],
+}))
+""",
+        PROXY_STATE_PATH=str(tmp_path / "proxy-state.json"),
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip())
+    assert payload["claims"] == [
+        "http://proxy-one.example:8080",
+        "http://proxy-two.example:8080",
+        "http://proxy-three.example:8080",
+        "",
+        "http://proxy-one.example:8080",
+    ]
+    assert set(payload["owners"].values()) == {"account-1", "account-2"}

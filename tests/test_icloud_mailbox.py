@@ -351,6 +351,57 @@ def test_wait_for_verification_code_preserves_invalid_key_when_both_endpoints_fa
     ]
 
 
+def test_wait_for_verification_code_does_not_fall_back_after_unauthorized():
+    captured = []
+
+    class Client:
+        def get(self, url, **_kwargs):
+            captured.append(url)
+            return _Response(401, {})
+
+    with pytest.raises(ICloudMailboxError, match="密钥不可用") as raised:
+        wait_for_verification_code(
+            "private-key",
+            base_url="https://account.example.test/mail",
+            session=Client(),
+            max_wait=10,
+            sleep=lambda _seconds: None,
+        )
+
+    assert raised.value.code == "access_key_invalid"
+    assert raised.value.status_code == 401
+    assert captured == [
+        "https://account.example.test/mail/api/v1/verification-code",
+    ]
+
+
+def test_wait_for_verification_code_stops_when_fallback_reports_missing_key():
+    captured = []
+
+    class Client:
+        def get(self, url, **_kwargs):
+            captured.append(url)
+            if url.endswith("/api/v1/verification-code"):
+                return _Response(503, {})
+            return _Response(404, {})
+
+    with pytest.raises(ICloudMailboxError, match="密钥不可用") as raised:
+        wait_for_verification_code(
+            "private-key",
+            base_url="https://account.example.test/mail",
+            session=Client(),
+            max_wait=10,
+            sleep=lambda _seconds: None,
+        )
+
+    assert raised.value.code == "access_key_invalid"
+    assert raised.value.status_code == 404
+    assert captured == [
+        "https://account.example.test/mail/api/v1/verification-code",
+        "https://account.example.test/mail/api/inbox/private-key",
+    ]
+
+
 def test_rate_limit_uses_retry_after_and_invalid_key_is_terminal():
     class RateLimitedClient:
         def get(self, *_args, **_kwargs):

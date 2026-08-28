@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import random
+import threading
 import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -44,7 +46,11 @@ from workbenches.kakao_workflow_status import (
     is_kakao_trial_unavailable_failure,
     is_kakao_unauthorized_failure,
 )
-from workbenches.proxy_config import canonical_upi_config, normalize_proxy_lines
+from workbenches.proxy_config import (
+    canonical_upi_config,
+    normalize_proxy_lines,
+    normalize_upi_proxy_lines,
+)
 from workbenches.upi_state_machine import (
     UpiBridgeEvidence,
     UpiStateRecorder,
@@ -60,6 +66,46 @@ from workbenches.upi_state_machine import (
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+class _RegistrationStartGate:
+    """Stagger only the initial wave of registration starts."""
+
+    def __init__(
+        self,
+        interval: float,
+        jitter: float,
+        initial_start_count: int,
+    ) -> None:
+        self.interval = max(0.0, float(interval or 0.0))
+        self.jitter = max(0.0, float(jitter or 0.0))
+        self.initial_start_count = max(0, int(initial_start_count or 0))
+        self._lock = threading.Lock()
+        self._claimed_initial_starts = 0
+        self._next_start = 0.0
+
+    def wait(self, should_cancel: Callable[[], bool]) -> float:
+        if should_cancel():
+            raise LegacyBridgeError("任务在等待注册启动间隔时被取消")
+        started_waiting = time.monotonic()
+        with self._lock:
+            if self._claimed_initial_starts >= self.initial_start_count:
+                return 0.0
+            now = time.monotonic()
+            scheduled_start = max(now, self._next_start)
+            self._claimed_initial_starts += 1
+            spacing = self.interval
+            if self.jitter:
+                spacing += random.uniform(0.0, self.jitter)
+            self._next_start = scheduled_start + spacing
+
+        while True:
+            if should_cancel():
+                raise LegacyBridgeError("任务在等待注册启动间隔时被取消")
+            remaining = scheduled_start - time.monotonic()
+            if remaining <= 0:
+                return max(0.0, time.monotonic() - started_waiting)
+            time.sleep(min(remaining, 0.25))
 
 
 def _app_data_dir() -> Path:
@@ -211,7 +257,9 @@ def _paypal_oai_chain_route_status(access_token: str, audit: Any) -> str:
     if str(source.get("task_status") or "").strip().lower() != "succeeded":
         return "unverified"
     status = str(source.get("status") or "unverified").strip().lower()
-    return status if status in {"oaics", "stripe"} else "unverified"
+    if status == "stripe":
+        status = "cs"
+    return status if status in {"oaics", "cs"} else "unverified"
 
 
 def _paypal_oai_chain_status_for_account(account_id: int | None, access_token: str) -> str:
@@ -402,9 +450,13 @@ def _persist_chatgpt_credential(
     resolved_email = str(email or (claims.email if claims else "") or "unknown@local.invalid")
     registration = dict(registration or {})
     extra = dict(registration.get("extra") or {})
+    resolved_password = password or str(extra.get("registration_password") or "")
+    totp_secret = str(registration.get("totp_secret") or "").strip()
     extra.update(
         {
             "access_token": token,
+            "totp_secret": totp_secret,
+            "two_factor_enabled": bool(resolved_password.strip() and totp_secret),
             "profile_name": name or (claims.name if claims else ""),
             "credential_subject": claims.subject if claims else "",
             "chatgpt_account_id": claims.account_id if claims else "",
@@ -416,7 +468,7 @@ def _persist_chatgpt_credential(
     account = Account(
         platform="chatgpt",
         email=resolved_email,
-        password=password or str(extra.get("registration_password") or ""),
+        password=resolved_password,
         user_id=(claims.account_id or claims.subject) if claims else "",
         token=token,
         status=AccountStatus.REGISTERED,
@@ -441,14 +493,126 @@ def _persist_chatgpt_credential(
         except Exception:
             # Mailbox export material must not turn a successful registration into a failure.
             pass
-    try:
-        from application.oai_chain_audits import schedule_registered_account_audit
-
-        schedule_registered_account_audit(account_id)
-    except Exception:
-        # Audit scheduling is a post-registration background concern.
-        pass
     return account_id
+
+
+def _verify_registered_account_subscription(
+    *,
+    account_id: int,
+    token: str,
+    config: dict[str, Any],
+    run_item_id: int,
+    logger,
+    registration: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify plan and trial immediately after registration without rollback."""
+
+    check_config = dict(config or {})
+    registration = dict(registration or {})
+    registration_extra = dict(registration.get("extra") or {})
+    session_token = str(
+        registration.get("session_token")
+        or registration.get("sessionToken")
+        or registration_extra.get("session_token")
+        or registration_extra.get("sessionToken")
+        or ""
+    ).strip()
+    cookies = str(
+        registration.get("cookies")
+        or registration_extra.get("cookies")
+        or ""
+    ).strip()
+    dedicated_trial_pool = str(check_config.get("trial_proxy_pool") or "").strip()
+    account_proxy = str(
+        registration.get("proxy_used")
+        or dict(registration.get("extra") or {}).get("proxy_used")
+        or ""
+    ).strip()
+    if dedicated_trial_pool:
+        trial_proxies = normalize_upi_proxy_lines(dedicated_trial_pool)
+        proxy_source_name = "trial_pool"
+    else:
+        trial_proxies = normalize_upi_proxy_lines(account_proxy)
+        for candidate in normalize_upi_proxy_lines(
+            str(check_config.get("registration_proxy_pool") or "")
+        ):
+            if candidate not in trial_proxies:
+                trial_proxies.append(candidate)
+        proxy_source_name = "account_or_registration"
+    configured_attempts = check_config.get("subscription_proxy_attempts") or 5
+    try:
+        max_attempts = max(1, min(int(configured_attempts), 10))
+    except (TypeError, ValueError):
+        max_attempts = 5
+    if trial_proxies:
+        # Each account gets its own randomized order. A retry never reuses the
+        # same verification node until all candidates have been tried.
+        if dedicated_trial_pool:
+            random.shuffle(trial_proxies)
+        trial_proxies = trial_proxies[:max_attempts]
+    check_config["local_proxy"] = _resolve_local_proxy(check_config)
+    attempts: list[dict[str, Any]] = []
+    checked: dict[str, Any] = {}
+    last_error: Exception | None = None
+    for attempt_index, proxy in enumerate(trial_proxies or [""], start=1):
+        attempt_config = dict(check_config)
+        if proxy:
+            attempt_config["upi_inout_proxy_pool"] = proxy
+        try:
+            checked = _verify_upi_subscription(
+                run_item_id=run_item_id,
+                token=token,
+                session_token=session_token,
+                cookies=cookies,
+                config=attempt_config,
+                on_event=lambda event: _handle_bridge_event(
+                    WorkbenchesRepository(), run_item_id, logger, event
+                ),
+                should_cancel=logger.is_cancel_requested,
+            )
+            if checked.get("plan") not in {"free", "plus", "team"}:
+                raise RuntimeError("subscription check returned an unknown plan")
+            attempts.append({"attempt": attempt_index, "status": "succeeded"})
+            checked["attempt_count"] = attempt_index
+            checked["attempts"] = attempts
+            checked["proxy_source"] = proxy_source_name
+            checked["trial_proxy_used"] = proxy
+            break
+        except Exception as exc:
+            last_error = exc
+            checked = {}
+            error_code = str(getattr(exc, "error_code", type(exc).__name__)).strip().lower()
+            error_text = str(exc or "").strip().lower()
+            if "403" in error_text:
+                error_code = "http_403"
+            elif "429" in error_text or "rate limit" in error_text:
+                error_code = "rate_limited"
+            elif any(marker in error_text for marker in ("sslerror", "curl=", "network", "connection", "timeout")):
+                error_code = "network_error"
+            attempts.append(
+                {
+                    "attempt": attempt_index,
+                    "status": "failed",
+                    "error_code": error_code,
+                }
+            )
+            if error_code not in {
+                "network_error",
+                "http_403",
+                "rate_limited",
+                "http_429",
+                "http_500",
+                "http_502",
+                "http_503",
+                "http_504",
+            }:
+                break
+            if attempt_index < len(trial_proxies):
+                time.sleep(min(8.0, 1.5 * attempt_index))
+    if not checked:
+        raise last_error or RuntimeError("subscription check failed")
+    _mark_account_subscription(account_id, checked)
+    return checked
 
 
 def _refresh_chatgpt_session_headless(
@@ -572,38 +736,75 @@ def _refresh_chatgpt_session_headless(
         or registration.get("session")
         or ""
     ).strip()
+    registration_extra = dict(registration.get("extra") or {})
+    refresh_token = str(
+        platform_credentials.get("refresh_token")
+        or platform_credentials.get("refreshToken")
+        or registration.get("refresh_token")
+        or registration.get("refreshToken")
+        or registration_extra.get("refresh_token")
+        or registration_extra.get("refreshToken")
+        or ""
+    ).strip()
+    client_id = str(
+        platform_credentials.get("client_id")
+        or platform_credentials.get("clientId")
+        or registration.get("client_id")
+        or registration.get("clientId")
+        or registration_extra.get("client_id")
+        or registration_extra.get("clientId")
+        or ""
+    ).strip()
     expected_account_id = ""
     parsed_previous = parse_credentials(previous_token)
     if parsed_previous:
         expected_account_id = str(parsed_previous[0].account_id or "")
 
     refreshed: dict[str, Any] = {}
+    oauth_refresh_errors: list[str] = []
     token_refresh_errors: list[str] = []
-    if session_token or cookies:
+    oauth_http_timeout = _bounded_refresh_timeout(
+        refresh_config,
+        "oauth_refresh_http_timeout",
+        12.0,
+    )
+    session_http_timeout = _bounded_refresh_timeout(
+        refresh_config,
+        "session_refresh_http_timeout",
+        12.0,
+    )
+    if refresh_token:
         logger.log(
-            "检测到旧 Session Token/Cookie，优先通过浏览器续签新的 AT",
+            "检测到 Refresh Token，优先通过统一代理链快速刷新新的 AT",
             event_type="state",
             detail={
                 "stage": "session_refresh",
                 "run_item_id": run_item_id,
                 "account_id": normalized_account_id,
-                "strategy": "session_token_browser",
+                "strategy": "oauth_refresh_token",
                 "attempt_limit": proxy_attempt_limit,
             },
         )
-        for candidate in proxy_candidates:
+        oauth_started = time.monotonic()
+        for attempt_index, candidate in enumerate(proxy_candidates):
+            remaining = oauth_http_timeout - (time.monotonic() - oauth_started)
+            if attempt_index > 0 and remaining < 1.0:
+                break
+            attempt_timeout = (
+                oauth_http_timeout
+                if attempt_index == 0
+                else max(1.0, remaining)
+            )
             try:
                 result = legacy_engine_bridge.run(
-                    "chatgpt.session.refresh_from_token",
+                    "chatgpt.session.refresh_http",
                     run_item_id=run_item_id,
                     input_data={
-                        "account_id": normalized_account_id,
-                        "expected_email": email,
-                        "expected_account_id": expected_account_id,
-                        "session": previous_session,
-                        "session_token": session_token,
-                        "cookies": cookies,
+                        "strategy": "oauth_refresh_token",
+                        "refresh_token": refresh_token,
+                        "client_id": client_id,
                         "proxy": candidate,
+                        "timeout_seconds": attempt_timeout,
                     },
                     config=refresh_config,
                     on_event=lambda event: _handle_bridge_event(
@@ -613,16 +814,149 @@ def _refresh_chatgpt_session_headless(
                         event,
                     ) if run_item_id > 0 else None,
                     should_cancel=should_cancel,
-                    timeout=_session_refresh_bridge_timeout(refresh_config),
+                    timeout=max(10.0, attempt_timeout + 5.0),
                 )
                 candidate_refresh = (
                     dict(result.get("session_refresh") or {})
                     if isinstance(result.get("session_refresh"), dict)
                     else {}
                 )
-                if str(candidate_refresh.get("access_token") or "").strip():
+                token = str(candidate_refresh.get("access_token") or "").strip()
+                if candidate_refresh.get("success") and token:
+                    selected_proxy = candidate
+                    refreshed = {
+                        **candidate_refresh,
+                        "access_token": token,
+                        "refresh_token": str(
+                            candidate_refresh.get("refresh_token") or refresh_token
+                        ).strip(),
+                        "id_token": str(
+                            candidate_refresh.get("id_token") or token
+                        ).strip(),
+                        "session": str(
+                            candidate_refresh.get("session") or previous_session
+                        ).strip(),
+                        "session_token": str(
+                            candidate_refresh.get("session_token") or session_token
+                        ).strip(),
+                        "cookies": str(
+                            candidate_refresh.get("cookies") or cookies
+                        ).strip(),
+                        "driver": "oauth_refresh_token",
+                        "proxy_used": candidate,
+                        "extra": {"registration_driver": "oauth_refresh_token"},
+                    }
+                    break
+                error_code = str(candidate_refresh.get("error_code") or "").strip()
+                oauth_refresh_errors.append(
+                    str(
+                        candidate_refresh.get("error_message")
+                        or "OAuth Refresh Token did not return an Access Token"
+                    )[:1000]
+                )
+                if not _is_retryable_http_refresh_error(error_code):
+                    if error_code and error_code != "internal_error":
+                        selected_proxy = candidate
+                    break
+            except Exception as exc:
+                oauth_refresh_errors.append(f"{type(exc).__name__}: {exc}"[:1000])
+                if should_cancel and should_cancel():
+                    raise
+                if not _is_retryable_http_refresh_error(
+                    _http_refresh_exception_code(exc)
+                ):
+                    break
+
+        if not refreshed:
+            logger.log(
+                "OAuth Refresh Token 刷新未成功，继续尝试其他 AT 获取方式",
+                level="warning",
+                event_type="state",
+                detail={
+                    "stage": "session_refresh_fallback",
+                    "run_item_id": run_item_id,
+                    "account_id": normalized_account_id,
+                    "strategy": "oauth_refresh_token_fallback",
+                    "attempts": len(oauth_refresh_errors),
+                },
+            )
+
+    if not refreshed and (session_token or cookies):
+        logger.log(
+            "检测到旧 Session Token/Cookie，先通过统一代理链快速刷新新的 AT",
+            event_type="state",
+            detail={
+                "stage": "session_refresh",
+                "run_item_id": run_item_id,
+                "account_id": normalized_account_id,
+                "strategy": "session_token_http",
+                "attempt_limit": proxy_attempt_limit,
+            },
+        )
+        session_proxy_candidates = [selected_proxy] + [
+            candidate
+            for candidate in proxy_candidates
+            if candidate != selected_proxy
+        ]
+        session_http_started = time.monotonic()
+        for attempt_index, candidate in enumerate(session_proxy_candidates):
+            remaining = session_http_timeout - (
+                time.monotonic() - session_http_started
+            )
+            if attempt_index > 0 and remaining < 1.0:
+                break
+            attempt_timeout = (
+                session_http_timeout
+                if attempt_index == 0
+                else max(1.0, remaining)
+            )
+            try:
+                result = legacy_engine_bridge.run(
+                    "chatgpt.session.refresh_http",
+                    run_item_id=run_item_id,
+                    input_data={
+                        "strategy": "session_token_http",
+                        "account_id": normalized_account_id,
+                        "expected_email": email,
+                        "expected_account_id": expected_account_id,
+                        "session": previous_session,
+                        "session_token": session_token,
+                        "cookies": cookies,
+                        "proxy": candidate,
+                        "timeout_seconds": attempt_timeout,
+                    },
+                    config=refresh_config,
+                    on_event=lambda event: _handle_bridge_event(
+                        WorkbenchesRepository(),
+                        run_item_id,
+                        logger,
+                        event,
+                    ) if run_item_id > 0 else None,
+                    should_cancel=should_cancel,
+                    timeout=max(10.0, attempt_timeout + 5.0),
+                )
+                candidate_refresh = (
+                    dict(result.get("session_refresh") or {})
+                    if isinstance(result.get("session_refresh"), dict)
+                    else {}
+                )
+                if (
+                    candidate_refresh.get("success")
+                    and str(candidate_refresh.get("access_token") or "").strip()
+                ):
                     refreshed = candidate_refresh
                     selected_proxy = candidate
+                    break
+                error_code = str(candidate_refresh.get("error_code") or "").strip()
+                token_refresh_errors.append(
+                    str(
+                        candidate_refresh.get("error_message")
+                        or "Session Token/Cookie HTTP refresh did not return an Access Token"
+                    )[:500]
+                )
+                if not _is_retryable_http_refresh_error(error_code):
+                    if error_code and error_code != "internal_error":
+                        selected_proxy = candidate
                     break
             except Exception as exc:
                 token_refresh_errors.append(f"{type(exc).__name__}: {exc}"[:500])
@@ -630,6 +964,75 @@ def _refresh_chatgpt_session_headless(
                     raise
                 if should_cancel and should_cancel():
                     raise
+                if not _is_retryable_http_refresh_error(
+                    _http_refresh_exception_code(exc)
+                ):
+                    break
+
+    if not refreshed and (session_token or cookies):
+        try:
+            browser_timeout = max(
+                30,
+                min(
+                    90,
+                    int(refresh_config.get("session_token_refresh_timeout") or 35),
+                ),
+            )
+        except (TypeError, ValueError):
+            browser_timeout = 35
+        browser_config = dict(refresh_config)
+        browser_config["session_token_refresh_timeout"] = browser_timeout
+        candidate = selected_proxy
+        logger.log(
+            "快速 Session 刷新未成功，执行一次短时浏览器续签",
+            level="warning",
+            event_type="state",
+            detail={
+                "stage": "session_refresh_fallback",
+                "run_item_id": run_item_id,
+                "account_id": normalized_account_id,
+                "strategy": "session_token_browser",
+                "attempt_limit": 1,
+                "timeout_seconds": browser_timeout,
+            },
+        )
+        try:
+            result = legacy_engine_bridge.run(
+                "chatgpt.session.refresh_from_token",
+                run_item_id=run_item_id,
+                input_data={
+                    "account_id": normalized_account_id,
+                    "expected_email": email,
+                    "expected_account_id": expected_account_id,
+                    "session": previous_session,
+                    "session_token": session_token,
+                    "cookies": cookies,
+                    "proxy": candidate,
+                },
+                config=browser_config,
+                on_event=lambda event: _handle_bridge_event(
+                    WorkbenchesRepository(),
+                    run_item_id,
+                    logger,
+                    event,
+                ) if run_item_id > 0 else None,
+                should_cancel=should_cancel,
+                timeout=max(45.0, float(browser_timeout) + 15.0),
+            )
+            candidate_refresh = (
+                dict(result.get("session_refresh") or {})
+                if isinstance(result.get("session_refresh"), dict)
+                else {}
+            )
+            if str(candidate_refresh.get("access_token") or "").strip():
+                refreshed = candidate_refresh
+                selected_proxy = candidate
+        except Exception as exc:
+            token_refresh_errors.append(f"{type(exc).__name__}: {exc}"[:500])
+            if _is_terminal_session_refresh_error(exc):
+                raise
+            if should_cancel and should_cancel():
+                raise
 
     if not refreshed:
         if token_refresh_errors:
@@ -651,7 +1054,12 @@ def _refresh_chatgpt_session_headless(
         )
         headless_refresh_errors: list[str] = []
         last_headless_error: Exception | None = None
-        for candidate in proxy_candidates:
+        headless_proxy_candidates = [selected_proxy] + [
+            candidate
+            for candidate in proxy_candidates
+            if candidate != selected_proxy
+        ]
+        for candidate in headless_proxy_candidates:
             selected_proxy = candidate
             logger.log(
                 "正在通过省流无头浏览器重新登录并获取新的 AT/Session",
@@ -711,6 +1119,12 @@ def _refresh_chatgpt_session_headless(
     token = str(refreshed.get("access_token") or "").strip()
     if not token:
         raise RuntimeError("省流无头重新登录完成，但没有取得新的 Access Token")
+    refreshed_refresh_token = str(
+        refreshed.get("refresh_token") or refresh_token or ""
+    ).strip()
+    refreshed_id_token = str(
+        refreshed.get("id_token") or refreshed.get("idToken") or token
+    ).strip()
     session_json = str(refreshed.get("session") or "").strip()
     session_token = str(refreshed.get("session_token") or "").strip()
     cookies = str(refreshed.get("cookies") or "").strip()
@@ -750,12 +1164,26 @@ def _refresh_chatgpt_session_headless(
         )
         parsed = parse_credentials(token)
         claims = parsed[0] if parsed else None
+        refreshed_account_id = str(
+            refreshed.get("account_id")
+            or (claims.account_id if claims else "")
+            or (claims.subject if claims else "")
+            or ""
+        ).strip()
+        expires_at = refreshed.get("expires_at")
+        if isinstance(expires_at, datetime):
+            expires_at = expires_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        elif not expires_at and claims and claims.expires_at:
+            expires_at = datetime.fromtimestamp(
+                claims.expires_at,
+                tz=timezone.utc,
+            ).isoformat().replace("+00:00", "Z")
         with Session(engine) as session:
             model = session.get(AccountModel, normalized_account_id)
             if not model:
                 raise RuntimeError("重新登录完成后账号记录已不存在")
-            if claims:
-                model.user_id = claims.account_id or claims.subject or model.user_id
+            if refreshed_account_id:
+                model.user_id = refreshed_account_id
             model.updated_at = _utcnow()
             patch_account_graph(
                 session,
@@ -767,13 +1195,17 @@ def _refresh_chatgpt_session_headless(
                     "session": session_json,
                     "session_token": session_token,
                     "cookies": cookies,
+                    "refresh_token": refreshed_refresh_token,
+                    "id_token": refreshed_id_token,
+                    "account_id": refreshed_account_id,
+                    "expires_at": expires_at,
                 },
             )
             session.add(model)
             session.commit()
 
     logger.log(
-        "省流无头重新登录完成，新的 AT/Session 已入库",
+        "AT 刷新完成，新的凭证已入库",
         event_type="state",
         detail={
             "stage": "session_refresh_ready",
@@ -782,11 +1214,30 @@ def _refresh_chatgpt_session_headless(
             "token_changed": bool(previous_token and previous_token != token),
         },
     )
+    parsed_final = parse_credentials(token)
+    final_account_id = str(
+        refreshed.get("account_id")
+        or (parsed_final[0].account_id if parsed_final else "")
+        or (parsed_final[0].subject if parsed_final else "")
+        or ""
+    ).strip()
+    final_expires_at = refreshed.get("expires_at")
+    if isinstance(final_expires_at, datetime):
+        final_expires_at = final_expires_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    elif not final_expires_at and parsed_final and parsed_final[0].expires_at:
+        final_expires_at = datetime.fromtimestamp(
+            parsed_final[0].expires_at,
+            tz=timezone.utc,
+        ).isoformat().replace("+00:00", "Z")
     return {
         "access_token": token,
         "session": session_json,
         "session_token": session_token,
         "cookies": cookies,
+        "refresh_token": refreshed_refresh_token,
+        "id_token": refreshed_id_token,
+        "account_id": final_account_id,
+        "expires_at": str(final_expires_at or ""),
         "email": email,
         "proxy_used": selected_proxy,
         "refreshed_at": refreshed_at,
@@ -916,6 +1367,11 @@ def _gcash_browser_account_material(
             or ""
         ).strip()
         saved_cookies = str(credentials.get("cookies") or "").strip()
+        totp_secret = str(
+            credentials.get("totp_secret")
+            or credentials.get("totp")
+            or ""
+        ).strip()
         saved_storage_state = (
             legacy_extra.get("storage_state")
             or credentials.get("storage_state")
@@ -928,7 +1384,11 @@ def _gcash_browser_account_material(
 
     if not resolved_email or not old_token:
         raise RuntimeError("GCash Roxy 登录账号缺少邮箱或旧 AT")
-    mailbox = _ensure_account_mailbox_material(normalized_account_id, resolved_email)
+    mailbox = (
+        _mailbox_material_from_graph(normalized_account_id)
+        if password and totp_secret
+        else _ensure_account_mailbox_material(normalized_account_id, resolved_email)
+    )
 
     register_profile = WorkbenchesRepository().get_profile("register") or {}
     register_config = dict(register_profile.get("config") or {})
@@ -961,6 +1421,7 @@ def _gcash_browser_account_material(
         "account_id": normalized_account_id,
         "email": resolved_email,
         "password": password,
+        "totp_secret": totp_secret,
         "old_access_token": old_token,
         "session": saved_session,
         "session_token": saved_session_token,
@@ -1087,6 +1548,40 @@ def _is_terminal_session_refresh_error(error: Exception | str) -> bool:
     )
 
 
+def _is_retryable_http_refresh_error(error_code: object) -> bool:
+    """Only rotate a provider proxy when the request itself could not travel."""
+    code = str(error_code or "").strip().lower()
+    return code in {"proxy_connect", "timeout", "transport_error"}
+
+
+def _http_refresh_exception_code(error: Exception | str) -> str:
+    text = str(error or "").strip().lower()
+    if any(marker in text for marker in ("timed out", "timeout", "超时")):
+        return "timeout"
+    if any(
+        marker in text
+        for marker in (
+            "proxy",
+            "tunnel",
+            "connection failed",
+            "connection reset",
+            "could not connect",
+            "could not resolve",
+            "name resolution",
+        )
+    ):
+        return "proxy_connect"
+    return ""
+
+
+def _bounded_refresh_timeout(config: dict[str, Any], key: str, default: float) -> float:
+    try:
+        configured = float(config.get(key) or default)
+    except (TypeError, ValueError):
+        configured = default
+    return max(3.0, min(configured, 60.0))
+
+
 def _upi_item_config(config: dict[str, Any]) -> dict[str, Any]:
     item_config = dict(config or {})
     payment = dict(item_config.get("api_payment") or {})
@@ -1119,11 +1614,17 @@ def _verify_upi_subscription(
     config: dict[str, Any],
     on_event,
     should_cancel,
+    session_token: str = "",
+    cookies: str = "",
 ) -> dict[str, Any]:
     result = legacy_engine_bridge.run(
         "upi.subscription",
         run_item_id=run_item_id,
-        input_data={"access_token": token},
+        input_data={
+            "access_token": token,
+            "session_token": session_token,
+            "cookies": cookies,
+        },
         config=config,
         on_event=on_event,
         should_cancel=should_cancel,
@@ -1139,6 +1640,10 @@ def _verify_upi_subscription(
         "account_id": str(checked.get("account_id") or ""),
         "active": checked.get("active"),
         "route": str(checked.get("route") or ""),
+        "trial_eligible": checked.get("trial_eligible"),
+        "trial_state": str(checked.get("trial_state") or ""),
+        "trial_offers": list(checked.get("trial_offers") or []),
+        "trial_probe": dict(checked.get("trial_probe") or {}),
         "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
     }
 
@@ -1258,6 +1763,23 @@ def _mark_account_subscription(account_id: int | None, checked: dict[str, Any]) 
                 "plan": plan,
                 "source": str(checked.get("source") or ""),
                 "route": str(checked.get("route") or ""),
+                "checked_at": checked_at,
+                "trial_eligible": checked.get("trial_eligible"),
+                "trial_state": str(checked.get("trial_state") or ""),
+                "trial_offers": list(checked.get("trial_offers") or []),
+            },
+            "trial_eligibility": {
+                "status": (
+                    "eligible"
+                    if checked.get("trial_eligible") is True
+                    else "ineligible"
+                    if checked.get("trial_eligible") is False
+                    else "unknown"
+                ),
+                "eligible": checked.get("trial_eligible"),
+                "state": str(checked.get("trial_state") or ""),
+                "offers": list(checked.get("trial_offers") or []),
+                "source": "chatgpt_check_coupon",
                 "checked_at": checked_at,
             },
         }
@@ -3103,6 +3625,34 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             },
         )
 
+    try:
+        configured_inventory_target = int(config.get("account_inventory_target") or concurrency)
+    except (TypeError, ValueError):
+        configured_inventory_target = concurrency
+    registration_initial_start_count = concurrency
+    if module_key in {"upi", "kakao"}:
+        registration_initial_start_count = max(concurrency, configured_inventory_target)
+        registration_initial_start_count = min(registration_initial_start_count, 10)
+        if (
+            _registration_operation(config) == "register.cloak"
+            and not _cloak_license_configured(config)
+        ):
+            registration_initial_start_count = 1
+    registration_start_interval = float(
+        config.get("registration_start_interval", 5.0) or 0.0
+    )
+    registration_start_jitter = float(
+        config.get("registration_start_jitter", 5.0) or 0.0
+    )
+    if registration_initial_start_count <= 1:
+        registration_start_interval = 0.0
+        registration_start_jitter = 0.0
+    registration_start_gate = _RegistrationStartGate(
+        registration_start_interval,
+        registration_start_jitter,
+        registration_initial_start_count,
+    )
+
     initial_run = repository.mark_run_started(
         run_id,
         preserve_cancel_requested=module_key == "kakao",
@@ -3287,7 +3837,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             )
             assignment["local_proxy"] = config.get("local_proxy") or ""
         logger.log(
-            "PayPal main/promotion proxy cursors reserved",
+            "PayPal Checkout proxy cursor reserved",
             detail={"run_id": run_id, "proxy_usage": proxy_usage},
         )
 
@@ -3349,6 +3899,22 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             and not registration_proxies
         ):
             raise RuntimeError("自动注册需要注册代理池，禁止使用本地 IP 直连")
+        waited_for_start = registration_start_gate.wait(logger.is_cancel_requested)
+        if waited_for_start >= 0.05:
+            logger.log(
+                f"注册启动已错峰等待 {waited_for_start:.1f} 秒",
+                detail={
+                    "stage": "registration_start_gate",
+                    "run_item_id": item_id,
+                    "waited_seconds": round(waited_for_start, 3),
+                    "minimum_interval_seconds": registration_start_interval,
+                    "jitter_seconds": registration_start_jitter,
+                    "initial_start_count": registration_initial_start_count,
+                },
+            )
+        registration_config = dict(config)
+        registration_config["_registration_proxy_scope"] = run_id
+        registration_config["_registration_proxy_owner"] = str(item_id)
         registration_result = legacy_engine_bridge.run(
             registration_operation,
             run_item_id=item_id,
@@ -3365,7 +3931,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     _credential_from_payload(item).get("mailbox_id") or 0
                 ),
             },
-            config=config,
+            config=registration_config,
             on_event=lambda event: _handle_bridge_event(repository, item_id, logger, event),
             should_cancel=logger.is_cancel_requested,
             timeout=_bridge_timeout(config),
@@ -3382,6 +3948,59 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
             name=str(item.get("name") or ""),
             registration=registration,
         )
+        if _bool_from_payload(config.get("post_registration_trial_check")):
+            repository.update_item(item_id, stage="subscription_check")
+            try:
+                registration_check = _verify_registered_account_subscription(
+                    account_id=account_id,
+                    token=token,
+                    config=config,
+                    run_item_id=item_id,
+                    logger=logger,
+                    registration=registration,
+                )
+                registration["subscription_check"] = registration_check
+                logger.log(
+                    "注册后套餐与试用资格检查完成",
+                    detail={
+                        "stage": "subscription_check",
+                        "run_item_id": item_id,
+                        "plan": registration_check.get("plan"),
+                        "trial_eligible": registration_check.get("trial_eligible"),
+                    },
+                )
+            except Exception as check_exc:
+                registration["subscription_check"] = {
+                    "status": "failed",
+                    "error": f"{type(check_exc).__name__}: {str(check_exc)[:300]}",
+                    "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
+                }
+                logger.log(
+                    f"注册后套餐与试用资格检查失败：{type(check_exc).__name__}: {check_exc}",
+                    level="warning",
+                    detail={"stage": "subscription_check", "run_item_id": item_id},
+                )
+        if _bool_from_payload(config.get("post_registration_oai_chain_audit")):
+            try:
+                from application.oai_chain_audits import schedule_registered_account_audit
+
+                audit = schedule_registered_account_audit(account_id)
+                audit_task = dict(dict(audit or {}).get("task") or {})
+                logger.log(
+                    "已提交注册后 OAI 链接检测",
+                    detail={
+                        "stage": "oai_chain_audit",
+                        "run_item_id": item_id,
+                        "account_id": account_id,
+                        "task_id": str(audit_task.get("task_id") or ""),
+                    },
+                )
+            except Exception as audit_exc:
+                logger.log(
+                    f"注册成功，但 OAI 链接检测提交失败：{type(audit_exc).__name__}: {audit_exc}",
+                    level="warning",
+                    detail={"stage": "oai_chain_audit", "run_item_id": item_id},
+                )
         credential = {
             key: value
             for key, value in _credential_from_payload(item).items()
@@ -3614,6 +4233,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 )
                 subscription_attempts: list[dict[str, Any]] = []
                 subscription_check: dict[str, Any] = {}
+                subscription_check_status = "succeeded"
                 check_configs = _gcash_subscription_check_configs(
                     item_config,
                     retry_403=entry_mode == "existing_accounts",
@@ -3673,6 +4293,35 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                             result=final_result,
                             stage="gcash_subscription_check",
                         )
+                        # The subscription probe is optional for GCash. A
+                        # ChatGPT edge 403 does not mean the token cannot
+                        # extract a link, so continue with the documented Free
+                        # default instead of failing the whole item.
+                        if error_code == "http_403":
+                            subscription_check = {
+                                "plan": "free",
+                                "source": "assumed_free_http_403",
+                                "active": True,
+                                "checked_at": _utcnow().isoformat().replace("+00:00", "Z"),
+                                "verification": "bypassed",
+                            }
+                            subscription_attempts[-1]["status"] = "bypassed"
+                            subscription_attempts[-1]["fallback"] = "free"
+                            subscription_check_status = "bypassed"
+                            final_result.pop("bridge_error", None)
+                            logger.log(
+                                "GCash 订阅查询被 ChatGPT 拒绝（HTTP 403），按 Free 账号继续提链",
+                                level="warning",
+                                detail={
+                                    "stage": "gcash_subscription_check",
+                                    "run_item_id": item_id,
+                                    "account_id": account_id,
+                                    "email": email,
+                                    "error_code": "http_403",
+                                    "fallback_plan": "free",
+                                },
+                            )
+                            break
                         should_retry = (
                             entry_mode == "existing_accounts"
                             and error_code == "http_403"
@@ -3709,7 +4358,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     final_result.pop("bridge_error", None)
                     break
                 final_result["gcash_subscription_check"] = {
-                    "status": "succeeded",
+                    "status": subscription_check_status,
                     **subscription_check,
                     "attempt_count": len(subscription_attempts),
                     "max_attempts": len(check_configs),
@@ -3726,7 +4375,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                 )
                 require_free_subscription(subscription_check)
                 logger.log(
-                    f"GCash AT 有效且订阅为 Free: {email}，开始资格检测",
+                    f"GCash AT 有效且订阅为 Free: {email}，已关闭资格检测，直接开始提链",
                     detail={
                         "stage": "gcash_subscription_check",
                         "run_item_id": item_id,
@@ -3734,217 +4383,19 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                         "email": email,
                         "plan": "free",
                         "subscription_source": subscription_check.get("source"),
+                        "eligibility_check": "disabled",
                     },
                 )
-
-                final_result["last_stage"] = "gcash_eligibility"
-                repository.update_item(item_id, stage="gcash_eligibility")
-                logger.log(
-                    f"GCash 资格检测中: {email}",
-                    detail={
-                        "stage": "gcash_eligibility",
-                        "run_item_id": item_id,
-                        "account_id": account_id,
-                        "email": email,
-                    },
-                )
-
-                def emit_gcash_eligibility_progress(event: dict[str, Any]) -> None:
-                    detail = dict(event or {})
-                    stage = str(detail.get("stage") or "gcash_eligibility")
-                    final_result["gcash_progress"] = detail
-                    repository.update_item(item_id, result=final_result, stage=stage)
-                    logger.log(
-                        str(detail.get("message") or stage),
-                        detail={
-                            **detail,
-                            "stage": stage,
-                            "run_item_id": item_id,
-                            "account_id": account_id,
-                            "email": email,
-                        },
-                    )
-
-                eligibility = check_gcash_eligibility(
-                    token,
-                    account_id=account_id or 0,
-                    email=email,
-                    config=item_config,
-                    progress_callback=emit_gcash_eligibility_progress,
-                )
-                final_result["gcash_eligibility"] = public_gcash_eligibility(
-                    eligibility
-                )
+                final_result["gcash_eligibility"] = {
+                    "status": "disabled",
+                    "eligible": None,
+                    "reason": "runtime_check_disabled",
+                }
                 repository.update_item(
                     item_id,
                     result=final_result,
-                    stage="gcash_eligibility",
+                    stage="gcash_subscription_check",
                 )
-                if eligibility.get("status") == "ineligible":
-                    reason = str(
-                        eligibility.get("reason") or "gcash_ineligible"
-                    ).strip()
-                    raise GcashIneligibleError(
-                        f"{email}: GCash 无资格，已跳过提链"
-                        + (f" ({reason})" if reason else "")
-                    )
-                if eligibility.get("status") == "eligible":
-                    logger.log(
-                        f"GCash 资格通过: {email}，开始提链",
-                        detail={
-                            "stage": "gcash_eligibility",
-                            "run_item_id": item_id,
-                            "account_id": account_id,
-                            "email": email,
-                            "eligibility_status": "eligible",
-                        },
-                    )
-                else:
-                    logger.log(
-                        f"GCash 资格暂未确认: {email}，不作无资格剔除",
-                        level="warning",
-                        detail={
-                            "stage": "gcash_eligibility",
-                            "run_item_id": item_id,
-                            "account_id": account_id,
-                            "email": email,
-                            "eligibility_status": "unknown",
-                        },
-                    )
-
-                if entry_mode != "manual_token":
-                    # Account-pool runs retain the authenticated browser so the
-                    # payment and refreshed Plus session can be persisted.
-                    gcash_browser_material = _gcash_browser_account_material(
-                        account_id,
-                        email,
-                        item_config,
-                    )
-                    browser_config = dict(gcash_browser_material["config"])
-                    final_result["last_stage"] = "gcash_browser_login"
-                    repository.update_item(
-                        item_id,
-                        result=final_result,
-                        stage="gcash_browser_login",
-                    )
-                    logger.log(
-                        "GCash 资格已确认，正在先登录当前账号并准备提链",
-                        detail={
-                            "stage": "gcash_browser_login",
-                            "run_item_id": item_id,
-                            "account_id": account_id,
-                            "proxy": _masked_proxy(gcash_browser_material["registration_proxy"]),
-                        },
-                    )
-
-                    def handle_gcash_login_event(event: dict[str, Any]) -> None:
-                        stage = str(event.get("stage") or "gcash_browser_login")
-                        detail = (
-                            dict(event.get("detail") or {})
-                            if isinstance(event.get("detail"), dict)
-                            else {}
-                        )
-                        final_result["last_stage"] = stage
-                        final_result["gcash_progress"] = {
-                            "stage": stage,
-                            "message": str(event.get("message") or "")[:500],
-                            **{
-                                key: detail[key]
-                                for key in ("browser_visible", "login_confirmed")
-                                if key in detail
-                            },
-                        }
-                        _handle_bridge_event(
-                            repository,
-                            item_id,
-                            logger,
-                            event,
-                            final_result=final_result,
-                        )
-
-                    login_response = legacy_engine_bridge.run(
-                        "gcash.browser_login",
-                        run_item_id=item_id,
-                        input_data={
-                            "account_id": account_id,
-                            "email": gcash_browser_material["email"],
-                            "access_token": gcash_browser_material["old_access_token"],
-                            "session": gcash_browser_material.get("session") or "",
-                            "session_token": (
-                                gcash_browser_material.get("session_token") or ""
-                            ),
-                            "cookies": gcash_browser_material.get("cookies") or "",
-                            "storage_state": (
-                                gcash_browser_material.get("storage_state") or {}
-                            ),
-                            "expected_account_id": (
-                                gcash_browser_material.get("expected_account_id") or ""
-                            ),
-                            "headless": _bool_from_payload(
-                                browser_config.get("gcash_browser_headless"),
-                                default=True,
-                            ),
-                            "registration_proxy": gcash_browser_material["registration_proxy"],
-                            "mailbox": gcash_browser_material["mailbox"],
-                        },
-                        config=browser_config,
-                        on_event=handle_gcash_login_event,
-                        should_cancel=logger.is_cancel_requested,
-                        timeout=max(
-                            _bridge_timeout(browser_config),
-                            float(browser_config.get("gcash_session_refresh_timeout") or 180)
-                            + 900,
-                        ),
-                    )
-                    login_payload = dict(
-                        login_response.get("gcash_browser_login") or {}
-                    )
-                    gcash_browser_profile_id = str(
-                        login_payload.get("roxy_profile_id") or ""
-                    ).strip()
-                    login_session = dict(login_payload.get("session_material") or {})
-                    logged_in_token = str(login_session.get("access_token") or "").strip()
-                    if not logged_in_token:
-                        raise RuntimeError("GCash 登录完成但没有取得新的 Access Token")
-                    previous_token = str(
-                        gcash_browser_material.get("old_access_token") or ""
-                    ).strip()
-                    token = logged_in_token
-                    session_credential = str(
-                        login_session.get("cookies")
-                        or login_session.get("session")
-                        or ""
-                    ).strip()
-                    gcash_browser_material["old_access_token"] = token
-                    for session_key in (
-                        "session",
-                        "session_token",
-                        "cookies",
-                        "storage_state",
-                    ):
-                        if session_key in login_session:
-                            gcash_browser_material[session_key] = login_session[session_key]
-                    gcash_browser_material["registration_proxy"] = str(
-                        login_payload.get("registration_proxy")
-                        or gcash_browser_material["registration_proxy"]
-                    ).strip()
-                    gcash_browser_material["profile_id"] = gcash_browser_profile_id
-                    gcash_browser_material["browser_connection"] = dict(
-                        login_payload.get("browser_connection") or {}
-                    )
-                    final_result["gcash_login"] = {
-                        "confirmed": True,
-                        "token_changed": bool(
-                            logged_in_token
-                            and logged_in_token
-                            != previous_token
-                        ),
-                    }
-                    repository.update_item(
-                        item_id,
-                        result=final_result,
-                        stage="gcash_login_ready",
-                    )
 
             if module_key == "upi":
                 item_config = _upi_item_config(item_config)
@@ -3984,6 +4435,27 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                     if module_key == "paypal"
                     else "unverified"
                 )
+                if module_key == "paypal":
+                    configured_paypal_mode = str(
+                        item_config.get("paypal_extraction_mode") or "auto"
+                    ).strip().lower()
+                    if configured_paypal_mode == "global_rotation":
+                        configured_paypal_mode = "cs"
+                    selected_paypal_mode = (
+                        configured_paypal_mode
+                        if configured_paypal_mode in {"oaics", "cs"}
+                        else "cs"
+                        if paypal_oai_chain_status in {"cs", "stripe"}
+                        else "oaics"
+                        if paypal_oai_chain_status == "oaics"
+                        else "unverified"
+                    )
+                    final_result["paypal_extraction_mode"] = selected_paypal_mode
+                    repository.update_item(
+                        item_id,
+                        result=final_result,
+                        stage="extracting",
+                    )
                 operation = {
                     "upi": "upi.extract",
                     "pix": "pix.extract",
@@ -4167,9 +4639,12 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                             )
                             material = {}
                         else:
-                            material = dict(gcash_browser_material or {})
-                        if entry_mode != "manual_token" and not material:
-                            raise RuntimeError("GCash 登录态尚未准备完成")
+                            gcash_browser_material = _gcash_browser_account_material(
+                                account_id,
+                                email,
+                                item_config,
+                            )
+                            material = dict(gcash_browser_material)
                         if entry_mode != "manual_token":
                             browser_config = dict(material["config"])
                             browser_headless = _bool_from_payload(
@@ -4263,6 +4738,7 @@ def execute_workbench_pipeline(payload: dict[str, Any], logger) -> None:
                                     "account_id": account_id,
                                     "email": material["email"],
                                     "password": material["password"],
+                                    "totp_secret": material.get("totp_secret") or "",
                                     "access_token": material["old_access_token"],
                                     "checkout_url": link,
                                     "profile_id": material.get("profile_id") or "",

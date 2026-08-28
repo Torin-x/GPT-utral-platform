@@ -13,7 +13,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { getTaskStatusText, TASK_STATUS_VARIANTS } from '@/lib/tasks'
-import { RefreshCw, Copy, ExternalLink, Download, Upload, Plus, X, Mail, Trash2, Zap } from 'lucide-react'
+import { RefreshCw, Copy, ExternalLink, Download, Upload, Plus, X, Mail, Trash2, Zap, ShieldCheck } from 'lucide-react'
 
 const STATUS_VARIANT: Record<string, any> = {
   registered: 'default', trial: 'success', subscribed: 'success',
@@ -59,6 +59,12 @@ function getPlanState(acc: any) {
 
 function getValidityStatus(acc: any) {
   return getDisplaySummary(acc)?.status?.validity || acc?.validity_status || acc?.overview?.validity_status || 'unknown'
+}
+
+function getGcashEligibility(acc: any) {
+  return acc?.gcash_eligibility && typeof acc.gcash_eligibility === 'object'
+    ? acc.gcash_eligibility
+    : null
 }
 
 function getCompactStatusMeta(acc: any) {
@@ -115,6 +121,13 @@ function getProviderAccounts(acc: any) {
 
 function getCredentials(acc: any) {
   return Array.isArray(acc?.credentials) ? acc.credentials : []
+}
+
+function hasTwoFactor(acc: any) {
+  if (typeof acc?.two_factor_enabled === 'boolean') return acc.two_factor_enabled
+  return getCredentials(acc).some((item: any) =>
+    ['totp', 'totp_secret'].includes(String(item?.key || '').toLowerCase()) && Boolean(item?.value),
+  )
 }
 
 function getCashierUrl(acc: any) {
@@ -207,6 +220,8 @@ function RegisterModal({
   // chatgpt 平台特定：注册成功后是否自动获取支付链接（保存到账号 cashier_url 字段，
   // 后续点"打开支付链接"直接复用）。仅当 platform === 'chatgpt' 时显示开关。
   const [autoPaymentLink, setAutoPaymentLink] = useState(false)
+  const [postRegistrationTrialCheck, setPostRegistrationTrialCheck] = useState(false)
+  const [postRegistrationOaiChainAudit, setPostRegistrationOaiChainAudit] = useState(false)
   // GoPay 专属：PIN（6 位数字）、Hero-SMS API key、注册代理。仅当
   // platform === 'gopay' 时显示，未填时后端走环境变量回退。
   const [gopayPin, setGopayPin] = useState('147258')
@@ -352,6 +367,10 @@ function RegisterModal({
           throw new Error(t('accounts.missingDefaultMailbox'))
         }
         extra.mail_provider = defaultMailboxProvider.provider_key
+      }
+      if (platform === 'chatgpt') {
+        extra.post_registration_trial_check = postRegistrationTrialCheck
+        extra.post_registration_oai_chain_audit = postRegistrationOaiChainAudit
       }
       // GoPay 专属：手机号接码注册需要 PIN / API key / 代理
       if (platform === 'gopay') {
@@ -548,6 +567,36 @@ function RegisterModal({
                     <div className="text-xs text-[var(--text-muted)]">
                       留空时分别回退到环境变量 OPAI_HEROSMS_API_KEY / OPAI_GOPAY_DEFAULT_PIN / OPAI_GOPAY_REGISTER_PROXY / OPAI_HEROSMS_MAX_PRICE_USD。maxPrice 设 0 不限价。
                     </div>
+                  </div>
+                )}
+
+                {/* chatgpt 平台特定：注册后检测均为用户显式选择 */}
+                {platform === 'chatgpt' && (
+                  <div className="grid gap-2 md:grid-cols-2">
+                    <label className="flex items-start gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-hover)] px-4 py-3 cursor-pointer hover:border-[var(--accent)]/60">
+                      <input
+                        type="checkbox"
+                        checked={postRegistrationTrialCheck}
+                        onChange={(e) => setPostRegistrationTrialCheck(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 cursor-pointer accent-[var(--accent)]"
+                      />
+                      <div className="flex-1 text-xs text-[var(--text-secondary)]">
+                        <div className="text-sm font-medium text-[var(--text-primary)]">试用资格检测</div>
+                        <div className="mt-0.5">可选；注册后验证套餐和 Free 试用优惠。</div>
+                      </div>
+                    </label>
+                    <label className="flex items-start gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-hover)] px-4 py-3 cursor-pointer hover:border-[var(--accent)]/60">
+                      <input
+                        type="checkbox"
+                        checked={postRegistrationOaiChainAudit}
+                        onChange={(e) => setPostRegistrationOaiChainAudit(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 cursor-pointer accent-[var(--accent)]"
+                      />
+                      <div className="flex-1 text-xs text-[var(--text-secondary)]">
+                        <div className="text-sm font-medium text-[var(--text-primary)]">OAI 链接检测</div>
+                        <div className="mt-0.5">可选；注册后排队检测 OAI / CS 链接格式。</div>
+                      </div>
+                    </label>
                   </div>
                 )}
 
@@ -1697,6 +1746,8 @@ export default function Accounts() {
   const [batchRefreshing, setBatchRefreshing] = useState(false)
   const [batchTask, setBatchTask] = useState<{ taskId: string; title: string } | null>(null)
   const [batchTaskStatus, setBatchTaskStatus] = useState<string | null>(null)
+  const [gcashEligibilityById, setGcashEligibilityById] = useState<Record<number, any>>({})
+  const [gcashEligibilityRefreshing, setGcashEligibilityRefreshing] = useState(false)
 
   useEffect(() => {
     getPlatforms().then((list: any[]) => {
@@ -1716,6 +1767,7 @@ export default function Accounts() {
 
   useEffect(() => {
     setSelectedIds(new Set())
+    setGcashEligibilityById({})
   }, [tab, filterStatus, debouncedSearch])
 
   const load = useCallback(async (p = tab, s = debouncedSearch, fs = filterStatus) => {
@@ -1737,6 +1789,36 @@ export default function Accounts() {
       return new Set([...prev].filter(id => visible.has(id)))
     })
   }, [accounts])
+
+  useEffect(() => {
+    if (!gcashEligibilityRefreshing || tab !== 'chatgpt' || selectedIds.size === 0) return
+    let active = true
+    let attempts = 0
+    const poll = async () => {
+      attempts += 1
+      try {
+        const params = new URLSearchParams()
+        ;[...selectedIds].forEach(id => params.append('ids', String(id)))
+        const data = await apiFetch(`/workbenches/accounts/gcash-eligibility?${params}`)
+        if (!active) return
+        const next: Record<number, any> = {}
+        ;(data?.items || []).forEach((item: any) => { next[Number(item.account_id)] = item })
+        setGcashEligibilityById(prev => ({ ...prev, ...next }))
+        if (!Number(data?.pending || 0) || attempts >= 120) {
+          setGcashEligibilityRefreshing(false)
+          load()
+        }
+      } catch {
+        if (attempts >= 120) setGcashEligibilityRefreshing(false)
+      }
+    }
+    poll()
+    const timer = window.setInterval(poll, 3000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [gcashEligibilityRefreshing, tab, selectedIds, load])
 
   
   const exportCsv = () => {
@@ -1898,6 +1980,38 @@ export default function Accounts() {
           </div>
           
           <div className="flex items-center gap-2">
+            {tab === 'chatgpt' && (
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={selectedCount === 0 || gcashEligibilityRefreshing || loading}
+                className="h-7 px-2.5 text-[var(--text-muted)] hover:text-emerald-500 hover:bg-emerald-500/10"
+                title="仅检测选中的 ChatGPT 账号是否具备 GCash 资格"
+                onClick={async () => {
+                  if (selectedCount === 0) return
+                  setGcashEligibilityRefreshing(true)
+                  try {
+                    const data = await apiFetch('/workbenches/accounts/gcash-eligibility', {
+                      method: 'POST',
+                      body: JSON.stringify({ ids: [...selectedIds] }),
+                    })
+                    const next: Record<number, any> = {}
+                    ;(data?.items || []).forEach((item: any) => { next[Number(item.account_id)] = item })
+                    setGcashEligibilityById(prev => ({ ...prev, ...next }))
+                    if (!Number(data?.pending || 0)) {
+                      setGcashEligibilityRefreshing(false)
+                      load()
+                    }
+                  } catch (error) {
+                    console.error(error)
+                    setGcashEligibilityRefreshing(false)
+                  }
+                }}
+              >
+                <ShieldCheck className={`mr-1 h-3.5 w-3.5 ${gcashEligibilityRefreshing ? 'animate-pulse' : ''}`} />
+                {gcashEligibilityRefreshing ? '检测中...' : `GCash 资格检测${selectedCount ? `(${selectedCount})` : ''}`}
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="sm"
@@ -1978,6 +2092,7 @@ export default function Accounts() {
               <th className="px-3 py-2 text-left">{t('common.email')}</th>
               <th className="px-3 py-2 text-left">{t('common.password')}</th>
               <th className="px-3 py-2 text-left">{t('common.status')}</th>
+              {tab === 'chatgpt' && <th className="px-3 py-2 text-left">2FA</th>}
               <th className="px-3 py-2 text-left">{t('accounts.link')}</th>
               <th className="px-3 py-2 text-left">{t('accounts.registeredAt')}</th>
               <th className="px-3 py-2 text-right">{t('common.actions')}</th>
@@ -1986,7 +2101,7 @@ export default function Accounts() {
           <tbody>
             {accounts.length === 0 && (
               <tr>
-                <td colSpan={7} className="px-4 py-24 text-center">
+                <td colSpan={tab === 'chatgpt' ? 8 : 7} className="px-4 py-24 text-center">
                   <div className="flex flex-col items-center justify-center space-y-3">
                     <div className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--bg-pane)] border border-[var(--border)] shadow-sm">
                       <svg className="h-6 w-6 text-[var(--text-muted)]" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4" /></svg>
@@ -2069,6 +2184,18 @@ export default function Accounts() {
                         </span>
                       );
                     })()}
+                    {tab === 'chatgpt' && (() => {
+                      const eligibility = gcashEligibilityById[acc.id] || getGcashEligibility(acc)
+                      const state = String(eligibility?.status || '').toLowerCase()
+                      if (!state || state === 'disabled') return null
+                      const label = state === 'eligible' ? 'GCash 可用' : state === 'ineligible' ? 'GCash 不可用' : state === 'checking' ? 'GCash 检测中' : 'GCash 未确认'
+                      const color = state === 'eligible'
+                        ? 'text-emerald-500 bg-emerald-500/10 ring-emerald-500/20'
+                        : state === 'ineligible'
+                          ? 'text-red-500 bg-red-500/10 ring-red-500/20'
+                          : 'text-amber-500 bg-amber-500/10 ring-amber-500/20'
+                      return <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset ${color}`} title={eligibility?.message || eligibility?.reason || label}>{label}</span>
+                    })()}
                     {primaryMetrics.length > 0 ? (
                       <div className="flex max-w-full flex-col gap-1">
                         {primaryMetrics.slice(0, 2).map((metric: any) => (
@@ -2091,6 +2218,19 @@ export default function Accounts() {
                     )}
                   </div>
                 </td>
+                {tab === 'chatgpt' && (
+                  <td className="px-3 py-2.5 align-top">
+                    <span
+                      className={hasTwoFactor(acc)
+                        ? 'inline-flex items-center gap-1.5 text-emerald-500'
+                        : 'inline-flex items-center gap-1.5 text-[var(--text-muted)] opacity-45'}
+                      title={hasTwoFactor(acc) ? 'TOTP 2FA 已启用' : 'TOTP 2FA 未启用'}
+                    >
+                      <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                      <span className="text-xs">{hasTwoFactor(acc) ? '已启用' : '未启用'}</span>
+                    </span>
+                  </td>
+                )}
                 <td className="px-3 py-2.5 align-top">
                   {getCashierUrl(acc) ? (
                     <div className="flex items-center gap-1.5 whitespace-nowrap opacity-70 group-hover:opacity-100 transition-opacity">

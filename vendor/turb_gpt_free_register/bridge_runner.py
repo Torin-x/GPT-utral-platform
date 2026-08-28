@@ -63,6 +63,28 @@ def safe_message(value: Any) -> str:
     return PROXY_SECRET_RE.sub(lambda m: f"{m.group('scheme')}://***:***@", text)[:4000]
 
 
+def _probe_roxy_proxy_latency(
+    proxy_url: str,
+    *,
+    timeout: float = 25.0,
+) -> dict[str, Any]:
+    """Measure one real Roxy/roxynet proxy detection without opening a profile."""
+    from core.roxybrowser_client import RoxyBrowserClient
+
+    # The detector is backed by a provider-side check and may transiently
+    # return an unsuccessful status. Retry once before surfacing a failure so
+    # a short-lived gateway hiccup does not reject a healthy registration
+    # route.
+    client = RoxyBrowserClient()
+    result: dict[str, Any] = {}
+    for attempt in range(2):
+        result = client.detect_proxy_latency(proxy_url, timeout=timeout)
+        if result.get("reachable") or attempt:
+            return result
+        time.sleep(0.4)
+    return result
+
+
 def _is_icloud_pool_row(value: Any) -> bool:
     row = dict(value) if isinstance(value, dict) else {}
     provider = str(row.get("provider_type") or row.get("provider") or "").strip().lower()
@@ -159,8 +181,9 @@ def _mark_claimed_mailbox_failed(
     source: str = "",
     mailbox_id: int = 0,
     note: str,
+    status: str = "failed",
 ) -> bool:
-    """Move an explicitly selected or automatically claimed mailbox to failed."""
+    """Update a claimed mailbox after registration failed."""
 
     normalized_email = str(email or "").strip()
     normalized_source = str(source or "").strip().lower()
@@ -186,15 +209,50 @@ def _mark_claimed_mailbox_failed(
             normalized_source = "icloud" if _is_icloud_pool_row(generic_row) else "generic_api"
             target_id = int(generic_row.get("id") or 0)
 
+    normalized_status = str(status or "failed").strip().lower()
+    if normalized_status not in {"available", "failed", "disabled"}:
+        raise ValueError(f"unsupported failed-mailbox status: {normalized_status}")
+
     _update_selected_mailbox(
         legacy_db,
         source=normalized_source,
         mailbox_id=target_id,
         email=normalized_email,
-        status="failed",
+        status=normalized_status,
         note=note,
     )
     return True
+
+
+def _registration_failure_mailbox_status(
+    *,
+    registration_driver: str,
+    email_consumed: bool,
+    error: object,
+) -> tuple[str, str]:
+    """Classify mailbox state separately from the failed registration task."""
+
+    error_text = str(error or "").lower()
+    permanently_unusable_markers = (
+        "access_key_invalid",
+        "mailbox order invalid",
+        "token_invalidated",
+        "token_revoked",
+        "registrationtokeninvalidatederror",
+        "outlookcredentialerror",
+        "invalid_grant",
+        "aadsts70000",
+        "aadsts700082",
+        "user_already_exists",
+        "an account already exists for this email address",
+        "auth.openai.com/log-in/password",
+        "/log-in/password",
+    )
+    if any(marker in error_text for marker in permanently_unusable_markers):
+        return "disabled", "邮箱凭据无效或已存在账号，已自动停用"
+    if str(registration_driver or "").strip().lower() == "roxy" and not email_consumed:
+        return "available", "注册失败发生在验证码通过前，已自动恢复可用"
+    return "failed", "注册失败且邮箱已进入认证流程，转入待复核"
 
 
 def _apply_generic_record_metadata(legacy_db: Any, records: list[dict[str, Any]]) -> None:
@@ -1151,6 +1209,12 @@ def configure_legacy_runtime(config: dict[str, Any]) -> Path:
         codex_config.SMS_COUNTRY_POOL = country_pool
         legacy_config.SMS_COUNTRY_POOL = country_pool
     proxy_config._PROXY_STATE_FILE = runtime / "注册代理状态.json"
+    default_proxy_scheme = str(
+        config.get("registration_proxy_default_scheme")
+        or runtime_env.get("PROXY_POOL_DEFAULT_SCHEME")
+        or "http"
+    ).strip().lower()
+    proxy_config.PROXY_POOL_DEFAULT_SCHEME = default_proxy_scheme
     registration_pool = str(config.get("registration_proxy_pool") or "").strip()
     if not registration_pool:
         registration_pool = str(runtime_env.get("PROXY_POOL") or "").strip()
@@ -1480,6 +1544,8 @@ def run_subscription(request: dict[str, Any]) -> dict[str, Any]:
     config = dict(request.get("config") or {})
     configure_legacy_runtime(config)
     token = str(data.get("access_token") or "").strip()
+    session_token = str(data.get("session_token") or "").strip()
+    cookies = str(data.get("cookies") or "").strip()
     channel_proxy = _first_line(str(config.get("upi_inout_proxy_pool") or ""))
     local_proxy = str(config.get("local_proxy") or "").strip()
     chain = None
@@ -1492,13 +1558,40 @@ def run_subscription(request: dict[str, Any]) -> dict[str, Any]:
             chain = LocalProxyChain(channel_proxy, local_proxy)
             request_proxy = chain.start()
             route = "channel_via_local"
-        from core.subscription_status import verify_subscription
+        from core.subscription_status import (
+            SubscriptionStatusError,
+            probe_trial_eligibility,
+            verify_subscription,
+        )
 
         checked = verify_subscription(
             token,
             timeout=float(config.get("subscription_check_timeout") or 25),
             proxy=request_proxy,
+            session_token=session_token,
+            cookies=cookies,
         )
+        try:
+            trial = probe_trial_eligibility(
+                token,
+                timeout=float(config.get("subscription_check_timeout") or 25),
+                proxy=request_proxy,
+                session_token=session_token,
+                cookies=cookies,
+            )
+        except SubscriptionStatusError as exc:
+            # Plan verification remains authoritative when the optional coupon
+            # endpoint is blocked or rate-limited.
+            trial = {
+                "ok": False,
+                "eligible": None,
+                "state": "",
+                "offers": [],
+                "probes": [],
+                "source": "chatgpt_check_coupon",
+                "error_code": exc.error_code,
+                "error": str(exc)[:300],
+            }
     finally:
         if chain is not None:
             chain.close()
@@ -1510,6 +1603,10 @@ def run_subscription(request: dict[str, Any]) -> dict[str, Any]:
             "account_id": str(checked.get("account_id") or ""),
             "active": checked.get("active"),
             "route": route,
+            "trial_eligible": trial.get("eligible"),
+            "trial_state": str(trial.get("state") or ""),
+            "trial_offers": list(trial.get("offers") or []),
+            "trial_probe": trial,
         },
     }
 
@@ -1963,6 +2060,8 @@ def run_gcash_browser_login(request: dict[str, Any]) -> dict[str, Any]:
 
     email = str(data.get("email") or "").strip()
     old_token = str(data.get("access_token") or "").strip()
+    password = str(data.get("password") or "").strip()
+    totp_secret = str(data.get("totp_secret") or "").strip()
     registration_proxy = str(data.get("registration_proxy") or "").strip()
     if not all((email, old_token, registration_proxy)):
         raise ValueError("GCash browser login requires email, AT, and registration proxy")
@@ -1971,7 +2070,11 @@ def run_gcash_browser_login(request: dict[str, Any]) -> dict[str, Any]:
 
     mailbox = dict(data.get("mailbox") or {})
     otp_provider = _explicit_mailbox_otp_provider(mailbox, email)
-    if str(mailbox.get("source") or "").strip().lower() == "icloud" and otp_provider is None:
+    if (
+        str(mailbox.get("source") or "").strip().lower() == "icloud"
+        and otp_provider is None
+        and not (password and totp_secret)
+    ):
         raise ValueError("iCloud 账号缺少取件密钥，无法完成 GCash Roxy 登录")
 
     def progress(stage: str, message: str, detail: dict[str, Any]) -> None:
@@ -1997,6 +2100,8 @@ def run_gcash_browser_login(request: dict[str, Any]) -> dict[str, Any]:
             saved_cookies=str(data.get("cookies") or ""),
             saved_storage_state=data.get("storage_state") or {},
             expected_account_id=str(data.get("expected_account_id") or ""),
+            password=password,
+            totp_secret=totp_secret,
             saved_session_timeout=float(
                 config.get("gcash_saved_session_restore_timeout") or 25
             ),
@@ -2021,6 +2126,8 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
 
     email = str(data.get("email") or "").strip()
     old_token = str(data.get("access_token") or "").strip()
+    password = str(data.get("password") or "").strip()
+    totp_secret = str(data.get("totp_secret") or "").strip()
     checkout_url = str(data.get("checkout_url") or "").strip()
     registration_proxy = str(data.get("registration_proxy") or "").strip()
     raw_registration_proxies = data.get("registration_proxies")
@@ -2051,7 +2158,11 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
 
     mailbox = dict(data.get("mailbox") or {})
     otp_provider = _explicit_mailbox_otp_provider(mailbox, email)
-    if str(mailbox.get("source") or "").strip().lower() == "icloud" and otp_provider is None:
+    if (
+        str(mailbox.get("source") or "").strip().lower() == "icloud"
+        and otp_provider is None
+        and not (password and totp_secret)
+    ):
         raise ValueError("iCloud 账号缺少取件密钥，无法完成 GCash Roxy 登录")
 
     def progress(stage: str, message: str, detail: dict[str, Any]) -> None:
@@ -2085,6 +2196,8 @@ def run_gcash_browser_checkout(request: dict[str, Any]) -> dict[str, Any]:
             saved_cookies=str(data.get("cookies") or ""),
             saved_storage_state=data.get("storage_state") or {},
             expected_account_id=str(data.get("expected_account_id") or ""),
+            password=password,
+            totp_secret=totp_secret,
             saved_session_timeout=float(
                 config.get("gcash_saved_session_restore_timeout") or 25
             ),
@@ -2541,6 +2654,16 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
         if value:
             setattr(roxy_config, target_key, value)
 
+    # Set this on every invocation because the imported config module is
+    # process-global and is reused across workbench tasks.
+    roxy_config.ROXY_LOW_TRAFFIC = _config_bool(config.get("low_traffic", True))
+    roxy_config.ROXY_STATIC_CACHE = _config_bool(config.get("static_cache", True))
+    roxy_config.ROXY_VERIFY_PROXY_EXIT = _config_bool(
+        config.get("roxy_verify_proxy_exit", False)
+    )
+    roxy_config.ROXY_SIGNUP_ENTRY_MODE = str(
+        config.get("roxy_signup_entry_mode") or "k12_bootstrap"
+    ).strip().lower()
     bool_settings = {
         "roxy_one_profile_per_account": "ROXY_ONE_PROFILE_PER_ACCOUNT",
         "roxy_delete_profile_after_run": "ROXY_DELETE_PROFILE_AFTER_RUN",
@@ -2549,7 +2672,6 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
         "roxy_create_use_proxy_pool": "ROXY_CREATE_USE_PROXY_POOL",
         "roxy_refresh_system_fallback": "ROXY_REFRESH_SYSTEM_FALLBACK",
         "roxy_proxy_chain_enabled": "ROXY_PROXY_CHAIN_ENABLED",
-        "roxy_verify_proxy_exit": "ROXY_VERIFY_PROXY_EXIT",
     }
     for source_key, target_key in bool_settings.items():
         if source_key in config:
@@ -2592,13 +2714,12 @@ def _configure_roxy_registration(config: dict[str, Any], roxy_config: Any) -> No
     local_proxy = str(config.get("local_proxy") or "").strip()
     if local_proxy:
         roxy_config.ROXY_PROXY_CHAIN_CLASH_URL = local_proxy
-        # The workbench resolves ``local_proxy`` from the project's global
-        # proxy setting before invoking the legacy bridge.  Treat that route
-        # as the default Roxy gateway so provider SOCKS/HTTP proxies are
-        # reached through the configured local port instead of being dialled
-        # directly.  Keep an explicit per-profile flag as an opt-out.
+        # Roxy profiles own their proxy route.  ``local_proxy`` is a shared
+        # workbench route used by other drivers and must not implicitly turn
+        # on a second local hop for Roxy.  Keep an explicit flag for legacy
+        # callers that deliberately opt into the chain.
         if "roxy_proxy_chain_enabled" not in config:
-            roxy_config.ROXY_PROXY_CHAIN_ENABLED = True
+            roxy_config.ROXY_PROXY_CHAIN_ENABLED = False
     elif "roxy_proxy_chain_enabled" not in config:
         # Config modules are process-global and reused by later registrations;
         # do not leak an earlier task's local chain into a task with no route.
@@ -2697,6 +2818,35 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     runtime = configure_legacy_runtime(config)
     from core import headless_registration
     from config import email as email_config
+    from config import twofa as twofa_config
+
+    if registration_driver == "roxy":
+        twofa_config.ENABLE_2FA = _config_bool(config.get("enable_2fa", True))
+
+    # Proxy quality probing performs an external Roxy/roxynet request for
+    # every candidate and is therefore opt-in. Normal registration should use
+    # the existing proxy allocator without spending provider traffic on probes.
+    # Probe a small number of candidates with Roxy's own proxy detector when
+    # the workbench profile enables the quality check. The Roxy detector is
+    # authoritative for this provider; public IP-check URLs may reject valid
+    # gateways.
+    quality_check_enabled = _config_bool(
+        config.get("registration_proxy_quality_check", False)
+    )
+
+    # Fingerprint registration must always use an explicitly configured
+    # registration proxy pool.  Do this check before claiming mailbox
+    # material or creating a Roxy profile so an empty pool can never fall
+    # through to BrowserSession's direct-connect behavior.
+    if registration_driver == "roxy":
+        configured_pool = str(config.get("registration_proxy_pool") or "").strip()
+        explicit_proxy = str(data.get("proxy") or "").strip()
+        from config import proxy as registration_proxy_config
+        if not configured_pool and not explicit_proxy and not any(
+            str(value or "").strip()
+            for value in (getattr(registration_proxy_config, "PROXY_POOL", []) or [])
+        ):
+            raise RuntimeError("Roxy 注册必须配置 registration_proxy_pool，已禁止本地 IP 直连")
 
     roxy_registration = None
     cloak_registration = None
@@ -2784,6 +2934,80 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     headless_registration._cfg.HEADLESS_BROWSER_AUTH_TIMEOUT = auth_timeout
     email_config.OTP_MAX_WAIT = otp_timeout
 
+    explicit_registration_proxy = str(data.get("proxy") or "").strip()
+    from config import proxy as proxy_config
+
+    preselected_registration_proxy = ""
+    account_proxy_history: set[str] = set()
+    proxy_scope = str(config.get("_registration_proxy_scope") or "").strip()
+    proxy_owner = str(
+        config.get("_registration_proxy_owner") or request.get("run_item_id") or ""
+    ).strip()
+    if registration_driver == "roxy" and quality_check_enabled:
+        pool_size = len(getattr(proxy_config, "PROXY_POOL", []) or [])
+        configured_probe_nodes = config.get("registration_proxy_probe_nodes")
+        probe_nodes = 1 if explicit_registration_proxy else (
+            max(1, min(pool_size, int(configured_probe_nodes)))
+            if configured_probe_nodes not in (None, "")
+            else min(3, max(1, pool_size))
+        )
+        probe_timeout = max(
+            5.0,
+            min(60.0, float(config.get("registration_proxy_probe_timeout") or 25.0)),
+        )
+        last_probe: dict[str, Any] = {}
+        for probe_index in range(1, probe_nodes + 1):
+            candidate = explicit_registration_proxy or proxy_config.pick_proxy(
+                exclude=account_proxy_history,
+                allocation_scope=proxy_scope,
+                allocation_owner=proxy_owner,
+            )
+            if not candidate:
+                break
+            account_proxy_history.add(candidate)
+            emit(
+                "progress",
+                stage="registration_proxy_latency",
+                message="正在通过 Roxy 真实链路检测代理延迟",
+                data={"probe": probe_index, "probes": probe_nodes},
+            )
+            last_probe = _probe_roxy_proxy_latency(
+                candidate,
+                timeout=probe_timeout,
+            )
+            if last_probe.get("reachable"):
+                preselected_registration_proxy = candidate
+                emit(
+                    "progress",
+                    stage="registration_proxy_ready",
+                    message="Roxy 代理链路可达，准备领取邮箱",
+                    data={
+                        "probe": probe_index,
+                        "probes": probe_nodes,
+                        "latency_ms": last_probe.get("latency_ms"),
+                    },
+                )
+                break
+            emit(
+                "progress",
+                stage="registration_proxy_retrying",
+                message="Roxy 代理链路检测失败，尚未领取邮箱，正在更换节点",
+                data={
+                    "probe": probe_index,
+                    "probes": probe_nodes,
+                    "latency_ms": last_probe.get("latency_ms"),
+                    "error_type": last_probe.get("error_type"),
+                },
+            )
+            if explicit_registration_proxy:
+                break
+        if not preselected_registration_proxy:
+            raise RuntimeError(
+                "Roxy 真实代理链路未找到可用节点，尚未领取邮箱："
+                f"attempted={len(account_proxy_history)} "
+                f"error_type={last_probe.get('error_type') or 'RoxyProxyDetectionError'}"
+            )
+
     def failure_artifacts(page, email_value: str) -> dict[str, str]:
         folder = runtime / "artifacts" / "headless_failures"
         folder.mkdir(parents=True, exist_ok=True)
@@ -2864,13 +3088,11 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         birthday = birthday or acquired_birthday
         emit("progress", stage="registration_material_ready", message="注册邮箱材料已就绪")
     name, birthday = _resolve_registration_identity(name, birthday)
-    explicit_registration_proxy = str(data.get("proxy") or "").strip()
-    from config import proxy as proxy_config
-
     retry_value = config.get("max_retries")
     retry_count = 2 if retry_value in (None, "") else max(0, int(retry_value))
     attempts = 1 if explicit_registration_proxy else retry_count + 1
     result: dict[str, Any] = {}
+    roxy_email_consumed = False
     for attempt in range(1, attempts + 1):
         emit(
             "progress",
@@ -2884,8 +3106,16 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         # same picker.  Consequently concurrent attempts 1..6 consume entries
         # 1..6 and the first retry consumes entry 7 rather than reusing 1.
         resolved_registration_proxy = (
-            explicit_registration_proxy or proxy_config.pick_proxy()
+            explicit_registration_proxy
+            or (preselected_registration_proxy if attempt == 1 else "")
+            or proxy_config.pick_proxy(
+                exclude=account_proxy_history,
+                allocation_scope=proxy_scope,
+                allocation_owner=proxy_owner,
+            )
         )
+        if resolved_registration_proxy:
+            account_proxy_history.add(resolved_registration_proxy)
         if (
             not resolved_registration_proxy
             and not explicit_registration_proxy
@@ -2917,6 +3147,13 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
                         name=name,
                         birthday=birthday,
                         proxy=resolved_registration_proxy or None,
+                        release_email_on_failure=False,
+                        excluded_proxies=account_proxy_history,
+                        proxy_scope=proxy_scope,
+                        proxy_owner=proxy_owner,
+                    )
+                    roxy_email_consumed = bool(
+                        roxy_email_consumed or result.get("email_consumed", False)
                     )
             elif cloak_registration is not None:
                 reporter.transition("cloak_browser_starting", "正在启动 Cloak 随机指纹浏览器")
@@ -2938,13 +3175,24 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             from core import db as legacy_db
 
+            exception_consumed = getattr(exc, "email_consumed", None)
+            if exception_consumed is not None:
+                roxy_email_consumed = bool(
+                    roxy_email_consumed or exception_consumed
+                )
+            mailbox_status, mailbox_note = _registration_failure_mailbox_status(
+                registration_driver=registration_driver,
+                email_consumed=roxy_email_consumed,
+                error=exc,
+            )
             with legacy_email_pool_lock(runtime):
                 _mark_claimed_mailbox_failed(
                     legacy_db,
                     email=email,
                     source=mailbox_source if selected_mailbox_claimed else "",
                     mailbox_id=mailbox_id if selected_mailbox_claimed else 0,
-                    note=f"注册失败，已移出自动队列: {str(exc)[:180]}",
+                    status=mailbox_status,
+                    note=f"{mailbox_note}: {str(exc)[:180]}",
                 )
             raise
         finally:
@@ -2963,13 +3211,19 @@ def run_register(request: dict[str, Any]) -> dict[str, Any]:
     if not result.get("success"):
         from core import db as legacy_db
 
+        mailbox_status, mailbox_note = _registration_failure_mailbox_status(
+            registration_driver=registration_driver,
+            email_consumed=roxy_email_consumed,
+            error=result.get("error"),
+        )
         with legacy_email_pool_lock(runtime):
             _mark_claimed_mailbox_failed(
                 legacy_db,
                 email=email,
                 source=mailbox_source if selected_mailbox_claimed else "",
                 mailbox_id=mailbox_id if selected_mailbox_claimed else 0,
-                note=f"注册失败，已移出自动队列: {str(result.get('error') or '')[:180]}",
+                status=mailbox_status,
+                note=f"{mailbox_note}: {str(result.get('error') or '')[:180]}",
             )
         raise RuntimeError(str(result.get("error") or "registration failed"))
     headless_registration._browser_session = original_browser_session
@@ -3093,6 +3347,136 @@ def run_headless_session_refresh(request: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "session_refresh": refreshed}
 
 
+def _token_refresh_error_code(error: Exception) -> str:
+    text = str(error or "").lower()
+    if "timed out" in text or "timeout" in text:
+        return "timeout"
+    if any(
+        marker in text
+        for marker in (
+            "proxy",
+            "tunnel",
+            "connection failed",
+            "connection reset",
+            "could not connect",
+            "could not resolve",
+            "name resolution",
+        )
+    ):
+        return "proxy_connect"
+    return "internal_error"
+
+
+def _token_refresh_payload(result: Any, *, proxy: str, strategy: str) -> dict[str, Any]:
+    expires_at = getattr(result, "expires_at", None)
+    if hasattr(expires_at, "isoformat"):
+        expires_at = expires_at.isoformat().replace("+00:00", "Z")
+    driver = str(getattr(result, "driver", "") or strategy).strip()
+    return {
+        "success": bool(getattr(result, "success", False)),
+        "access_token": str(getattr(result, "access_token", "") or "").strip(),
+        "refresh_token": str(getattr(result, "refresh_token", "") or "").strip(),
+        "id_token": str(getattr(result, "id_token", "") or "").strip(),
+        "account_id": str(getattr(result, "account_id", "") or "").strip(),
+        "email": str(getattr(result, "email", "") or "").strip(),
+        "expires_at": expires_at or "",
+        "session": str(getattr(result, "session", "") or "").strip(),
+        "session_token": str(getattr(result, "session_token", "") or "").strip(),
+        "cookies": str(getattr(result, "cookies", "") or "").strip(),
+        "driver": driver,
+        "proxy_used": proxy,
+        "error_message": str(getattr(result, "error_message", "") or "").strip(),
+        "error_code": str(getattr(result, "error_code", "") or "").strip(),
+        "status_code": getattr(result, "status_code", None),
+        "extra": {"registration_driver": driver},
+    }
+
+
+def run_http_session_refresh(request: dict[str, Any]) -> dict[str, Any]:
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    strategy = str(data.get("strategy") or "").strip().lower()
+    if strategy not in {"oauth_refresh_token", "session_token_http"}:
+        raise ValueError(f"不支持的快速 AT 刷新方式: {strategy or '-'}")
+
+    proxy = str(data.get("proxy") or "").strip()
+    if not proxy:
+        raise ValueError("快速 AT 刷新需要账号代理")
+
+    try:
+        timeout_seconds = max(
+            1.0,
+            min(60.0, float(data.get("timeout_seconds") or 12.0)),
+        )
+    except (TypeError, ValueError):
+        timeout_seconds = 12.0
+
+    emit(
+        "progress",
+        stage="session_refresh_http",
+        message=(
+            "正在通过 Refresh Token 快速刷新 AT"
+            if strategy == "oauth_refresh_token"
+            else "正在通过 Session Token/Cookie 快速刷新 AT"
+        ),
+        strategy=strategy,
+    )
+    from core.proxy_chain import BrowserProxyChain
+    from platforms.chatgpt.token_refresh import TokenRefreshManager, TokenRefreshResult
+
+    local_proxy = str(config.get("local_proxy") or "").strip()
+    proxy_chain = BrowserProxyChain(
+        upstream_proxy=proxy,
+        clash_proxy=local_proxy,
+    )
+    try:
+        request_proxy = proxy_chain.start()
+        manager = TokenRefreshManager(proxy_url=request_proxy)
+        if strategy == "oauth_refresh_token":
+            result = manager.refresh_by_oauth_token(
+                refresh_token=str(data.get("refresh_token") or "").strip(),
+                client_id=str(data.get("client_id") or "").strip() or None,
+                timeout_seconds=timeout_seconds,
+            )
+        else:
+            result = manager.refresh_by_session_token(
+                session_token=str(data.get("session_token") or "").strip(),
+                cookies=str(data.get("cookies") or "").strip(),
+                timeout_seconds=timeout_seconds,
+            )
+    except Exception as exc:
+        result = TokenRefreshResult(
+            success=False,
+            error_message=f"快速 AT 刷新异常: {safe_message(exc)}",
+            error_code=_token_refresh_error_code(exc),
+        )
+    finally:
+        proxy_chain.close()
+
+    payload = _token_refresh_payload(result, proxy=proxy, strategy=strategy)
+    if payload["success"] and strategy == "session_token_http":
+        expected_email = str(data.get("expected_email") or "").strip()
+        expected_account_id = str(data.get("expected_account_id") or "").strip()
+        actual_email = str(payload.get("email") or "").strip()
+        actual_account_id = str(payload.get("account_id") or "").strip()
+        if expected_email and expected_email.lower() != actual_email.lower():
+            payload.update(
+                success=False,
+                access_token="",
+                error_code="identity_mismatch",
+                error_message="Session Token/Cookie 返回了不同邮箱的账号",
+            )
+        elif expected_account_id and expected_account_id != actual_account_id:
+            payload.update(
+                success=False,
+                access_token="",
+                error_code="identity_mismatch",
+                error_message="Session Token/Cookie 返回了不同的 ChatGPT account_id",
+            )
+
+    return {"ok": bool(payload["success"]), "session_refresh": payload}
+
+
 def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
     data = dict(request.get("input") or {})
     config = dict(request.get("config") or {})
@@ -3121,6 +3505,7 @@ def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
     browser_proxy = proxy_chain.start()
     browser = None
     playwright = None
+    deadline = time.monotonic() + timeout_seconds
     try:
         playwright = sync_playwright().start()
         launch_options: dict[str, Any] = {
@@ -3136,11 +3521,23 @@ def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
         channel = str(config.get("headless_browser_channel") or "chrome").strip()
         if channel:
             launch_options["channel"] = channel
+        launch_options["timeout"] = max(
+            1000,
+            int((deadline - time.monotonic()) * 1000),
+        )
         try:
             browser = playwright.chromium.launch(**launch_options)
         except Exception:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Session Token 浏览器续签启动超时")
             launch_options.pop("channel", None)
+            launch_options["timeout"] = max(
+                1000,
+                int((deadline - time.monotonic()) * 1000),
+            )
             browser = playwright.chromium.launch(**launch_options)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Session Token 浏览器续签启动超时")
         context = browser.new_context(service_workers="block")
         context.route(
             re.compile(r"\.(?:png|jpe?g|gif|webp|svg|woff2?|ttf|mp4)(?:\?|$)", re.I),
@@ -3148,7 +3545,7 @@ def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
         )
         context.add_cookies(cookies)
         page = context.new_page()
-        timeout_ms = timeout_seconds * 1000
+        timeout_ms = max(1000, int((deadline - time.monotonic()) * 1000))
         page.set_default_timeout(timeout_ms)
         page.set_default_navigation_timeout(timeout_ms)
         emit(
@@ -3158,22 +3555,31 @@ def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
         )
         page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=timeout_ms)
 
-        deadline = time.monotonic() + timeout_seconds
         session_info: dict[str, Any] = {}
         last_status = 0
         while time.monotonic() < deadline:
             if _CANCEL_REQUESTED.is_set():
                 raise RuntimeError("Session Token 浏览器续签已取消")
+            remaining_ms = max(1000, int((deadline - time.monotonic()) * 1000))
+            page.set_default_timeout(remaining_ms)
             response = page.evaluate(
-                """async () => {
+                """async ({timeoutMs}) => {
+                    const controller = new AbortController();
+                    const timer = setTimeout(() => controller.abort(), timeoutMs);
                     try {
-                      const response = await fetch('/api/auth/session', {credentials: 'include'});
+                      const response = await fetch('/api/auth/session', {
+                        credentials: 'include',
+                        signal: controller.signal,
+                      });
                       const text = await response.text();
                       return {status: response.status, text};
                     } catch (error) {
                       return {status: 0, text: String(error)};
+                    } finally {
+                      clearTimeout(timer);
                     }
-                }"""
+                }""",
+                {"timeoutMs": remaining_ms},
             )
             last_status = int((response or {}).get("status") or 0)
             try:
@@ -3183,7 +3589,9 @@ def run_session_refresh_from_token(request: dict[str, Any]) -> dict[str, Any]:
             if isinstance(payload, dict) and str(payload.get("accessToken") or "").strip():
                 session_info = payload
                 break
-            time.sleep(2)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(2.0, remaining))
         if not session_info:
             raise RuntimeError(
                 f"旧 Session Token/Cookie 未返回新的 AT，session_status={last_status or 'unknown'}"
@@ -3856,6 +4264,23 @@ def run_codex_oauth(request: dict[str, Any]) -> dict[str, Any]:
         mailbox["email"] = email
         with legacy_email_pool_lock(runtime):
             _upsert_email_pool_records(legacy_db, [mailbox], source=source)
+    from config import codex as codex_config
+
+    requested_driver = str(config.get("codex_oauth_driver") or "").strip().lower()
+    if requested_driver:
+        codex_config.CODEX_OAUTH_DRIVER = requested_driver
+    requested_auth_source = str(config.get("codex_auth_url_source") or "").strip().lower()
+    if requested_auth_source:
+        codex_config.CODEX_AUTH_URL_SOURCE = requested_auth_source
+    if str(codex_config.CODEX_OAUTH_DRIVER or "").strip().lower() in {
+        "roxy",
+        "roxybrowser",
+        "fingerprint",
+        "browser",
+    }:
+        from config import roxybrowser as roxy_config
+
+        _configure_roxy_registration(config, roxy_config)
     _apply_codex_sms_safety_defaults(config)
     _install_icloud_mailbox_adapter()
     explicit_otp_provider = _explicit_mailbox_otp_provider(mailbox, email)
@@ -3867,6 +4292,16 @@ def run_codex_oauth(request: dict[str, Any]) -> dict[str, Any]:
             "force": True,
             "cancel_event": _CANCEL_REQUESTED,
         }
+        if "proxy" in data or "codex_proxy" in config:
+            oauth_kwargs["proxy"] = str(
+                data.get("proxy") if "proxy" in data else config.get("codex_proxy") or ""
+            ).strip()
+        password = str(data.get("password") or "").strip()
+        totp_secret = str(data.get("totp_secret") or "").strip()
+        if password and totp_secret:
+            oauth_kwargs.update(
+                {"password": password, "totp_secret": totp_secret}
+            )
         if explicit_otp_provider is not None:
             oauth_kwargs["otp_provider"] = explicit_otp_provider
         result = source_run_codex_oauth(email, **oauth_kwargs)
@@ -3905,6 +4340,80 @@ def run_codex_oauth(request: dict[str, Any]) -> dict[str, Any]:
     return public
 
 
+def run_chatgpt_web_login(request: dict[str, Any]) -> dict[str, Any]:
+    """Log into ChatGPT in a visible Roxy profile without starting OAuth follow-ups."""
+    data = dict(request.get("input") or {})
+    config = dict(request.get("config") or {})
+    configure_legacy_runtime(config)
+    from config import proxy as proxy_config
+    from config import roxybrowser as roxy_config
+
+    _configure_roxy_registration(config, roxy_config)
+    email = str(data.get("email") or "").strip()
+    if not email:
+        raise ValueError("ChatGPT web login requires an email")
+    password = str(data.get("password") or "").strip()
+    totp_secret = str(data.get("totp_secret") or "").strip()
+    mailbox = dict(data.get("mailbox") or {})
+    otp_provider = _explicit_mailbox_otp_provider(mailbox, email)
+    explicit_proxy = str(data.get("proxy") or "").strip()
+    proxy = (
+        proxy_config.normalize_proxy_url(explicit_proxy)
+        if explicit_proxy
+        else proxy_config.pick_proxy()
+    )
+    if not proxy:
+        raise RuntimeError(
+            "ChatGPT web login requires an available registration proxy; direct connection is disabled"
+        )
+
+    from core import roxy_registration
+    from core.roxy_codex_oauth import login_existing_chatgpt_account
+    from core.roxybrowser_client import RoxyBrowserClient
+
+    client = RoxyBrowserClient()
+    client.preflight(proxy_url=proxy)
+    opened = client.open_profile(
+        proxy_url=proxy or None,
+        headless=_config_bool(data.get("headless", config.get("headless", False))),
+    )
+    driver = None
+    keep_open = bool(getattr(roxy_config, "ROXY_KEEP_BROWSER_OPEN", False))
+    succeeded = False
+    try:
+        driver = roxy_registration._build_driver(opened)
+        roxy_registration._center_browser_window(driver)
+        driver.set_page_load_timeout(int(roxy_config.ROXY_SELENIUM_TIMEOUT))
+        with _forward_legacy_logging("chatgpt_web_login"):
+            session = login_existing_chatgpt_account(
+                driver,
+                email,
+                otp_provider=otp_provider,
+                session_timeout=max(30, int(config.get("session_timeout") or 120)),
+                password=password,
+                totp_secret=totp_secret,
+            )
+            driver.get("https://chatgpt.com/")
+            log("ChatGPT 网页端登录成功，已停留在主页", stage="chatgpt_web_login")
+        succeeded = True
+        return {
+            "ok": True,
+            "status": "succeeded",
+            "email": email,
+            "profile_id": str(opened.profile_id or ""),
+            "access_token_present": bool(str(session.get("accessToken") or "").strip()),
+            "browser_kept_open": keep_open,
+        }
+    finally:
+        if not keep_open or not succeeded:
+            if driver is not None:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+            client.cleanup_profile(opened)
+
+
 OPERATIONS = {
     "bridge.ping": run_bridge_ping,
     "email.import": run_email_import,
@@ -3914,6 +4423,7 @@ OPERATIONS = {
     "email.pool-status": run_email_pool_status,
     "email.pool-delete": run_email_pool_delete,
     "codex.oauth": run_codex_oauth,
+    "chatgpt.web_login": run_chatgpt_web_login,
     "upi.extract": run_upi,
     "upi.subscription": run_subscription,
     "upi.payment_status": run_upi_payment_status,
@@ -3932,6 +4442,7 @@ OPERATIONS = {
     "register.headless": run_register,
     "register.roxy": run_register,
     "register.cloak": run_register,
+    "chatgpt.session.refresh_http": run_http_session_refresh,
     "chatgpt.session.refresh_from_token": run_session_refresh_from_token,
     "chatgpt.session.refresh_headless": run_headless_session_refresh,
 }

@@ -442,21 +442,73 @@ class PaypalGlobalBillingControlsTests(unittest.TestCase):
         self.assertEqual("GB", profile["country"])
         self.assertEqual("buyer@example.net", profile["email"])
 
-    def test_all_non_gb_countries_use_hosted_stage1_and_gb_is_preserved(self):
+    def test_all_countries_use_current_custom_cs_stage1_contract(self):
         self.assertEqual(21, len(core.PAYPAL_GLOBAL_BILLING_COUNTRIES))
         for country in core.PAYPAL_GLOBAL_BILLING_COUNTRIES:
             with self.subTest(country=country):
                 contract = core.opll_paypal_global_checkout_contract(country)
-                if country == "GB":
+                if country == "DE":
+                    self.assertEqual("custom", contract["checkout_ui_mode"])
+                    self.assertTrue(contract["require_stripe_session"])
+                    self.assertEqual("plus-1-month-free", contract["promo_campaign_id"])
+                    self.assertFalse(contract["hosted_payload_contract"])
+                    self.assertEqual("paypal_promo_checkout", contract["entry_point"])
+                    self.assertTrue(contract["promotion_applied_at_checkout"])
+                elif country == "GB":
                     self.assertEqual("custom", contract["checkout_ui_mode"])
                     self.assertTrue(contract["require_stripe_session"])
                     self.assertEqual("plus-1-month-free", contract["promo_campaign_id"])
                     self.assertFalse(contract["hosted_payload_contract"])
                 else:
-                    self.assertEqual("hosted", contract["checkout_ui_mode"])
+                    self.assertEqual("custom", contract["checkout_ui_mode"])
                     self.assertTrue(contract["require_stripe_session"])
                     self.assertIsNone(contract["promo_campaign_id"])
-                    self.assertTrue(contract["hosted_payload_contract"])
+                    self.assertFalse(contract["hosted_payload_contract"])
+
+    def test_de_global_rotation_creates_paypal_promo_checkout_from_stage_one(self):
+        billing = {
+            "name": "Test Buyer",
+            "email": "buyer@example.net",
+            "phone": "+491234567890",
+            "country": "DE",
+            "line1": "1 Test Street",
+            "city": "Berlin",
+            "state": "Berlin",
+            "postal_code": "10115",
+        }
+        create_result = {
+            "cs_id": "cs_test",
+            "checkout_id": "cs_test",
+            "processor_entity": "openai_ie",
+            "stripe_publishable_key": "pk_test",
+            "billing_country": "DE",
+            "currency": "EUR",
+        }
+
+        with (
+            patch.object(core, "opll_generate_paypal_global_profile", return_value=billing),
+            patch.object(core, "opll_create_checkout", return_value=create_result) as create_mock,
+            patch.object(core, "opll_chatgpt_checkout_update_promotion") as update_mock,
+            patch.object(core, "opll_build_stripe_session", return_value=object()),
+            patch.object(core, "opll_stripe_init", side_effect=RuntimeError("stop after checkout")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "stop after checkout"):
+                core.generate_opll_paypal_global_rotation_link(
+                    "TOKEN",
+                    "socks5h://same.example:1080",
+                    "socks5h://same.example:1080",
+                    billing_country="DE",
+                )
+
+        kwargs = create_mock.call_args.kwargs
+        self.assertEqual("custom", kwargs["checkout_ui_mode"])
+        self.assertTrue(kwargs["require_stripe_session"])
+        self.assertEqual("plus-1-month-free", kwargs["promo_campaign_id"])
+        self.assertFalse(kwargs["hosted_payload_contract"])
+        self.assertEqual("DE", kwargs["extra_payload"]["request_country"])
+        self.assertEqual("paypal_promo_checkout", kwargs["extra_payload"]["entry_point"])
+        self.assertNotIn("selected_payment_method_type", kwargs["extra_payload"])
+        update_mock.assert_not_called()
 
     def test_hosted_checkout_contract_uses_cancel_url_without_entry_point_or_promo(self):
         response = MagicMock(status_code=200)
@@ -591,7 +643,7 @@ class PaypalGlobalBillingControlsTests(unittest.TestCase):
         self.assertIs(billing, _tax_mock.call_args.args[4])
         self.assertIs(billing, _confirm_mock.call_args.args[-1])
 
-    def test_non_gb_card_only_init_still_creates_explicit_paypal_method(self):
+    def test_non_gb_card_only_init_stops_before_invalid_paypal_confirm(self):
         billing = {
             "name": "Test Buyer",
             "email": "buyer@example.net",
@@ -654,36 +706,30 @@ class PaypalGlobalBillingControlsTests(unittest.TestCase):
                 return_value="https://www.paypal.com/agreements/approve?ba_token=BA_TEST",
             ))
 
-            result = core.generate_opll_paypal_global_rotation_link(
-                "TOKEN",
-                "socks5h://user:pass@main.example:1080",
-                "socks5h://user:pass@promo.example:1080",
-                billing_country="JP",
-                billing_email="buyer@example.net",
-            )
+            with self.assertRaisesRegex(RuntimeError, "did not expose PayPal after billing sync"):
+                core.generate_opll_paypal_global_rotation_link(
+                    "TOKEN",
+                    "socks5h://user:pass@main.example:1080",
+                    "socks5h://user:pass@promo.example:1080",
+                    billing_country="JP",
+                    billing_email="buyer@example.net",
+                )
 
         self.assertEqual(["init", "tax", "init"], events)
         self.assertEqual(1, create_mock.call_count)
-        self.assertEqual("hosted", create_mock.call_args_list[0].kwargs["checkout_ui_mode"])
+        self.assertEqual("custom", create_mock.call_args_list[0].kwargs["checkout_ui_mode"])
         self.assertTrue(create_mock.call_args_list[0].kwargs["require_stripe_session"])
         self.assertIsNone(create_mock.call_args_list[0].kwargs["promo_campaign_id"])
-        self.assertTrue(create_mock.call_args_list[0].kwargs["hosted_payload_contract"])
-        self.assertEqual("hosted", promotion_mock.call_args.kwargs["checkout_ui_mode"])
+        self.assertFalse(create_mock.call_args_list[0].kwargs["hosted_payload_contract"])
+        self.assertEqual(
+            {"request_country": "JP"},
+            create_mock.call_args_list[0].kwargs["extra_payload"],
+        )
+        self.assertEqual("custom", promotion_mock.call_args.kwargs["checkout_ui_mode"])
         self.assertEqual(2, init_mock.call_count)
         self.assertEqual(1, tax_mock.call_count)
-        self.assertEqual(["card", "link"], result["payment_methods"])
-        self.assertFalse(result["paypal_advertised_by_init"])
-        self.assertEqual("pm_test_paypal", result["payment_method_id"])
-        self.assertEqual("ba", result["paypal_result_kind"])
-        self.assertEqual("ba_or_pm", result["paypal_result_mode"])
-        pm_mock.assert_called_once()
-        confirm_mock.assert_called_once()
-        self.assertEqual("pm_test_paypal", confirm_mock.call_args.args[2])
-        self.assertEqual("paypal", confirm_mock.call_args.kwargs["payment_method_type"])
-        self.assertEqual(
-            "https://checkout.stripe.test/c/pay/cs_test_after_tax",
-            result["stripe_hosted_url"],
-        )
+        pm_mock.assert_not_called()
+        confirm_mock.assert_not_called()
         profile_mock.assert_called_once_with("JP", "buyer@example.net")
 
     def test_paypal_global_accepts_pm_redirect_when_ba_is_not_resolved(self):
@@ -713,7 +759,7 @@ class PaypalGlobalBillingControlsTests(unittest.TestCase):
             stack.enter_context(patch.object(core, "opll_build_stripe_session", return_value=object()))
             stack.enter_context(patch.object(core, "opll_stripe_init", return_value={
                 "stripe_hosted_url": "https://checkout.stripe.test/c/pay/cs_test_pm",
-                "payment_method_types": ["card", "link"],
+                "payment_method_types": ["card", "link", "paypal"],
             }))
             stack.enter_context(patch.object(core, "opll_stripe_amount_info", return_value=("0", "test")))
             stack.enter_context(patch.object(core, "opll_stripe_context", return_value={"currency": "php", "checkout_amount": "0"}))

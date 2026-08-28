@@ -297,6 +297,34 @@ def test_email_import_auto_detects_icloud_account_key_format_and_hides_key(clien
     assert legacy_row["code_url"] == f"{base_url}/api/v1/verification-code"
 
 
+@pytest.mark.parametrize("delimiter", ["----", "===="])
+def test_icloud_import_preserves_key_with_historical_delimiters(client, delimiter):
+    suffix = "dashes" if delimiter == "----" else "equals"
+    email = f"icloud-{suffix}@icloud.com"
+    access_key = f"PRIVATE-{suffix}-KEY"
+    base_url = "http://47.77.231.76"
+
+    response = client.post(
+        "/api/account-tools/email-import",
+        json={
+            "source": "icloud",
+            "text": f"{email}{delimiter}{access_key}",
+            "as_registered": False,
+            "icloud_base_url": base_url,
+        },
+    )
+
+    assert response.status_code == 200
+    with Session(engine) as session:
+        model = session.exec(
+            select(AccountModel)
+            .where(AccountModel.platform == "mailbox")
+            .where(AccountModel.email == email)
+        ).one()
+        graph = load_account_graphs(session, [int(model.id or 0)])[int(model.id or 0)]
+    assert graph["provider_accounts"][0]["credentials"]["access_key"] == access_key
+
+
 def test_icloud_import_requires_a_valid_base_url(client):
     payload = {
         "source": "icloud",
@@ -401,6 +429,56 @@ def test_unpicked_icloud_account_exports_key_and_pickup_url_without_token(client
         codex = overview.get_summary()["codex_oauth"]
     assert codex["exported_count"] == 1
     assert codex["export_format"] == "icloud_mailbox_txt"
+
+
+def test_icloud_account_with_2fa_exports_password_totp_key_pickup(client):
+    email = "twofa-icloud@icloud.com"
+    password = "PASS_WORD_2FA"
+    totp_secret = "TOTP_SECRET_2FA"
+    access_key = "ICLOUD_KEY_2FA"
+    expected_line = (
+        f"{email}---{password}---{totp_secret}---{access_key}"
+        "---https://custom.example.test/mail/pickup"
+    )
+    with Session(engine) as session:
+        model = AccountModel(platform="chatgpt", email=email, password=password)
+        session.add(model)
+        session.commit()
+        session.refresh(model)
+        patch_account_graph(
+            session,
+            model,
+            summary_updates={"codex_oauth": {"status": "not_run"}},
+            credential_updates={"totp_secret": totp_secret},
+            provider_accounts=[
+                {
+                    "provider_type": "mailbox",
+                    "provider_name": "icloud",
+                    "login_identifier": email,
+                    "credentials": {
+                        "access_key": access_key,
+                        "base_url": "https://custom.example.test/mail",
+                        "code_url": "https://custom.example.test/mail/api/v1/verification-code",
+                    },
+                }
+            ],
+        )
+        session.commit()
+        account_id = int(model.id or 0)
+
+    single = client.get(f"/api/workbenches/accounts/{account_id}/export-line")
+    assert single.status_code == 200
+    assert single.json()["source"] == "icloud"
+    assert single.json()["field_count"] == 5
+    assert single.json()["line"] == expected_line
+
+    batch = client.post(
+        "/api/workbenches/accounts/icloud-export",
+        json={"ids": [account_id]},
+    )
+    assert batch.status_code == 200
+    assert "icloud-mailboxes-" in batch.headers["content-disposition"]
+    assert batch.text == f"{expected_line}\r\n"
 
 
 @pytest.mark.parametrize(

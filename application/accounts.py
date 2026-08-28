@@ -168,6 +168,7 @@ class AccountsService:
             "plan_state": item.plan_state,
             "plan_name": item.plan_name,
             "display_status": item.display_status,
+            "two_factor_enabled": item.two_factor_enabled,
             "overview": item.overview,
             "display_summary": item.display_summary,
             "credentials": item.credentials,

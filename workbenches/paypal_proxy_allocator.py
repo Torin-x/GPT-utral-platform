@@ -66,17 +66,14 @@ def reserve_paypal_proxy_assignments(
     if count <= 0:
         return [], {"main": {}, "promotion": {}}
     attempts = max(1, int(canonical.get("paypal_max_attempts") or 100))
-    extraction_mode = str(
-        canonical.get("paypal_extraction_mode") or "auto"
-    ).strip().lower()
-    roles = ("main",) if extraction_mode == "oaics" else ("main", "promotion")
+    roles = ("main",)
     pools = {
         "main": str(canonical.get("paypal_main_proxy_pool") or ""),
         "promotion": str(canonical.get("paypal_promotion_proxy_pool") or ""),
     }
     plans = {
         role: _plan(
-            "PayPal main" if role == "main" else "PayPal promotion",
+            "PayPal Checkout" if role == "main" else "PayPal promotion",
             pools[role],
             count,
             attempts,
@@ -110,9 +107,9 @@ def reserve_paypal_proxy_assignments(
     for index in range(count):
         item = dict(canonical)
         item["paypal_main_proxy_pool"] = views["main"][index]
-        item["paypal_promotion_proxy_pool"] = (
-            views["promotion"][index] if "promotion" in views else ""
-        )
+        # Keep the legacy key populated for older bridge contracts, but never
+        # allocate or rotate a second proxy identity.
+        item["paypal_promotion_proxy_pool"] = views["main"][index]
         assignments.append(item)
     usage = {
         role: {

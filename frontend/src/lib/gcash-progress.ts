@@ -3,13 +3,13 @@
 export const GCASH_PROGRESS_STAGES = [
   'gcash_account_setup',
   'gcash_preflight',
-  'gcash_browser_login',
   'gcash_checkout',
   'gcash_promotion',
   'gcash_billing',
   'gcash_action',
   'gcash_qr',
   'gcash_saving',
+  'gcash_browser_login',
   'gcash_browser_open',
   'gcash_qr_captured',
   'gcash_payment_wait',
@@ -27,7 +27,7 @@ export type GcashCodexStatus = 'not_run' | 'queued' | 'running' | 'succeeded' | 
 
 export const GCASH_STAGE_META: Record<string, { zh: string; en: string; timingKeys: string[] }> = {
   gcash_account_setup: { zh: '账号准备', en: 'Account setup', timingKeys: ['preparing', 'registering', 'credential_ready', 'parse_credentials', 'select_accounts'] },
-  gcash_preflight: { zh: 'AT、代理与预检', en: 'AT, proxy and preflight', timingKeys: ['gcash_subscription_check', 'gcash_eligibility', 'gcash_eligibility_confirm', 'preflight', 'retrying'] },
+  gcash_preflight: { zh: 'AT 与代理预检', en: 'AT and proxy preflight', timingKeys: ['gcash_subscription_check', 'preflight', 'retrying'] },
   gcash_checkout: { zh: '创建 PH Checkout', en: 'Create PH checkout', timingKeys: ['gcash_checkout'] },
   gcash_promotion: { zh: '提交 Promotion', en: 'Submit promotion', timingKeys: ['gcash_promo'] },
   gcash_billing: { zh: '填写菲律宾资料', en: 'Fill PH billing', timingKeys: ['gcash_billing'] },
@@ -64,15 +64,15 @@ export type GcashProgressModel = {
 const STAGE_PROGRESS: Record<GcashProgressStage, number> = {
   gcash_account_setup: 8,
   gcash_preflight: 18,
-  gcash_browser_login: 27,
-  gcash_checkout: 39,
-  gcash_promotion: 49,
-  gcash_billing: 59,
-  gcash_action: 69,
-  gcash_qr: 78,
-  gcash_saving: 82,
+  gcash_checkout: 30,
+  gcash_promotion: 40,
+  gcash_billing: 50,
+  gcash_action: 60,
+  gcash_qr: 70,
+  gcash_saving: 76,
+  gcash_browser_login: 82,
   gcash_browser_open: 87,
-  gcash_qr_captured: 90,
+  gcash_qr_captured: 91,
   gcash_payment_wait: 94,
   gcash_session_refresh: 97,
   gcash_plus_verify: 98,
@@ -198,7 +198,6 @@ export function buildGcashProgress(item: any, options: { codexEnabled?: boolean;
   const terminalStage = result.failed_stage || evidence.stage || result.last_stage
   const rawStage = normalized(item?.stage) === 'completed' ? terminalStage || item?.stage : evidence.stage || item?.stage || terminalStage
   const retrying = normalized(rawStage) === 'retrying'
-  const confirmingEligibility = normalized(rawStage) === 'gcash_eligibility_confirm'
   const primaryStage = normalizeGcashStage(rawStage, failed || cancelled)
   const codexPending = primarySucceeded && codexEnabled && !codexComplete
   const currentStage = succeeded ? 'gcash_complete' : codexPending ? 'gcash_codex_followup' : primaryStage
@@ -250,8 +249,6 @@ export function buildGcashProgress(item: any, options: { codexEnabled?: boolean;
   const terminalState = succeeded ? 'complete' : (failed || codexFailed) ? 'failed' : (cancelled || codexCancelled) ? 'cancelled' : 'active'
   const label = ineligible
     ? { zh: 'GCash 无资格，已跳过提链', en: 'GCash ineligible, link extraction skipped' }
-    : confirmingEligibility
-      ? { zh: '首次无资格，正在二次确认', en: 'First check was ineligible, confirming again' }
     : queued && !hasStarted
     ? { zh: '等待运行', en: 'Waiting to run' }
     : labelFor(currentStage, terminalState, retrying, manualLinkComplete)

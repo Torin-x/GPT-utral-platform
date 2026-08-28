@@ -30,6 +30,13 @@ from workbenches.gopay_config import canonical_gopay_config
 from workbenches.icloud_mailbox import build_icloud_pickup_url
 from workbenches.ideal_config import canonical_ideal_config
 from workbenches.gcash_config import canonical_gcash_config
+from workbenches.gcash_eligibility import (
+    gcash_eligibility_from_summary,
+    gcash_eligibility_check_pending,
+    load_cached_gcash_eligibility,
+    load_saved_gcash_eligibility,
+    schedule_gcash_eligibility_checks,
+)
 from workbenches.paypal_config import canonical_paypal_config
 from workbenches.kakao_account_pool import classify_kakao_account_pool_state
 from workbenches.kakao_config import (
@@ -41,6 +48,7 @@ from workbenches.kakao_workflow_status import classify_kakao_workflow_status
 from workbenches.proxy_config import (
     canonical_upi_config,
     normalize_proxy_lines,
+    normalize_upi_proxy_lines,
     normalized_paypal_proxy_pool,
 )
 from workbenches.registry import get_workbench, list_workbenches
@@ -234,13 +242,13 @@ def _subscription_proxy_candidates(
     *,
     max_attempts: int,
 ) -> list[str]:
-    """Keep the account proxy first and randomize shared-pool fallbacks."""
-    limit = max(1, min(int(max_attempts or 3), 10))
-    candidates = normalize_proxy_lines(account_proxy)[:limit]
+    """Normalize UPI proxy URLs, then prefer the account's previous proxy."""
+    limit = max(1, min(int(max_attempts or 5), 10))
+    candidates = normalize_upi_proxy_lines(account_proxy)[:limit]
     seen = set(candidates)
     pool = [
         candidate
-        for candidate in normalize_proxy_lines(proxy_pool)
+        for candidate in normalize_upi_proxy_lines(proxy_pool)
         if candidate not in seen
     ]
     slots = max(0, limit - len(candidates))
@@ -1251,7 +1259,7 @@ class WorkbenchesService:
             action_id=action_id,
             action="session_refresh",
             status="succeeded",
-            message="省流无头重新登录完成，新的 AT 和 Session 已入库",
+            message="AT/Session 刷新完成，新的凭证已入库",
             details=details,
         )
         return {
@@ -1708,6 +1716,22 @@ class WorkbenchesService:
                 if isinstance(overview_summary.get("legacy_extra"), dict)
                 else {}
             )
+            account_extra = dict(account.extra or {}) if isinstance(account.extra, dict) else {}
+            account_overview_extra = dict(account_extra.get("account_overview") or {}) if isinstance(account_extra.get("account_overview"), dict) else {}
+            account_overview_legacy_extra = dict(account_overview_extra.get("legacy_extra") or {}) if isinstance(account_overview_extra.get("legacy_extra"), dict) else {}
+            verification_session_token = str(
+                account_extra.get("session_token")
+                or account_extra.get("sessionToken")
+                or account_overview_legacy_extra.get("session_token")
+                or legacy_extra.get("session_token")
+                or ""
+            ).strip()
+            verification_cookies = str(
+                account_extra.get("cookies")
+                or account_overview_legacy_extra.get("cookies")
+                or legacy_extra.get("cookies")
+                or ""
+            ).strip()
         action_id = f"verify_subscription_{uuid.uuid4().hex[:12]}"
         self._record_account_action(
             normalized_account_id,
@@ -1754,8 +1778,10 @@ class WorkbenchesService:
             or legacy_extra.get("proxy_used")
             or ""
         ).strip()
-        proxy_pool = str(config.get("registration_proxy_pool") or "")
-        if not normalize_proxy_lines(proxy_used) and not normalize_proxy_lines(proxy_pool):
+        trial_proxy_pool = str(config.get("trial_proxy_pool") or "").strip()
+        proxy_pool = trial_proxy_pool or str(config.get("registration_proxy_pool") or "")
+        preferred_account_proxy = "" if trial_proxy_pool else proxy_used
+        if not normalize_proxy_lines(preferred_account_proxy) and not normalize_proxy_lines(proxy_pool):
             self._mark_subscription_verification_failure(
                 normalized_account_id,
                 error_code="proxy_pool_empty",
@@ -1773,16 +1799,19 @@ class WorkbenchesService:
                 error_code="proxy_pool_empty",
             )
         config["local_proxy"] = _resolve_local_proxy(config)
-        configured_attempts = config.get("subscription_proxy_attempts") or 3
+        configured_attempts = config.get("subscription_proxy_attempts") or 5
         try:
             max_attempts = max(1, min(int(configured_attempts), 10))
         except (TypeError, ValueError):
-            max_attempts = 3
+            max_attempts = 5
+        account_proxy_candidates = set(normalize_upi_proxy_lines(preferred_account_proxy))
         proxy_candidates = _subscription_proxy_candidates(
-            proxy_used,
+            preferred_account_proxy,
             proxy_pool,
             max_attempts=max_attempts,
         )
+        if trial_proxy_pool:
+            random.shuffle(proxy_candidates)
         attempts: list[dict[str, Any]] = []
         successful_proxy = ""
         result: dict[str, Any] = {}
@@ -1799,7 +1828,11 @@ class WorkbenchesService:
                 result = legacy_engine_bridge.run(
                     "upi.subscription",
                     run_item_id=0,
-                    input_data={"access_token": token},
+                    input_data={
+                        "access_token": token,
+                        "session_token": verification_session_token,
+                        "cookies": verification_cookies,
+                    },
                     config=attempt_config,
                     timeout=max(
                         35.0,
@@ -1861,6 +1894,21 @@ class WorkbenchesService:
                     "account_deleted",
                 }:
                     break
+                if error_code in {
+                    "network_error",
+                    "proxy_unavailable",
+                    "timeout",
+                    "http_403",
+                    "rate_limited",
+                    "http_429",
+                    "http_500",
+                    "http_502",
+                    "http_503",
+                    "http_504",
+                } and attempt_index < len(proxy_candidates):
+                    time.sleep(min(8.0, 1.5 * attempt_index))
+                    continue
+                break
 
         if not successful_proxy:
             error_text = str(terminal_error or "所有订阅验证代理均不可用")
@@ -1895,6 +1943,9 @@ class WorkbenchesService:
             "account_id": str(subscription.get("account_id") or ""),
             "active": subscription.get("active"),
             "route": str(subscription.get("route") or result.get("route") or ""),
+            "trial_eligible": subscription.get("trial_eligible"),
+            "trial_state": str(subscription.get("trial_state") or ""),
+            "trial_offers": list(subscription.get("trial_offers") or []),
             "checked_at": checked_at,
         }
         _mark_account_subscription(normalized_account_id, checked)
@@ -1908,7 +1959,7 @@ class WorkbenchesService:
                     if isinstance(summary.get("legacy_extra"), dict)
                     else {}
                 )
-                refreshed_legacy_extra["proxy_used"] = successful_proxy
+                refreshed_legacy_extra["trial_proxy_used"] = successful_proxy
                 from core.account_graph import patch_account_graph
 
                 patch_account_graph(
@@ -1928,7 +1979,13 @@ class WorkbenchesService:
                 "source": checked["source"],
                 "route": checked["route"],
                 "attempt_count": len(attempts),
-                "proxy_source": "account" if proxy_used and successful_proxy == proxy_used else "pool",
+                "proxy_source": (
+                    "trial_pool"
+                    if trial_proxy_pool
+                    else "account"
+                    if successful_proxy in account_proxy_candidates
+                    else "pool"
+                ),
             },
         )
         return {
@@ -1940,9 +1997,18 @@ class WorkbenchesService:
             "checked_at": checked_at,
             "source": checked["source"],
             "route": checked["route"],
+            "trial_eligible": checked.get("trial_eligible"),
+            "trial_state": checked.get("trial_state"),
+            "trial_offers": checked.get("trial_offers"),
             "attempt_count": len(attempts),
             "attempts": attempts,
-            "proxy_source": "account" if proxy_used and successful_proxy == proxy_used else "pool",
+            "proxy_source": (
+                "trial_pool"
+                if trial_proxy_pool
+                else "account"
+                if successful_proxy in account_proxy_candidates
+                else "pool"
+            ),
         }
 
     def get_account_export_line(self, account_id: int) -> dict[str, Any]:
@@ -1974,7 +2040,19 @@ class WorkbenchesService:
                 material.get("base_url"),
                 code_url=material.get("code_url"),
             )
-            parts = [email, access_key, pickup_url]
+            totp_secret = str(account.extra.get("totp_secret") or "").strip()
+            if totp_secret:
+                # 开启过 2FA：账号-密码-2fa-密钥-取码地址
+                parts = [
+                    email,
+                    str(account.password or "").strip(),
+                    totp_secret,
+                    access_key,
+                    pickup_url,
+                ]
+            else:
+                # 未开启 2FA：账号-密钥-取码地址
+                parts = [email, access_key, pickup_url]
             line = "---".join(parts)
         elif source == "outlook":
             if not token:
@@ -2456,10 +2534,8 @@ class WorkbenchesService:
                     if kind == "ideal_nl"
                     else "VN"
                     if kind == "ideal_vn"
-                    else "BR"
-                    if kind == "paypal_oaics_main"
                     else ""
-                    if kind == "paypal_auto_main"
+                    if kind in {"paypal_auto_main", "paypal_oaics_main"}
                     else str(config.get("paypal_billing_country") or "JP")
                     if kind in {"paypal_main", "paypal_gb"}
                     else ""
@@ -2477,7 +2553,14 @@ class WorkbenchesService:
                     else "VN"
                 ),
                 allow_any_country=kind
-                in {"paypal_auto_main", "paypal_promotion", "paypal_jp"},
+                in {
+                    "paypal_main",
+                    "paypal_auto_main",
+                    "paypal_oaics_main",
+                    "paypal_promotion",
+                    "paypal_gb",
+                    "paypal_jp",
+                },
                 on_progress=progress_callback,
             )
             result["token_account"] = str(result.get("token_account") or token_account)
@@ -2636,15 +2719,19 @@ class WorkbenchesService:
         sort_by: str = "created_at",
         sort_order: str = "desc",
         activity_module: str = "",
+        include_filter_options: bool = False,
     ) -> dict:
         normalized_upi_status = str(workflow_status or upi_status or "").strip().lower()
         normalized_upi_status = UPI_WORKFLOW_ALIASES.get(normalized_upi_status, normalized_upi_status)
         if normalized_upi_status and normalized_upi_status not in UPI_WORKFLOW_STATUSES:
             raise ValueError(f"未知 UPI 工作流状态: {normalized_upi_status}")
         raw_codex_status = str(codex_status or "").strip().lower()
-        if raw_codex_status and raw_codex_status not in CODEX_STATUSES and raw_codex_status not in CODEX_STATUS_ALIASES:
-            raise ValueError(f"未知 Codex 补跑状态: {codex_status}")
-        normalized_codex_status = normalize_codex_status(raw_codex_status) if raw_codex_status else ""
+        normalized_codex_status = CODEX_STATUS_ALIASES.get(
+            raw_codex_status,
+            raw_codex_status,
+        )
+        if raw_codex_status and normalized_codex_status not in CODEX_STATUSES:
+            raise ValueError(f"未知 Codex 补跑状态: {raw_codex_status}")
         normalized_export_status = str(codex_export_status or "").strip().lower()
         if normalized_export_status not in {"", "all", "exported", "unexported"}:
             raise ValueError(f"未知 Codex 导出状态: {codex_export_status}")
@@ -2791,6 +2878,7 @@ class WorkbenchesService:
                 if account_id is not None
             } if page_account_ids else {}
             credential_keys_by_id: dict[int, set[str]] = {}
+            platform_credentials_by_id: dict[int, list[dict[str, Any]]] = {}
             has_token_by_id: set[int] = set()
             credential_rows = (
                 session.exec(
@@ -2802,6 +2890,15 @@ class WorkbenchesService:
                 else []
             )
             for credential in credential_rows:
+                platform_credentials_by_id.setdefault(int(credential.account_id), []).append(
+                    {
+                        "scope": credential.scope,
+                        "key": credential.key,
+                        "value": credential.value,
+                        "credential_type": credential.credential_type,
+                        "is_primary": credential.is_primary,
+                    }
+                )
                 if str(credential.value or "").strip():
                     credential_keys_by_id.setdefault(int(credential.account_id), set()).add(
                         str(credential.key or "")
@@ -2866,11 +2963,35 @@ class WorkbenchesService:
                 subscription_check = overview_summary.get("subscription_check")
                 if not isinstance(subscription_check, dict):
                     subscription_check = {}
+                trial_eligibility = overview_summary.get("trial_eligibility")
+                if not isinstance(trial_eligibility, dict):
+                    trial_eligibility = {}
                 from application.oai_chain_audits import sanitize_oai_chain_audit
+                from core.platform_accounts import resolve_primary_token
 
                 oai_chain_audit = sanitize_oai_chain_audit(
-                    overview_summary.get("oai_chain_audit")
+                    overview_summary.get("oai_chain_audit"),
+                    access_token=resolve_primary_token(
+                        model,
+                        {"credentials": platform_credentials_by_id.get(int(model.id or 0), [])},
+                    ),
+                    account_validity_status=str(
+                        getattr(overview, "validity_status", "") or "unknown"
+                    ),
                 )
+                gcash_eligibility_state = gcash_eligibility_from_summary(
+                    overview_summary,
+                    allow_expired=True,
+                )
+                if gcash_eligibility_state is None and isinstance(
+                    overview_summary.get("gcash_eligibility"), dict
+                ):
+                    gcash_eligibility_state = {
+                        "status": "unknown",
+                        "reason": "eligibility_rule_changed",
+                        "message": "资格检测规则已更新，请重新检测 GCash 支付方式",
+                        "retryable": True,
+                    }
                 items.append(
                     {
                         "id": int(model.id or 0),
@@ -2880,8 +3001,18 @@ class WorkbenchesService:
                         "validity_status": str(getattr(overview, "validity_status", "") or "unknown"),
                         "plan_state": str(getattr(overview, "plan_state", "") or "unknown"),
                         "plan_name": str(getattr(overview, "plan_name", "") or ""),
+                        "two_factor_enabled": bool(str(model.password or "").strip())
+                        and any(
+                            str(key or "").strip().lower() in {"totp", "totp_secret"}
+                            for key in credential_keys_by_id.get(int(model.id or 0), set())
+                        ),
                         "checked_at": getattr(overview, "checked_at", None),
                         "subscription_check": dict(subscription_check),
+                        "trial_eligibility": dict(trial_eligibility),
+                        # Keep expired unknown/error probes visible in the directory.
+                        # They are not treated as eligible; the UI labels them as
+                        # "GCash unknown" and shows the last failure reason.
+                        "gcash_eligibility": gcash_eligibility_state,
                         "oai_chain_audit": oai_chain_audit,
                         "plus_confirmed_at": plus_confirmed_at or None,
                         "has_token": int(model.id or 0) in has_token_by_id,
@@ -2909,7 +3040,124 @@ class WorkbenchesService:
                         "updated_at": effective_updated_at,
                     }
                 )
-        return {"total": total, "page": max(1, int(page or 1)), "summary": summary, "items": items}
+        result = {
+            "total": total,
+            "page": max(1, int(page or 1)),
+            "summary": summary,
+            "items": items,
+        }
+        if include_filter_options:
+            result["filter_options"] = self.repository.get_account_filter_options(
+                platform=platform
+            )
+        return result
+
+    def _gcash_eligibility_targets(self, account_ids: list[int]) -> list[dict[str, Any]]:
+        normalized_ids: list[int] = []
+        seen: set[int] = set()
+        for raw in account_ids or []:
+            try:
+                account_id = int(raw or 0)
+            except (TypeError, ValueError):
+                continue
+            if account_id > 0 and account_id not in seen:
+                seen.add(account_id)
+                normalized_ids.append(account_id)
+        if not normalized_ids:
+            raise ValueError("请至少选择一个账号")
+
+        priority = ("access_token", "accessToken", "legacy_token", "session_token", "sessionToken")
+        credentials_by_id: dict[int, list[AccountCredentialModel]] = {}
+        models_by_id: dict[int, AccountModel] = {}
+        with Session(engine) as session:
+            for model in session.exec(
+                select(AccountModel).where(
+                    AccountModel.id.in_(normalized_ids),
+                    AccountModel.platform == "chatgpt",
+                )
+            ).all():
+                models_by_id[int(model.id or 0)] = model
+            if models_by_id:
+                for credential in session.exec(
+                    select(AccountCredentialModel)
+                    .where(AccountCredentialModel.account_id.in_(list(models_by_id)))
+                    .where(AccountCredentialModel.scope == "platform")
+                ).all():
+                    credentials_by_id.setdefault(int(credential.account_id), []).append(credential)
+
+        targets: list[dict[str, Any]] = []
+        for account_id in normalized_ids:
+            model = models_by_id.get(account_id)
+            if model is None:
+                continue
+            credentials = credentials_by_id.get(account_id, [])
+            token = ""
+            for key in priority:
+                token = next(
+                    (
+                        str(item.value or "").strip()
+                        for item in credentials
+                        if str(item.key or "") == key and str(item.value or "").strip()
+                    ),
+                    "",
+                )
+                if token:
+                    break
+            if not token:
+                token = next(
+                    (
+                        str(item.value or "").strip()
+                        for item in credentials
+                        if str(item.credential_type or "") == "token" and str(item.value or "").strip()
+                    ),
+                    "",
+                )
+            targets.append({
+                "account_id": account_id,
+                "email": str(model.email or "").strip(),
+                "access_token": token,
+            })
+        return targets
+
+    def get_gcash_eligibility_status(self, account_ids: list[int]) -> dict[str, Any]:
+        targets = self._gcash_eligibility_targets(account_ids)
+        items: list[dict[str, Any]] = []
+        for target in targets:
+            account_id = int(target["account_id"])
+            token = str(target.get("access_token") or "")
+            state = load_cached_gcash_eligibility(account_id, token) if token else None
+            if state is None and token:
+                saved_state = load_saved_gcash_eligibility(account_id, token)
+                if saved_state is not None and saved_state.get("status") in {
+                    "eligible",
+                    "ineligible",
+                }:
+                    state = saved_state
+            if state is not None:
+                status = dict(state)
+            elif token and gcash_eligibility_check_pending(account_id, token):
+                status = {"status": "checking", "reason": "probe_in_progress"}
+            elif not token:
+                status = {"status": "unknown", "reason": "access_token_missing"}
+            else:
+                status = {"status": "unknown", "reason": "not_checked"}
+            items.append({"account_id": account_id, "email": target["email"], **status})
+        return {"items": items, "pending": sum(item.get("status") == "checking" for item in items)}
+
+    def queue_gcash_eligibility_batch(self, account_ids: list[int], *, force: bool = False) -> dict[str, Any]:
+        targets = self._gcash_eligibility_targets(account_ids)
+        profile = self.repository.get_profile("gcash") or {}
+        config = canonical_gcash_config(dict(profile.get("config") or {}))
+        eligible_targets = [item for item in targets if str(item.get("access_token") or "").strip()]
+        result = schedule_gcash_eligibility_checks(
+            eligible_targets,
+            config=config,
+            max_new=len(eligible_targets),
+            force=force,
+        )
+        status = self.get_gcash_eligibility_status(account_ids)
+        status.update({"requested": len(targets), "missing_token": len(targets) - len(eligible_targets), **result})
+        return status
 
     def get_codex_account_statuses(self, account_ids: list[int]) -> dict[str, Any]:
         normalized_ids: list[int] = []
@@ -3138,15 +3386,6 @@ class WorkbenchesService:
             config_snapshot = canonical_paypal_config(config_snapshot)
             if not str(config_snapshot.get("paypal_main_proxy_pool") or "").strip():
                 raise ValueError("PayPal main proxy pool is required")
-            if (
-                config_snapshot.get("paypal_extraction_mode") != "oaics"
-                and not str(
-                    config_snapshot.get("paypal_promotion_proxy_pool") or ""
-                ).strip()
-            ):
-                raise ValueError(
-                    "PayPal promotion proxy pool is required for auto and classic modes"
-                )
 
         def prepare_and_create() -> dict:
             if client_request_id:
@@ -3956,13 +4195,6 @@ class WorkbenchesService:
             config_snapshot = canonical_paypal_config(config_snapshot)
             if not str(config_snapshot.get("paypal_main_proxy_pool") or "").strip():
                 raise ValueError("PayPal main proxy pool is required before retrying")
-            if (
-                config_snapshot.get("paypal_extraction_mode") != "oaics"
-                and not str(
-                    config_snapshot.get("paypal_promotion_proxy_pool") or ""
-                ).strip()
-            ):
-                raise ValueError("PayPal promotion proxy pool is required before retrying")
         response = self._create_prepared_run(
             module_key=source["module_key"],
             entry_mode=source["entry_mode"],
@@ -4032,7 +4264,7 @@ class WorkbenchesService:
                 if account_id > 0 and account_id not in seen:
                     seen.add(account_id)
                     account_ids.append(account_id)
-            if module_key in {"upi", "kakao", "gcash"}:
+            if module_key in {"upi", "kakao"}:
                 return self._prepare_inventory_inputs(module_key, account_ids, payload)
             if not account_ids:
                 raise ValueError("请选择至少一个已有账号")

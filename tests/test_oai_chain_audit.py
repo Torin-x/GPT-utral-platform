@@ -7,6 +7,7 @@ from sqlmodel import Session, select
 
 from application.oai_chain_audits import (
     OaiChainAuditsService,
+    sanitize_oai_chain_audit,
     schedule_registered_account_audit,
 )
 from application.tasks import execute_task
@@ -123,9 +124,33 @@ def test_extract_checkout_details_accepts_nested_checkout_envelope():
     )
 
     assert result == {
-        "checkout_kind": "stripe",
+        "checkout_kind": "cs",
         "payment_methods": ["card", "paypal"],
     }
+
+
+def test_missing_or_unknown_oai_chain_status_is_never_defaulted_to_a_link_kind():
+    assert sanitize_oai_chain_audit(None)["status"] == "unverified"
+    assert sanitize_oai_chain_audit({})["status"] == "unverified"
+    assert sanitize_oai_chain_audit({"status": "queued"})["status"] == "unverified"
+    assert sanitize_oai_chain_audit({"status": "legacy-default"})["status"] == "unverified"
+    assert sanitize_oai_chain_audit({"status": "CS"})["status"] == "unverified"
+    assert sanitize_oai_chain_audit({"status": "STRIPE"})["status"] == "unverified"
+    verified = {
+        "status": "CS",
+        "checkout_kind": "CS",
+        "checkout_http": 200,
+        "access_token_fingerprint": token_fingerprint("current-token"),
+        "checked_at": "2026-08-12T10:00:00Z",
+        "task_status": "succeeded",
+    }
+    assert sanitize_oai_chain_audit(verified, access_token="current-token")["status"] == "cs"
+    assert sanitize_oai_chain_audit(verified, access_token="rotated-token")["status"] == "unverified"
+    assert sanitize_oai_chain_audit(
+        verified,
+        access_token="current-token",
+        account_validity_status="invalid",
+    )["status"] == "unverified"
 
 
 def test_audit_account_returns_only_sanitized_persistable_fields():
@@ -174,6 +199,44 @@ def test_audit_account_returns_only_sanitized_persistable_fields():
     checkout_body = checkout_calls[0][2]["json"]
     assert checkout_body["checkout_ui_mode"] == "custom"
     assert checkout_body["billing_details"] == {"country": "DE", "currency": "EUR"}
+    assert "request_country" not in checkout_body
+    assert [call[0] for call in session.calls] == ["GET", "POST", "GET", "GET", "GET"]
+    assert session.calls[0][2]["params"]["coupon"] == "plus-1-month-free"
+
+
+def test_coupon_probe_failure_does_not_prevent_checkout_classification():
+    session = _AuditSession(
+        _Response(200, {"checkout_session_id": "oaics_coupon_network_failure"})
+    )
+    coupon_calls = 0
+
+    def flaky_coupon(url: str, **kwargs):
+        nonlocal coupon_calls
+        session.calls.append(("GET", url, kwargs))
+        coupon_calls += 1
+        if coupon_calls == 1:
+            raise RuntimeError("coupon endpoint unavailable")
+        return _Response(200, {"state": "not_eligible"})
+
+    session.get = flaky_coupon
+
+    result = audit_account("header.payload.current-token", session=session)
+
+    assert result["status"] == "oaics"
+    assert result["checkout_http"] == 200
+    assert result["trial_eligible"] is None
+    assert [call[0] for call in session.calls[:2]] == ["GET", "POST"]
+
+
+def test_audit_account_reports_cs_link_format_without_stripe_alias():
+    session = _AuditSession(
+        _Response(200, {"checkout_session_id": "cs_fixture_checkout"})
+    )
+
+    result = audit_account("header.payload.current-token", session=session)
+
+    assert result["status"] == "cs"
+    assert result["checkout_kind"] == "cs"
 
 
 def test_audit_account_classifies_auth_failure_without_response_body():
@@ -284,6 +347,46 @@ def test_audit_task_persists_sanitized_result_and_uses_global_proxy(monkeypatch)
     assert "seti_private_secret" not in serialized
 
 
+def test_audit_task_persists_worker_failure_instead_of_leaving_a_stale_link_kind(monkeypatch):
+    account_id, _ = _save_free_account("worker-failure@example.com")
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        summary = overview.get_summary()
+        summary["oai_chain_audit"] = {
+            "status": "cs",
+            "checkout_kind": "cs",
+            "checkout_http": 200,
+            "access_token_fingerprint": token_fingerprint(
+                "header.payload.worker-failure@example.com-access-token"
+            ),
+            "checked_at": "2026-08-12T10:00:00Z",
+            "task_status": "succeeded",
+        }
+        overview.set_summary(summary)
+        session.add(overview)
+        session.commit()
+
+    monkeypatch.setattr(
+        "application.oai_chain_audits.audit_account",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("network down")),
+    )
+    queued = OaiChainAuditsService().queue([account_id], force=True)
+    with Session(engine) as session:
+        queued_audit = session.get(AccountOverviewModel, account_id).get_summary()["oai_chain_audit"]
+    assert queued_audit["status"] == "unverified"
+    assert queued_audit["checkout_kind"] == ""
+    assert "checked_at" not in queued_audit
+
+    execute_task(queued["task"]["task_id"])
+
+    with Session(engine) as session:
+        persisted = session.get(AccountOverviewModel, account_id).get_summary()["oai_chain_audit"]
+    assert persisted["status"] == "error"
+    assert persisted["error_code"] == "request_failed"
+    assert persisted["task_status"] == "succeeded"
+    assert persisted["checked_at"]
+
+
 def test_audit_task_runs_ten_accounts_concurrently_and_preserves_result_order(monkeypatch):
     accounts = [
         _save_free_account(f"concurrent-audit-{index}@example.com")
@@ -360,8 +463,8 @@ def test_audit_queue_deduplicates_current_and_active_token_fingerprints(monkeypa
     monkeypatch.setattr(
         "application.oai_chain_audits.audit_account",
         lambda token, **_kwargs: {
-            "status": "stripe",
-            "checkout_kind": "stripe",
+            "status": "cs",
+            "checkout_kind": "cs",
             "payment_methods": ["card"],
             "trial_state": "ineligible",
             "trial_eligible": False,
@@ -433,14 +536,24 @@ def test_registered_account_auto_audit_accepts_fresh_or_free_but_skips_paid(monk
     assert free["queued_ids"] == [free_id]
     assert plus["queued_ids"] == []
     assert plus["skip_reasons"][str(plus_id)] == "not_free"
+    with Session(engine) as session:
+        fresh_audit = session.get(AccountOverviewModel, fresh_id).get_summary()["oai_chain_audit"]
+        free_audit = session.get(AccountOverviewModel, free_id).get_summary()["oai_chain_audit"]
+    assert fresh_audit["status"] == "unverified"
+    assert fresh_audit["task_status"] == "queued"
+    assert free_audit["status"] == "unverified"
+    assert free_audit["task_status"] == "queued"
 
 
 def test_account_list_exposes_and_filters_sanitized_oai_chain_status(client):
     oaics_id, access_token = _save_free_account("listed-oaics@example.com")
-    stripe_id, _ = _save_free_account("listed-stripe@example.com")
+    cs_id, cs_access_token = _save_free_account("listed-cs@example.com")
     unverified_id, _ = _save_free_account("listed-unverified@example.com")
     with Session(engine) as session:
-        for account_id, status in ((oaics_id, "oaics"), (stripe_id, "stripe")):
+        for account_id, status, current_token in (
+            (oaics_id, "oaics", access_token),
+            (cs_id, "cs", cs_access_token),
+        ):
             overview = session.get(AccountOverviewModel, account_id)
             assert overview is not None
             summary = overview.get_summary()
@@ -448,8 +561,10 @@ def test_account_list_exposes_and_filters_sanitized_oai_chain_status(client):
                 "status": status,
                 "checkout_kind": status,
                 "payment_methods": ["card", "paypal"],
+                "checkout_http": 200,
                 "checked_at": "2026-08-12T10:00:00Z",
-                "access_token_fingerprint": token_fingerprint(access_token),
+                "access_token_fingerprint": token_fingerprint(current_token),
+                "task_status": "succeeded",
                 "checkout_session_id": "oaics_private_identifier",
                 "access_token": access_token,
             }
@@ -460,6 +575,10 @@ def test_account_list_exposes_and_filters_sanitized_oai_chain_status(client):
     oaics = client.get(
         "/api/workbenches/accounts",
         params={"oai_chain_status": "oaics", "page_size": 50},
+    )
+    cs = client.get(
+        "/api/workbenches/accounts",
+        params={"oai_chain_status": "cs", "page_size": 50},
     )
     unverified = client.get(
         "/api/workbenches/accounts",
@@ -476,6 +595,9 @@ def test_account_list_exposes_and_filters_sanitized_oai_chain_status(client):
     assert access_token not in serialized
     assert "oaics_private_identifier" not in serialized
     assert payload["summary"]["oai_oaics"] == 1
+    cs_payload = cs.json()
+    assert [item["id"] for item in cs_payload["items"]] == [cs_id]
+    assert cs_payload["summary"]["oai_cs"] == 1
     assert [item["id"] for item in unverified.json()["items"]] == [unverified_id]
 
     invalid = client.get(
@@ -483,3 +605,38 @@ def test_account_list_exposes_and_filters_sanitized_oai_chain_status(client):
         params={"oai_chain_status": "made-up"},
     )
     assert invalid.status_code == 400
+
+
+def test_account_list_does_not_classify_an_invalid_account_as_cs(client):
+    account_id, access_token = _save_free_account("invalid-cs@example.com")
+    with Session(engine) as session:
+        overview = session.get(AccountOverviewModel, account_id)
+        assert overview is not None
+        overview.validity_status = "invalid"
+        summary = overview.get_summary()
+        summary["oai_chain_audit"] = {
+            "status": "cs",
+            "checkout_kind": "cs",
+            "checkout_http": 200,
+            "access_token_fingerprint": token_fingerprint(access_token),
+            "checked_at": "2026-08-12T10:00:00Z",
+            "task_status": "succeeded",
+        }
+        overview.set_summary(summary)
+        session.add(overview)
+        session.commit()
+
+    cs = client.get(
+        "/api/workbenches/accounts",
+        params={"oai_chain_status": "cs", "page_size": 50},
+    )
+    unverified = client.get(
+        "/api/workbenches/accounts",
+        params={"oai_chain_status": "unverified", "page_size": 50},
+    )
+
+    assert cs.status_code == 200
+    assert account_id not in [item["id"] for item in cs.json()["items"]]
+    item = next(item for item in unverified.json()["items"] if item["id"] == account_id)
+    assert item["validity_status"] == "invalid"
+    assert item["oai_chain_audit"]["status"] == "unverified"

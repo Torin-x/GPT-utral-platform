@@ -8359,6 +8359,33 @@ def opll_generate_paypal_oaics_link(access_token: str, proxy_url: str = "",
     }
 
 
+def opll_paypal_global_checkout_contract(country: str) -> dict:
+    """Return the first-stage contract used by the classic cs_* PayPal flow."""
+    country = normalize_paypal_global_billing_country(country)
+    if country == "DE":
+        return {
+            "checkout_ui_mode": "custom",
+            "require_stripe_session": True,
+            "promo_campaign_id": "plus-1-month-free",
+            "hosted_payload_contract": False,
+            "entry_point": "paypal_promo_checkout",
+            "promotion_applied_at_checkout": True,
+        }
+    if country == "GB":
+        return {
+            "checkout_ui_mode": "custom",
+            "require_stripe_session": True,
+            "promo_campaign_id": "plus-1-month-free",
+            "hosted_payload_contract": False,
+        }
+    return {
+        "checkout_ui_mode": "custom",
+        "require_stripe_session": True,
+        "promo_campaign_id": None,
+        "hosted_payload_contract": False,
+    }
+
+
 def generate_opll_paypal_global_rotation_link(access_token: str, country_proxy_url: str = "",
                                                promo_proxy_url: str = "", progress_callback=None,
                                                chatgpt_cookie: str = "", billing_email: str = "",
@@ -8382,10 +8409,10 @@ def generate_opll_paypal_global_rotation_link(access_token: str, country_proxy_u
     billing = opll_generate_paypal_global_profile(billing_country, billing_email)
     total = 9 if apply_promotion else 7
     checkout_contract = opll_paypal_global_checkout_contract(billing_country) if apply_promotion else {
-        "checkout_ui_mode": "hosted",
+        "checkout_ui_mode": "custom",
         "require_stripe_session": True,
         "promo_campaign_id": None,
-        "hosted_payload_contract": True,
+        "hosted_payload_contract": False,
     }
 
     _emit_payment_stage(progress_callback, "paypal_global_checkout",
@@ -8399,6 +8426,18 @@ def generate_opll_paypal_global_rotation_link(access_token: str, country_proxy_u
         preferred_processor_entity=opll_processor_entity_for_country(billing_country),
         promo_campaign_id=checkout_contract["promo_campaign_id"],
         hosted_payload_contract=checkout_contract["hosted_payload_contract"],
+        # Keep the requested billing country explicit. The current web flow
+        # creates a custom checkout and still returns a Stripe cs_live_* id;
+        # request_country prevents the account locale from replacing the
+        # selected billing country on non-browser calls.
+        extra_payload={
+            "request_country": billing_country,
+            **(
+                {"entry_point": checkout_contract["entry_point"]}
+                if checkout_contract.get("entry_point")
+                else {}
+            ),
+        },
     )
     if not checkout.get("processor_entity"):
         checkout["processor_entity"] = opll_processor_entity_for_country(billing_country)
@@ -8408,7 +8447,21 @@ def generate_opll_paypal_global_rotation_link(access_token: str, country_proxy_u
         raise RuntimeError(f"{mode_label} checkout returned unsupported session id: {initial_checkout_id}")
 
     promotion_payload = None
-    if apply_promotion:
+    if apply_promotion and checkout_contract.get("promotion_applied_at_checkout"):
+        _emit_payment_stage(
+            progress_callback,
+            "paypal_global_promo",
+            "PAYPAL全球轮转: PayPal promo attached during checkout creation; skip generic update",
+            2,
+            total,
+        )
+        promotion_payload = {
+            "success": True,
+            "source": "checkout_create",
+            "promo_campaign_id": checkout_contract["promo_campaign_id"],
+        }
+        checkout["paypal_global_promo_variant"] = "checkout-create"
+    elif apply_promotion:
         _emit_payment_stage(progress_callback, "paypal_global_promo",
                             f"PAYPAL全球轮转: promo checkout/update to zero (stage 2 proxy)", 2, total)
         promo_variants = [
@@ -8554,17 +8607,9 @@ def generate_opll_paypal_global_rotation_link(access_token: str, country_proxy_u
             )
         post_tax_methods = opll_collect_payment_method_types(post_tax_init_payload)
         if "paypal" not in post_tax_methods:
-            # The compared extractor does not treat the Payment Element's
-            # advertised card/link list as a hard gate. It explicitly creates
-            # a type=paypal PaymentMethod next and lets Stripe confirm/approve
-            # return the authoritative eligibility or risk decision.
-            _emit_payment_stage(
-                progress_callback,
-                "paypal_global_explicit_pm_fallback",
-                f"{mode_label}: {billing_country} init advertised "
-                f"{post_tax_methods or ['card/link only']}; continue explicit PayPal PaymentMethod",
-                5,
-                total,
+            raise RuntimeError(
+                f"{mode_label} Stripe checkout did not expose PayPal after billing sync; "
+                f"{opll_payment_method_diagnostics(post_tax_init_payload)}"
             )
         init_payload = post_tax_init_payload
         stripe_hosted_url = post_tax_hosted_url
@@ -8751,29 +8796,6 @@ def generate_opll_team_codex_low_link(access_token: str, proxy_url: str = "",
         "currency": "USD",
         "checkout_ui_mode": "hosted",
         "raw_checkout": data,
-    }
-
-
-def opll_paypal_global_checkout_contract(country: str) -> dict:
-    """Country-specific first-stage contract for PAYPAL global rotation.
-
-    GB intentionally retains the proven custom path.  Every other supported
-    billing country uses a genuine hosted checkout without the promotion in
-    stage 1; stage 2 is the only stage that applies the zero-price promotion.
-    """
-    country = normalize_paypal_global_billing_country(country)
-    if country == "GB":
-        return {
-            "checkout_ui_mode": "custom",
-            "require_stripe_session": True,
-            "promo_campaign_id": "plus-1-month-free",
-            "hosted_payload_contract": False,
-        }
-    return {
-        "checkout_ui_mode": "hosted",
-        "require_stripe_session": True,
-        "promo_campaign_id": None,
-        "hosted_payload_contract": True,
     }
     _emit_payment_stage(progress_callback, "stripe_init", "Team Codex init Stripe and read amount", 2, 4)
     stripe = opll_build_stripe_session(proxy_url)

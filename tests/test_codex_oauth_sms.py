@@ -165,8 +165,8 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
             "source": "icloud",
             "email": account.email,
             "access_key": "icloud-secret",
-            "base_url": "https://mail.98104.cn",
-            "code_url": "https://mail.98104.cn/api/v1/verification-code",
+            "base_url": "http://47.77.231.76",
+            "code_url": "http://47.77.231.76/api/v1/verification-code",
         },
     }
     assert bridge_calls[0][1]["config"] == {
@@ -176,6 +176,50 @@ def test_legacy_codex_oauth_allows_account_without_password(monkeypatch):
         "cloak_headless": False,
     }
     assert repository.updates
+
+
+def test_legacy_codex_oauth_passes_password_and_totp_together(monkeypatch):
+    account = AccountRecord(
+        id=28,
+        platform="chatgpt",
+        email="password-totp@example.com",
+        password="platform-password",
+        credentials=[
+            {
+                "scope": "platform",
+                "key": "totp_secret",
+                "value": "JBSWY3DPEHPK3PXP",
+            }
+        ],
+    )
+
+    class Repository:
+        def get(self, account_id):
+            return account if int(account_id) == account.id else None
+
+        def update(self, *_args, **_kwargs):
+            return None
+
+    calls = []
+    monkeypatch.setattr(
+        "services.legacy_engine_bridge.legacy_engine_bridge.run",
+        lambda operation, **kwargs: calls.append((operation, kwargs)) or {
+            "ok": True,
+            "status": "succeeded",
+            "credentials": {"access_token": "codex-at"},
+        },
+    )
+
+    CtfPlusAccountsService(repository=Repository()).run_codex_oauth_browser(
+        account_id=account.id,
+        browser_mode="legacy_cloak",
+    )
+
+    assert calls[0][1]["input_data"] == {
+        "email": account.email,
+        "password": account.password,
+        "totp_secret": "JBSWY3DPEHPK3PXP",
+    }
 
 
 def test_legacy_codex_oauth_passes_sms_provider_overrides(monkeypatch):
